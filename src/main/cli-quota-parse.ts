@@ -1,0 +1,411 @@
+import { createHash } from 'node:crypto'
+import type { CliQuotaSnapshot, CliQuotaWindow } from './cli-quota-types.js'
+import type { SessionCli } from './session-cli.js'
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function clampPercent(value: number): number {
+  return Math.round(Math.min(100, Math.max(0, value)) * 10) / 10
+}
+
+function cleanLabel(value: unknown, maxLen = 64): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.replace(/[\x00-\x1f\x7f]/g, '').trim()
+  return trimmed ? trimmed.slice(0, maxLen) : null
+}
+
+/**
+ * Normalizes ISO-8601 strings, Unix epoch seconds (< 1e12), or Unix epoch milliseconds (>= 1e12)
+ * into a canonical ISO-8601 UTC timestamp string. Treats epoch 0 (e.g. Go's zero time
+ * "1970-01-01T00:00:00Z") as null (no active reset timer).
+ */
+export function normalizeQuotaTimestamp(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed) return null
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) && parsed > 0 ? new Date(parsed).toISOString() : null
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const ms = value < 1e12 ? value * 1000 : value
+    const date = new Date(ms)
+    return Number.isFinite(date.getTime()) && date.getTime() > 0 ? date.toISOString() : null
+  }
+  return null
+}
+
+export function formatWindowDurationLabel(minutes: number | null | undefined, fallback: string): string {
+  if (minutes === null || minutes === undefined || !Number.isFinite(minutes) || minutes <= 0) return fallback
+  if (minutes >= 10070 && minutes <= 10090) return 'Weekly'
+  if (minutes >= 43000 && minutes <= 45000) return 'Monthly'
+  if (minutes % 1440 === 0) {
+    const days = Math.round(minutes / 1440)
+    return days === 7 ? 'Weekly' : `${days}d`
+  }
+  if (minutes % 60 === 0) return `${Math.round(minutes / 60)}h`
+  return `${Math.round(minutes)}m`
+}
+
+export function quotaContextHash(cli: SessionCli, fields: Record<string, string | null | undefined>): string {
+  const ordered = Object.keys(fields).sort().map((key) => [key, fields[key] ?? ''])
+  return createHash('sha256').update(JSON.stringify([cli, ordered])).digest('hex').slice(0, 24)
+}
+
+const COPILOT_BUCKET_ORDER = ['premium_interactions', 'chat', 'completions'] as const
+const COPILOT_BUCKET_LABELS: Record<string, string> = {
+  premium_interactions: 'Premium',
+  chat: 'Chat',
+  completions: 'Completions',
+}
+
+export function parseCopilotQuotaResult(result: unknown, nowIso: string): CliQuotaSnapshot {
+  const snapshots = record(record(result).quotaSnapshots)
+  const keys = [
+    ...COPILOT_BUCKET_ORDER.filter((key) => key in snapshots),
+    ...Object.keys(snapshots).filter((key) => !COPILOT_BUCKET_ORDER.includes(key as (typeof COPILOT_BUCKET_ORDER)[number])).sort(),
+  ]
+  const windows: CliQuotaWindow[] = []
+  for (const key of keys) {
+    const entry = record(snapshots[key])
+    const unlimited = entry.isUnlimitedEntitlement === true
+    const hasQuota = entry.hasQuota
+    const entitlement = finiteNumber(entry.entitlementRequests)
+    const used = finiteNumber(entry.usedRequests)
+    const rawRemaining = finiteNumber(entry.remainingPercentage)
+    if (hasQuota === false && !unlimited) continue
+    let remainingPercent: number | null = null
+    let usedPercent: number | null = null
+    if (!unlimited) {
+      if (rawRemaining !== null) {
+        remainingPercent = clampPercent(rawRemaining)
+        usedPercent = clampPercent(100 - remainingPercent)
+      } else if (used !== null && entitlement !== null && entitlement > 0) {
+        usedPercent = clampPercent((used / entitlement) * 100)
+        remainingPercent = clampPercent(100 - usedPercent)
+      }
+    }
+    const label = COPILOT_BUCKET_LABELS[key] ?? cleanLabel(key.replace(/_/g, ' ')) ?? key
+    windows.push({
+      id: key,
+      label,
+      usedPercent,
+      remainingPercent,
+      usedCount: used,
+      limitCount: entitlement,
+      unlimited,
+      resetsAt: normalizeQuotaTimestamp(entry.resetDate),
+    })
+  }
+  return {
+    cli: 'copilot',
+    installed: true,
+    planLabel: 'GitHub Copilot',
+    source: 'rpc',
+    provisional: false,
+    updatedAt: nowIso,
+    staleReason: windows.length === 0 ? 'unsupported' : null,
+    error: null,
+    windows,
+  }
+}
+
+function parseCodexWindow(
+  id: string,
+  raw: unknown,
+  prefix: string | null,
+  fallbackLabel: string,
+): CliQuotaWindow | null {
+  const obj = record(raw)
+  const rawUsed = finiteNumber(obj.usedPercent ?? obj.used_percent)
+  if (rawUsed === null) return null
+  const usedPercent = clampPercent(rawUsed)
+  const windowMinutes = finiteNumber(obj.windowDurationMins ?? obj.window_minutes)
+  const baseLabel = formatWindowDurationLabel(windowMinutes, fallbackLabel)
+  const label = prefix ? `${prefix} ${baseLabel}` : baseLabel
+  return {
+    id,
+    label,
+    usedPercent,
+    remainingPercent: clampPercent(100 - usedPercent),
+    windowMinutes,
+    resetsAt: normalizeQuotaTimestamp(obj.resetsAt ?? obj.resets_at),
+  }
+}
+
+function formatCodexPlanLabel(planType: unknown): string | null {
+  const raw = cleanLabel(planType, 48)
+  if (!raw) return null
+  const map: Record<string, string> = {
+    prolite: 'Pro Lite',
+    pro: 'Pro',
+    plus: 'Plus',
+    team: 'Team',
+    enterprise: 'Enterprise',
+    free: 'Free',
+    edu: 'Edu',
+  }
+  return map[raw.toLowerCase()] ?? raw
+}
+
+function extractCodexWindowsFromEntry(
+  entry: Record<string, unknown>,
+  limitKey: string,
+  includePrefix: boolean,
+): { windows: CliQuotaWindow[]; planLabel: string | null } {
+  const prefix = includePrefix
+    ? (cleanLabel(entry.limitName ?? entry.limit_name, 32) ?? (limitKey === 'codex' ? null : cleanLabel(limitKey, 32)))
+    : null
+  const windows: CliQuotaWindow[] = []
+  const primary = parseCodexWindow(`${limitKey}:primary`, entry.primary, prefix, 'Primary')
+  if (primary) windows.push(primary)
+  const secondary = parseCodexWindow(`${limitKey}:secondary`, entry.secondary, prefix, 'Secondary')
+  if (secondary) windows.push(secondary)
+  return { windows, planLabel: formatCodexPlanLabel(entry.planType ?? entry.plan_type) }
+}
+
+/**
+ * Parses Codex `app-server` `account/rateLimits/read` results, deduplicating `rateLimits`
+ * against `rateLimitsByLimitId`.
+ */
+export function parseCodexRateLimitsResult(result: unknown, nowIso: string): CliQuotaSnapshot {
+  const root = record(result)
+  const byId = record(root.rateLimitsByLimitId)
+  const primary = record(root.rateLimits)
+  const entries: Array<[string, Record<string, unknown>]> = []
+  const seenKeys = new Set<string>()
+  const primaryId = cleanLabel(primary.limitId ?? primary.limit_id, 64) ?? 'codex'
+  if (Object.keys(byId).length > 0) {
+    const orderedKeys = [
+      ...(primaryId in byId ? [primaryId] : []),
+      ...Object.keys(byId).filter((k) => k !== primaryId).sort(),
+    ]
+    for (const key of orderedKeys) {
+      const value = record(byId[key])
+      if (Object.keys(value).length === 0) continue
+      const normalizedId = cleanLabel(value.limitId ?? value.limit_id, 64) ?? key
+      if (seenKeys.has(normalizedId)) continue
+      seenKeys.add(normalizedId)
+      entries.push([normalizedId, value])
+    }
+  }
+  if (Object.keys(primary).length > 0 && !seenKeys.has(primaryId)) {
+    seenKeys.add(primaryId)
+    entries.unshift([primaryId, primary])
+  }
+  const multiple = entries.length > 1
+  const windows: CliQuotaWindow[] = []
+  let planLabel: string | null = null
+  for (const [key, entry] of entries) {
+    const extracted = extractCodexWindowsFromEntry(entry, key, multiple)
+    if (!planLabel && extracted.planLabel) planLabel = extracted.planLabel
+    windows.push(...extracted.windows)
+  }
+  return {
+    cli: 'codex',
+    installed: true,
+    planLabel,
+    source: 'rpc',
+    provisional: false,
+    updatedAt: nowIso,
+    staleReason: windows.length === 0 ? 'unsupported' : null,
+    error: null,
+    windows,
+  }
+}
+
+/**
+ * Parses a single Codex rollout JSONL line (`event_msg` with `payload.type === 'token_count'`).
+ * Returns null if the line has no `rate_limits` block.
+ */
+export function parseCodexRolloutLine(line: string, fallbackUpdatedAt: string): CliQuotaSnapshot | null {
+  let parsed: unknown
+  try { parsed = JSON.parse(line) } catch { return null }
+  const outer = record(parsed)
+  if (outer.type !== 'event_msg') return null
+  const payload = record(outer.payload)
+  if (payload.type !== 'token_count') return null
+  const rateLimits = record(payload.rate_limits)
+  if (Object.keys(rateLimits).length === 0) return null
+  const limitId = cleanLabel(rateLimits.limit_id ?? rateLimits.limitId, 64) ?? 'codex'
+  const { windows, planLabel } = extractCodexWindowsFromEntry(rateLimits, limitId, false)
+  if (windows.length === 0) return null
+  const updatedAt = normalizeQuotaTimestamp(outer.timestamp) ?? fallbackUpdatedAt
+  return {
+    cli: 'codex',
+    installed: true,
+    planLabel,
+    source: 'rollout',
+    provisional: true,
+    updatedAt,
+    staleReason: null,
+    error: null,
+    windows,
+  }
+}
+
+export function parseClaudeStatusLineQuota(payload: unknown, nowIso: string): CliQuotaSnapshot | null {
+  const root = record(payload)
+  const limits = record(root.rate_limits)
+  if (Object.keys(limits).length === 0) return null
+  const windows: CliQuotaWindow[] = []
+  const specs: Array<{ key: string; label: string; windowMinutes: number }> = [
+    { key: 'five_hour', label: '5h', windowMinutes: 300 },
+    { key: 'seven_day', label: 'Weekly', windowMinutes: 10080 },
+  ]
+  for (const spec of specs) {
+    const entry = record(limits[spec.key])
+    const rawUsed = finiteNumber(entry.used_percentage ?? entry.usedPercent)
+    if (rawUsed === null) continue
+    const usedPercent = clampPercent(rawUsed)
+    windows.push({
+      id: spec.key,
+      label: spec.label,
+      usedPercent,
+      remainingPercent: clampPercent(100 - usedPercent),
+      windowMinutes: spec.windowMinutes,
+      resetsAt: normalizeQuotaTimestamp(entry.resets_at ?? entry.resetsAt),
+    })
+  }
+  // Include any additional documented future window keys if they carry used_percentage.
+  for (const key of Object.keys(limits).sort()) {
+    if (key === 'five_hour' || key === 'seven_day') continue
+    const entry = record(limits[key])
+    const rawUsed = finiteNumber(entry.used_percentage ?? entry.usedPercent)
+    if (rawUsed === null) continue
+    const usedPercent = clampPercent(rawUsed)
+    windows.push({
+      id: key,
+      label: cleanLabel(key.replace(/_/g, ' ')) ?? key,
+      usedPercent,
+      remainingPercent: clampPercent(100 - usedPercent),
+      resetsAt: normalizeQuotaTimestamp(entry.resets_at ?? entry.resetsAt),
+    })
+  }
+  if (windows.length === 0) return null
+  const planLabel = cleanLabel(record(root.account).subscriptionType ?? root.planLabel, 48)
+  return {
+    cli: 'claude',
+    installed: true,
+    planLabel,
+    source: 'statusline',
+    provisional: false,
+    updatedAt: nowIso,
+    staleReason: null,
+    error: null,
+    windows,
+  }
+}
+
+const AGY_BUCKET_META: Record<string, { label: string; windowMinutes: number | null }> = {
+  'gemini-5h': { label: 'Gemini 5h', windowMinutes: 300 },
+  'gemini-weekly': { label: 'Gemini weekly', windowMinutes: 10080 },
+  '3p-5h': { label: '3P 5h', windowMinutes: 300 },
+  '3p-weekly': { label: '3P weekly', windowMinutes: 10080 },
+}
+
+export function parseAntigravityStatusLineQuota(payload: unknown, nowIso: string): CliQuotaSnapshot | null {
+  const root = record(payload)
+  const quota = record(root.quota)
+  if (Object.keys(quota).length === 0) return null
+  const knownOrder = Object.keys(AGY_BUCKET_META)
+  const keys = [
+    ...knownOrder.filter((key) => key in quota),
+    ...Object.keys(quota).filter((key) => !knownOrder.includes(key)).sort(),
+  ]
+  const windows: CliQuotaWindow[] = []
+  const nowMs = Date.parse(nowIso)
+  for (const key of keys) {
+    const entry = record(quota[key])
+    if (Object.keys(entry).length === 0) continue
+    const disabled = entry.disabled === true
+    const rawFraction = finiteNumber(entry.remaining_fraction)
+    let remainingPercent: number | null = null
+    let usedPercent: number | null = null
+    // Only normalize remaining_fraction (documented 0..1 ratio). A bare remaining_amount
+    // without a denominator cannot safely drive percentage alerts.
+    if (rawFraction !== null && rawFraction >= 0 && rawFraction <= 1.0001) {
+      remainingPercent = clampPercent(rawFraction * 100)
+      usedPercent = clampPercent(100 - remainingPercent)
+    }
+    let resetsAt = normalizeQuotaTimestamp(entry.reset_time ?? entry.resets_at)
+    if (!resetsAt) {
+      const resetInSec = finiteNumber(entry.reset_in_seconds)
+      if (resetInSec !== null && resetInSec > 0 && Number.isFinite(nowMs)) {
+        resetsAt = new Date(nowMs + resetInSec * 1000).toISOString()
+      }
+    }
+    const meta = AGY_BUCKET_META[key]
+    const label = meta?.label ?? (cleanLabel(key.replace(/[-_]+/g, ' ')) ?? key)
+    windows.push({
+      id: key,
+      label,
+      usedPercent,
+      remainingPercent,
+      disabled,
+      windowMinutes: meta?.windowMinutes ?? (key.includes('5h') ? 300 : key.includes('weekly') ? 10080 : null),
+      resetsAt,
+    })
+  }
+  if (windows.length === 0) return null
+  return {
+    cli: 'antigravity',
+    installed: true,
+    planLabel: cleanLabel(root.planLabel, 48),
+    source: 'statusline',
+    provisional: false,
+    updatedAt: nowIso,
+    staleReason: null,
+    error: null,
+    windows,
+  }
+}
+
+/**
+ * Extracts only sanitized numeric quota / rate-limit fields from an arbitrary statusLine
+ * JSON payload before transmitting over loopback. Strips prompts, cwd, transcripts, etc.
+ */
+export function sanitizeStatusLineTelemetry(cli: 'claude' | 'antigravity', payload: unknown): Record<string, unknown> | null {
+  const root = record(payload)
+  if (cli === 'claude') {
+    const limits = record(root.rate_limits)
+    if (Object.keys(limits).length === 0) return null
+    const cleanLimits: Record<string, { used_percentage: number; resets_at: string | number | null }> = {}
+    for (const [key, value] of Object.entries(limits)) {
+      const entry = record(value)
+      const used = finiteNumber(entry.used_percentage ?? entry.usedPercent)
+      if (used === null) continue
+      const reset = entry.resets_at ?? entry.resetsAt
+      cleanLimits[key] = {
+        used_percentage: used,
+        resets_at: typeof reset === 'string' || (typeof reset === 'number' && Number.isFinite(reset)) ? reset : null,
+      }
+    }
+    if (Object.keys(cleanLimits).length === 0) return null
+    return { rate_limits: cleanLimits }
+  }
+  const quota = record(root.quota)
+  if (Object.keys(quota).length === 0) return null
+  const cleanQuota: Record<string, Record<string, unknown>> = {}
+  for (const [key, value] of Object.entries(quota)) {
+    const entry = record(value)
+    const out: Record<string, unknown> = {}
+    const fraction = finiteNumber(entry.remaining_fraction)
+    if (fraction !== null) out.remaining_fraction = fraction
+    const resetTime = entry.reset_time ?? entry.resets_at
+    if (typeof resetTime === 'string' || (typeof resetTime === 'number' && Number.isFinite(resetTime))) {
+      out.reset_time = resetTime
+    }
+    const resetInSec = finiteNumber(entry.reset_in_seconds)
+    if (resetInSec !== null) out.reset_in_seconds = resetInSec
+    if (entry.disabled === true) out.disabled = true
+    if (Object.keys(out).length > 0) cleanQuota[key] = out
+  }
+  if (Object.keys(cleanQuota).length === 0) return null
+  return { quota: cleanQuota }
+}

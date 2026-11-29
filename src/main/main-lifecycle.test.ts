@@ -71,6 +71,7 @@ interface Harness {
   /** What the next capability recheck finds, in place of asking a real CLI. Returns how many rechecks ran. */
   recheckFinds(capabilities: CopilotCapabilities): { count: number }
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
+  mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
   blockSpawnPlanWhen(accept: (profile: WorkspaceProfile) => boolean, work: Promise<void>): void
   /** Dormant tabs' reads of their saved session's folder wait for `work`. */
@@ -422,6 +423,31 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           countBroadcasts() { const original = broadcastState, calls = { count: 0 }; broadcastState = (...args) => { calls.count++; return original(...args); }; return calls; },
           blockSpawnPlan(work) { const original = buildSessionSpawnPlan; buildSessionSpawnPlan = async (...args) => { await work; return original(...args); }; },
           blockSessionStop(tabId,work,started) { const session=managedTabs.get(tabId).session; const original=session.stop.bind(session);session.stop=async()=>{started();await work;return original()}; },
+          mockOtherCliForQuotaRestart({ holdQuotaSetup, onQuotaSetupEntered }) {
+            otherCliLaunchResolution = async () => ({ kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '2.1.0', error: null, pathAdditions: [] });
+            otherCliHelp = async () => '--settings';
+            let calls = 0;
+            cliQuotaService = {
+              bridge: { retireTabTokens: () => {} },
+              prepareStatusLineSpawn: async () => {
+                calls++;
+                if (calls >= 2) {
+                  onQuotaSetupEntered();
+                  await holdQuotaSetup;
+                }
+                return { prepared: null, skipReason: null };
+              },
+              noteRegularTabOpened: () => {},
+              noteRegularTabExited: () => {},
+              noteTabActivityCompleted: () => {},
+              noteWindowVisibility: () => {},
+              noteSettingsOpen: () => {},
+              snapshot: () => emptyCliQuotasState(desktopConfig.showCliUsage),
+              setEnabled: async () => {},
+              invalidateCopilotContext: async () => {},
+              stop: async () => {},
+            };
+          },
           blockSpawnPlanWhen(accept, work) { const original = buildSessionSpawnPlan; buildSessionSpawnPlan = async (...args) => { if (accept(args[0])) await work; return original(...args); }; },
           blockDormantFolderReads(work) { const original = applyDormantSessionCwd; applyDormantSessionCwd = async (...args) => { await work; return original(...args); }; },
           blockWorktreeLookups,
@@ -6323,4 +6349,38 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(tempStopDone, true)
   assert.equal(existsSync(delayedTempRun.checkoutPath), false, 'temp checkout removed after in-flight tab close finishes')
   assert.equal(h.reservationList().length, 0, 'all reviewer reservations released cleanly')
+}))
+
+test('restarting another CLI tab preserves a resize that arrives while quota setup is pending', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), showCliUsage: true, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+
+  let quotaSetupEntered = false
+  let releaseQuotaSetup: () => void = () => {}
+  const holdQuotaSetup = new Promise<void>((resolveHold) => { releaseQuotaSetup = resolveHold })
+  h.mockOtherCliForQuotaRestart({
+    holdQuotaSetup,
+    onQuotaSetupEntered: () => { quotaSetupEntered = true },
+  })
+
+  try {
+    const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+    const tabId = created.activeTabId!
+    assert.equal(h.spawns.length, 1)
+
+    await h.request('desktop:resize-tab', tabId, 100, 30)
+    const restarting = h.request('desktop:restart-tab', tabId)
+    await waitFor(async () => quotaSetupEntered, Boolean, 'restart entered quota setup')
+
+    // Resize arrives after the old session was removed from managedTabs and while quota setup is awaiting:
+    await h.request('desktop:resize-tab', tabId, 150, 42)
+    releaseQuotaSetup()
+    await restarting
+
+    assert.equal(h.spawns.length, 2)
+    assert.deepEqual([h.spawns[1]!.cols, h.spawns[1]!.rows], [150, 42])
+  } finally {
+    releaseQuotaSetup()
+  }
 }))

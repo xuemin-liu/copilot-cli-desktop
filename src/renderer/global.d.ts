@@ -189,6 +189,9 @@ export interface CopilotDesktopBridge {
   copyDiagnostics(): Promise<void>
   retryResolution(): Promise<DesktopState>
   installCopilot(): Promise<DesktopState>
+  getCliQuotas(): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  refreshCliQuotas(cli?: SessionCli | null): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   onStateChanged(listener: (state: DesktopState) => void): () => void
   onTabOutput(listener: (payload: TabOutputPayload) => void): () => void
   onTabExit(listener: (payload: TabExitPayload) => void): () => void
@@ -245,6 +248,9 @@ export interface CopilotDesktopSettingsBridge {
   refreshUsage(): Promise<void>
   exportUsage(): Promise<boolean>
   restoreUsage(): Promise<boolean>
+  getCliQuotas(): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  refreshCliQuotas(cli?: SessionCli | null): Promise<import('../main/cli-quota-types.js').CliQuotasState>
+  onCliQuotasChanged(listener: (state: import('../main/cli-quota-types.js').CliQuotasState) => void): () => void
   get(): Promise<DesktopSettingsSnapshot>
   getModelCatalog(cli: SessionCli, reload: boolean): Promise<CliModelOption[]>
   updatePreferences(preferences: Partial<DesktopPreferences>): Promise<DesktopSettingsSnapshot>

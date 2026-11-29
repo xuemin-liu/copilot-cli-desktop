@@ -13,7 +13,7 @@ import type { GuestSeat, GuestWatchEnd } from './meeting-guests.js'
  */
 
 export const CODEX_THREAD_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-export const GUEST_WAKE_PATH = /^\/meeting-wake\/([0-9a-f]{32})$/
+export const GUEST_WAKE_PATH = /^\/meeting-wake\/((?:start-)?[0-9a-f]{32})$/
 const CODEX_QUEUE_TIMEOUT_MS = 30_000
 
 /** The client names in MCP `initialize`. */
@@ -30,6 +30,10 @@ export function guestWakeText(seat: GuestSeat, holding: boolean): string {
 
 /** What the background command prints when it ends. `holding`: the seat has a message it has not answered. */
 export function guestWatchText(seat: GuestSeat, end: GuestWatchEnd, holding: boolean): string {
+  if (seat.meetingId === '') {
+    if (end === 'replaced') return 'A newer wake-up for this meeting start took over from this one.'
+    return 'The meeting start has an update. Call meeting_status for the result.'
+  }
   switch (end) {
     case 'wake': return guestWakeText(seat, holding)
     case 'closed': return seat.farewell === null ? `Meeting ${seat.meetingId} is over; there is nothing more to do for it.` : guestWakeText(seat, false)
@@ -43,9 +47,19 @@ export function guestWakeCommand(url: string, windows = process.platform === 'wi
 }
 
 /** What the meeting tools ask of Claude Code, whose turn can otherwise end for good. */
-export function guestWakeRequest(command: string, again = false): string {
-  return `${again ? 'Your wake-up command ended when it woke you, so start it again: keep one running. Start this' : 'Keep a wake-up running, once: start this'} with the Bash tool in the background (run_in_background: true), and do not wait for it: ${command} . It uses no tokens, and exits only if you have a message and are not calling meeting_next; its exit wakes you even after your turn ended. When it exits, read what it printed and do that. If you cannot start it, go on without it.`
+export function guestWakeRequest(command: string, again = false, afterStart = false): string {
+  const ask = afterStart ? 'Your meeting_start has finished. Start this new wake-up for the meeting'
+    : again ? 'Your wake-up command ended when it woke you, so start it again: keep one running. Start this'
+      : 'Keep a wake-up running, once: start this'
+  return `${ask} ${backgroundWakeCommand(command)} It uses no tokens, and exits only if you have a message and are not calling meeting_next; its exit wakes you even after your turn ended. When it exits, read what it printed and do that. If you cannot start it, go on without it.`
 }
+
+/** This command ends with the start's outcome. Established meetings have their own wake-up command. */
+export function guestStartWakeRequest(command: string): string {
+  return `Keep a wake-up running for this meeting_start: start this ${backgroundWakeCommand(command)} When it exits, read what it printed and do that. If you cannot start it, go on without it.`
+}
+
+const backgroundWakeCommand = (command: string): string => `with the Bash tool in the background (run_in_background: true), and do not wait for it: ${command} .`
 
 export interface CodexQueueDeps {
   env: NodeJS.ProcessEnv

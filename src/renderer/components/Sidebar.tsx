@@ -6,9 +6,11 @@ import type { MeetingView } from '../../main/meeting.js'
 import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
 import { describeSessionPermission, SESSION_PERMISSION_MODE_INFO } from '../../main/permission-modes.js'
 import { isCliVersionChanged, isCopilotVersionOutdated } from '../../main/copilot-version.js'
-import { sessionCliLabel, type OtherCli } from '../../main/session-cli.js'
+import { sessionCliLabel, type OtherCli, type SessionCli } from '../../main/session-cli.js'
+import { CLI_QUOTA_WARN_PERCENT, applyTabQuotaDiagnostic, evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
 import { formatActivityLabel, formatElapsed } from '../../main/activity-label.js'
-import { RemoveIcon } from './Icons.js'
+import { SessionQuotaDetails } from './SessionQuotaDetails.js'
+import { RemoveIcon, WorkspaceChevronIcon } from './Icons.js'
 import { workflowAttention } from '../../main/workflow-attention.js'
 import { NeedsYou } from './NeedsYou.js'
 import { WorkflowTasks } from './WorkflowTasks.js'
@@ -110,6 +112,8 @@ export interface SidebarProps {
   activeProfileId: string | null
   activeTabId: string | null
   peekTabId?: string | null
+  cliQuotas?: CliQuotasState
+  onRefreshCliQuota?: (cli: SessionCli) => void
   canOpenTab: boolean
   collapsed: boolean
   sessionNavigation?: ReactNode
@@ -146,6 +150,8 @@ export function Sidebar({
   activeProfileId,
   activeTabId,
   peekTabId = null,
+  cliQuotas,
+  onRefreshCliQuota,
   canOpenTab,
   collapsed,
   sessionNavigation,
@@ -182,9 +188,23 @@ export function Sidebar({
   const moreButton = useRef<HTMLButtonElement>(null)
   const dismissMore = useCallback(() => setMoreOpen(false), [])
   const [openActionsTabId, setOpenActionsTabId] = useState<string | null>(null)
+  const actionsPopover = useRef<HTMLDivElement>(null)
+  const actionsToggleButtons = useRef(new Map<string, HTMLButtonElement | null>())
+  const activeActionsButton = useRef<HTMLButtonElement | null>(null)
+  const dismissActions = useCallback(() => setOpenActionsTabId(null), [])
   const [groupMode, setGroupMode] = useState<'workspace' | 'list'>(() => readSidebarPreference('sidebar-group-mode') === 'list' ? 'list' : 'workspace')
   const [orderMode, setOrderMode] = useState<'manual' | 'last-updated'>(() => readSidebarPreference('sidebar-order-mode') === 'last-updated' ? 'last-updated' : 'manual')
+  const [collapsedWorkspaceIds, setCollapsedWorkspaceIds] = useState<ReadonlySet<string>>(() => new Set())
+  const workspaceSessionsId = useId()
   const normalizedQuery = query.trim().toLowerCase()
+  useEffect(() => {
+    setCollapsedWorkspaceIds((current) => {
+      if (current.size === 0) return current
+      const workspacesWithTabs = new Set(tabs.map((tab) => tab.workspaceProfileId))
+      const remaining = new Set(profiles.map((profile) => profile.id).filter((id) => current.has(id) && workspacesWithTabs.has(id)))
+      return remaining.size === current.size ? current : remaining
+    })
+  }, [profiles, tabs])
   // The View menu owns these choices now; keep it checked and apply what it picks.
   useEffect(() => {
     void window.copilotDesktop.reportSidebarView({ group: groupMode, order: orderMode }).catch(() => {})
@@ -203,14 +223,56 @@ export function Sidebar({
   useEffect(() => {
     if (!collapsed) setProjectsOpen(false)
     setMoreOpen(false)
+    setOpenActionsTabId(null)
   }, [collapsed])
+  useEffect(() => {
+    if (openActionsTabId && !tabs.some((tab) => tab.id === openActionsTabId)) {
+      setOpenActionsTabId(null)
+    }
+  }, [openActionsTabId, tabs])
   // Either flyout can cover the session pane, whose native browser view would otherwise draw over it.
   useEffect(() => {
-    onProjectsOpenChange?.((collapsed && projectsOpen) || moreCovers)
+    onProjectsOpenChange?.((collapsed && projectsOpen) || (collapsed && openActionsTabId !== null) || moreCovers)
     return () => onProjectsOpenChange?.(false)
-  }, [collapsed, projectsOpen, moreCovers, onProjectsOpenChange])
+  }, [collapsed, projectsOpen, openActionsTabId, moreCovers, onProjectsOpenChange])
+  activeActionsButton.current = openActionsTabId ? actionsToggleButtons.current.get(openActionsTabId) ?? null : null
   useFlyoutDismiss(projectsOpen, projectsPopover, projectsButton, dismissProjects)
   useFlyoutDismiss(moreOpen, moreMenu, moreButton, dismissMore)
+  useFlyoutDismiss(collapsed && openActionsTabId !== null, actionsPopover, activeActionsButton, dismissActions)
+  const positionActionsPopover = useCallback((): void => {
+    if (!collapsed || !openActionsTabId) return
+    const popover = actionsPopover.current
+    const button = actionsToggleButtons.current.get(openActionsTabId)
+    if (!popover || !button) return
+    const anchor = button.getBoundingClientRect()
+    const width = Math.min(260, window.innerWidth - 24)
+    const maxHeight = Math.max(120, window.innerHeight - 16)
+    popover.style.maxHeight = `${maxHeight}px`
+    const height = Math.min(popover.getBoundingClientRect().height, maxHeight)
+    popover.style.left = `${Math.max(8, Math.min(anchor.right + 12, window.innerWidth - width - 8))}px`
+    popover.style.top = `${Math.max(8, Math.min(anchor.top, window.innerHeight - height - 8))}px`
+  }, [collapsed, openActionsTabId])
+  useLayoutEffect(() => {
+    if (!collapsed || !openActionsTabId) return
+    positionActionsPopover()
+    const popover = actionsPopover.current
+    popover?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+    const onResize = (): void => positionActionsPopover()
+    window.addEventListener('resize', onResize)
+    let observer: ResizeObserver | null = null
+    if (popover && typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(() => positionActionsPopover())
+      observer.observe(popover)
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      observer?.disconnect()
+    }
+  }, [collapsed, openActionsTabId, positionActionsPopover])
+  useLayoutEffect(() => {
+    if (!collapsed || !openActionsTabId) return
+    positionActionsPopover()
+  }, [collapsed, openActionsTabId, cliQuotas, positionActionsPopover])
   const closeProjects = (): void => {
     setProjectsOpen(false)
     projectsButton.current?.focus()
@@ -311,15 +373,15 @@ export function Sidebar({
       aria-label={`Remove ${profile.name}`} title={title}
       onClick={() => { closeProjects(); onRemoveProfile(profile) }}><RemoveIcon /></button>
   }
-  const workspaceRow = (profile: WorkspaceProfile): JSX.Element => (
-    <div key={profile.id} className="workspace-heading">
+  const workspaceRow = (profile: WorkspaceProfile, grouped: boolean, disclosure?: JSX.Element): JSX.Element => (
+    <div key={profile.id} className={`workspace-heading${grouped ? ' workspace-heading-grouped' : ''}`}>
+      {disclosure}
       <button type="button" className="workspace-row"
         aria-label={profile.general ? `${profile.name}, general workspace` : profile.name}
         title={`${profile.name}${profile.general ? ' (general workspace)' : ''} — ${profile.path}`}
         aria-current={profile.id === activeProfileId ? 'true' : undefined}
         onClick={() => onActivateProfile(profile.id)}>
-        {/* An icon, not a label: the row is narrow, and a name's end ("PC performance 2") is what tells two apart. */}
-        <span className={profile.general ? 'folder-icon folder-icon-general' : 'folder-icon'} aria-hidden="true">{profile.general ? '◇' : '▱'}</span>
+        {(!grouped || profile.general) && <span className={profile.general ? 'folder-icon folder-icon-general' : 'folder-icon'} aria-hidden="true">{profile.general ? '◇' : '▱'}</span>}
         <span className="workspace-name">{profile.name}</span>
       </button>
       <button type="button" className="icon-button workspace-new-session"
@@ -331,11 +393,32 @@ export function Sidebar({
   const [now, setNow] = useState(() => Date.now())
   const ticking = tabs.some((tab) => tab.status === 'running' && tab.activityDetail)
   useEffect(() => {
-    if (!ticking) return undefined
     setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 1_000)
+  }, [cliQuotas])
+  useEffect(() => {
+    if (!cliQuotas?.enabled) return undefined
+    const currentMs = Date.now()
+    let earliestResetMs: number | null = null
+    for (const snap of Object.values(cliQuotas.snapshots)) {
+      if (snap.provisional) continue
+      for (const win of snap.windows) {
+        if (!win.resetsAt || win.unlimited || win.disabled || win.usedPercent === null || win.usedPercent < CLI_QUOTA_WARN_PERCENT) continue
+        const resetMs = Date.parse(win.resetsAt)
+        if (!Number.isFinite(resetMs) || resetMs <= currentMs) continue
+        if (earliestResetMs === null || resetMs < earliestResetMs) earliestResetMs = resetMs
+      }
+    }
+    if (earliestResetMs === null) return undefined
+    const delayMs = Math.min(2_147_483_647, Math.max(50, earliestResetMs - currentMs + 50))
+    const timer = setTimeout(() => setNow(Date.now()), delayMs)
+    return () => clearTimeout(timer)
+  }, [cliQuotas, now])
+  useEffect(() => {
+    if (!ticking && openActionsTabId === null) return undefined
+    setNow(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), ticking ? 1_000 : 30_000)
     return () => clearInterval(timer)
-  }, [ticking])
+  }, [ticking, openActionsTabId])
   const regularTabs = tabs.filter((tab) => !tab.tempReviewer)
   const compactTabs = groupMode === 'workspace'
     ? profiles.flatMap((profile) => orderTabs(regularTabs.filter((tab) => tab.workspaceProfileId === profile.id)))
@@ -369,9 +452,52 @@ export function Sidebar({
       ? `Meeting ${meeting.id} · ${hosting ? 'host' : seat && meeting.waitingFor.includes(seat.tabId) ? 'reviewing' : 'reviewer'}${seat?.role ? ` as ${seat.role}` : ''} · round ${meeting.round}${meeting.stage === 'paused' ? ' · paused' : ''}`
       : null
     const cliLabel = tab.cli ? sessionCliLabel(tab.cli) : null
-    const label = `${compactIndex !== undefined ? `${compactIndex + 1}: ` : ''}${tab.title}${cliLabel && cliLabel !== tab.title ? ` (${cliLabel})` : ''}${worktreeLabel ? ` (worktree ${worktreeLabel})` : ''}${fanOutLabel ? ` [${fanOutLabel}]` : ''}${meetingLabel ? ` [${meetingLabel}]` : ''} — ${statusLabel}${elapsed ? ` · ${elapsed}` : ''}${versionLabel ? ` — ${versionLabel}` : ''}${workspaceName ? ` — ${workspaceName}` : ''}`
+    const quotaEligible = Boolean(cliQuotas?.enabled && !tab.remote && !tab.tempReviewer && !tab.reviewer)
+    const tabCli: SessionCli = tab.cli ?? 'copilot'
+    const quotaSnapshot = quotaEligible ? cliQuotas?.snapshots[tabCli] : undefined
+    const quotaNow = Math.max(now, Date.now())
+    const quotaAlert = quotaEligible && tab.status !== 'crashed'
+      ? evaluateCliQuotaSeverity(quotaSnapshot, quotaNow)
+      : { severity: 'normal' as const, window: null }
+    const quotaColorClass = quotaAlert.severity === 'critical'
+      ? ' sidebar-session-quota-critical'
+      : quotaAlert.severity === 'warning'
+        ? ' sidebar-session-quota-warn'
+        : ''
+    const quotaAlertSummary = quotaAlert.severity !== 'normal' && quotaAlert.window && quotaAlert.window.usedPercent !== null
+      ? `${quotaAlert.window.label} limit ${Math.round(quotaAlert.window.usedPercent)}% used${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow) ? `, resets ${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow)}` : ''}`
+      : null
+    const label = `${compactIndex !== undefined ? `${compactIndex + 1}: ` : ''}${tab.title}${cliLabel && cliLabel !== tab.title ? ` (${cliLabel})` : ''}${worktreeLabel ? ` (worktree ${worktreeLabel})` : ''}${fanOutLabel ? ` [${fanOutLabel}]` : ''}${meetingLabel ? ` [${meetingLabel}]` : ''} — ${statusLabel}${elapsed ? ` · ${elapsed}` : ''}${versionLabel ? ` — ${versionLabel}` : ''}${quotaAlertSummary ? ` — ${quotaAlertSummary}` : ''}${workspaceName ? ` — ${workspaceName}` : ''}`
     const busy = tab.status === 'starting' || tab.status === 'stopping'
     const isCurrent = tab.tempReviewer ? tab.id === peekTabId : tab.id === activeTabId
+    const actionsButtons = (
+      <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
+        {!tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
+          onClick={() => { setOpenActionsTabId(null); onPopOutTab(tab.id) }}>↗</button>}
+        {!tab.remote && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-restart" disabled={busy}
+          aria-label={`Restart ${tab.title}`} title="Restart session" onClick={() => { setOpenActionsTabId(null); onRestartTab(tab.id) }}>↻</button>}
+        {!tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant' && <button type="button" className="icon-button session-unload" disabled={busy}
+          aria-label={`Unload ${tab.title}`} title="Unload session: stop it to free its memory and keep the tab to resume later"
+          onClick={() => { setOpenActionsTabId(null); onUnloadTab(tab.id) }}>☾</button>}
+        <button type="button" className="icon-button session-close" aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
+          title={tab.sideChat ? 'Close side chat — keep the main session running' : 'Close session'}
+          onClick={() => { setOpenActionsTabId(null); onCloseTab(tab.id) }}>×</button>
+      </div>
+    )
+    const tabQuotaSnapshot = quotaSnapshot
+      ? applyTabQuotaDiagnostic(quotaSnapshot, cliQuotas?.tabDiagnostics?.[tab.id])
+      : undefined
+    const quotaRegion = tabQuotaSnapshot ? (
+      <div className="sidebar-session-quota-region">
+        <SessionQuotaDetails
+          snapshot={tabQuotaSnapshot}
+          refreshing={cliQuotas?.refreshing[tabCli] === true}
+          nowMs={now}
+          compact
+          onRefresh={onRefreshCliQuota ? () => onRefreshCliQuota(tabCli) : undefined}
+        />
+      </div>
+    ) : null
     return <div key={tab.id} className="sidebar-session-row">
     <button
       type="button"
@@ -383,7 +509,7 @@ export function Sidebar({
       onDoubleClick={() => onRenameTab(tab.id, tab.title)}
     >
       <span className={`sidebar-status-dot tab-status-${statusClass}`} aria-hidden="true" />
-      <span className="sidebar-session-title">{compactIndex !== undefined ? compactIndex + 1 : tab.title}</span>
+      <span className={`sidebar-session-title${quotaColorClass}`}>{compactIndex !== undefined ? compactIndex + 1 : tab.title}</span>
       {compactIndex === undefined && <span className={`sidebar-session-status${outdatedCli || changedCli ? ' cli-version-outdated' : ''}`}>
         {outdatedCli ? 'Old CLI' : changedCli ? 'CLI changed' : detail ? elapsed : statusLabel}
       </span>}
@@ -395,22 +521,42 @@ export function Sidebar({
         {detail ? statusLabel : ''}
       </span>}
     </button>
-    <button type="button" className="icon-button sidebar-session-actions-toggle"
-      aria-label={`Actions for ${tab.title}`} title={`Actions for ${tab.title}`}
+    <button
+      type="button"
+      ref={(element) => {
+        if (element) actionsToggleButtons.current.set(tab.id, element)
+        else actionsToggleButtons.current.delete(tab.id)
+      }}
+      className="icon-button sidebar-session-actions-toggle"
+      aria-label={`Actions for ${tab.title}`}
+      title={`Actions for ${tab.title}`}
       aria-expanded={openActionsTabId === tab.id}
-      onClick={() => setOpenActionsTabId((current) => current === tab.id ? null : tab.id)}>⋯</button>
-    {openActionsTabId === tab.id && <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
-        {!tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
-          onClick={() => { setOpenActionsTabId(null); onPopOutTab(tab.id) }}>↗</button>}
-        {!tab.remote && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-restart" disabled={busy}
-          aria-label={`Restart ${tab.title}`} title="Restart session" onClick={() => { setOpenActionsTabId(null); onRestartTab(tab.id) }}>↻</button>}
-        {!tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant' && <button type="button" className="icon-button session-unload" disabled={busy}
-          aria-label={`Unload ${tab.title}`} title="Unload session: stop it to free its memory and keep the tab to resume later"
-          onClick={() => { setOpenActionsTabId(null); onUnloadTab(tab.id) }}>☾</button>}
-        <button type="button" className="icon-button session-close" aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
-          title={tab.sideChat ? 'Close side chat — keep the main session running' : 'Close session'}
-          onClick={() => { setOpenActionsTabId(null); onCloseTab(tab.id) }}>×</button>
-      </div>}
+      aria-haspopup={collapsed ? 'dialog' : undefined}
+      onClick={() => {
+        setProjectsOpen(false)
+        setMoreOpen(false)
+        setOpenActionsTabId((current) => current === tab.id ? null : tab.id)
+      }}
+    >⋯</button>
+    {openActionsTabId === tab.id && !collapsed && (
+      <>
+        {actionsButtons}
+        {quotaRegion}
+      </>
+    )}
+    {openActionsTabId === tab.id && collapsed && createPortal(
+      <div
+        ref={actionsPopover}
+        className="sidebar-session-popover"
+        role="dialog"
+        aria-label={`Actions and usage for ${tab.title}`}
+        tabIndex={-1}
+      >
+        {actionsButtons}
+        {quotaRegion}
+      </div>,
+      document.body,
+    )}
     </div>
   }
   const renderReviewerDisclosure = (reviewers: DesktopSessionTab[], key?: string): JSX.Element => (
@@ -493,7 +639,10 @@ export function Sidebar({
             aria-haspopup="menu"
             aria-expanded={moreOpen}
             aria-controls={moreOpen ? moreId : undefined}
-            onClick={() => setMoreOpen((open) => !open)}
+            onClick={() => {
+              setOpenActionsTabId(null)
+              setMoreOpen((open) => !open)
+            }}
           >
             ⋯
           </button>
@@ -532,7 +681,10 @@ export function Sidebar({
         <button type="button" className="sidebar-projects-button" ref={projectsButton}
           aria-label="Projects" title={`Projects${activeProfile ? ` — ${activeProfile.name}` : ''}`}
           aria-expanded={projectsOpen} aria-haspopup="dialog" aria-controls={projectsOpen ? projectsId : undefined}
-          onClick={() => setProjectsOpen((open) => !open)}>
+          onClick={() => {
+            setOpenActionsTabId(null)
+            setProjectsOpen((open) => !open)
+          }}>
           <svg className="folder-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor"
             strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
             <path d="M3 7V5.5A1.5 1.5 0 0 1 4.5 4H9l3 3h7.5A1.5 1.5 0 0 1 21 8.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5V7Z" />
@@ -567,7 +719,7 @@ export function Sidebar({
       <div className="workspace-list">
         {!collapsed && groupMode === 'list' && (
           <nav aria-label="Workspaces">
-            {profiles.map(workspaceRow)}
+            {profiles.map((profile) => workspaceRow(profile, false))}
           </nav>
         )}
         {collapsed && (
@@ -613,11 +765,31 @@ export function Sidebar({
             : allProfileTabs
           const profileTabs = orderTabs(filteredProfileTabs)
           if (normalizedQuery && !profileMatches && profileTabs.length === 0 && standaloneReviewers.length === 0) return null
+          const hasSessions = profileTabs.length > 0 || standaloneReviewers.length > 0
+          const sessionsId = `${workspaceSessionsId}-${profile.id}`
+          const expanded = Boolean(normalizedQuery) || !collapsedWorkspaceIds.has(profile.id)
+          const toggleLabel = `${expanded ? 'Collapse' : 'Expand'} sessions in ${profile.name}`
+          const disclosure = hasSessions ? (normalizedQuery
+            ? <span className="workspace-disclosure" aria-hidden="true"><WorkspaceChevronIcon expanded /></span>
+            : <button type="button" className="icon-button workspace-disclosure"
+                aria-label={toggleLabel} title={toggleLabel} aria-expanded={expanded} aria-controls={sessionsId}
+                onClick={() => {
+                  if (expanded && tabs.some((tab) => tab.id === openActionsTabId && tab.workspaceProfileId === profile.id)) {
+                    dismissActions()
+                  }
+                  setCollapsedWorkspaceIds((current) => {
+                    const next = new Set(current)
+                    if (!next.delete(profile.id)) next.add(profile.id)
+                    return next
+                  })
+                }}>
+                <WorkspaceChevronIcon expanded={expanded} />
+              </button>) : undefined
           return (
             <section key={profile.id} className="workspace-group">
-              {workspaceRow(profile)}
-              {(profileTabs.length > 0 || standaloneReviewers.length > 0) && (
-                <div className="workspace-sessions" aria-label={`${profile.name} sessions`}>
+              {workspaceRow(profile, true, disclosure)}
+              {hasSessions && (
+                <div id={sessionsId} className="workspace-sessions" role="group" aria-label={`${profile.name} sessions`} hidden={!expanded}>
                   {profileTabs.map((tab) => renderSessionWithReviewers(tab))}
                   {standaloneReviewers.length > 0 && renderReviewerDisclosure(standaloneReviewers, `standalone-${profile.id}`)}
                 </div>

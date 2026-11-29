@@ -1,6 +1,9 @@
 import { useEffect, useState, useCallback } from 'react'
 import type { JSX } from 'react'
+import { emptyCliQuotasState, type CliQuotasState } from '../../main/cli-quota-types.js'
+import { SESSION_CLIS, type SessionCli } from '../../main/session-cli.js'
 import type { UsageCounts, UsageGroup, UsageReport, UsageScope } from '../../main/usage-types.js'
+import { SessionQuotaDetails } from './SessionQuotaDetails.js'
 
 const format = (value: number): string => value.toLocaleString()
 const total = (value: UsageCounts): number => value.input + value.cacheRead + value.cacheWrite + value.output
@@ -11,7 +14,15 @@ function UsageTable({ label, rows }: { label: string; rows: UsageGroup[] }): JSX
         <td>{format(total(row))}</td><td>{format(row.input)}</td><td>{format(row.output)}</td><td>{format(row.cacheRead)}</td><td>{format(row.cacheWrite)}</td><td>{format(row.requests)}</td></tr>)}</tbody></table></div>
   </details>
 }
-export function UsageSettings(): JSX.Element {
+
+export interface UsageSettingsProps {
+  showCliUsage?: boolean
+  onToggleCliUsage?: (enabled: boolean) => void
+}
+
+export function UsageSettings({ showCliUsage = true, onToggleCliUsage }: UsageSettingsProps): JSX.Element {
+  const [quotas, setQuotas] = useState<CliQuotasState>(() => emptyCliQuotasState(showCliUsage))
+  const [quotasNow, setQuotasNow] = useState(() => Date.now())
   const [month, setMonth] = useState(() => `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`)
   const [scope, setScope] = useState<UsageScope>('all')
   const [report, setReport] = useState<UsageReport | null>(null)
@@ -19,6 +30,25 @@ export function UsageSettings(): JSX.Element {
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    void window.copilotDesktopSettings.getCliQuotas?.().then((next) => {
+      if (active && next) { setQuotas(next); setQuotasNow(Date.now()) }
+    }).catch(() => {})
+    const off = window.copilotDesktopSettings.onCliQuotasChanged?.((next) => {
+      if (active && next) { setQuotas(next); setQuotasNow(Date.now()) }
+    })
+    const timer = setInterval(() => { if (!document.hidden) setQuotasNow(Date.now()) }, 30_000)
+    return () => { active = false; off?.(); clearInterval(timer) }
+  }, [])
+
+  const refreshQuota = useCallback((cli?: SessionCli): void => {
+    void window.copilotDesktopSettings.refreshCliQuotas?.(cli ?? null).then((next) => {
+      if (next) { setQuotas(next); setQuotasNow(Date.now()) }
+    }).catch(() => {})
+  }, [])
+
   const refresh = useCallback(async () => {
     const value = await window.copilotDesktopSettings.usageReport(month, scope)
     setReport(value)
@@ -46,7 +76,45 @@ export function UsageSettings(): JSX.Element {
     catch (reason) { setError(String(reason)) }
     finally { setBusy(false) }
   }
-  return <section className="settings-section" aria-label="Monthly token usage">
+  const anyRefreshing = SESSION_CLIS.some((cli) => quotas.refreshing[cli])
+  return <section className="settings-section" aria-label="Usage and limits">
+    <h2>Live CLI quotas</h2>
+    <p className="settings-disclaimer">
+      Automatically tracks live subscription limits across Copilot CLI, Claude Code, Codex CLI, and Antigravity CLI without reading credentials directly.
+      Session titles turn amber at 80% used and red at 95% used; click ⋯ on any session for details.
+    </p>
+    {onToggleCliUsage && (
+      <label className="settings-checkbox">
+        <input
+          type="checkbox"
+          checked={showCliUsage}
+          onChange={(event) => onToggleCliUsage(event.target.checked)}
+        />
+        <span>Show automatic CLI usage alerts and details in sidebar</span>
+      </label>
+    )}
+    <div className="usage-actions">
+      <button type="button" disabled={!showCliUsage || anyRefreshing} onClick={() => refreshQuota()}>
+        {anyRefreshing ? 'Refreshing quotas…' : 'Refresh all quotas'}
+      </button>
+    </div>
+    {showCliUsage ? (
+      <div className="usage-quotas-grid">
+        {SESSION_CLIS.map((cli) => (
+          <div key={cli} className="settings-card usage-quota-card">
+            <SessionQuotaDetails
+              snapshot={quotas.snapshots[cli]}
+              refreshing={quotas.refreshing[cli] === true}
+              nowMs={quotasNow}
+              onRefresh={() => refreshQuota(cli)}
+            />
+          </div>
+        ))}
+      </div>
+    ) : (
+      <p className="settings-disclaimer">Automatic CLI quota tracking is turned off.</p>
+    )}
+
     <h2>Monthly token usage</h2>
     <p className="settings-disclaimer">Usage is saved independently of session history and retained across updates. Collection runs every 30 seconds while the desktop app is open.</p>
     <div className="settings-form-grid">

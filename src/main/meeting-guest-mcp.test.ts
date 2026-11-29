@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { createServer, request } from 'node:http'
+import { createServer, request, ServerResponse } from 'node:http'
 import { join } from 'node:path'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { MeetingHub, realMeetingTimers } from './meeting.js'
 import { meetingWaitingOn } from './meeting-contact.js'
 import { GuestMailbox, GUEST_PAGE_CHARS, GUEST_STAY_IN_TURN, guestDeliveryText, handleGuestRequest, SHARED_READ_MS, type GuestDeps } from './meeting-guests.js'
@@ -173,9 +173,9 @@ test('every tool has a closed input schema', () => {
 
 interface HttpAnswer { status: number; body: string; headers: Record<string, string | string[] | undefined> }
 
-function http(port: number, method: string, headers: Record<string, string>, body?: string, path = '/mcp'): Promise<HttpAnswer> {
+function http(port: number, method: string, headers: Record<string, string>, body?: string, path = '/mcp', signal?: AbortSignal): Promise<HttpAnswer> {
   return new Promise((resolveCall, reject) => {
-    const outgoing = request({ host: '127.0.0.1', port, path, method, headers }, (response) => {
+    const outgoing = request({ host: '127.0.0.1', port, path, method, headers, signal, agent: false }, (response) => {
       const chunks: Buffer[] = []
       response.on('data', (chunk: Buffer) => chunks.push(chunk))
       response.on('end', () => resolveCall({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8'), headers: response.headers }))
@@ -1005,12 +1005,265 @@ test('a late start answer brings the wake-up for Claude Code even through meetin
   const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise.then(granted) }, 40, true)
   const host = await desk.open('claude-code')
   const pending = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
-  assert.doesNotMatch(pending.text, /meeting-wake/, 'no meeting to wake for yet')
+  assert.match(pending.text, /meeting-wake\/start-[0-9a-f]{32}/)
   allow.settle(true)
   await soon(20)
   const status = await desk.call(host, 'meeting_status')
   assert.match(status.text, /^Meeting K7QF is open\./)
-  assert.match(status.text, /Keep a wake-up running, once: start this[^\n]*meeting-wake\//)
+  assert.match(status.text, /Start this new wake-up for the meeting[^\n]*meeting-wake\/[0-9a-f]{32}/)
+})
+
+/** Talk to the real wake endpoint. Drop the original start call to get a still-starting answer without its long timeout. */
+async function startWakeClient(server: GuestMcpServer) {
+  const port = (await server.listen(0))!
+  const session = server.sessions.open('claude-code')
+  const headers = { 'content-type': 'application/json', 'mcp-session-id': session }
+  let id = 0
+  const call = async (name: string, args = {}, signal?: AbortSignal) => {
+    const answer = await http(port, 'POST', headers, JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } }), '/mcp', signal)
+    const result = (JSON.parse(answer.body) as { result: { content: Array<{ text: string }>; isError?: boolean } }).result
+    return { text: result.content.map((part) => part.text).join('\n'), isError: result.isError === true }
+  }
+  return {
+    call,
+    deleteSession: () => http(port, 'DELETE', headers),
+    async start(args: Record<string, unknown> = {}) {
+      const gone = new AbortController()
+      const abandoned = assert.rejects(call('meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, ...args }, gone.signal), { name: 'AbortError' })
+      await until(() => server.sessions.startWaits.size > 0, 'start is pending')
+      gone.abort()
+      await abandoned
+      await until(() => server.sessions.startWaits.size === 0, 'original start call is gone')
+      const status = await call('meeting_status')
+      const path = /\/meeting-wake\/start-[0-9a-f]{32}/.exec(status.text)?.[0]
+      assert.ok(path, status.text)
+      return { path, text: status.text }
+    },
+    wake: (path: string) => http(port, 'POST', {}, undefined, path),
+    watching: (path: string) => !!server.sessions.startForWake(path.split('/').at(-1)!)?.pending.wake?.watch,
+  }
+}
+
+/** Hold one HTTP write open after its tool call claimed the start result. */
+function holdStartReply(t: TestContext, id: number, text: string): Promise<void> {
+  const writing = held<void>()
+  const end = ServerResponse.prototype.end
+  t.mock.method(ServerResponse.prototype, 'end', function (this: ServerResponse, ...args: unknown[]): ServerResponse {
+    if (typeof args[0] === 'string' && args[0].includes(text) && args[0].includes(`"id":${id},`)) {
+      writing.settle()
+      return this
+    }
+    return Reflect.apply(end, this, args)
+  })
+  return writing.promise
+}
+
+test('a late Claude wake works for a failed folder check where no seat was created (#358)', { timeout: 5_000 }, async () => {
+  const { mailbox, deps } = meeting()
+  const folder = held<string | null>()
+  const server = new GuestMcpServer(mailbox, { ...deps, checkFolder: () => folder.promise })
+  try {
+    const client = await startWakeClient(server)
+    const { path, text } = await client.start()
+    assert.match(text, /check the project folder/)
+    assert.equal(mailbox.seatsOf('').length, 0)
+    folder.settle('The folder does not exist.')
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    const wake = await client.wake(path)
+    assert.equal(wake.status, 200)
+    assert.match(wake.body, /meeting_start has finished\. Call meeting_status/)
+    assert.deepEqual(await client.call('meeting_status'), { text: 'The folder does not exist.', isError: true })
+    assert.doesNotMatch((await client.wake(path)).body, /Call meeting_status/)
+  } finally {
+    folder.settle(null)
+    await server.close()
+  }
+})
+
+for (const withInvitation of [false, true]) {
+  test(`a Claude wake reaches a refused ${withInvitation ? 'invited' : 'ad-hoc'} start (#358)`, { timeout: 5_000 }, async () => {
+    const { mailbox, deps } = meeting()
+    const git = held<string>()
+    const invitation = withInvitation ? mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH }) : null
+    const server = new GuestMcpServer(mailbox, { ...deps, changes: () => git.promise })
+    try {
+      const client = await startWakeClient(server)
+      const { path } = await client.start({ changes: true, ...(invitation ? { invitation: invitation.token } : {}) })
+      const first = client.wake(path)
+      await until(() => client.watching(path), 'the first wake is connected')
+      const latest = client.wake(path)
+      assert.match((await first).body, /newer wake-up .* took over/)
+      git.fail(new Error('git status failed'))
+      assert.match((await latest).body, /meeting_start has finished\. Call meeting_status/)
+      assert.deepEqual(await client.call('meeting_status'), { text: 'git status failed', isError: true })
+      assert.equal(mailbox.seatsOf('').length, withInvitation ? 1 : 0)
+      if (invitation) assert.equal(invitation.seat.closed, null, 'the refused invitation remains usable')
+    } finally {
+      git.settle('diff')
+      await server.close()
+    }
+  })
+}
+
+test('a waiting meeting_next gets the start result before a Claude wake can ask for it (#358)', { timeout: 5_000 }, async () => {
+  const { mailbox, deps } = meeting()
+  const folder = held<string | null>()
+  const server = new GuestMcpServer(mailbox, { ...deps, checkFolder: () => folder.promise })
+  try {
+    const client = await startWakeClient(server)
+    const { path } = await client.start()
+    const wake = client.wake(path)
+    await until(() => client.watching(path), 'wake is connected')
+    const next = client.call('meeting_next', { wait_seconds: 5 })
+    await until(() => server.sessions.startWaits.size > 0, 'meeting_next is waiting for the start')
+    folder.settle(null)
+    const answer = await next
+    assert.match(answer.text, /^Meeting K7QF is open\./)
+    assert.match(answer.text, /current meeting_start wake-up will keep running/)
+    assert.doesNotMatch(answer.text, /meeting-wake\//, 'no second command is needed')
+    const seat = mailbox.seatsOf('K7QF')[0]!
+    await until(() => mailbox.watching(seat.id), 'the same connection is now watching the meeting')
+    mailbox.woke(seat.id)
+    assert.match((await wake).body, /Meeting K7QF has a message for you\. Call meeting_next/)
+
+    const port = Number(new URL(server.url()!).port)
+    const dropped = assert.rejects(client.wake(path), { code: 'ECONNRESET' })
+    await until(() => mailbox.watching(seat.id), 'curl can reconnect using the same key')
+    const saved = mailbox.serialize()
+    assert.equal(saved.includes(path.split('/').at(-1)!), false, 'the raw wake key is not saved')
+    await server.close()
+    await dropped
+
+    const restored = new GuestMailbox(realTimers)
+    restored.restore(JSON.parse(saved))
+    const restarted = new GuestMcpServer(restored, deps)
+    try {
+      assert.equal(await restarted.listen(port), port)
+      const reconnected = http(port, 'POST', {}, undefined, path)
+      await until(() => restored.watching(seat.id), 'the same curl URL watches the restored seat before an MCP session reconnects')
+      restored.woke(seat.id)
+      assert.match((await reconnected).body, /Meeting K7QF has a message for you/)
+    } finally {
+      await restarted.close()
+    }
+  } finally {
+    folder.settle(null)
+    await server.close()
+  }
+})
+
+test('an early open start wakes Claude after a claimed HTTP reply is abandoned (#358)', { timeout: 5_000 }, async (t) => {
+  const { mailbox, deps } = meeting()
+  const reviewers = held<string>()
+  const server = new GuestMcpServer(mailbox, { ...deps, startReviewers: () => reviewers.promise })
+  const writing = holdStartReply(t, 3, 'Reviewers prepared for this test')
+  const gone = new AbortController()
+  try {
+    const client = await startWakeClient(server)
+    const { path, text } = await client.start({ reviewers: true })
+    assert.match(text, /^Meeting K7QF is open\./)
+    assert.doesNotMatch(text, /meeting-wake\/[0-9a-f]{32}/, 'only the start wake is offered during preparation')
+    const wake = client.wake(path)
+    await until(() => client.watching(path), 'wake is connected')
+    const abandoned = assert.rejects(client.call('meeting_next', { wait_seconds: 5 }, gone.signal), { name: 'AbortError' })
+    await until(() => server.sessions.startWaits.size > 0, 'meeting_next is waiting for the reviewers')
+    reviewers.settle('Reviewers prepared for this test')
+    await writing
+    assert.match((await client.call('meeting_status')).text, /answer is in your other call/)
+    assert.equal(client.watching(path), true, 'the wake stays connected while the reply is claimed')
+    gone.abort()
+    await abandoned
+    assert.match((await wake).body, /meeting_start has finished\. Call meeting_status/)
+    const status = await client.call('meeting_status')
+    assert.match(status.text, /Reviewers prepared for this test/)
+    assert.match(status.text, /Start this new wake-up for the meeting[^\n]*meeting-wake\/[0-9a-f]{32}/)
+  } finally {
+    gone.abort()
+    reviewers.settle('')
+    await server.close()
+  }
+})
+
+test('a concurrent poll leaves an abandoned ad-hoc refusal available to the wake (#358)', { timeout: 5_000 }, async (t) => {
+  const { mailbox, deps } = meeting()
+  const git = held<string>()
+  const server = new GuestMcpServer(mailbox, { ...deps, changes: () => git.promise })
+  const writing = holdStartReply(t, 3, 'git status failed')
+  const gone = new AbortController()
+  try {
+    const client = await startWakeClient(server)
+    const { path } = await client.start({ changes: true })
+    const wake = client.wake(path)
+    await until(() => client.watching(path), 'wake is connected')
+    const abandoned = assert.rejects(client.call('meeting_next', { wait_seconds: 5 }, gone.signal), { name: 'AbortError' })
+    await until(() => server.sessions.startWaits.size === 1, 'first meeting_next is waiting')
+    const other = client.call('meeting_next', { wait_seconds: 5 })
+    await until(() => server.sessions.startWaits.size === 2, 'both calls are waiting')
+    git.fail(new Error('git status failed'))
+    await writing
+    assert.match((await other).text, /answer is in your other call/)
+    assert.equal(client.watching(path), true)
+    gone.abort()
+    await abandoned
+    assert.match((await wake).body, /meeting_start has finished\. Call meeting_status/)
+    assert.deepEqual(await client.call('meeting_status'), { text: 'git status failed', isError: true })
+  } finally {
+    gone.abort()
+    git.settle('')
+    await server.close()
+  }
+})
+
+test('a Claude start wake reports closure before reviewer preparation returns (#358)', { timeout: 5_000 }, async () => {
+  const { hub, mailbox, deps } = meeting()
+  const reviewers = held<string>()
+  const server = new GuestMcpServer(mailbox, { ...deps, startReviewers: () => reviewers.promise })
+  try {
+    const client = await startWakeClient(server)
+    const { path } = await client.start({ reviewers: true })
+    const wake = client.wake(path)
+    await until(() => client.watching(path), 'wake is connected')
+    hub.end(hub.views()[0]!.hostTabId)
+    assert.match((await wake).body, /Meeting K7QF is (?:closed|over)/)
+  } finally {
+    reviewers.settle('')
+    await server.close()
+  }
+})
+
+test('deleting an MCP session releases its pending Claude wake (#358)', { timeout: 5_000 }, async () => {
+  const { mailbox, deps } = meeting()
+  const folder = held<string | null>()
+  const server = new GuestMcpServer(mailbox, { ...deps, checkFolder: () => folder.promise })
+  try {
+    const client = await startWakeClient(server)
+    const { path } = await client.start()
+    const wake = client.wake(path)
+    await until(() => client.watching(path), 'wake is connected')
+    assert.equal((await client.deleteSession()).status, 200)
+    assert.match((await wake).body, /wake-up is no longer active/)
+    assert.equal((await client.wake(path)).status, 404)
+  } finally {
+    folder.settle('The folder does not exist.')
+    await server.close()
+  }
+})
+
+test('desktop shutdown drops a pending Claude wake so curl can retry (#358)', { timeout: 5_000 }, async () => {
+  const { mailbox, deps } = meeting()
+  const folder = held<string | null>()
+  const server = new GuestMcpServer(mailbox, { ...deps, checkFolder: () => folder.promise })
+  try {
+    const client = await startWakeClient(server)
+    const { path } = await client.start()
+    const dropped = assert.rejects(client.wake(path), { code: 'ECONNRESET' })
+    await until(() => client.watching(path), 'wake is connected')
+    await server.close()
+    await dropped
+  } finally {
+    folder.settle('The folder does not exist.')
+    await server.close()
+  }
 })
 
 test('meeting_start again after its meeting opened: the same post gets its id and seat key, another post is still refused (#314)', async () => {

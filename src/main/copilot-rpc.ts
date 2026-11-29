@@ -8,6 +8,17 @@ import type { ProcessWatchdogLease } from './windows-process-watchdog.js'
 
 const MAX_FRAME_BYTES = 8 * 1024 * 1024
 
+export class CopilotRpcError extends Error {
+  constructor(
+    message: string,
+    readonly code?: number,
+    readonly method?: string,
+  ) {
+    super(message)
+    this.name = 'CopilotRpcError'
+  }
+}
+
 /** The same Content-Length framed JSON-RPC transport used by Copilot SDK.
  * Keep this adapter narrow: no session is resumed/attached in the helper,
  * and no model request or permission callback is accepted. This avoids
@@ -22,6 +33,7 @@ export class CopilotRpc {
   private sequence = 0
   private closed = false
   private readonly pending = new Map<number, {
+    method: string
     resolve: (value: unknown) => void
     reject: (error: Error) => void
     timer: NodeJS.Timeout
@@ -33,8 +45,8 @@ export class CopilotRpc {
       this.watchdog = null
       this.socket = createConnection({ host: '127.0.0.1', port: resolution.port })
       this.socket.on('data', (chunk: Buffer) => this.read(chunk))
-      this.socket.on('error', () => this.fail(new Error('The session control connection is not ready. Wait for Copilot to finish starting, or restart this tab.')))
-      this.socket.on('close', () => this.fail(new Error('The session control connection closed')))
+      this.socket.on('error', () => this.fail(new CopilotRpcError('The session control connection is not ready. Wait for Copilot to finish starting, or restart this tab.')))
+      this.socket.on('close', () => this.fail(new CopilotRpcError('The session control connection closed')))
       return
     }
     this.socket = null
@@ -53,23 +65,23 @@ export class CopilotRpc {
     this.child.stdout.on('data', (chunk: Buffer) => this.read(chunk))
     // Drain logs without exposing credentials or session contents to the UI.
     this.child.stderr.resume()
-    this.child.stdin.on('error', () => this.fail(new Error('Copilot fork connection closed')))
-    this.child.on('error', () => this.fail(new Error('Could not start the Copilot fork helper')))
+    this.child.stdin.on('error', () => this.fail(new CopilotRpcError('Copilot RPC connection closed')))
+    this.child.on('error', () => this.fail(new CopilotRpcError('Could not start the Copilot RPC helper')))
     this.child.on('exit', () => {
       this.watchdog?.release()
-      this.fail(new Error('Copilot fork helper exited. Update Copilot CLI if background RPC is unavailable.'))
+      this.fail(new CopilotRpcError('Copilot RPC helper exited. Update Copilot CLI if background RPC is unavailable.'))
     })
   }
 
   request(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<unknown> {
-    if (this.closed) return Promise.reject(new Error('Copilot fork connection is closed'))
+    if (this.closed) return Promise.reject(new CopilotRpcError('Copilot RPC connection is closed', undefined, method))
     return new Promise((resolve, reject) => {
       const id = ++this.sequence
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`Copilot ${method} timed out; the original session was not interrupted`))
+        reject(new CopilotRpcError(`Copilot ${method} timed out`, undefined, method))
       }, timeoutMs)
-      this.pending.set(id, { resolve, reject, timer })
+      this.pending.set(id, { method, resolve, reject, timer })
       this.send({ jsonrpc: '2.0', id, method, params })
     })
   }
@@ -99,7 +111,7 @@ export class CopilotRpc {
         this.buffer = this.buffer.subarray(end)
         if (!message || message.jsonrpc !== '2.0') throw new Error('Invalid Copilot RPC message')
         if (typeof message.method === 'string') {
-          if (message.id !== undefined) this.send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Desktop fork helper does not execute callbacks' } })
+          if (message.id !== undefined) this.send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Desktop RPC helper does not execute callbacks' } })
           continue
         }
         const pending = typeof message.id === 'number' ? this.pending.get(message.id) : undefined
@@ -107,14 +119,16 @@ export class CopilotRpc {
         this.pending.delete(message.id as number)
         clearTimeout(pending.timer)
         if (message.error) {
-          const code = (message.error as { code?: unknown }).code
-          pending.reject(new Error(code === -32601
-            ? 'This Copilot CLI does not support session forking through RPC. Update Copilot CLI from Settings.'
-            : `Copilot fork request failed (${String(code)}). Check the source session has saved history and update Copilot CLI if needed.`))
+          const errorObj = message.error as { code?: unknown; message?: unknown }
+          const code = typeof errorObj.code === 'number' && Number.isFinite(errorObj.code) ? errorObj.code : undefined
+          const rpcMsg = code === -32601
+            ? `This Copilot CLI does not support ${pending.method} through RPC. Update Copilot CLI from Settings.`
+            : `Copilot ${pending.method} request failed (${String(code ?? 'unknown')}).`
+          pending.reject(new CopilotRpcError(rpcMsg, code, pending.method))
         } else pending.resolve(message.result)
       }
     } catch {
-      this.fail(new Error('Invalid response from the Copilot fork helper'))
+      this.fail(new CopilotRpcError('Invalid response from the Copilot RPC helper'))
     }
   }
 
@@ -129,7 +143,7 @@ export class CopilotRpc {
   }
 
   async stop(): Promise<void> {
-    this.fail(new Error('Copilot fork helper stopped'))
+    this.fail(new CopilotRpcError('Copilot RPC helper stopped'))
     this.socket?.destroy()
     if (!this.child) return
     this.child.stdin.destroy()
@@ -169,6 +183,16 @@ export async function forkStagedCopilotSession(
     const result = await rpc.request('sessions.fork', { sessionId: sourceSessionId, name }) as { sessionId?: unknown } | null
     if (!isForkSessionId(result?.sessionId) || result.sessionId === sourceSessionId) throw new Error('Copilot did not return an independent fork session ID')
     return result.sessionId
+  } catch (error) {
+    if (error instanceof CopilotRpcError) {
+      if (error.code === -32601) {
+        throw new Error('This Copilot CLI does not support session forking through RPC. Update Copilot CLI from Settings.')
+      }
+      if (error.code !== undefined) {
+        throw new Error(`Copilot fork request failed (${String(error.code)}). Check the source session has saved history and update Copilot CLI if needed.`)
+      }
+    }
+    throw error
   } finally {
     await rpc.stop()
   }

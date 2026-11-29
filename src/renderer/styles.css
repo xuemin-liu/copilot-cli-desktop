@@ -354,6 +354,11 @@ button:disabled {
 .sidebar-collapsed .sidebar-session-actions { flex-direction: column; align-items: center; }
 .workspace-row[aria-current="true"] { background: #2b2e35; }
 .workspace-heading { display: grid; grid-template-columns: minmax(0, 1fr) 28px 28px; align-items: center; }
+.workspace-heading-grouped { grid-template-columns: 24px minmax(0, 1fr) 28px 28px; }
+.workspace-heading-grouped .workspace-row { grid-column: 2; gap: 5px; padding-left: 2px; }
+.workspace-heading-grouped .folder-icon-general { flex: none; font-size: 16px; }
+.workspace-disclosure { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 28px; color: #9ca4b3; }
+.workspace-disclosure:focus-visible { outline: 2px solid #60a5fa; outline-offset: -2px; }
 .workspace-new-session { width: 28px; height: 28px; font-size: 18px; }
 /* Shown on hover or focus so the list stays quiet; the disabled state still explains itself in its title. */
 .workspace-remove { width: 28px; height: 28px; opacity: 0; }
@@ -468,6 +473,8 @@ button:disabled {
   gap: 2px;
   padding: 3px 0 3px 20px;
 }
+
+.workspace-sessions[hidden] { display: none; }
 
 .sidebar-session {
   min-height: 34px;
@@ -2022,3 +2029,165 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .file-markdown pre.file-nb-stderr { background:#2a1517; padding:4px 8px; color:#ffb4ab; }
 .file-nb-picture { display:block; background:#fff; margin:4px 0; }
 .file-nb-note { color:#8b98ab; font-style:italic; font-size:12px; }
+
+/* Automatic CLI quota session title alerts and three-dot usage details */
+.sidebar-session .sidebar-session-title.sidebar-session-quota-warn,
+.sidebar-session:hover .sidebar-session-title.sidebar-session-quota-warn,
+.sidebar-session-active .sidebar-session-title.sidebar-session-quota-warn {
+  color: #ffb84d;
+}
+.sidebar-session .sidebar-session-title.sidebar-session-quota-critical,
+.sidebar-session:hover .sidebar-session-title.sidebar-session-quota-critical,
+.sidebar-session-active .sidebar-session-title.sidebar-session-quota-critical {
+  color: #ff6873;
+}
+.sidebar-session-quota-region {
+  grid-column: 1 / -1;
+  min-width: 0;
+  padding: 2px 2px 4px;
+}
+.sidebar-session-popover {
+  position: fixed;
+  z-index: 40;
+  width: 248px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid #323743;
+  border-radius: 10px;
+  background: #1b1e26;
+  box-shadow: 0 12px 28px rgb(0 0 0 / 50%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sidebar-session-popover .sidebar-session-actions {
+  justify-content: flex-end;
+  flex-direction: row;
+}
+.session-quota-details {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.session-quota-details-compact {
+  padding: 7px 8px;
+  border: 1px solid #2b303c;
+  border-radius: 7px;
+  background: #13161c;
+  font-size: 11px;
+}
+.session-quota-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.session-quota-heading {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.session-quota-cli {
+  color: #e6ebf4;
+  font-size: 11px;
+  font-weight: 650;
+}
+.session-quota-plan,
+.session-quota-provisional {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #252934;
+  color: #9ba5b7;
+}
+.session-quota-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.session-quota-age {
+  font-size: 10px;
+  color: #7f899b;
+}
+.session-quota-refresh {
+  width: 20px;
+  height: 20px;
+  font-size: 12px;
+}
+.session-quota-refresh[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+.session-quota-empty {
+  margin: 0;
+  color: #8f99ab;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.session-quota-windows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.session-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.session-quota-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.session-quota-label {
+  color: #b7c0d0;
+  font-size: 11px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-quota-value {
+  color: #dde3ee;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+.session-quota-row-warning .session-quota-value { color: #ffb84d; }
+.session-quota-row-critical .session-quota-value { color: #ff6873; }
+.session-quota-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: #252a35;
+  overflow: hidden;
+}
+.session-quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #5b9dff;
+}
+.session-quota-bar-warning { background: #ffb84d; }
+.session-quota-bar-critical { background: #ff6873; }
+.session-quota-reset {
+  font-size: 10px;
+  color: #7f899b;
+}
+.usage-quotas-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 10px 0 18px;
+}
+.usage-quota-card {
+  align-items: stretch;
+  text-align: left;
+  padding: 10px 12px;
+}
