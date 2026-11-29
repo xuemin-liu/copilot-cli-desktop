@@ -1689,3 +1689,34 @@ test('a waiting invitation start binds nothing once the session joined anything 
   assert.deepEqual(await pending, { text: 'This session started or joined another meeting while this call waited, so it was not bound to the meeting of this invitation.', isError: true })
   assert.equal((await slow.call(other, 'meeting_status')).text, 'status of M2NB')
 })
+
+test('a look at the changes whose time ran out after reading them puts no question and returns no page (#355)', async () => {
+  const clock = handClock()
+  const mailbox = new GuestMailbox(clock.timers)
+  const { deps } = meeting()
+  let asked = 0
+  const material = held<string | null>()
+  const d: GuestDeps = { ...deps, isOpen: () => true, answerMs: () => 100, material: () => material.promise, approveMaterial: async () => { asked++; return 'allowed' as const } }
+  const { seat } = mailbox.invite('K7QF', 'Codex', null, { granted: false })
+  mailbox.joined(seat)
+  const looking = handleGuestRequest(mailbox, d, seat, 'show', { name: 'changes', round: 1 }, undefined, 'mcp')
+  clock.advance(99, false)
+  material.settle('diff --git a/x b/x\n')
+  await Promise.resolve()
+  clock.advance(2, false)
+  const answer = await looking
+  assert.equal(answer.ok, false)
+  assert.match(answer.message, /^The changes are not shown yet/)
+  assert.equal(asked, 0, 'no window for a call that cannot use it')
+})
+
+test('a result that settles exactly at the deadline is too late, whatever runs first (#355)', async () => {
+  const clock = handClock()
+  const mailbox = new GuestMailbox(clock.timers)
+  const { seat } = mailbox.invite('K7QF', 'Codex', null)
+  const work = held<string>()
+  const holding = mailbox.hold(seat.id, work.promise, clock.timers.now() + 100)
+  clock.advance(100, false)
+  work.settle('diff')
+  assert.deepEqual(await holding, { done: false })
+})

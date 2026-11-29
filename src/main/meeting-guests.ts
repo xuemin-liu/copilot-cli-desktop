@@ -282,7 +282,7 @@ export class GuestMailbox {
         over = true
         wait.end()
         // Settled after the deadline, before its timer ran: too late for this call all the same (a retry gets it).
-        resolveHold(deadline !== null && this.timers.now() > deadline ? { done: false } : result)
+        resolveHold(deadline !== null && this.timers.now() >= deadline ? { done: false } : result)
       }
       promise.then((value) => settle({ done: true, value }), (error: unknown) => settle({ done: true, error }))
     })
@@ -295,10 +295,12 @@ export class GuestMailbox {
    * on the person's screen it asks again every few seconds, but only while a call waits;
    * after that it is dropped unasked. Call `leave` when the call stops waiting.
    */
-  question(seat: GuestSeat, kind: 'attach' | 'read', ask: () => Promise<GrantOutcome>, deadline: number | null): { answer: Promise<'allowed' | 'denied' | 'dropped'>; leave(): void } {
+  question(seat: GuestSeat, kind: 'attach' | 'read', ask: (wanted: () => boolean) => Promise<GrantOutcome>, deadline: number | null): { answer: Promise<'allowed' | 'denied' | 'dropped'>; leave(): void } {
     const key = `${seat.id}:${kind}`
+    const caller = { deadline }
     let entry = this.questions.get(key)
-    if (!entry) {
+    if (entry) entry.callers.add(caller)
+    else {
       const created: SharedQuestion = { answer: Promise.resolve('dropped'), callers: new Set(), stop: () => {} }
       let stopped = false
       let wake = (): void => {}
@@ -306,13 +308,15 @@ export class GuestMailbox {
       // A reviewer still reads a meeting that closed normally, so it may still be asked about its changes then.
       const open = (): boolean => seat.closed === null || (kind === 'read' && seat.closed === CLOSED)
       // Only a call that can still use the answer counts: one past its deadline has gone, though its cleanup may not have run.
-      const wanted = (): boolean => [...created.callers].some((caller) => caller.deadline === null || caller.deadline > this.timers.now())
+      const wanted = (): boolean => [...created.callers].some((waiting) => waiting.deadline === null || waiting.deadline > this.timers.now())
+      // The first caller counts before the first question is put: it is asked whether anyone still waits, just before the window opens.
+      created.callers.add(caller)
       created.answer = (async (): Promise<'allowed' | 'denied' | 'dropped'> => {
         try {
           for (;;) {
             if (stopped || !open()) return 'dropped'
             let outcome: GrantOutcome
-            try { outcome = await ask() } catch { outcome = 'denied' }
+            try { outcome = await ask(wanted) } catch { outcome = 'denied' }
             if (outcome === 'allowed') { if (open()) this.grant(seat); return 'allowed' }
             if (outcome === 'denied') return 'denied'
             // Nothing was on the screen for it yet, so nobody loses anything when it is not put any more.
@@ -332,8 +336,6 @@ export class GuestMailbox {
       entry = created
     }
     const shared = entry
-    const caller = { deadline }
-    shared.callers.add(caller)
     return { answer: shared.answer, leave: () => { shared.callers.delete(caller) } }
   }
 
@@ -854,9 +856,9 @@ export interface GuestDeps {
    * Asks the person whether a host that named its own folder may attach that folder's uncommitted changes. Left out,
    * the answer is no. `busy`: another question is on the person's screen, so this one was not put.
    */
-  approveChanges?(seat: GuestSeat): Promise<GrantOutcome>
+  approveChanges?(seat: GuestSeat, wanted?: () => boolean): Promise<GrantOutcome>
   /** Asks the person whether a reviewer that joined with only the meeting's id may read the changes it shares. */
-  approveMaterial?(seat: GuestSeat): Promise<GrantOutcome>
+  approveMaterial?(seat: GuestSeat, wanted?: () => boolean): Promise<GrantOutcome>
   /** How long a round, a look at the changes or a helper start waits before it answers "not done yet"; tests make it short. */
   answerMs?(via: GuestChannel): number
   /**
@@ -988,14 +990,18 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       } else text = await deps.material(seat.meetingId, name, round)
       // Whether a round has changes is in its message already, so saying there are none tells nothing, and asks nobody.
       if (text === null) return { ok: false, message: name === 'transcript' ? 'There is no transcript yet.' : `Round ${round} has no ${name}.` }
+      // Its time ran out on the way here: no question is put and no page goes out for this call; the retry gets them.
+      const late = (): boolean => deadline !== null && mailbox.now() >= deadline
+      if (late()) return later('the desktop is still preparing them')
       if (name === 'changes' && seat.kind === 'reviewer' && !seat.granted) {
-        const asked = mailbox.question(seat, 'read', () => deps.approveMaterial?.(seat) ?? Promise.resolve('denied' as const), deadline)
+        const asked = mailbox.question(seat, 'read', (wanted) => deps.approveMaterial?.(seat, wanted) ?? Promise.resolve('denied' as const), deadline)
         const answer = await mailbox.hold(seat.id, asked.answer, deadline, signal).finally(() => asked.leave())
         if (removed()) return { ok: true, message: mailbox.closing(seat) }
         if (!answer.done) return later('the person has not answered yet whether you may read the changes this meeting shares')
         if (!('value' in answer) || answer.value !== 'allowed') {
           return { ok: false, message: 'The person has not allowed you to read the changes this meeting shares. Review the post, or ask the person to allow it in Copilot CLI Desktop and try again.' }
         }
+        if (late()) return later('the person has not answered yet whether you may read the changes this meeting shares')
       }
       const page = text.slice(offset, offset + GUEST_PAGE_CHARS)
       const end = offset + page.length
@@ -1026,7 +1032,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         }
         if (got.kind === 'later') return later(got.waitingFor)
         // Its time ran out on the way here after all: the read stays for the retry, and nothing goes out from this call.
-        if (got.changes !== null && mailbox.now() > deadline) return later(`Git to read the uncommitted changes of ${seat.folder}`)
+        if (got.changes !== null && mailbox.now() >= deadline) return later(`Git to read the uncommitted changes of ${seat.folder}`)
         changes = got.changes
       }
       if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
@@ -1099,7 +1105,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if (!seat.granted) {
     const stage = `the person's answer to the desktop's question about attaching the uncommitted changes of ${folder}`
     mailbox.setStartStage(seat.id, stage)
-    const asked = mailbox.question(seat, 'attach', () => deps.approveChanges?.(seat) ?? Promise.resolve('denied' as const), call.deadline)
+    const asked = mailbox.question(seat, 'attach', (wanted) => deps.approveChanges?.(seat, wanted) ?? Promise.resolve('denied' as const), call.deadline)
     let answer: Awaited<ReturnType<typeof mailbox.hold<'allowed' | 'denied' | 'dropped'>>>
     try { answer = await mailbox.hold(seat.id, asked.answer, call.deadline, call.signal) } finally { asked.leave(); mailbox.setStartStage(seat.id, null) }
     // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.
@@ -1141,7 +1147,7 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
     if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
     // Its time ran out on the way here after all: the read stays for the retry, and nothing is started from this call.
-    if (deadline !== null && got.changes !== null && mailbox.now() > deadline) {
+    if (deadline !== null && got.changes !== null && mailbox.now() >= deadline) {
       return { ok: false, message: `Nothing was started yet: the desktop is waiting for Git to read the uncommitted changes of ${seat.folder}. Run start again now with the same post: it picks up where this one stopped.` }
     }
     const started = deps.start(seat, topic, text, got.changes)

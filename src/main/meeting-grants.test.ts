@@ -106,3 +106,12 @@ test('reading a meeting\'s changes is asked for each request and never remembere
   assert.equal(h.asked.length, 3)
   assert.deepEqual(await h.grants.rememberedFolders(), [])
 })
+
+test('a request nobody waits for any more by the time its window would open is not put, and no "no" is recorded (#355)', async (t) => {
+  const h = await setup(t)
+  assert.equal(await h.grants.attachChanges('Agent', PROJECT, () => false), 'busy')
+  assert.equal(await h.grants.readChanges('Reviewer', 'K7QF', () => false), 'busy')
+  assert.equal(h.asked.length, 0, 'no window')
+  h.answers.push('once')
+  assert.equal(await h.grants.attachChanges('Agent', PROJECT, () => true), 'allowed', 'not blocked by a denial')
+})
