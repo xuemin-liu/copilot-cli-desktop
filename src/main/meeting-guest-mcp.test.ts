@@ -1111,3 +1111,102 @@ test('a start the person takes long over is not swept as an unused invitation, b
   assert.equal(closed.text, 'The person removed this agent from the meeting.')
   assert.equal(hub.views().length, 1, 'no second meeting')
 })
+
+test('an Antigravity seat recovered by its key in another tab moves to that tab; a start answer given again does not look twice (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const first = '0123456789abcdef0123456789abcdef', second = 'fedcba9876543210fedcba9876543210'
+  let lookups = 0
+  const tabA = async (): Promise<string> => { lookups++; return first }
+  const host = await desk.open('antigravity')
+  const opened = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, undefined, tabA)
+  const key = keyOf(opened.text.replace(/ The desktop is still preparing the hidden reviewers: meeting_next or meeting_status gives the result\.$/, ''))
+  const seat = () => mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  assert.equal(seat().desktopTag, first)
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+  await soon(20)
+  assert.match((await desk.call(host, 'meeting_status', {}, undefined, tabA)).text, /Hidden reviewer sessions/)
+  assert.equal(lookups, 1, 'the start answer given again does not look the tab up again')
+
+  const moved = await desk.open('antigravity')
+  assert.match((await desk.call(moved, 'meeting_join', { invitation: key }, undefined, async () => second)).text, /^Rejoined meeting K7QF as host/)
+  assert.equal(seat().desktopTag, second, 'the recovered seat follows the tab it is in now')
+})
+
+test('cancelled calls spend none of the wake-up asks: the first live answer still brings it (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise }, 10_000, true)
+  const host = await desk.open('claude-code')
+  const own = new AbortController()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, own.signal)
+  await soon(20)
+  own.abort()
+  await starting
+  for (let poll = 0; poll < 3; poll++) {
+    const gone = new AbortController()
+    const polling = desk.call(host, 'meeting_next', { wait_seconds: 5 }, gone.signal)
+    await soon()
+    gone.abort()
+    await polling
+  }
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+  await soon(20)
+  const live = await desk.call(host, 'meeting_status')
+  assert.match(live.text, /^Meeting K7QF is open\./)
+  assert.match(live.text, /Keep a wake-up running, once: start this[^\n]*meeting-wake\//, 'the asks were not used up by calls nobody read')
+})
+
+test('a start whose meeting closes while its tab is looked up does not answer that it is open (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const desk = starts(mailbox, deps, 10_000)
+  const host = await desk.open('antigravity')
+  const lookup = held<string | null>()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH }, undefined, () => lookup.promise)
+  await soon(20)
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  hub.end(seat.id)
+  lookup.settle('0123456789abcdef0123456789abcdef')
+  const answer = await starting
+  assert.doesNotMatch(answer.text, /is open/)
+  assert.doesNotMatch((await desk.call(host, 'meeting_status')).text, /is open/)
+})
+
+test('a meeting closed while its hidden reviewers are prepared reports closed, and the session can start another (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  let reviewerStarts = 0
+  const desk = starts(mailbox, { ...deps, startReviewers: () => { reviewerStarts++; return reviewerStarts === 1 ? prepared.promise : Promise.resolve('') } })
+  const host = await desk.open()
+  assert.match((await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })).text, /^Meeting K7QF is open\./)
+  assert.equal((await desk.call(host, 'meeting_end')).text, 'The meeting is closed.')
+  const status = await desk.call(host, 'meeting_status')
+  assert.doesNotMatch(status.text, /still starting|is open/)
+  assert.doesNotMatch((await desk.call(host, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })).text, /still starting/, 'not held by the closed meeting')
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+})
+
+test('a start with an invitation is that invitation\'s, even with the post of a meeting the session opened (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const desk = starts(mailbox, deps, 10_000)
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+  assert.deepEqual(await desk.call(host, 'meeting_start', { invitation: 'f'.repeat(64), topic: 'login race', post: 'Plan v1' }), { text: 'This invitation is not known to the desktop. Ask the person for a new one.', isError: true })
+})
+
+test('a seat closed while the person is asked is granted nothing, and its changes are not read (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  let reads = 0
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise, changes: async () => { reads++; return 'diff' } })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  const seat = mailbox.seatsOf('')[0]!
+  mailbox.close(seat.id, 'The person removed this agent from the meeting.')
+  allow.settle(true)
+  assert.deepEqual(await desk.call(host, 'meeting_next', { wait_seconds: 5 }), { text: 'The person removed this agent from the meeting.', isError: true })
+  assert.equal(reads, 0)
+  assert.equal(seat.granted, false)
+  assert.equal(hub.views().length, 0)
+})

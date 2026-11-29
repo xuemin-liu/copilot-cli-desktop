@@ -334,17 +334,34 @@ export async function handleMcpMessage(
       if (seat && session.desktopTag !== null) mailbox.setDesktopTag(seat, session.desktopTag)
       if (seat && isCodexClient(session.client) && typeof thread === 'string' && CODEX_THREAD_PATTERN.test(thread)) mailbox.setCodexThread(seat, thread)
       // Antigravity shares one MCP URL across tabs. Resolve its connection only when it gets a meeting seat.
-      if (seat && session.desktopTag === null && seat.desktopTag === null && antigravityTabTag && /^antigravity(?:[-_ ](?:cli|client))?$/i.test(session.client ?? '')
+      // A start's answer can come twice (the open meeting early, then the reviewers' result): the tab is looked up once. A
+      // join or start of its own looks again, since a seat recovered by its key may now be in another tab.
+      const repeatedStart = (call.receipt !== null || call.startAnswer) && name !== 'meeting_start' && seat !== null && seat.desktopTag !== null
+      if (seat && session.desktopTag === null && !repeatedStart && antigravityTabTag && /^antigravity(?:[-_ ](?:cli|client))?$/i.test(session.client ?? '')
         && (effective === 'meeting_join' || effective === 'meeting_start') && isRecord(result) && !result.isError && seat.closed === null) {
         const tag = await antigravityTabTag().catch(() => null)
         if (tag !== null && session.seatId === seat.id && seat.closed === null) mailbox.setDesktopTag(seat, tag)
       }
-      // The start's answer counts as given only if it is about to be sent: a client gone by now leaves it for the next call.
-      if (call.receipt) {
-        if (!signal?.aborted) call.receipt.delivered = true
-        call.receipt.claimedBy = null
+      // Nobody reads this answer: no start answer counts as given, and no wake-up ask is spent on it.
+      if (signal?.aborted) {
+        if (call.receipt) call.receipt.claimedBy = null
+        return { status: 200, body: { jsonrpc: '2.0', id, result } }
       }
-      return { status: 200, body: { jsonrpc: '2.0', id, result: withWakeRequest(sessions, session, mailbox, seat, effective, result) } }
+      let answer = result
+      if (call.receipt) {
+        const receipt = call.receipt
+        receipt.claimedBy = null
+        // The tab lookup awaited: the meeting may have closed, or the session moved on, since the answer was taken.
+        const opened = !(isRecord(result) && result.isError === true)
+        const own = receipt.seatId ? mailbox.seat(receipt.seatId) : null
+        if (opened && (!own || own.closed !== null || session.seatId !== own.id)) {
+          if (session.start === receipt) session.start = null
+          answer = toolText(own && own.closed !== null ? mailbox.closing(own) : 'The meeting your meeting_start opened is no longer this session\'s.')
+          return { status: 200, body: { jsonrpc: '2.0', id, result: answer } }
+        }
+        receipt.delivered = true
+      }
+      return { status: 200, body: { jsonrpc: '2.0', id, result: withWakeRequest(sessions, session, mailbox, seat, effective, answer) } }
     }
     default: return { status: 200, body: rpcError(id, -32601, `Method not found: ${method}`) }
   }
@@ -570,7 +587,12 @@ async function answerStart(sessions: GuestMcpSessions, session: Session, mailbox
   const claimed = claimStart(session, mailbox, pending, call)
   if (claimed !== null) return claimed
   // Another call of this session took the answer meanwhile.
-  if (pending.settled) return toolText('Your meeting_start was answered in your other call: read that answer.')
+  if (pending.delivered || pending.claimedBy !== null) return toolText('Your meeting_start was answered in your other call: read that answer.')
+  if (pending.settled) {
+    // The meeting it opened closed before its answer could be given.
+    const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
+    return toolText(seat && seat.closed !== null ? mailbox.closing(seat) : 'The meeting your meeting_start opened is no longer this session\'s.')
+  }
   return pendingStartAnswer(mailbox, pending, call)
 }
 
@@ -579,10 +601,25 @@ async function answerStart(sessions: GuestMcpSessions, session: Session, mailbox
  * but may never have reached the agent. Null for anything else, which gets the usual answers.
  */
 function startedAgain(session: Session, mailbox: GuestMailbox, pending: PendingStart, args: Record<string, unknown>, call: CallContext): unknown | null {
+  // A start with an invitation is that invitation's, whatever its post.
+  if (typeof args.invitation === 'string' && args.invitation.trim()) return null
   if (!pending.delivered || pending.ownSeatKey === null || !startOpened(mailbox, pending) || session.seatId !== pending.seatId) return null
   if (args.topic !== pending.topic || args.post !== pending.post) return null
   call.startAnswer = true
   return toolText(`${pending.openText} Your earlier meeting_start opened it with this post; send a changed post with meeting_round.`)
+}
+
+/**
+ * A start whose meeting closed (or that the session left) while its hidden reviewers were still prepared: it holds the
+ * session no more, so the session can say the meeting is closed, and start or join another.
+ */
+function detachClosedStart(session: Session, mailbox: GuestMailbox): void {
+  const pending = session.start
+  if (!pending || pending.settled || pending.openText === null) return
+  const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
+  if (seat && seat.closed === null && session.seatId === seat.id) return
+  session.start = null
+  session.starting = false
 }
 
 /** A settled start that no longer belongs to the session's seat goes: its answer is about another meeting. */
@@ -655,6 +692,7 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     const answer = await deps.prReviewersFinish(hostKey, session.desktopTag, outcome, args.confirmed_remote_tags === true)
     return toolText(answer.message, !answer.ok)
   }
+  if (name.startsWith('meeting_')) detachClosedStart(session, mailbox)
   if (name === 'meeting_join' || name === 'meeting_start') {
     const pending = session.start
     // One start at a time: another start or a join waits, and hears what this one waits on.
@@ -734,6 +772,7 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
   const answer = await handleGuestRequest(mailbox, deps, seat, command, fields, signal, 'mcp')
   // The meeting a start opened is over for this session: its answer, delivered or not, says nothing true any more.
   if ((command === 'end' || command === 'leave') && session.start?.settled) session.start = null
+  detachClosedStart(session, mailbox)
   return toolText(answer.message, !answer.ok)
 }
 

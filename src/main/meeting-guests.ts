@@ -803,6 +803,8 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
     mailbox.setStartStage(seat.id, `the person's answer to the desktop's question about attaching the uncommitted changes of ${seat.folder}`)
     let allowed: boolean
     try { allowed = await deps.approveChanges?.(seat) ?? false } finally { mailbox.setStartStage(seat.id, null) }
+    // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.
+    if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
     if (!allowed) {
       return { ok: false, message: `The person has not allowed attaching the uncommitted changes of ${seat.folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` }
     }
