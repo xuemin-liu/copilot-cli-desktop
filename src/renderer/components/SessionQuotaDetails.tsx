@@ -34,11 +34,12 @@ function emptyStatusMessage(snapshot: CliQuotaSnapshot): string {
         ? 'Previous limit window reset — awaiting next turn.'
         : 'Limit window reset — refresh to check.'
     case 'awaiting-session':
-    default:
-      return snapshot.cli === 'claude' || snapshot.cli === 'antigravity'
-        ? `Awaiting first turn in ${label} to capture live limits.`
-        : `No live limits captured yet.`
+      if (snapshot.cli === 'claude' || snapshot.cli === 'antigravity') {
+        return `Awaiting first turn in ${label} to capture live limits.`
+      }
+      break
   }
+  return 'No live limits captured yet.'
 }
 
 export function SessionQuotaDetails({

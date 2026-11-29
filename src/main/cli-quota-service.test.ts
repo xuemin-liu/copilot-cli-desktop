@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import type { AgentCliResolution } from './agent-cli.js'
 import { CliQuotaService, readLatestCodexRolloutSeed } from './cli-quota-service.js'
 import { evaluateCliQuotaSeverity, type CliQuotasState } from './cli-quota-types.js'
 import { CliStatuslineBridge } from './cli-statusline-bridge.js'
@@ -323,6 +324,112 @@ test('re-enabling live quota tracking while a cancelled RPC is still settling st
   })
 })
 
+test('restored status-line tabs check installation automatically, including when usage is re-enabled with the window hidden', async () => {
+  await withTempDir(async (dir) => {
+    const lookups: string[] = []
+    let failAntigravity = true
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async (cli) => {
+        lookups.push(cli)
+        if (cli !== 'antigravity') return null
+        if (failAntigravity) throw new Error('Temporary resolver failure')
+        return { cli, command: 'agy', prefixArgs: [], resolvedPath: 'agy', version: '1.5.20', error: null }
+      },
+      hasOpenRegularTab: (cli) => cli === 'antigravity' || cli === 'claude',
+      getRunningStatusLineTabs: () => [],
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svc.start()
+    try {
+      assert.equal(svc.snapshot().snapshots.antigravity.installed, null)
+      svc.noteStatusLineTabRestored('antigravity')
+      svc.noteStatusLineTabRestored('antigravity')
+      assert.deepEqual(lookups, ['antigravity'])
+      const failed = (await svc.refresh('antigravity')).snapshots.antigravity
+      assert.equal(failed.installed, null)
+      assert.equal(failed.staleReason, null)
+
+      await svc.setEnabled(false)
+      svc.noteWindowVisibility(false)
+      svc.noteStatusLineTabRestored('claude')
+      assert.deepEqual(lookups, ['antigravity'])
+      failAntigravity = false
+      await svc.setEnabled(true)
+      assert.deepEqual(lookups, ['antigravity', 'claude', 'antigravity'])
+
+      const { snapshots } = await svc.refresh('antigravity')
+      assert.equal(snapshots.claude.installed, false)
+      assert.equal(snapshots.claude.staleReason, 'not-installed')
+      assert.equal(snapshots.antigravity.installed, true)
+      assert.equal(snapshots.antigravity.staleReason, 'awaiting-session')
+      assert.equal(evaluateCliQuotaSeverity(snapshots.antigravity).severity, 'normal')
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
+test('a delayed installation miss cannot override a new launch or live quota', async () => {
+  await withTempDir(async (dir) => {
+    let finishLaunchCheck!: (resolution: AgentCliResolution | null) => void
+    let finishTelemetryCheck!: (resolution: AgentCliResolution | null) => void
+    const launchCheck = new Promise<AgentCliResolution | null>((resolve) => { finishLaunchCheck = resolve })
+    const telemetryCheck = new Promise<AgentCliResolution | null>((resolve) => { finishTelemetryCheck = resolve })
+    let emitTelemetry!: (event: import('./cli-statusline-bridge.js').StatusLineTelemetryEvent) => void
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: (cli) => cli === 'claude' ? launchCheck : telemetryCheck,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      createBridge: (onTelemetry) => {
+        emitTelemetry = onTelemetry
+        return new CliStatuslineBridge(dir, onTelemetry)
+      },
+    })
+    await svc.start()
+    try {
+      svc.noteRegularTabOpened('claude')
+      const pendingLaunchCheck = svc.refresh('claude', { manual: true })
+      svc.noteRegularTabOpened('claude', { tabId: 'new-claude', bridged: true, skipReason: null })
+      finishLaunchCheck(null)
+      const { claude } = (await pendingLaunchCheck).snapshots
+      assert.equal(claude.installed, true)
+      assert.equal(claude.staleReason, 'awaiting-session')
+
+      const pendingTelemetryCheck = svc.refresh('antigravity', { manual: true })
+      emitTelemetry({
+        spawnId: 'test-spawn',
+        tabId: 'live-agy',
+        cli: 'antigravity',
+        contextKey: 'test-context',
+        generation: svc.bridge.currentGeneration(),
+        observedAt: new Date().toISOString(),
+        payload: { quota: { gemini_pro: { remaining_fraction: 0.04, reset_in_seconds: 3600 } } },
+      })
+      finishTelemetryCheck(null)
+      const { antigravity } = (await pendingTelemetryCheck).snapshots
+      assert.equal(antigravity.installed, true)
+      assert.equal(antigravity.staleReason, null)
+      assert.equal(evaluateCliQuotaSeverity(antigravity).severity, 'critical')
+    } finally {
+      finishLaunchCheck(null)
+      finishTelemetryCheck(null)
+      await svc.stop()
+    }
+  })
+})
+
 test('successful Antigravity launch marks installed/awaiting-session, and off/on with an open tab reports restart-required', async () => {
   await withTempDir(async (dir) => {
     const agyHome = join(dir, 'gemini', 'antigravity-cli')
@@ -579,7 +686,8 @@ test('no-telemetry hint stays scoped to the tab that completed a turn, rejected 
       })
       assert.equal(rejected.prepared, null)
       assert.equal(rejected.skipReason, 'policy-blocked')
-      assert.equal(svc.snapshot().snapshots.antigravity.staleReason, 'not-installed')
+      assert.equal(svc.snapshot().snapshots.antigravity.installed, null)
+      assert.equal(svc.snapshot().snapshots.antigravity.staleReason, null)
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-rejected'], undefined)
 
       // 2. Two bridged tabs: tab-1 finishes a turn without telemetry; tab-2 must keep awaiting-session even after tab-1 exits.

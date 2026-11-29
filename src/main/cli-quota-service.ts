@@ -16,7 +16,9 @@ import {
 import {
   earliestUpcomingQuotaResetMs,
   emptyCliQuotaSnapshot,
+  emptyCliQuotasState,
   isQuotaWindowExpired,
+  quotaInstallReason,
   type CliQuotaSnapshot,
   type CliQuotaTabDiagnostic,
   type CliQuotasState,
@@ -273,6 +275,7 @@ export class CliQuotaService {
   private settingsVisible = false
   private readonly snapshots: Record<SessionCli, CliQuotaSnapshot>
   private readonly snapshotVersions: Record<SessionCli, number> = { copilot: 0, claude: 0, codex: 0, antigravity: 0 }
+  private readonly statusLineInstallVersions: Record<StatusLineCli, number> = { claude: 0, antigravity: 0 }
   private readonly contextHashes: Partial<Record<SessionCli, string>> = {}
   private readonly contextGenerations: Record<SessionCli, number> = { copilot: 0, claude: 0, codex: 0, antigravity: 0 }
   private readonly refreshing: Partial<Record<SessionCli, boolean>> = {}
@@ -298,8 +301,7 @@ export class CliQuotaService {
     this.now = deps.now ?? Date.now
     this.diagnostic = deps.diagnostic ?? (() => {})
     this.enabled = deps.initialEnabled
-    this.snapshots = {} as Record<SessionCli, CliQuotaSnapshot>
-    for (const cli of SESSION_CLIS) this.snapshots[cli] = emptyCliQuotaSnapshot(cli, false)
+    this.snapshots = emptyCliQuotasState().snapshots
     this.bridge = deps.createBridge
       ? deps.createBridge((event) => this.handleBridgeTelemetry(event))
       : new CliStatuslineBridge(deps.userDataDir, (event) => this.handleBridgeTelemetry(event), { diagnostic: this.diagnostic })
@@ -384,7 +386,7 @@ export class CliQuotaService {
       if (runningTabs !== null) {
         if (runningTabs.length === 0) {
           if (copy.staleReason === 'unsupported' || copy.staleReason === 'no-telemetry' || copy.staleReason === 'restart-required') {
-            copy.staleReason = copy.windows.length > 0 ? null : (copy.installed ? 'awaiting-session' : 'not-installed')
+            copy.staleReason = copy.windows.length > 0 ? null : quotaInstallReason(copy.installed)
             copy.error = null
           }
         } else {
@@ -402,7 +404,7 @@ export class CliQuotaService {
             copy.staleReason = 'no-telemetry'
             copy.error = null
           } else if (copy.staleReason === 'unsupported' || copy.staleReason === 'no-telemetry' || copy.staleReason === 'restart-required') {
-            copy.staleReason = copy.windows.length > 0 ? null : 'awaiting-session'
+            copy.staleReason = copy.windows.length > 0 ? null : quotaInstallReason(copy.installed)
             copy.error = null
           }
         }
@@ -508,7 +510,7 @@ export class CliQuotaService {
     this.startPollingTimer()
     this.scheduleExpiryTimer()
     this.emitState()
-    if (this.windowVisible) void this.refreshInstalledIfRelevant()
+    void this.refreshInstalledIfRelevant(this.windowVisible)
   }
 
   noteWindowVisibility(visible: boolean): void {
@@ -528,6 +530,10 @@ export class CliQuotaService {
     }
   }
 
+  noteStatusLineTabRestored(cli: StatusLineCli): void {
+    void this.refresh(cli, { manual: false })
+  }
+
   noteRegularTabOpened(
     cli: SessionCli,
     statusLineLaunch?: { tabId: string; bridged: boolean; skipReason: StatusLineBridgeSkipReason | null },
@@ -537,14 +543,7 @@ export class CliQuotaService {
       if (statusLineLaunch) {
         this.recordStatusLineSetup(cli, statusLineLaunch.tabId, statusLineLaunch.bridged, statusLineLaunch.skipReason)
       } else {
-        const current = this.snapshots[cli]
-        if (!current.installed || current.staleReason === 'not-installed') {
-          this.snapshots[cli] = {
-            ...current,
-            installed: true,
-            staleReason: current.staleReason === 'not-installed' ? 'awaiting-session' : current.staleReason,
-          }
-        }
+        this.noteStatusLineInstalled(cli)
       }
       if (this.enabled) this.emitState()
       return
@@ -589,14 +588,7 @@ export class CliQuotaService {
     if (this.seenTelemetryTabs.has(tabId)) return
     if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
     this.noTelemetryTabs.set(tabId, cli)
-    const current = this.snapshots[cli]
-    if (!current.installed) {
-      this.snapshots[cli] = {
-        ...current,
-        installed: true,
-        staleReason: current.staleReason === 'not-installed' ? 'awaiting-session' : current.staleReason,
-      }
-    }
+    this.noteStatusLineInstalled(cli)
     this.emitState()
   }
 
@@ -661,39 +653,35 @@ export class CliQuotaService {
     skipReason: StatusLineBridgeSkipReason | null,
   ): void {
     this.tabSkipDiagnostics.delete(tabId)
+    this.noteStatusLineInstalled(cli)
+    if (bridged || !skipReason || skipReason === 'disabled') return
+
+    const message = this.describeSkipReason(cli, skipReason)
+    this.tabSkipDiagnostics.set(tabId, { cli, message })
     const current = this.snapshots[cli]
-    if (bridged) {
-      if (!current.installed || current.staleReason === 'not-installed') {
-        this.snapshots[cli] = {
-          ...current,
-          installed: true,
-          staleReason: current.staleReason === 'not-installed' ? 'awaiting-session' : current.staleReason,
-        }
-      }
-      return
-    }
-    if (skipReason && skipReason !== 'disabled') {
-      const message = this.describeSkipReason(cli, skipReason)
-      this.tabSkipDiagnostics.set(tabId, { cli, message })
-      if (!this.deps.getRunningStatusLineTabs) {
-        if (current.windows.length === 0) {
-          this.snapshots[cli] = {
-            ...current,
-            installed: true,
-            staleReason: 'unsupported',
-            error: message,
-          }
-          return
-        }
-      }
-    }
-    if (!current.installed || current.staleReason === 'not-installed') {
+    if (!this.deps.getRunningStatusLineTabs && current.windows.length === 0) {
       this.snapshots[cli] = {
         ...current,
-        installed: true,
-        staleReason: current.staleReason === 'not-installed' ? 'awaiting-session' : current.staleReason,
+        staleReason: 'unsupported',
+        error: message,
       }
     }
+  }
+
+  private noteStatusLineInstalled(cli: StatusLineCli): void {
+    // A launch can confirm the same installation again while an older lookup is still pending.
+    this.statusLineInstallVersions[cli]++
+    this.setStatusLineInstallation(cli, true)
+  }
+
+  private setStatusLineInstallation(cli: StatusLineCli, installed: boolean): void {
+    const current = this.snapshots[cli]
+    if (current.installed === installed) return
+    let staleReason = current.staleReason
+    if (!installed || staleReason === null || staleReason === 'not-installed') {
+      staleReason = installed && current.windows.length > 0 ? null : quotaInstallReason(installed)
+    }
+    this.snapshots[cli] = { ...current, installed, staleReason }
   }
 
   private describeSkipReason(cli: StatusLineCli, reason: string): string {
@@ -732,6 +720,7 @@ export class CliQuotaService {
     }
     this.contextHashes[event.cli] = event.contextKey
     this.snapshotVersions[event.cli]++
+    this.statusLineInstallVersions[event.cli]++
     this.snapshots[event.cli] = parsed
     this.scheduleExpiryTimer()
     this.emitState()
@@ -778,6 +767,11 @@ export class CliQuotaService {
           ...entry.snapshot,
           source: entry.snapshot.source === 'none' ? 'none' : 'cached',
           provisional: true,
+          ...(cli === 'claude' || cli === 'antigravity' ? {
+            installed: existing.installed,
+            staleReason: existing.staleReason === 'awaiting-session' ? null : existing.staleReason,
+            error: existing.error,
+          } : {}),
         }
       }
     } catch {
@@ -844,36 +838,34 @@ export class CliQuotaService {
     this.snapshots.codex = { ...seed, provisional: true }
   }
 
-  private async refreshInstalledIfRelevant(): Promise<void> {
+  private async refreshInstalledIfRelevant(includeRpc = true): Promise<void> {
     if (this.closed || !this.enabled) return
     const tasks: Array<Promise<unknown>> = []
-    if (this.deps.hasOpenRegularTab('copilot') || this.settingsVisible) {
+    if (includeRpc && (this.deps.hasOpenRegularTab('copilot') || this.settingsVisible)) {
       tasks.push(this.refresh('copilot', { manual: false }))
     }
-    if (this.deps.hasOpenRegularTab('codex') || this.settingsVisible) {
+    if (includeRpc && (this.deps.hasOpenRegularTab('codex') || this.settingsVisible)) {
       tasks.push(this.refresh('codex', { manual: false }))
     }
-    if (this.settingsVisible) {
-      tasks.push(this.syncInstallState('claude'))
-      tasks.push(this.syncInstallState('antigravity'))
+    for (const cli of ['claude', 'antigravity'] as const) {
+      if (this.deps.hasOpenRegularTab(cli) || this.settingsVisible) {
+        tasks.push(this.refresh(cli, { manual: false }))
+      }
     }
     await Promise.allSettled(tasks)
   }
 
   private async syncInstallState(cli: StatusLineCli): Promise<void> {
     const gen = this.generation
-    const resolution = await this.deps.getOtherCliResolution(cli, false).catch(() => null)
-    if (this.closed || !this.enabled || gen !== this.generation) return
-    const installed = resolution?.version !== null && resolution !== null
-    const current = this.snapshots[cli]
-    if (current.installed !== installed) {
-      this.snapshots[cli] = {
-        ...current,
-        installed,
-        staleReason: !installed ? 'not-installed' : (current.windows.length > 0 ? current.staleReason : 'awaiting-session'),
-      }
-      this.emitState()
-    }
+    const installVersion = this.statusLineInstallVersions[cli]
+    const resolution = await this.deps.getOtherCliResolution(cli, false).catch(() => undefined)
+    if (resolution === undefined || this.closed || !this.enabled || gen !== this.generation) return
+    if (installVersion !== this.statusLineInstallVersions[cli]) return
+    const installed = resolution?.version != null
+    const running = this.deps.getRunningStatusLineTabs?.().some((tab) => tab.cli === cli)
+      ?? this.deps.hasUnbridgedRunningTab?.(cli)
+    if (!installed && running) return
+    this.setStatusLineInstallation(cli, installed)
   }
 
   async refresh(cli?: SessionCli, options: { manual?: boolean } = {}): Promise<CliQuotasState> {
