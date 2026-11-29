@@ -341,7 +341,8 @@ export async function handleMcpMessage(
       // A start's answer can come twice (the open meeting early, then the reviewers' result): the tab is looked up once. A
       // join or start of its own looks again, since a seat recovered by its key may now be in another tab.
       const repeatedStart = (call.receipt !== null || call.startAnswer) && name !== 'meeting_start' && seat !== null && seat.desktopTag !== null
-      if (seat && session.desktopTag === null && !repeatedStart && antigravityTabTag && /^antigravity(?:[-_ ](?:cli|client))?$/i.test(session.client ?? '')
+      // An answer about another seat than the session's (an unbound wait on an invitation) moves no tab.
+      if (seat && session.desktopTag === null && !repeatedStart && !call.noWake && antigravityTabTag && /^antigravity(?:[-_ ](?:cli|client))?$/i.test(session.client ?? '')
         && (effective === 'meeting_join' || effective === 'meeting_start') && isRecord(result) && !result.isError && seat.closed === null) {
         const tag = await antigravityTabTag().catch(() => null)
         if (tag !== null && session.seatId === seat.id && seat.closed === null) mailbox.setDesktopTag(seat, tag)

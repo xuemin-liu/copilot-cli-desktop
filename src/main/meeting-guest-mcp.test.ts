@@ -1799,3 +1799,20 @@ test('a waiting start whose meeting closes during the tab lookup does not answer
   lookup.settle('0123456789abcdef0123456789abcdef')
   assert.doesNotMatch((await waiting).text, /Rejoined|is open/)
 })
+
+test('an unbound answer of a waiting invitation start moves no Antigravity tab of the session\'s own meeting (#355)', async () => {
+  const { mailbox, deps } = meeting(['M2NB', 'K7QF'])
+  const git = held<string>()
+  const desk = starts(mailbox, { ...deps, changes: () => git.promise }, 40)
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  await desk.call(await desk.open('claude-code'), 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  const own = await desk.open('antigravity')
+  const tabB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', tabA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  await desk.call(own, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH }, undefined, async () => tabB)
+  const ownSeat = mailbox.seatsOf('M2NB').find((seat) => seat.kind === 'host')!
+  assert.equal(ownSeat.desktopTag, tabB)
+  const waiting = await desk.call(own, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true }, undefined, async () => tabA)
+  assert.match(waiting.text, /still starting in another call/)
+  assert.equal(ownSeat.desktopTag, tabB, 'the session\'s own meeting keeps its tab')
+  git.settle('diff')
+})
