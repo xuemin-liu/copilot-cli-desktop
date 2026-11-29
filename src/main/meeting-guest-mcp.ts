@@ -524,24 +524,36 @@ function beginStart(session: Session, args: Record<string, unknown>, byInvitatio
   return pending
 }
 
-/** Waits up to `ms` for the start to have its answer; less when the call's client goes away or the server closes. */
-function untilSettled(sessions: GuestMcpSessions, pending: PendingStart, ms: number, signal?: AbortSignal): Promise<void> {
-  if (pending.settled || signal?.aborted) return Promise.resolve()
+/**
+ * Waits up to `ms` for the start to have its answer. Less when the call's client goes away, the server closes, or the
+ * start's seat closes (its meeting ended, the person removed it): nothing it waits for comes then.
+ */
+function untilSettled(sessions: GuestMcpSessions, mailbox: GuestMailbox, pending: PendingStart, ms: number, signal?: AbortSignal): Promise<void> {
+  if (pending.settled || signal?.aborted || startSeatClosed(mailbox, pending)) return Promise.resolve()
   return new Promise<void>((resolveWait) => {
     let over = false
     const end = (): void => {
       if (over) return
       over = true
       clearTimeout(timer)
+      clearInterval(watch)
       signal?.removeEventListener('abort', end)
       sessions.startWaits.delete(end)
       resolveWait()
     }
     const timer = setTimeout(end, ms)
+    const watch = setInterval(() => { if (startSeatClosed(mailbox, pending)) end() }, 200)
+    watch.unref?.()
     signal?.addEventListener('abort', end, { once: true })
     sessions.startWaits.add(end)
     void pending.done.then(end)
   })
+}
+
+/** The seat the start took has closed. */
+function startSeatClosed(mailbox: GuestMailbox, pending: PendingStart): boolean {
+  const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
+  return seat !== null && seat.closed !== null
 }
 
 /**
@@ -570,6 +582,9 @@ function startOpened(mailbox: GuestMailbox, pending: PendingStart): boolean {
 
 /** Where a start that has no answer yet stands, in words that keep the agent in its turn. */
 function pendingStartText(mailbox: GuestMailbox, pending: PendingStart): string {
+  // Its seat closed while it waited: say so, never that it is still starting.
+  const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
+  if (seat && seat.closed !== null) return mailbox.closing(seat)
   if (startOpened(mailbox, pending)) return `${pending.openText} The desktop is still preparing the hidden reviewers: meeting_next or meeting_status gives the result.`
   const stage = (pending.seatId ? mailbox.startStage(pending.seatId) : null) ?? pending.stage ?? 'the desktop to open the meeting'
   return `Your meeting is still starting: it is waiting for ${stage}. Call meeting_next to wait for it; it answers with the meeting id${pending.byInvitation ? '' : ' and your seat key'} once the meeting is open, and ${GUEST_STAY_IN_TURN}.`
@@ -583,7 +598,7 @@ function pendingStartAnswer(mailbox: GuestMailbox, pending: PendingStart, call: 
 
 /** The answer to the `meeting_start` call itself: the start's own answer when it has one in time, else where it stands. */
 async function answerStart(sessions: GuestMcpSessions, session: Session, mailbox: GuestMailbox, pending: PendingStart, call: CallContext, signal?: AbortSignal): Promise<unknown> {
-  await untilSettled(sessions, pending, sessions.startAnswerMs, signal)
+  await untilSettled(sessions, mailbox, pending, sessions.startAnswerMs, signal)
   // Nobody will read this answer: the start's own stays for the next call that will.
   if (signal?.aborted) return toolText('The call was cancelled; the meeting start goes on.', true)
   const claimed = claimStart(session, mailbox, pending, call)
@@ -698,14 +713,18 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
   if (name.startsWith('meeting_')) detachClosedStart(session, mailbox)
   if (name === 'meeting_join' || name === 'meeting_start') {
     const pending = session.start
-    // One start at a time: another start or a join waits, and hears what this one waits on.
-    if (pending && session.starting) return pendingStartAnswer(mailbox, pending, call)
-    // A start whose answer the agent never got: its retry, however it is worded, gets that answer.
-    // An invitation names its own start: only a start made with that same invitation is its retry.
+    // An invitation names its own start: only a start made with that same invitation is its retry, or hears about it.
     const named = typeof args.invitation === 'string' && args.invitation.trim() ? mailbox.seatOf(args.invitation.trim()) : null
     const sameStart = typeof args.invitation === 'string' && args.invitation.trim()
       ? pending !== null && pending.byInvitation && named !== null && named.id === pending.seatId
       : true
+    // One start at a time: another start or a join waits, and hears what this one waits on. One with another invitation
+    // hears only that it has to wait, not the earlier start's meeting.
+    if (pending && session.starting) {
+      return sameStart ? pendingStartAnswer(mailbox, pending, call)
+        : toolText(`Your earlier meeting_start is still under way. Call meeting_next to wait for it, then call ${name} with this invitation again; ${GUEST_STAY_IN_TURN}.`, true)
+    }
+    // A start whose answer the agent never got: its retry, however it is worded, gets that answer.
     if (pending && name === 'meeting_start' && sameStart) {
       const kept = claimStart(session, mailbox, pending, call) ?? startedAgain(session, mailbox, pending, args, call)
       if (kept !== null) return kept
@@ -761,8 +780,10 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
       if (typeof asked !== 'number' || !Number.isFinite(asked) || asked < 1) return toolText(`The wait takes 1 to ${GUEST_MCP_WAIT_SECONDS} seconds.`, true)
       const budget = Math.min(asked, GUEST_MCP_WAIT_SECONDS) * 1000
       const began = Date.now()
-      await untilSettled(sessions, pending, budget, signal)
+      await untilSettled(sessions, mailbox, pending, budget, signal)
       if (signal?.aborted) return toolText(`Nothing yet. Call meeting_next again; ${GUEST_STAY_IN_TURN}.`)
+      // Its meeting closed while this call waited: the session is free again, and the answer says it closed.
+      detachClosedStart(session, mailbox)
       // One wait per call: a message wait after this one gets only what is left, so the call still answers in time.
       remaining = Math.floor((budget - (Date.now() - began)) / 1000)
     }
