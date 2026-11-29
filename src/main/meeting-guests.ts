@@ -308,7 +308,8 @@ export class GuestMailbox {
       // A reviewer still reads a meeting that closed normally, so it may still be asked about its changes then.
       const open = (): boolean => seat.closed === null || (kind === 'read' && seat.closed === CLOSED)
       // Only a call that can still use the answer counts: one past its deadline has gone, though its cleanup may not have run.
-      const wanted = (): boolean => [...created.callers].some((waiting) => waiting.deadline === null || waiting.deadline > this.timers.now())
+      // A stopped question (its seat closed, the desktop going away) is not wanted either, whatever its callers' deadlines.
+      const wanted = (): boolean => !stopped && open() && [...created.callers].some((waiting) => waiting.deadline === null || waiting.deadline > this.timers.now())
       // The first caller counts before the first question is put: it is asked whether anyone still waits, just before the window opens.
       created.callers.add(caller)
       created.answer = (async (): Promise<'allowed' | 'denied' | 'dropped'> => {
@@ -976,7 +977,7 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       // has said so; the post, the replies and the transcript are what the meeting is for. Looking at them answers within a
       // client's limit: what is not ready by then is asked for again.
       const deadline = name === 'changes' ? mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via)) : null
-      const later = (what: string): GuestResponse => ({ ok: false, message: `The changes are not shown yet: ${what}. Review the post meanwhile, then call ${guestMaterialCall(via, name, round)} again now; ${GUEST_STAY_IN_TURN}.` })
+      const later = (what: string): GuestResponse => ({ ok: false, message: `The changes are not shown yet: ${what}. Review the post meanwhile, then call ${guestMaterialCall(via, name, round, offset)} again now; ${GUEST_STAY_IN_TURN}.` })
       // The person removed this seat while it waited (a closed meeting's material stays readable).
       const removed = (): boolean => seat.closed !== null && seat.closed !== CLOSED
       // Only the changes are bounded: the post, the replies and the transcript are read as before, however long that takes.
@@ -1140,7 +1141,7 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
   try {
     const topic = typeof fields.topic === 'string' ? fields.topic : ''
     const deadline = via === 'helper' ? mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via)) : null
-    const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `start:${postKey(`${topic}\n${text}`)}` })
+    const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `start:${postKey(JSON.stringify([topic, text]))}` })
     if (got.kind === 'refused') return got.response
     if (got.kind === 'later') return { ok: false, message: `Nothing was started yet: the desktop is waiting for ${got.waitingFor}. Run start again now with the same post: it picks up where this one stopped.` }
     // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.

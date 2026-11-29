@@ -1720,3 +1720,40 @@ test('a result that settles exactly at the deadline is too late, whatever runs f
   work.settle('diff')
   assert.deepEqual(await holding, { done: false })
 })
+
+test('a question stopped while its lookup ran opens no window afterwards (#355)', async () => {
+  const mailbox = new GuestMailbox(realTimers)
+  const { seat } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  mailbox.started(seat, 'K7QF')
+  const lookup = held<void>()
+  let windows = 0
+  const question = mailbox.question(seat, 'attach', async (wanted) => { await lookup.promise; if (!wanted()) return 'busy'; windows++; return 'denied' }, null)
+  mailbox.close(seat.id, 'The meeting is closed.')
+  lookup.settle()
+  assert.equal(await question.answer, 'dropped')
+  assert.equal(windows, 0, 'no window, and so no "no" recorded for the next meeting')
+})
+
+test('a look at the changes that ran out of time says to call again from the same page (#355)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const allow = held<'allowed' | 'denied'>()
+  const desk = starts(mailbox, { ...deps, answerMs: () => 60, approveMaterial: () => allow.promise })
+  hub.start({ tabId: 'tab-host', title: 'fix login race', folder: ATTACH }, { topic: 'login', post: 'Plan v1', changes: 'diff --git a/login b/login\n+retry = 3\n' })
+  const reviewer = await desk.open('codex')
+  await desk.call(reviewer, 'meeting_join', { meeting: 'K7QF' })
+  const later = await desk.call(reviewer, 'meeting_show', { name: 'changes', round: 1, offset: 5 })
+  assert.match(later.text, /call meeting_show\(name: "changes", round: 1, offset: 5\) again now/)
+  allow.settle('denied')
+})
+
+test('a helper start reuses a read only for the same topic and post, however they are split (#355)', async () => {
+  const { mailbox, deps } = meeting()
+  const reads: Array<ReturnType<typeof held<string>>> = []
+  const d: GuestDeps = { ...deps, answerMs: () => 60, changes: () => { const read = held<string>(); reads.push(read); return read.promise } }
+  const { seat } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  assert.match((await handleGuestRequest(mailbox, d, seat, 'start', { topic: 'Release', text: 'Notes\nPlan', changes: '1' })).message, /^Nothing was started yet/)
+  reads[0]!.settle('diff one\n')
+  await soon(10)
+  assert.match((await handleGuestRequest(mailbox, d, seat, 'start', { topic: 'Release\nNotes', text: 'Plan', changes: '1' })).message, /^Nothing was started yet/)
+  assert.equal(reads.length, 2, 'another topic and post read again')
+})
