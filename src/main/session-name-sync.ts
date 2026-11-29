@@ -94,7 +94,12 @@ export class PromptDraft {
    * it got none (a command that opened a dialog, say). A command still waiting here behind an identical one, or behind one whose
    * text is not known, is not proven by that one's record.
    */
-  private unrecorded: Array<string | null> = []
+  private unrecorded: Array<{ id: number; text: string | null }> = []
+  private submissions = 0
+  /** The entry of the Enter that set `commandSubmitted`; null when that Enter added none. Only its own record proves it. */
+  private commandEntry: number | null = null
+  /** Something other than moving through a dialog went in since the last Enter: text, a paste, Tab, a caret key. */
+  private typedSinceEnter = false
   /** Up or Down went in while the flag was set and a dialog's hints were shown, so it was taken as the dialog's. */
   private recallUnderHints = false
   /** The session asked for an approval: the next Enter answers it. */
@@ -125,27 +130,37 @@ export class PromptDraft {
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
       this.contextText = ''
+      const prefix = text.slice(0, -1)
       // An Enter on the session picker, or that answers an approval, chooses something there: no prompt. So does one where a
-      // command's dialog shows its hints, when no text is known to be in the prompt box (it moved through the dialog). Text typed
-      // there may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
-      const inDialog = this.commandSubmitted && dialogShown && (before === null || !recordedText(before))
+      // command's dialog shows its hints, when only keys that move through a dialog went in since the command. Anything typed
+      // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
+      const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && !prefix
       const toDialog = this.pickerShowing || inDialog || this.answeringApproval
       // That command opened a dialog, so the session records no prompt for it: one of unknown text must not take a later record.
-      if (last === '\r' && inDialog && this.unrecorded.at(-1) === null) this.unrecorded.pop()
+      const tail = this.unrecorded.at(-1)
+      if (last === '\r' && inDialog && tail?.text === null && tail.id === this.commandEntry) this.unrecorded.pop()
       this.answeringApproval = false
+      this.typedSinceEnter = false
+      this.commandEntry = null
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
       if (last === '\r' && !toDialog) {
-        const prefix = text.slice(0, -1)
         const submitted = before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
         // An empty box sends nothing to record.
-        if (submitted !== '') this.unrecorded.push(submitted)
+        if (submitted !== '') {
+          const id = ++this.submissions
+          this.unrecorded.push({ id, text: submitted })
+          if (this.commandSubmitted) this.commandEntry = id
+        }
         // An entry dropped here may still be recorded later and then be taken for a newer one with its text; this many
         // submissions without a record is not a session in use.
         if (this.unrecorded.length > MAX_UNRECORDED) this.unrecorded.shift()
       }
       this.recallUnderHints = false
-    } else this.noteContent(text, dialogShown)
+    } else {
+      if (!NO_TEXT_KEYS.test(text) && !RECALL_KEYS.test(text)) this.typedSinceEnter = true
+      this.noteContent(text, dialogShown)
+    }
     if (last === '\r') this.pickerShowing = false
   }
 
@@ -194,18 +209,19 @@ export class PromptDraft {
 
   /**
    * The session recorded a prompt with this text, the person's or the desktop's. It belongs to the oldest unrecorded submission
-   * that may have that text: one with that text, or one whose text is not known. When that is the last submission, its text is
-   * known, and it is the command that set the flag, the command started a turn rather than opening a dialog, and the flag is
-   * cleared. This proves only that the command opened no dialog, not that nothing showed a dialog's hints since: an Up or Down
-   * taken as a dialog's then may have gone to the prompt box, so the box counts as holding unknown text.
+   * that may have that text: one with that text, or one whose text is not known. When that is the entry of the Enter that set
+   * the flag, and its text is known, the command started a turn rather than opening a dialog, and the flag is cleared. An Enter
+   * that set the flag without an entry (taken as a dialog's) is proven by no record. This proves only that the command opened no
+   * dialog, not that nothing showed a dialog's hints since: an Up or Down taken as a dialog's then may have gone to the prompt
+   * box, so the box counts as holding unknown text.
    */
   promptRecorded(content: string): void {
     const recorded = recordedText(content)
-    const at = recorded ? this.unrecorded.findIndex((submitted) => submitted === null || submitted === recorded) : -1
+    const at = recorded ? this.unrecorded.findIndex((submitted) => submitted.text === null || submitted.text === recorded) : -1
     if (at < 0) return
-    const proven = at === this.unrecorded.length - 1 && this.unrecorded[at] !== null
+    const entry = this.unrecorded[at]!
     this.unrecorded.splice(0, at + 1)
-    if (!proven || !this.commandSubmitted) return
+    if (entry.text === null || entry.id !== this.commandEntry || !this.commandSubmitted) return
     const recalled = this.recallUnderHints
     this.clearCommand()
     if (recalled) { this.content = 'typed'; this.typedChars = null }
@@ -213,6 +229,7 @@ export class PromptDraft {
 
   private clearCommand(): void {
     this.commandSubmitted = false
+    this.commandEntry = null
     this.recallUnderHints = false
   }
 

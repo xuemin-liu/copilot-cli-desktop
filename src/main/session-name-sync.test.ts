@@ -443,3 +443,20 @@ test('a command typed where stale hints show still counts as sent, so the one be
   resumed.promptRecorded('/review-meeting plan')
   assert.equal(resumed.afterCommand, false, 'typed under the picker\'s old hints, the command still owns its record')
 })
+
+test('under stale hints only an Enter after nothing but moves through a dialog is a choice there: anything else typed counts as sent (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const cases: Array<[string, (draft: PromptDraft) => void]> = [
+    ['a command and its Enter in one chunk', d => { d.note('/model\r', 1002, true) }],
+    ['a command finished with Tab', d => { d.note('/mo', 1002, true); d.note('\t', 1003, true); d.note('\r', 1004, true) }],
+    ['a command after a caret move', d => { d.note('/model', 1002, true); d.note('\x1b[D', 1003, true); d.note('\x1b[C', 1004, true); d.note('\r', 1005, true) }],
+    ['a prompt recalled with Up', d => { d.note('\x1b[A', 1002, true); d.note('\r', 1003, true) }],
+  ]
+  for (const [label, newer] of cases) {
+    const draft = new PromptDraft()
+    draft.note(join, 1000); draft.note('\r', 1001)
+    newer(draft)
+    draft.promptRecorded(join)
+    assert.equal(draft.afterCommand, true, `${label}: the join's record does not prove it`)
+  }
+})
