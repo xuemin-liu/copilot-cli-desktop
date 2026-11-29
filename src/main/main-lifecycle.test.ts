@@ -1438,10 +1438,17 @@ for (const ended of ['dismissed with Esc', 'ended by an aborted turn']) for (con
   }, input => r.material(input), 'the join started a turn, so the material is typed')
 }))
 
-for (const redraw of ['the footer', 'only the prompt line', 'an approval dismissed with Esc', 'an approval whose turn was aborted']) test(`a join sent after ${redraw.startsWith('an approval') ? redraw : `a recall with Up under stale hints and a redraw of ${redraw}`} cannot prove a repeat of it (#352)`, async () => fixture(async (harness, directory) => {
+for (const redraw of ['the footer', 'only the prompt line', 'an approval dismissed with Esc', 'an approval whose turn was aborted', 'a recall with Up before stale hints appear']) test(`a join sent after ${redraw.startsWith('an approval') || redraw.startsWith('a recall') ? redraw : `a recall with Up under stale hints and a redraw of ${redraw}`} cannot prove a repeat of it (#352)`, async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`
-  if (redraw === 'an approval whose turn was aborted') {
+  if (redraw === 'a recall with Up before stale hints appear') {
+    await r.type('/other', '\r')
+    // No hints show as Up recalls the join; the turn's "Esc to cancel" shows before Enter.
+    r.terminal.emitData(`\x1b[?2004h> ${prompt}\r\n <- open sidebar | / commands\r\n`)
+    await r.type('\x1b[A')
+    r.staleHints()
+    await r.type('\r')
+  } else if (redraw === 'an approval whose turn was aborted') {
     await r.inOriginal([['user.message', { content: 'fix tests', interactionId: 'fix' }], ['assistant.turn_start', { turnId: 'fix' }]])
     r.terminal.emitData('Allow this command?')
     assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.status, 'approval-needed')

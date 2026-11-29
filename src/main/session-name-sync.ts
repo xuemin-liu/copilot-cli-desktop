@@ -143,7 +143,7 @@ export class PromptDraft {
       // An Enter on the session picker, or that answers an approval, chooses something there: no prompt. So does one where a
       // command's dialog shows its hints, when only keys that move through a dialog went in since the command. Anything typed
       // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
-      const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && !prefix && !mayHaveRecalled
+      const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && sentNothing
       const toDialog = this.pickerShowing || inDialog || this.answeringApproval
       this.answeringApproval = false
       this.typedSinceEnter = false

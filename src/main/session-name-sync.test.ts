@@ -578,3 +578,16 @@ test('an ordinary prompt and a join dropped at the cap both take their late reco
   draft.promptRecorded('hello'); draft.promptRecorded(join)
   assert.equal(draft.afterCommand, true, 'both records belong to submissions the cap dropped')
 })
+
+test('an Up taken as a recall before hints appear keeps its Enter counted once they do (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const draft = new PromptDraft()
+  draft.note('/other', 1000); draft.note('\r', 1001)
+  // No hints yet: Up may have recalled the join.
+  draft.note('\x1b[A', 1002, false)
+  // Stale hints show by the time Enter goes in.
+  draft.note('\r', 1003, true)
+  draft.note(join, 1004); draft.note('\r', 1005)
+  draft.promptRecorded(join)
+  assert.equal(draft.afterCommand, true, 'that record may be the recalled join\'s')
+})
