@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  postal-mime@4.2.1: 97186c92b93ab611cf1be0d203673469c6106486a56547890dfa945e0b14c0ea
+  postal-mime@4.2.1: 534c8b35edc43ac54f7403f14ca3472a92f8253f155f673bc8a0567f2d38d410
 
 importers:
 
@@ -43,7 +43,7 @@ importers:
         version: 1.1.0
       postal-mime:
         specifier: 4.2.1
-        version: 4.2.1(patch_hash=97186c92b93ab611cf1be0d203673469c6106486a56547890dfa945e0b14c0ea)
+        version: 4.2.1(patch_hash=534c8b35edc43ac54f7403f14ca3472a92f8253f155f673bc8a0567f2d38d410)
       proper-lockfile:
         specifier: 4.1.2
         version: 4.1.2
@@ -4015,7 +4015,7 @@ snapshots:
       base64-js: 1.5.1
       xmlbuilder: 15.1.1
 
-  postal-mime@4.2.1(patch_hash=97186c92b93ab611cf1be0d203673469c6106486a56547890dfa945e0b14c0ea): {}
+  postal-mime@4.2.1(patch_hash=534c8b35edc43ac54f7403f14ca3472a92f8253f155f673bc8a0567f2d38d410): {}
 
   postcss@8.5.33:
     dependencies:

@@ -229,12 +229,16 @@ test('attachments preserve real EOF bytes and parse messages with doubled carria
       }
     }
     await verify(`Subject: Attachment\r\n${part('text/plain', 'binary')}notes\r`, 'notes\r')
-    const multipart = [
+    const multipart = (encoding: string, raw: string) => [
       'Subject: Multipart', 'Content-Type: multipart/mixed; boundary=b', '', '--b', 'Content-Type: text/plain', '',
-      'Body text', '--b', `${part('text/plain', '7bit')}notes`, '--b--', '',
+      'Body text', '--b', `${part('text/plain', encoding)}${raw}`, '--b--', '',
     ].join('\r\n')
-    await verify(multipart, 'notes', 'Body text')
-    await verify(multipart.replaceAll('\r\n', '\r\r\n'), 'notes', 'Body text')
+    for (const ending of ['', '\r', '\r\n']) {
+      await verify(multipart('7bit', 'notes').trimEnd() + ending, 'notes', 'Body text')
+    }
+    await verify(multipart('7bit', 'notes').replaceAll('\r\n', '\r\r\n'), 'notes', 'Body text')
+    await verify(multipart('binary', 'notes\r'), 'notes\r', 'Body text')
+    await verify(multipart('binary', 'notes\r').replaceAll('\r\n', '\r\r\n'), 'notes\r', 'Body text')
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
