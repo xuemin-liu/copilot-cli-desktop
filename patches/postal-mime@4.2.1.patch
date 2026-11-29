@@ -1,0 +1,66 @@
+diff --git a/dist/cjs/postal-mime.js b/dist/cjs/postal-mime.js
+index 18cbc21c7ef664ac8183248b289e7de5dca13d72..d92a1330f7fd3b00b2a7109acb6f62af3322e697 100644
+--- a/dist/cjs/postal-mime.js
++++ b/dist/cjs/postal-mime.js
+@@ -323,15 +323,8 @@ class PostalMime {
+                 if (node.contentType.parsed.params.method) {
+                     attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
+                 }
+-                // Enforce into unicode, ending in exactly one newline. The trailing
+-                // newlines are counted rather than replaced with `/\n*$/`, which
+-                // retries at every newline of a run that does not end the text.
+-                const decodedText = node.getTextContent();
+-                let end = decodedText.length;
+-                while (end > 0 && decodedText.charCodeAt(end - 1) === 0x0a) {
+-                    end--;
+-                }
+-                attachment.content = decode_strings_js_1.textEncoder.encode(decodedText.slice(0, end) + '\n');
++                // Preserve the transfer-decoded bytes for attachment viewers.
++                attachment.content = content;
+                 break;
+             }
+             // Regular attachments
+diff --git a/dist/esm/postal-mime.js b/dist/esm/postal-mime.js
+index 3bf437a165fa4050bf371a2970b4222c313143a9..e4a630ab7146de37cb0aae87e26b35c8aa4a3222 100644
+--- a/dist/esm/postal-mime.js
++++ b/dist/esm/postal-mime.js
+@@ -316,15 +316,8 @@ export default class PostalMime {
+                 if (node.contentType.parsed.params.method) {
+                     attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
+                 }
+-                // Enforce into unicode, ending in exactly one newline. The trailing
+-                // newlines are counted rather than replaced with `/\n*$/`, which
+-                // retries at every newline of a run that does not end the text.
+-                const decodedText = node.getTextContent();
+-                let end = decodedText.length;
+-                while (end > 0 && decodedText.charCodeAt(end - 1) === 0x0a) {
+-                    end--;
+-                }
+-                attachment.content = textEncoder.encode(decodedText.slice(0, end) + '\n');
++                // Preserve the transfer-decoded bytes for attachment viewers.
++                attachment.content = content;
+                 break;
+             }
+             // Regular attachments
+diff --git a/src/postal-mime.ts b/src/postal-mime.ts
+index 69e275de0c73e05e5707ecbf7f0d517108be6193..d3e8ba60f2c4f128c8dacde58130e62e81053f22 100644
+--- a/src/postal-mime.ts
++++ b/src/postal-mime.ts
+@@ -455,15 +455,8 @@ export default class PostalMime {
+                     attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
+                 }
+ 
+-                // Enforce into unicode, ending in exactly one newline. The trailing
+-                // newlines are counted rather than replaced with `/\n*$/`, which
+-                // retries at every newline of a run that does not end the text.
+-                const decodedText = node.getTextContent();
+-                let end = decodedText.length;
+-                while (end > 0 && decodedText.charCodeAt(end - 1) === 0x0a) {
+-                    end--;
+-                }
+-                attachment.content = textEncoder.encode(decodedText.slice(0, end) + '\n');
++                // Preserve the transfer-decoded bytes for attachment viewers.
++                attachment.content = content;
+                 break;
+             }
+ 

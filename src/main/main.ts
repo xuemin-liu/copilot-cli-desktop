@@ -10793,7 +10793,12 @@ if (!app.requestSingleInstanceLock()) {
     }
     void sweepReviewerAreas().catch(()=>{})
     // Keep DevTools settings from sessions closed last launch before their partitions are pruned.
-    void pruneEmailAttachments(app.getPath('userData')).catch(error => writeAppLog(`Could not prune staged email attachments: ${String(error)}`).catch(() => undefined))
+    const pruneEmailStages = (): void => {
+      void pruneEmailAttachments(app.getPath('userData')).catch(error => writeAppLog(`Could not prune staged email attachments: ${String(error)}`).catch(() => undefined))
+    }
+    pruneEmailStages()
+    const emailStageCleanup = setInterval(pruneEmailStages, 60 * 60 * 1_000).unref()
+    app.once('will-quit', () => clearInterval(emailStageCleanup))
     try { shareDevtoolsSettings(app.getPath('userData')) }
     catch (error) { void writeAppLog(`Could not share DevTools settings: ${String(error)}`).catch(() => {}) }
     // Browser profiles referenced only by an unreadable or recovered config must survive until the hold is released.

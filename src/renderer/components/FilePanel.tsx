@@ -55,7 +55,7 @@ interface Props { profileId: string; tab: ToolTab; active: boolean; onClose(): v
 
 /** Shows one file in the right panel: rendered Markdown, colored code, a picture, or a card for anything else. */
 export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Element {
-  const [view, setView] = useState<FileViewResult | null>(null)
+  const [view, setView] = useState<Exclude<FileViewResult, { status: 'busy' | 'unchanged' }> | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [source, setSource] = useState(false)
@@ -66,6 +66,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const [query, setQuery] = useState('')
   const [match, setMatch] = useState({ index: 0, count: 0 })
   const request = useRef(0)
+  const retryRead = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const shown = useRef<string | null>(null)
   const body = useRef<HTMLDivElement>(null)
   const findInput = useRef<HTMLInputElement>(null)
@@ -86,11 +87,16 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const jumped = useRef(0)
 
   const load = useCallback(async (force: boolean): Promise<void> => {
+    clearTimeout(retryRead.current)
     const current = ++request.current
     try {
       const result = await window.copilotDesktop.fileRead(profileId, tab.id, force ? null : shown.current)
       // A read that finishes after a newer one started would put old content back.
       if (current !== request.current || result.status === 'unchanged') return
+      if (result.status === 'busy') {
+        retryRead.current = setTimeout(() => { if (current === request.current) void load(force) }, 250)
+        return
+      }
       shown.current = result.status === 'ok' ? result.revision : null
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }
@@ -106,7 +112,12 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     // Told to read again: also ask to be watched again. A change of Settings > File links can have stopped the watch of
     // this tab while it stayed on screen; the main process watches only a file it allows, and the same path is kept as is.
     const stop = window.copilotDesktop.onFileChanged(id => { if (id === tab.id) { void load(false); setWatching(profileId, tab.id, true) } })
-    return () => { stop(); setWatching(profileId, tab.id, false) }
+    return () => {
+      request.current++
+      clearTimeout(retryRead.current)
+      stop()
+      setWatching(profileId, tab.id, false)
+    }
   }, [active, load, profileId, tab.id])
 
   const file = view?.status === 'ok' ? view : null
@@ -370,7 +381,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     </div>}
     {(notice || failure || renderProblem || emailProblem) && <div className="file-panel-notice" role="status">{failure ?? notice ?? renderProblem ?? emailProblem}</div>}
     {view === null && !failure && <div className="file-panel-status" role="status">Opening…</div>}
-    {view && view.status !== 'ok' && view.status !== 'unchanged' && <div className="file-panel-status" role="status">
+    {view && view.status !== 'ok' && <div className="file-panel-status" role="status">
       <p>{GONE[view.status]}</p><p className="file-panel-path">{path}</p>
       <div><button type="button" onClick={() => { void load(true) }}>Try again</button><button type="button" onClick={onClose}>Close tab</button></div>
     </div>}

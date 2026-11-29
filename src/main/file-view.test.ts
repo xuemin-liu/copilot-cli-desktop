@@ -184,6 +184,36 @@ test('only checked attachment types are openable, and an email outside the root 
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
+test('calendar attachments keep their exact transfer-decoded bytes and sizes', async () => {
+  const { base, root } = await fixture()
+  try {
+    const calendar = Buffer.from('BEGIN:VCALENDAR\r\nSUMMARY:Café\r\nEND:VCALENDAR')
+    for (const mime of ['text/calendar', 'application/ics']) {
+      const source = ['Subject: Calendar', `Content-Type: ${mime}; charset=utf-8`, 'Content-Disposition: attachment; filename=schedule.txt',
+        'Content-Transfer-Encoding: base64', '', calendar.toString('base64'), ''].join('\r\n')
+      await writeFile(join(root, 'calendar.eml'), source)
+      const file = await readFileView(root, 'calendar.eml')
+      assert.ok(file.status === 'ok' && file.kind === 'eml' && file.email)
+      assert.deepEqual(file.email.attachments, [{ name: 'schedule.txt', size: calendar.byteLength, openable: true }])
+      const attachment = await readEmailAttachment(root, 'calendar.eml', file.digest, 0)
+      assert.ok(attachment)
+      assert.deepEqual(Buffer.from(attachment.bytes), calendar)
+    }
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('an email read refused by the bounded queue can be retried without changing the file', async () => {
+  const { base, root } = await fixture()
+  try {
+    await writeFile(join(root, 'queue.eml'), 'Subject: Queue\r\n\r\nBody\r\n')
+    const results = await Promise.all(Array.from({ length: 16 }, () => readFileView(root, 'queue.eml')))
+    assert.ok(results.some(result => result.status === 'busy'))
+    const retried = await readFileView(root, 'queue.eml')
+    assert.ok(retried.status === 'ok' && retried.kind === 'eml' && retried.email)
+    assert.equal(retried.email.subject, 'Queue')
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
 test('staged attachments are read-only, marked where supported, and cleaned on launch failure or expiry', async () => {
   const { base } = await fixture()
   try {
@@ -203,6 +233,25 @@ test('staged attachments are read-only, marked where supported, and cleaned on l
     assert.equal(await pruneEmailAttachments(base), 1, 'failed launches leave no staged copy')
     assert.equal(await pruneEmailAttachments(base, Date.now() + 25 * 60 * 60 * 1_000), 0)
     await assert.rejects(readFile(launched), { code: 'ENOENT' })
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('the staging cap can make room after the grace period while keeping recently opened copies', async () => {
+  const { base } = await fixture()
+  try {
+    const root = join(base, 'email-attachments')
+    await mkdir(root, { mode: 0o700 })
+    const names = Array.from({ length: 24 }, (_, index) => `attachment-${String(index).padStart(6, '0')}`)
+    for (const name of names) await mkdir(join(root, name), { mode: 0o700 })
+    const data = { extension: 'txt', bytes: bytes('notes') } as const
+    await assert.rejects(openStagedEmailAttachment(base, data, async () => ''), /opened recently/)
+    const older = new Date(Date.now() - 11 * 60 * 1_000)
+    await utimes(join(root, names[0]!), older, older)
+    await openStagedEmailAttachment(base, data, async () => '')
+    const retained = await readdir(root)
+    assert.equal(retained.length, 24)
+    assert.ok(!retained.includes(names[0]!))
+    assert.ok(names.slice(1).every(name => retained.includes(name)))
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 

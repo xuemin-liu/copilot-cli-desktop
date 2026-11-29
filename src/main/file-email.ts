@@ -37,8 +37,8 @@ export function emailDigest(bytes: Uint8Array): string {
 }
 
 /** Keep parser work off the main thread and bound how many buffers are waiting for it. */
-export function parseEmail(bytes: Uint8Array, attachmentIndex: number | null = null): Promise<EmailParseResult> {
-  if (pending >= MAX_PENDING) return Promise.resolve(null)
+export function parseEmail(bytes: Uint8Array, attachmentIndex: number | null = null): Promise<EmailParseResult | 'busy'> {
+  if (pending >= MAX_PENDING) return Promise.resolve('busy')
   pending++
   const job = queue.then(() => runEmailWorker({ bytes, attachmentIndex })).catch(() => null)
   queue = job.then(() => { pending-- })

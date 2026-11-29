@@ -8,6 +8,7 @@ import { windowsSystemExecutable } from './resolve-copilot.js'
 const exec = promisify(execFile)
 const STAGE_NAME = /^attachment-[a-zA-Z0-9]{6}$/
 const RETENTION_MS = 24 * 60 * 60 * 1_000
+const MIN_OPEN_TIME_MS = 10 * 60 * 1_000
 const MAX_STAGES = 24
 
 async function privateDirectory(path: string) {
@@ -40,23 +41,26 @@ async function markUntrusted(path: string): Promise<void> {
 const removeStage = (path: string): Promise<void> => rm(path, { recursive: true, force: true, maxRetries: 2, retryDelay: 100 })
 const stagingRoot = (userData: string): string => join(userData, 'email-attachments')
 
-/** Reap expired stages on startup and before a new open. A locked file remains eligible for a later cleanup. */
-export async function pruneEmailAttachments(userData: string, now = Date.now()): Promise<number> {
+/** Reap expired stages and make space for a new open by evicting older copies first. */
+export async function pruneEmailAttachments(userData: string, now = Date.now(), maxRetained = MAX_STAGES): Promise<number> {
   const root = stagingRoot(userData)
   try { await privateDirectory(root) } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0
     throw error
   }
-  let retained = 0
+  const stages: { path: string; mtimeMs: number }[] = []
   for (const entry of await readdir(root, { withFileTypes: true })) {
     if (!STAGE_NAME.test(entry.name) || !entry.isDirectory() || entry.isSymbolicLink()) continue
     const path = join(root, entry.name)
-    const removed = await privateDirectory(path).then(async info => {
-      if (now - info.mtimeMs < RETENTION_MS) return false
-      await removeStage(path)
-      return true
-    }).catch(() => false)
-    if (!removed) retained++
+    const mtimeMs = await privateDirectory(path).then(info => info.mtimeMs, () => Infinity)
+    stages.push({ path, mtimeMs })
+  }
+  let retained = stages.length
+  for (const stage of stages.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
+    const age = now - stage.mtimeMs
+    if (age < MIN_OPEN_TIME_MS || (age < RETENTION_MS && retained <= maxRetained)) break
+    // Locked files remain eligible for a later cleanup.
+    try { await privateDirectory(stage.path); await removeStage(stage.path); retained-- } catch { /* Keep looking. */ }
   }
   return retained
 }
@@ -66,7 +70,9 @@ export async function openStagedEmailAttachment(userData: string, attachment: Op
   open: (path: string) => Promise<string>): Promise<void> {
   const root = stagingRoot(userData)
   await mkdir(root, { recursive: true, mode: 0o700 })
-  if (await pruneEmailAttachments(userData) >= MAX_STAGES) throw new Error('Too many recent email attachments are staged')
+  if (await pruneEmailAttachments(userData, Date.now(), MAX_STAGES - 1) >= MAX_STAGES) {
+    throw new Error('Too many email attachments were opened recently. Try again in a few minutes.')
+  }
   const stage = await mkdtemp(join(root, 'attachment-'))
   try {
     await privateDirectory(stage)

@@ -32,6 +32,8 @@ export type FileViewResult =
   | (FileFacts & { status: 'ok'; kind: 'other'; reason: FileCardReason })
   /** The file is the same as the copy the tab already shows. */
   | { status: 'unchanged' }
+  /** A bounded email parser queue is full. Retry without caching this result. */
+  | { status: 'busy' }
   | { status: 'missing' | 'root-missing' | 'outside' | 'directory' }
 
 export type OpenFileResult =
@@ -296,6 +298,7 @@ export async function readFileView(root: string, relative: string, known?: strin
     if (bytes.length > limit) return { ...facts, status: 'ok', kind: 'other', reason: 'too-large' }
     if (type.kind === 'eml') {
       const result = await parseEmail(bytes)
+      if (result === 'busy') return { status: 'busy' }
       return { ...facts, status: 'ok', kind: 'eml', text: decodeText(bytes), language: null,
         email: result && 'preview' in result ? result.preview : null, digest: emailDigest(bytes) }
     }
@@ -318,7 +321,7 @@ export async function readEmailAttachment(root: string, relative: string, digest
   } finally { await file.handle.close().catch(() => undefined) }
   if (bytes.length > FILE_EMAIL_LIMIT || emailDigest(bytes) !== digest || classifyFile(file.absolute, bytes.subarray(0, SNIFF_BYTES)).kind !== 'eml') return null
   const result = await parseEmail(bytes, index)
-  return result && 'attachment' in result && canOpenWithDefaultApp(`attachment.${result.attachment.extension}`) ? result.attachment : null
+  return result && result !== 'busy' && 'attachment' in result && canOpenWithDefaultApp(`attachment.${result.attachment.extension}`) ? result.attachment : null
 }
 
 /** Whether Open with default app may start this file: the same answer the panel got when it read the file. */
