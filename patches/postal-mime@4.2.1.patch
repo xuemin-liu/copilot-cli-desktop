@@ -1,39 +1,76 @@
 diff --git a/dist/cjs/mime-node.js b/dist/cjs/mime-node.js
-index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..b7eb952a492539381ce2bc3c29fac350fa21f4d4 100644
+index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..825ff29016685101cca321dd17ac62fade163d22 100644
 --- a/dist/cjs/mime-node.js
 +++ b/dist/cjs/mime-node.js
 @@ -59,6 +59,7 @@ const CONTENT_HEADERS = new Set([
  class MimeNode {
      constructor(options) {
          this.options = options;
-+        this.lineBreakWidth = 2;
++        this.boundaryLineBreakWidth = options.boundaryLineBreakWidth ?? 2;
          this.postalMime = options.postalMime;
          // Counted across the whole message like the header size, nested message/rfc822
          // parts included, so that neither a multipart nor a forward can carry the budget
-@@ -632,6 +633,8 @@ class MimeNode {
-         switch (this.state) {
-             case 'header': {
-                 if (!line.length) {
-+                    // The header separator identifies the line ending used by this part.
-+                    this.lineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
-                     this.endHeaders();
-                     return false;
-                 }
-@@ -667,6 +670,12 @@ class MimeNode {
-                 // becomes body, and the only time the decoder is released is finalize,
-                 // which moves the state on to finished, so the guard only narrows the type
-                 if (this.contentDecoder) {
-+                    // Keep CR bytes beyond the part line ending in the unencoded payload.
-+                    const payloadCRs = lineBreak.length - this.lineBreakWidth;
-+                    if (payloadCRs > 0 && lineBreak.at(-1) === 0x0a && this.contentDecoder instanceof pass_through_decoder_js_1.default) {
-+                        line = new Uint8Array(line.buffer, line.byteOffset, line.byteLength + payloadCRs);
-+                        lineBreak = lineBreak.subarray(payloadCRs);
-+                    }
-                     this.contentDecoder.update(line, lineBreak);
-                 }
-                 break;
+@@ -126,7 +127,7 @@ class MimeNode {
+     }
+     // `boundaryEnded` tells that the part was ended by a multipart boundary, which owns
+     // the line break after the last line of the part (RFC 2046 5.1.1)
+-    async finalize(boundaryEnded = false) {
++    async finalize(boundaryEnded = false, boundaryLineBreakWidth) {
+         if (this.state === 'finished') {
+             return;
+         }
+@@ -135,19 +136,24 @@ class MimeNode {
+         }
+         // remove self from boundary listing
+         this.postalMime.boundaries.remove(this);
+-        await this.finalizeChildNodes(boundaryEnded);
+-        this.content = this.contentDecoder ? await this.contentDecoder.finalize(boundaryEnded) : null;
++        await this.finalizeChildNodes(boundaryEnded, boundaryLineBreakWidth);
++        const decoder = this.contentDecoder;
++        if (decoder) {
++            this.content = decoder instanceof pass_through_decoder_js_1.default
++                ? await decoder.finalize(boundaryEnded, boundaryLineBreakWidth ?? this.boundaryLineBreakWidth)
++                : await decoder.finalize(boundaryEnded);
++        }
+         // The decoder buffers every body line it received, so keeping it around
+         // retains a second copy of the content for the lifetime of the node.
+         // Nothing reads it once the node is finished, so release it here.
+         this.contentDecoder = null;
+         this.state = 'finished';
+     }
+-    async finalizeChildNodes(boundaryEnded = false) {
++    async finalizeChildNodes(boundaryEnded = false, boundaryLineBreakWidth) {
+         // Children are only ever appended, so everything before the cursor is already
+         // finished and re-visiting it only costs time.
+         while (this.finalizedChildCount < this.childNodes.length) {
+-            await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded);
++            await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded, boundaryLineBreakWidth);
+         }
+     }
+     // Strip RFC 822 comments (parenthesized text) from structured header values.
+diff --git a/dist/cjs/pass-through-decoder.js b/dist/cjs/pass-through-decoder.js
+index 755a1a713eedabc521e9dc50da76f4f469db3e69..a916e1d39cb84e1f0028f6cb5d1755e07bbb4fac 100644
+--- a/dist/cjs/pass-through-decoder.js
++++ b/dist/cjs/pass-through-decoder.js
+@@ -55,9 +55,13 @@ class PassThroughDecoder {
+     }
+     // A part ended by the end of the message has no boundary to own its final line
+     // break, so there it stays content
+-    finalize(boundaryEnded = false) {
+-        const pending = this.pendingLineBreak;
+-        if (!boundaryEnded && pending) {
++    finalize(boundaryEnded = false, boundaryLineBreakWidth = 2) {
++        let pending = this.pendingLineBreak;
++        if (boundaryEnded && pending) {
++            // Bytes beyond the delimiter line ending belong to the unencoded payload.
++            pending = pending.subarray(0, Math.max(0, pending.length - boundaryLineBreakWidth));
++        }
++        if (pending?.length) {
+             if (this.continuesRun(pending)) {
+                 this.runEnd += pending.byteLength;
+             }
 diff --git a/dist/cjs/postal-mime.js b/dist/cjs/postal-mime.js
-index 18cbc21c7ef664ac8183248b289e7de5dca13d72..ff98d6566806fef0d7ddc954cd03c634fba36f7f 100644
+index 18cbc21c7ef664ac8183248b289e7de5dca13d72..8c3dc1b75a1f3dedd86ebd9c1722509d0f9d2498 100644
 --- a/dist/cjs/postal-mime.js
 +++ b/dist/cjs/postal-mime.js
 @@ -48,8 +48,6 @@ function renderEntry(textEntry, textType, convert) {
@@ -45,7 +82,31 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..ff98d6566806fef0d7ddc954cd03c634
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -195,12 +193,11 @@ class PostalMime {
+@@ -148,17 +146,20 @@ class PostalMime {
+     async processLine(line, lineBreak, isFinal) {
+         const match = this.boundaries.match(line);
+         if (match) {
++            // A closing delimiter at EOF can omit its ending. In that case use the opening delimiter width.
++            const boundaryLineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : undefined;
+             if (match.isTerminator) {
+-                await match.node.finalize(true);
++                await match.node.finalize(true, boundaryLineBreakWidth);
+                 this.currentNode = match.node.parentNode || this.root;
+             }
+             else {
+                 // finalize any open child nodes (should be just one though)
+-                await match.node.finalizeChildNodes(true);
++                await match.node.finalizeChildNodes(true, boundaryLineBreakWidth);
+                 this.currentNode = new mime_node_js_1.default({
+                     postalMime: this,
+                     parentNode: match.node,
+-                    parentMultipartType: match.node.contentType.multipart
++                    parentMultipartType: match.node.contentType.multipart,
++                    boundaryLineBreakWidth
+                 });
+             }
+             if (isFinal) {
+@@ -195,12 +196,11 @@ class PostalMime {
                  };
              }
          }
@@ -62,7 +123,7 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..ff98d6566806fef0d7ddc954cd03c634
          };
      }
      // Records a text part or a nested message under the node that selects it
-@@ -323,15 +320,8 @@ class PostalMime {
+@@ -323,15 +323,8 @@ class PostalMime {
                  if (node.contentType.parsed.params.method) {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
@@ -81,41 +142,78 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..ff98d6566806fef0d7ddc954cd03c634
              }
              // Regular attachments
 diff --git a/dist/esm/mime-node.js b/dist/esm/mime-node.js
-index 59c5fd195d6e58276e6957816d0653a8f7866ace..c76fb013715c0938b719465a4fd2607a74df8bf2 100644
+index 59c5fd195d6e58276e6957816d0653a8f7866ace..c4cf475b33aa215903d04dfaf960f765cdf65245 100644
 --- a/dist/esm/mime-node.js
 +++ b/dist/esm/mime-node.js
 @@ -54,6 +54,7 @@ const CONTENT_HEADERS = new Set([
  export default class MimeNode {
      constructor(options) {
          this.options = options;
-+        this.lineBreakWidth = 2;
++        this.boundaryLineBreakWidth = options.boundaryLineBreakWidth ?? 2;
          this.postalMime = options.postalMime;
          // Counted across the whole message like the header size, nested message/rfc822
          // parts included, so that neither a multipart nor a forward can carry the budget
-@@ -627,6 +628,8 @@ export default class MimeNode {
-         switch (this.state) {
-             case 'header': {
-                 if (!line.length) {
-+                    // The header separator identifies the line ending used by this part.
-+                    this.lineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
-                     this.endHeaders();
-                     return false;
-                 }
-@@ -662,6 +665,12 @@ export default class MimeNode {
-                 // becomes body, and the only time the decoder is released is finalize,
-                 // which moves the state on to finished, so the guard only narrows the type
-                 if (this.contentDecoder) {
-+                    // Keep CR bytes beyond the part line ending in the unencoded payload.
-+                    const payloadCRs = lineBreak.length - this.lineBreakWidth;
-+                    if (payloadCRs > 0 && lineBreak.at(-1) === 0x0a && this.contentDecoder instanceof PassThroughDecoder) {
-+                        line = new Uint8Array(line.buffer, line.byteOffset, line.byteLength + payloadCRs);
-+                        lineBreak = lineBreak.subarray(payloadCRs);
-+                    }
-                     this.contentDecoder.update(line, lineBreak);
-                 }
-                 break;
+@@ -121,7 +122,7 @@ export default class MimeNode {
+     }
+     // `boundaryEnded` tells that the part was ended by a multipart boundary, which owns
+     // the line break after the last line of the part (RFC 2046 5.1.1)
+-    async finalize(boundaryEnded = false) {
++    async finalize(boundaryEnded = false, boundaryLineBreakWidth) {
+         if (this.state === 'finished') {
+             return;
+         }
+@@ -130,19 +131,24 @@ export default class MimeNode {
+         }
+         // remove self from boundary listing
+         this.postalMime.boundaries.remove(this);
+-        await this.finalizeChildNodes(boundaryEnded);
+-        this.content = this.contentDecoder ? await this.contentDecoder.finalize(boundaryEnded) : null;
++        await this.finalizeChildNodes(boundaryEnded, boundaryLineBreakWidth);
++        const decoder = this.contentDecoder;
++        if (decoder) {
++            this.content = decoder instanceof PassThroughDecoder
++                ? await decoder.finalize(boundaryEnded, boundaryLineBreakWidth ?? this.boundaryLineBreakWidth)
++                : await decoder.finalize(boundaryEnded);
++        }
+         // The decoder buffers every body line it received, so keeping it around
+         // retains a second copy of the content for the lifetime of the node.
+         // Nothing reads it once the node is finished, so release it here.
+         this.contentDecoder = null;
+         this.state = 'finished';
+     }
+-    async finalizeChildNodes(boundaryEnded = false) {
++    async finalizeChildNodes(boundaryEnded = false, boundaryLineBreakWidth) {
+         // Children are only ever appended, so everything before the cursor is already
+         // finished and re-visiting it only costs time.
+         while (this.finalizedChildCount < this.childNodes.length) {
+-            await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded);
++            await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded, boundaryLineBreakWidth);
+         }
+     }
+     // Strip RFC 822 comments (parenthesized text) from structured header values.
+diff --git a/dist/esm/pass-through-decoder.js b/dist/esm/pass-through-decoder.js
+index 4d493af67ed6aecf6c6d306f012099d58c7a5944..da3e809cff8f9ca48e11613e135a678f42062721 100644
+--- a/dist/esm/pass-through-decoder.js
++++ b/dist/esm/pass-through-decoder.js
+@@ -53,9 +53,13 @@ export default class PassThroughDecoder {
+     }
+     // A part ended by the end of the message has no boundary to own its final line
+     // break, so there it stays content
+-    finalize(boundaryEnded = false) {
+-        const pending = this.pendingLineBreak;
+-        if (!boundaryEnded && pending) {
++    finalize(boundaryEnded = false, boundaryLineBreakWidth = 2) {
++        let pending = this.pendingLineBreak;
++        if (boundaryEnded && pending) {
++            // Bytes beyond the delimiter line ending belong to the unencoded payload.
++            pending = pending.subarray(0, Math.max(0, pending.length - boundaryLineBreakWidth));
++        }
++        if (pending?.length) {
+             if (this.continuesRun(pending)) {
+                 this.runEnd += pending.byteLength;
+             }
 diff --git a/dist/esm/postal-mime.js b/dist/esm/postal-mime.js
-index 3bf437a165fa4050bf371a2970b4222c313143a9..07052f7a2bdda1b32af0858560928afc87c8952a 100644
+index 3bf437a165fa4050bf371a2970b4222c313143a9..7f1e0294b59a5e81fb34fa2c9cfffba8521368da 100644
 --- a/dist/esm/postal-mime.js
 +++ b/dist/esm/postal-mime.js
 @@ -41,8 +41,6 @@ function renderEntry(textEntry, textType, convert) {
@@ -127,7 +225,31 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..07052f7a2bdda1b32af0858560928afc
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -188,12 +186,11 @@ export default class PostalMime {
+@@ -141,17 +139,20 @@ export default class PostalMime {
+     async processLine(line, lineBreak, isFinal) {
+         const match = this.boundaries.match(line);
+         if (match) {
++            // A closing delimiter at EOF can omit its ending. In that case use the opening delimiter width.
++            const boundaryLineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : undefined;
+             if (match.isTerminator) {
+-                await match.node.finalize(true);
++                await match.node.finalize(true, boundaryLineBreakWidth);
+                 this.currentNode = match.node.parentNode || this.root;
+             }
+             else {
+                 // finalize any open child nodes (should be just one though)
+-                await match.node.finalizeChildNodes(true);
++                await match.node.finalizeChildNodes(true, boundaryLineBreakWidth);
+                 this.currentNode = new MimeNode({
+                     postalMime: this,
+                     parentNode: match.node,
+-                    parentMultipartType: match.node.contentType.multipart
++                    parentMultipartType: match.node.contentType.multipart,
++                    boundaryLineBreakWidth
+                 });
+             }
+             if (isFinal) {
+@@ -188,12 +189,11 @@ export default class PostalMime {
                  };
              }
          }
@@ -144,7 +266,7 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..07052f7a2bdda1b32af0858560928afc
          };
      }
      // Records a text part or a nested message under the node that selects it
-@@ -316,15 +313,8 @@ export default class PostalMime {
+@@ -316,15 +316,8 @@ export default class PostalMime {
                  if (node.contentType.parsed.params.method) {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
@@ -163,48 +285,95 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..07052f7a2bdda1b32af0858560928afc
              }
              // Regular attachments
 diff --git a/src/mime-node.ts b/src/mime-node.ts
-index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..6806a7f9921483ed5e01856b7a3a1a40e2734f97 100644
+index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..64abea7fe5b4a41dd663aa7ced3a5da75907054f 100644
 --- a/src/mime-node.ts
 +++ b/src/mime-node.ts
-@@ -92,12 +92,14 @@ export default class MimeNode {
+@@ -18,6 +18,7 @@ export interface MimeNodeOptions {
+     parentNode?: MimeNode | undefined;
+     /** multipart subtype of the parent, decides the default content type of this part */
+     parentMultipartType?: string | false | undefined;
++    boundaryLineBreakWidth?: number | undefined;
+ }
+ 
+ type ContentDecoder = PassThroughDecoder | Base64Decoder | QPDecoder;
+@@ -92,12 +93,14 @@ export default class MimeNode {
      contentDescription?: string | undefined;
      headers: Header[];
      rawHeaderLines: HeaderLine[];
-+    lineBreakWidth: number;
++    boundaryLineBreakWidth: number;
      contentDecoder: ContentDecoder | null;
      /** decoded body, set by finalize() */
      content: ArrayBuffer | null;
  
      constructor(options: MimeNodeOptions) {
          this.options = options;
-+        this.lineBreakWidth = 2;
++        this.boundaryLineBreakWidth = options.boundaryLineBreakWidth ?? 2;
  
          this.postalMime = options.postalMime;
  
-@@ -740,6 +742,8 @@ export default class MimeNode {
-         switch (this.state) {
-             case 'header': {
-                 if (!line.length) {
-+                    // The header separator identifies the line ending used by this part.
-+                    this.lineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
-                     this.endHeaders();
-                     return false;
-                 }
-@@ -780,6 +784,12 @@ export default class MimeNode {
-                 // becomes body, and the only time the decoder is released is finalize,
-                 // which moves the state on to finished, so the guard only narrows the type
-                 if (this.contentDecoder) {
-+                    // Keep CR bytes beyond the part line ending in the unencoded payload.
-+                    const payloadCRs = lineBreak.length - this.lineBreakWidth;
-+                    if (payloadCRs > 0 && lineBreak.at(-1) === 0x0a && this.contentDecoder instanceof PassThroughDecoder) {
-+                        line = new Uint8Array(line.buffer, line.byteOffset, line.byteLength + payloadCRs);
-+                        lineBreak = lineBreak.subarray(payloadCRs);
-+                    }
-                     this.contentDecoder.update(line, lineBreak);
-                 }
-                 break;
+@@ -181,7 +184,7 @@ export default class MimeNode {
+ 
+     // `boundaryEnded` tells that the part was ended by a multipart boundary, which owns
+     // the line break after the last line of the part (RFC 2046 5.1.1)
+-    async finalize(boundaryEnded = false): Promise<void> {
++    async finalize(boundaryEnded = false, boundaryLineBreakWidth?: number): Promise<void> {
+         if (this.state === 'finished') {
+             return;
+         }
+@@ -193,9 +196,14 @@ export default class MimeNode {
+         // remove self from boundary listing
+         this.postalMime.boundaries.remove(this);
+ 
+-        await this.finalizeChildNodes(boundaryEnded);
++        await this.finalizeChildNodes(boundaryEnded, boundaryLineBreakWidth);
+ 
+-        this.content = this.contentDecoder ? await this.contentDecoder.finalize(boundaryEnded) : null;
++        const decoder = this.contentDecoder;
++        if (decoder) {
++            this.content = decoder instanceof PassThroughDecoder
++                ? await decoder.finalize(boundaryEnded, boundaryLineBreakWidth ?? this.boundaryLineBreakWidth)
++                : await decoder.finalize(boundaryEnded);
++        }
+ 
+         // The decoder buffers every body line it received, so keeping it around
+         // retains a second copy of the content for the lifetime of the node.
+@@ -205,11 +213,11 @@ export default class MimeNode {
+         this.state = 'finished';
+     }
+ 
+-    async finalizeChildNodes(boundaryEnded = false): Promise<void> {
++    async finalizeChildNodes(boundaryEnded = false, boundaryLineBreakWidth?: number): Promise<void> {
+         // Children are only ever appended, so everything before the cursor is already
+         // finished and re-visiting it only costs time.
+         while (this.finalizedChildCount < this.childNodes.length) {
+-            await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded);
++            await this.childNodes[this.finalizedChildCount++].finalize(boundaryEnded, boundaryLineBreakWidth);
+         }
+     }
+ 
+diff --git a/src/pass-through-decoder.ts b/src/pass-through-decoder.ts
+index dfcf1b05b85fb4ab1b0b6af9604311e479ba8a30..d364fc590fa1733c3a5f9a101af56838dce3a12b 100644
+--- a/src/pass-through-decoder.ts
++++ b/src/pass-through-decoder.ts
+@@ -69,9 +69,13 @@ export default class PassThroughDecoder {
+ 
+     // A part ended by the end of the message has no boundary to own its final line
+     // break, so there it stays content
+-    finalize(boundaryEnded = false): Promise<ArrayBuffer> {
+-        const pending = this.pendingLineBreak;
+-        if (!boundaryEnded && pending) {
++    finalize(boundaryEnded = false, boundaryLineBreakWidth = 2): Promise<ArrayBuffer> {
++        let pending = this.pendingLineBreak;
++        if (boundaryEnded && pending) {
++            // Bytes beyond the delimiter line ending belong to the unencoded payload.
++            pending = pending.subarray(0, Math.max(0, pending.length - boundaryLineBreakWidth));
++        }
++        if (pending?.length) {
+             if (this.continuesRun(pending)) {
+                 this.runEnd += pending.byteLength;
+             } else {
 diff --git a/src/postal-mime.ts b/src/postal-mime.ts
-index 69e275de0c73e05e5707ecbf7f0d517108be6193..f4e3b1f58b5b97ddbd44502e92ba5beee40093e3 100644
+index 69e275de0c73e05e5707ecbf7f0d517108be6193..e2cd7ae42be46f5753071c4acb7c32d49411e27a 100644
 --- a/src/postal-mime.ts
 +++ b/src/postal-mime.ts
 @@ -75,9 +75,6 @@ function renderEntry(textEntry: TextEntryItem, textType: TextType, convert: bool
@@ -217,7 +386,32 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..f4e3b1f58b5b97ddbd44502e92ba5bee
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -290,14 +287,11 @@ export default class PostalMime {
+@@ -250,18 +247,21 @@ export default class PostalMime {
+     ): Promise<void> {
+         const match = this.boundaries.match(line);
+         if (match) {
++            // A closing delimiter at EOF can omit its ending. In that case use the opening delimiter width.
++            const boundaryLineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : undefined;
+             if (match.isTerminator) {
+-                await match.node.finalize(true);
++                await match.node.finalize(true, boundaryLineBreakWidth);
+ 
+                 this.currentNode = match.node.parentNode || this.root;
+             } else {
+                 // finalize any open child nodes (should be just one though)
+-                await match.node.finalizeChildNodes(true);
++                await match.node.finalizeChildNodes(true, boundaryLineBreakWidth);
+ 
+                 this.currentNode = new MimeNode({
+                     postalMime: this,
+                     parentNode: match.node,
+-                    parentMultipartType: match.node.contentType.multipart
++                    parentMultipartType: match.node.contentType.multipart,
++                    boundaryLineBreakWidth
+                 });
+             }
+ 
+@@ -290,14 +290,11 @@ export default class PostalMime {
      readLine(): { bytes: Uint8Array<ArrayBuffer>; lineBreak: Uint8Array<ArrayBuffer>; done: boolean } {
          let startPos = this.readPos;
          let endPos = this.readPos;
@@ -232,7 +426,7 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..f4e3b1f58b5b97ddbd44502e92ba5bee
              if (c === 0x0a) {
                  return {
                      bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
-@@ -307,12 +301,11 @@ export default class PostalMime {
+@@ -307,12 +304,11 @@ export default class PostalMime {
              }
          }
  
@@ -249,7 +443,7 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..f4e3b1f58b5b97ddbd44502e92ba5bee
          };
      }
  
-@@ -455,15 +448,8 @@ export default class PostalMime {
+@@ -455,15 +451,8 @@ export default class PostalMime {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
  
