@@ -335,8 +335,10 @@ export async function handleMcpMessage(
       const seat = session.seatId ? mailbox.seat(session.seatId) : null
       // Codex names its thread on every call, which is all it takes to wake it later.
       const thread = isRecord(params._meta) ? params._meta.threadId : null
-      if (seat && session.desktopTag !== null) mailbox.setDesktopTag(seat, session.desktopTag)
-      if (seat && isCodexClient(session.client) && typeof thread === 'string' && CODEX_THREAD_PATTERN.test(thread)) mailbox.setCodexThread(seat, thread)
+      // An answer about another seat than the session's (an unbound wait on an invitation) acted on no meeting of the
+      // session: it moves neither the meeting's tab nor the thread its wake-ups go to.
+      if (seat && !call.noWake && session.desktopTag !== null) mailbox.setDesktopTag(seat, session.desktopTag)
+      if (seat && !call.noWake && isCodexClient(session.client) && typeof thread === 'string' && CODEX_THREAD_PATTERN.test(thread)) mailbox.setCodexThread(seat, thread)
       // Antigravity shares one MCP URL across tabs. Resolve its connection only when it gets a meeting seat.
       // A start's answer can come twice (the open meeting early, then the reviewers' result): the tab is looked up once. A
       // join or start of its own looks again, since a seat recovered by its key may now be in another tab.

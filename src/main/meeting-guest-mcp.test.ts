@@ -1816,3 +1816,28 @@ test('an unbound answer of a waiting invitation start moves no Antigravity tab o
   assert.equal(ownSeat.desktopTag, tabB, 'the session\'s own meeting keeps its tab')
   git.settle('diff')
 })
+
+test('an unbound answer of a waiting invitation start does not move the tab of the session\'s own meeting back (#355)', async () => {
+  const { mailbox, deps } = meeting(['M2NB', 'K7QF'])
+  const git = held<string>()
+  const d: GuestDeps = { ...deps, changes: () => git.promise }
+  const sessions = new GuestMcpSessions(undefined, 40)
+  let id = 1
+  const open = async (tag: string): Promise<string> => (await handleMcpMessage(sessions, mailbox, d, undefined, { jsonrpc: '2.0', id: id++, method: 'initialize', params: { clientInfo: { name: 'codex-mcp-client' } } }, undefined, tag)).sessionId!
+  const call = async (session: string, name: string, args: Record<string, unknown>): Promise<string> => {
+    const answer = await handleMcpMessage(sessions, mailbox, d, session, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name, arguments: args } })
+    return (answer.body as { result: { content: Array<{ text: string }> } }).result.content[0]!.text
+  }
+  const tabA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', tabB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', tabC = 'cccccccccccccccccccccccccccccccc'
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  await call(await open(tabC), 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  const first = await open(tabA)
+  const key = keyOf(await call(first, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH }))
+  const own = mailbox.seatsOf('M2NB').find((seat) => seat.kind === 'host')!
+  assert.equal(own.desktopTag, tabA)
+  assert.match(await call(await open(tabB), 'meeting_join', { invitation: key }), /^Rejoined meeting M2NB as host/)
+  assert.equal(own.desktopTag, tabB)
+  assert.match(await call(first, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true }), /still starting in another call/)
+  assert.equal(own.desktopTag, tabB, 'the meeting stays with the tab that recovered it')
+  git.settle('diff')
+})
