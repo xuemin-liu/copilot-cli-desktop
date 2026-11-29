@@ -83,6 +83,8 @@ if (!process.versions.electron) {
     let win
     for (let index = 0; index < 150 && !win; index++) { win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
     assert.ok(win)
+    // These checks drive rendering while other windows may cover the test window.
+    win.webContents.setBackgroundThrottling(false)
     win.setContentSize(1500, 900)
     const errors = []
     // While the sanitizer parses a file in a detached document, Chromium reports each inline handler it meets as blocked by
@@ -243,12 +245,23 @@ if (!process.versions.electron) {
       assert.deepEqual(await open(join(outside, 'nothing-here.txt')), { ok: false, reason: 'missing' }, 'a missing outside file is reported as missing')
       assert.deepEqual(await open(outside), { ok: true, revealed: true }, 'an outside folder is shown in the file manager')
       assert.deepEqual(revealed.splice(0), [outside])
+      const outsideTab = (await fileTabs()).find(tab => tab.file.path === 'secret.txt')
+      await writeFile(join(outside, 'outside.eml'), [
+        'Subject: Outside attachment', 'Content-Type: multipart/mixed; boundary=b', '', '--b', 'Content-Type: text/plain',
+        'Content-Disposition: attachment; filename=notes.txt', '', 'notes', '--b--', '',
+      ].join('\r\n'))
+      assert.deepEqual(await open(join(outside, 'outside.eml')), { ok: true })
+      const outsideEmail = (await fileTabs()).find(tab => tab.file.path === 'outside.eml')
+      const emailResult = await ui(`window.copilotDesktop.fileRead(${JSON.stringify(profileId)}, ${JSON.stringify(outsideEmail.id)}, null)`)
+      assert.equal(emailResult.email.attachments[0].openable, true)
+      await action({ type: 'select', id: outsideTab.id })
       // Off again: new outside paths are refused, and the tab already open stops reading its file.
       await inSettings(`${box}.click()`)
       for (let attempt = 0; attempt < 100 && (await inSettings('window.copilotDesktopSettings.get()')).openFilesOutsideWorkspace; attempt++) await delay(50)
       assert.deepEqual(await open(join(outside, 'secret.txt')), { ok: false, reason: 'outside-workspace' }, 'refused again once off')
-      const outsideTab = (await fileTabs()).find(tab => tab.file.path === 'secret.txt')
       assert.deepEqual(await ui(`window.copilotDesktop.fileRead(${JSON.stringify(profileId)}, ${JSON.stringify(outsideTab.id)}, null)`), { status: 'root-missing' }, 'an open outside tab no longer reads')
+      await assert.rejects(ui(`window.copilotDesktop.fileOpenEmailAttachment(${JSON.stringify(profileId)}, ${JSON.stringify(outsideEmail.id)}, ${JSON.stringify(emailResult.digest)}, 0)`), /email is no longer available/)
+      await action({ type: 'close', id: outsideEmail.id })
       // The tab was on screen when the setting went off: what it showed is gone from the page, not only from new reads.
       await until(`!document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('outside secret') && !document.body.innerText.includes('outside secret')`, 'the visible outside file is cleared')
       // On again with the same tab still on screen: the file comes back, and an edit on disk shows without switching tabs.
@@ -489,6 +502,69 @@ if (!process.versions.electron) {
     const closeTab = async name => action({ type: 'close', id: (await fileTabs()).find(tab => tab.file.path === name).id })
     const view = `document.querySelector(${JSON.stringify(`${panel} .file-markdown`)})`
     const cells = `[...(${view}?.querySelectorAll('tbody tr') ?? [])].map(row => [...row.querySelectorAll('td')].map(cell => cell.textContent).join('|')).join(';')`
+
+    // Email HTML is rendered in an opaque frame, and neither parsing nor previewing it makes a request.
+    const emailSource = [
+      'From: Sender <sender@example.invalid>', 'To: recipient@example.invalid', 'Subject: =?UTF-8?B?Q2Fmw6k=?=',
+      'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=b', '', '--b', 'Content-Type: text/html; charset=UTF-8', '',
+      '<h1>Email preview heading</h1><p><strong>Email body</strong> <a href="https://example.invalid/click">link text</a></p>',
+      '<img src="https://example.invalid/image" srcset="https://example.invalid/other 2x" onerror="window.pwned=1">',
+      '<script>parent.pwned=2</script><link rel="stylesheet" href="https://example.invalid/style">',
+      '<style>@import "https://example.invalid/import"</style><meta http-equiv="refresh" content="0;url=https://example.invalid/refresh">',
+      '<div style="background:url(https://example.invalid/bg)"><img src="cid:picture"></div>',
+      '--b', 'Content-Type: text/plain', 'Content-Disposition: attachment; filename=notes.txt', 'Content-Transfer-Encoding: base64',
+      '', 'aGVsbG8=', '--b', 'Content-Type: application/octet-stream', 'Content-Disposition: attachment; filename=run.exe', '', 'no', '--b--', '',
+    ].join('\r\n')
+    await writeFile(join(workspace, 'email.eml'), emailSource)
+    assert.deepEqual(await open('email.eml'), { ok: true })
+    const frameSelector = `${panel} .file-email-frame`
+    await until(`document.querySelector(${JSON.stringify(frameSelector)})?.srcdoc.includes('Email preview heading')`, 'email frame')
+    const html = await q('.file-email-frame', 'element.srcdoc')
+    assert.match(html, /<h1>Email preview heading<\/h1>/)
+    assert.match(html, /<strong>Email body<\/strong> link text/)
+    assert.doesNotMatch(html, /example\.invalid|cid:|<script|<img|href=|onerror=/)
+    assert.match(html, /default-src 'none'/)
+    assert.equal(await q('.file-email-frame', 'element.getAttribute("sandbox")'), '')
+    const frameDeadline = Date.now() + 5_000
+    while (!win.webContents.mainFrame.frames.some(frame => frame.url === 'about:srcdoc') && Date.now() < frameDeadline) await delay(30)
+    const emailFrame = win.webContents.mainFrame.frames.find(frame => frame.url === 'about:srcdoc')
+    assert.ok(emailFrame, 'the frame loads under the launcher CSP')
+    await until(`document.querySelector(${JSON.stringify(frameSelector)})?.contentDocument === null`, 'the parent cannot read the sandboxed frame')
+    assert.equal(await emailFrame.executeJavaScript('true').then(() => false, () => true), true, 'the sandbox also blocks script execution in the frame')
+    assert.match(await q('.file-email-headers', 'element.textContent'), /Sender <sender@example.invalid>.*Café/)
+    assert.deepEqual(await q('.file-email-attachments', '[...element.querySelectorAll("li")].map(li => [li.querySelector("bdi").textContent, li.querySelector("span").textContent, Boolean(li.querySelector("button"))])'),
+      [['notes.txt', '5 B', true], ['run.exe', '2 B', false]])
+    assert.ok(!(await buttons()).includes('Find'))
+    const openCount = openedWithApp.length
+    await q('.file-email-attachments button', 'element.click()')
+    const stageDeadline = Date.now() + 15_000
+    while (openedWithApp.length === openCount && Date.now() < stageDeadline) await delay(30)
+    assert.equal(openedWithApp.length, openCount + 1, 'only the selected decoded attachment was launched')
+    assert.equal(await readFile(openedWithApp.at(-1), 'utf8'), 'hello')
+    if (process.platform === 'win32') assert.match(await readFile(`${openedWithApp.at(-1)}:Zone.Identifier`, 'utf8'), /ZoneId=3/)
+    assert.equal(await ui('window.pwned'), undefined)
+    await shot('email-view.png')
+    await click('Source')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('Q2Fmw6k=')`, 'raw email source')
+    assert.ok((await buttons()).includes('Find'))
+    await click('Rendered')
+    await until(`document.querySelector(${JSON.stringify(frameSelector)})`, 'return to preview')
+    assert.deepEqual(await open('email.eml', { line: 3 }), { ok: true })
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.textContent === '3'`, 'email line target')
+    await closeTab('email.eml')
+
+    await writeFile(join(workspace, 'fallback.eml'), 'broken email source')
+    assert.deepEqual(await open('fallback.eml'), { ok: true })
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-panel-notice`)})?.textContent.includes('Showing its source')`, 'parse error exposes source')
+    await writeFile(join(workspace, 'fallback.eml'), [
+      'Subject: Repaired', 'Content-Type: multipart/alternative; boundary=b', '', '--b', 'Content-Type: text/plain', '', 'Readable fallback',
+      '--b', 'Content-Type: text/html', '', '<img src="https://example.invalid/no-text">', '--b--', '',
+    ].join('\r\n'))
+    await click('Reload')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-email-plain`)})?.textContent.includes('Readable fallback')`, 'repair reload uses text when HTML has no visible content')
+    assert.equal(await q('.file-email-frame'), null)
+    await closeTab('fallback.eml')
+    assert.deepEqual(requests, [], 'the email preview caused no network requests')
 
     // CSV: a table with the first row as its head; cells are text, whatever they hold.
     await writeFile(join(workspace, 'people.csv'), 'name,note,amount\n"Smith, J","said ""hi""",12.5\n"<img src=x onerror=""window.pwned=5"">",<script>window.pwned=6</script>,-3\n')

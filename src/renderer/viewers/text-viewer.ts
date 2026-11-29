@@ -208,5 +208,28 @@ function notebook(text: string): string {
   return html || '<p class="file-nb-note">This notebook has no cells.</p>'
 }
 
-const viewer: TextViewer = { highlight, markdown, notebook, document: wordDocument }
+const emailPurify = DOMPurify(window)
+const EMAIL_STYLE = ':root{color-scheme:dark light}body{margin:0;padding:16px;font:14px/1.55 system-ui,sans-serif;background:Canvas;color:CanvasText;overflow-wrap:anywhere}pre{white-space:pre-wrap}table{border-collapse:collapse}td,th{padding:4px 8px;border:1px solid GrayText}blockquote{margin-inline:0;padding-inline-start:12px;border-inline-start:3px solid GrayText}'
+// SHA-256 of EMAIL_STYLE, in base64. The frame policy allows this stylesheet alone.
+const EMAIL_CSP = "default-src 'none'; style-src 'sha256-whyK4OVMi6hhXKOM5IitfhmVHjJNNQcHBxRMpcpy+Bw='; base-uri 'none'; form-action 'none'"
+
+function emailDocument(html: string): string | null {
+  // Template contents are inert even while parsing untrusted resource tags.
+  const template = document.createElement('template')
+  template.innerHTML = html
+  const safe = emailPurify.sanitize(template.content, {
+    ALLOWED_TAGS: ['p', 'div', 'span', 'br', 'hr', 'blockquote', 'pre', 'code', 'b', 'strong', 'i', 'em', 's', 'u',
+      'small', 'sup', 'sub', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'caption',
+      'thead', 'tbody', 'tfoot', 'tr', 'th', 'td'],
+    ALLOWED_ATTR: ['colspan', 'rowspan'],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true,
+  })
+  if (!safe.textContent?.trim()) return null
+  template.content.replaceChildren(safe)
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${EMAIL_CSP}"><meta charset="utf-8"><style>${EMAIL_STYLE}</style></head><body>${template.innerHTML}</body></html>`
+}
+
+const viewer: TextViewer = { highlight, markdown, notebook, document: wordDocument, email: emailDocument }
 window.copilotFileViewers = { ...window.copilotFileViewers, text: viewer }

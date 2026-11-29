@@ -10,6 +10,8 @@ export interface TextViewer {
   notebook(text: string): string
   /** HTML made from a Word document, sanitized like Markdown, keeping only pictures that are embedded as data. */
   document(html: string): string
+  /** A resource-free document for a sandboxed email frame, or null when there is no visible text. */
+  email(html: string): string | null
 }
 /** What the PDF view reports back: the page in view, find results, and why a document could not be shown. */
 export interface PdfViewerEvents {

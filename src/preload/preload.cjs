@@ -189,6 +189,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   revealPath: (tabId, path) => ipcRenderer.invoke('desktop:reveal-path', tabId, path),
   openFile: (source, path, location) => ipcRenderer.invoke('desktop:open-file', source, path, location ?? null),
   fileRead: (profileId, tabId, known) => ipcRenderer.invoke('desktop:file-read', profileId, tabId, known ?? null),
+  fileOpenEmailAttachment: (profileId, tabId, digest, index) => ipcRenderer.invoke('desktop:file-open-email-attachment', profileId, tabId, digest, index),
   fileAsset: (profileId, tabId, href) => ipcRenderer.invoke('desktop:file-asset', profileId, tabId, href),
   viewerAsset: (kind, filename) => ipcRenderer.invoke('desktop:viewer-asset', kind, filename),
   fileWatch: (profileId, tabId, on) => ipcRenderer.invoke('desktop:file-watch', profileId, tabId, on),
