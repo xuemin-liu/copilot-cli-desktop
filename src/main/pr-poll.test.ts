@@ -1853,6 +1853,104 @@ test('ghPagedItems reads the items out of a gh api --paginate --slurp result, wh
   assert.deepEqual(ghPagedItems({ message: 'Not Found' }), [])
 })
 
+test('Gitee uses v5 with paginated PR evidence and verified explicit approvals', async () => {
+  const forge = await import(pathToFileURL(join(TOOLS_DIR, 'pr-forge.mjs')).href) as PrForgeModule
+  const origin = 'git@gitee.com:owner/project.git'
+  const url = 'https://gitee.com/owner/project/pulls/42'
+  assert.equal(forge.resolveForgeEndpoint({ prInput: url, originOption: origin }).forge, 'gitee')
+  assert.equal(forge.resolveForgeEndpoint({ prInput: '42', originOption: origin }).forge, 'gitee')
+  assert.equal(resolveTrustedForgeEndpoint({ origin, prUrl: url, prNumber: 42 })?.forge, 'gitee')
+  const folder = mkdtempSync(join(tmpdir(), 'gitee-pr-'))
+  const pullPath = '/api/v5/repos/owner/project/pulls/42'
+  const repo = { id: 81, full_name: 'owner/project' }
+  const actor = { id: 7, login: 'reviewer' }
+  const proposal = { file: 'src/main.ts' }
+  const tag = '[Gitee reviewer]'
+  const note = `${tag}\nChecked the proposal.`
+  const approval = `Approved at ${HEAD_1}\n\n${note}\n\nReviewed base: ${BASE_1}`
+  let posted = ''
+  let postCount = 0
+  const server = createServer((request, response) => {
+    const path = new URL(request.url!, 'http://localhost')
+    const json = (value: unknown): void => {
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify(value))
+    }
+    if (path.pathname === pullPath) {
+      json({ number: 42, state: 'open', user: actor,
+        head: { repo, ref: 'feat/task', sha: HEAD_1 }, base: { repo, ref: 'main', sha: BASE_1 } })
+    } else if (path.pathname === '/api/v5/user') {
+      json(actor)
+    } else if (path.pathname === `${pullPath}/comments` && request.method === 'POST') {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        if (request.headers.authorization !== 'Bearer fixture-token') {
+          response.statusCode = 401
+          json({ message: 'Missing fixture token' })
+          return
+        }
+        posted = new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('body') ?? ''
+        postCount++
+        json({ id: 12, body: posted, user: actor })
+      })
+    } else if (path.pathname === `${pullPath}/comments` && path.searchParams.get('per_page') === '50') {
+      if (path.searchParams.get('page') === '1') {
+        response.setHeader('link', `<${pullPath}/comments?per_page=50&page=2>; rel="next"`)
+        json([{ id: 11, body: 'Line note', user: actor, path: proposal.file, original_commit_id: HEAD_1, in_reply_to_id: 9 }])
+      } else {
+        json(posted ? [{ id: 12, body: posted, user: actor }] : [])
+      }
+    } else if (path.pathname === '/api/v5/repos/owner/project/pulls/comments/12') {
+      json({ id: 12, body: posted, user: actor })
+    } else {
+      response.statusCode = 404
+      json({ message: 'Unknown fixture path' })
+    }
+  })
+  const port = await listenServer(server)
+  const httpOrigin = `http://127.0.0.1:${port}`
+  const prUrl = `${httpOrigin}/owner/project/pulls/42`
+  const flags = ['--origin', `${httpOrigin}/owner/project.git`, '--forge', 'gitee']
+  const env = {
+    GIT_CONFIG_COUNT: '2',
+    GIT_CONFIG_KEY_0: 'credential.helper',
+    GIT_CONFIG_VALUE_0: '',
+    GIT_CONFIG_KEY_1: 'credential.helper',
+    GIT_CONFIG_VALUE_1: '!f() { printf "username=fixture\\npassword=fixture-token\\n"; }; f',
+  }
+  const noteFile = join(folder, 'validation.md')
+  writeFileSync(noteFile, note)
+  try {
+    const approve = () => runNodeScript(PR_APPROVE, [prUrl, '42', HEAD_1, BASE_1, noteFile, ...flags], { cwd: folder, env })
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await approve()
+      assert.equal(result.code, 0, result.stderr)
+      assert.equal(JSON.parse(result.stdout).kind, 'issue')
+    }
+    assert.equal(posted, approval)
+    assert.equal(postCount, 1, 'a retry finds the approval on the next comments page')
+    const polled = await runNodeScript(PR_POLL, [prUrl, join(folder, 'state.json'), ...flags, '--snapshot', '--require-tag', tag, '--strict-reviewer-tags'], {
+      cwd: folder, env,
+    })
+    assert.equal(polled.code, 0, polled.stderr)
+    assert.equal(JSON.parse(polled.stdout).approvalForHead, true)
+
+    const snapshot = await fetchForgePullEvidence({
+      endpoint: { forge: 'gitee', httpOrigin, host: `127.0.0.1:${port}`, hostname: '127.0.0.1', protocol: 'http', repoPath: 'owner/project', prNumber: 42 },
+      projectCwd: folder, userDataDir: folder, runner: null,
+    })
+    assert.equal(snapshot.sameRepo, true)
+    assert.deepEqual(snapshot.pull, { number: 42, authorId: 7, headRef: 'feat/task', baseRef: 'main', headRepo: 'owner/project', baseRepo: 'owner/project' })
+    assert.deepEqual(snapshot.items.map(item => [item.kind, item.id]), [['inline', 11], ['issue', 12]])
+    assert.equal(isItemExplicitApproval(snapshot.items[1]!, HEAD_1, BASE_1, true), true)
+    assert.equal(isItemExplicitApproval(snapshot.items[1]!, HEAD_1, BASE_2, true), false)
+  } finally {
+    await closeServer(server)
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
 test('a remaining seat in a multi-seat run needs its own unquoted tag and exact receipt', async () => {
   const first = '[Codex CLI 1 r1234]'
   const second = '[Codex CLI 2 r1234]'

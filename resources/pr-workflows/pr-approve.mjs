@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Post an explicit, verified approval of the exact (head, base) revision assessed on GitHub, Gitea/Forgejo, or GitLab.
+// Post an explicit, verified approval of the exact (head, base) revision assessed on GitHub, Gitee, Gitea/Forgejo, or GitLab.
 //
-//   node pr-approve.mjs <OWNER/REPO-or-PR-URL> <PR> <REVIEWED_HEAD> <REVIEWED_BASE> <VALIDATION_FILE> [--pr-url URL] [--origin URL] [--forge github|gitea|gitlab]
+//   node pr-approve.mjs <OWNER/REPO-or-PR-URL> <PR> <REVIEWED_HEAD> <REVIEWED_BASE> <VALIDATION_FILE> [--pr-url URL] [--origin URL] [--forge github|gitee|gitea|gitlab]
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import {
@@ -87,8 +87,35 @@ async function main() {
   const cred = readForgeCredentials(endpoint)
   if (!cred) {
     throw new Error(
-      `No credentials available for ${endpoint.httpOrigin} (configure host-scoped Git credentials, or bind a forge token to this origin via GITEA_URL/FORGEJO_URL/GITLAB_URL).`,
+      `No credentials available for ${endpoint.httpOrigin} (configure host-scoped Git credentials or an origin-bound forge token).`,
     )
+  }
+
+  if (endpoint.forge === 'gitee') {
+    const repoApi = `/api/v5/repos/${endpoint.repoPath}`
+    const pullApi = `${repoApi}/pulls/${endpoint.prNumber}`
+    const [{ data: actor }, comments] = await Promise.all([
+      forgeFetchJson(endpoint, '/api/v5/user', { cred }),
+      forgePaginateArray(endpoint, `${pullApi}/comments`, cred),
+    ])
+    if (!Number.isSafeInteger(actor?.id) || actor.id < 1) throw new Error('Could not verify the Gitee account.')
+    const existing = comments.find((comment) => comment.user?.id === actor.id && comment.body === body && !comment.path && comment.diff_position_id == null)
+    const { data: pull } = await forgeFetchJson(endpoint, pullApi, { cred })
+    if (pull.state !== 'open' || pull.merged_at || String(pull.head?.sha).toLowerCase() !== head || String(pull.base?.sha).toLowerCase() !== base) {
+      throw new Error('PR closed or changed on Gitee. Reassess before approving.')
+    }
+    const posted = existing ?? (await forgeFetchJson(endpoint, `${pullApi}/comments`, {
+      method: 'POST',
+      cred,
+      body: new URLSearchParams({ body }),
+    })).data
+    if (!Number.isSafeInteger(posted?.id) || posted.id < 1) throw new Error('Gitee returned no comment ID. Reconcile on the host before retrying.')
+    const { data: confirmed } = await forgeFetchJson(endpoint, `${repoApi}/pulls/comments/${posted.id}`, { cred })
+    if (confirmed?.id !== posted.id || confirmed.user?.id !== actor.id || confirmed.body !== body || confirmed.path || confirmed.diff_position_id != null) {
+      throw new Error('Gitee PR approval could not be verified. Reconcile on the host before retrying.')
+    }
+    console.log(JSON.stringify({ id: confirmed.id, kind: 'issue', url: confirmed.html_url ?? pull.html_url, head, base }))
+    return
   }
 
   if (endpoint.forge === 'gitea') {

@@ -163,6 +163,7 @@ import {
   verifySeatOutcomeFromSnapshot,
   type ForgePullEvidenceSnapshot,
   type ParsedForgeEndpoint,
+  isVerifiedGitea,
 } from './pr-forge-evidence.js'
 import {
   buildCopilotOneShotReviewerArgs,
@@ -205,6 +206,7 @@ import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './se
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen } from './session-task.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
+import { deliveryGrantMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
@@ -2510,6 +2512,7 @@ async function refreshWorktreeBranches(): Promise<void> {
  * Shared by session creation and restart, since a restarted tab keeps its
  * id but is backed by a brand-new `PtySession` instance. */
 function wireSessionEvents(id: string, session: PtySession): void {
+  deliveryGrants.delete(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (wiredTab && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
@@ -2517,6 +2520,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
+    deliveryGrants.delete(id)
     meetingReader(id).reset(reason)
   })
   session.on('activity', () => {
@@ -3743,6 +3747,8 @@ const meetingReaders = new Map<string, MeetingTurnReader>()
 const meetingWrites = new Map<string, Promise<void>>()
 const meetingWriteFailures=new Map<string,Set<string>>()
 const meetingCommands = new Map<string, Promise<MeetingResponse>>()
+const deliveryGrants = new Map<string, DeliveryGrant>()
+const DELIVERY_GRANT_MS = 2 * 60 * 60_000
 let meetingPumpTimer: NodeJS.Timeout | null = null
 let meetingPumpPromise: Promise<void> | null = null
 let meetingPumpAgain = false
@@ -4071,6 +4077,14 @@ const meetingHub = new MeetingHub(meetingRoot, {
   changed: () => {
     // Not while meetings are being restored one by one: a guest's meeting may simply not be back yet.
     if (guestsReady) guestMailbox.closeEnded((id) => meetingHub.isOpen(id))
+    for (const [tabId, grant] of deliveryGrants) {
+      if (Date.now() >= grant.expiresAt) deliveryGrants.delete(tabId)
+      else if (grant.agreedPost === undefined && !meetingHub.isOpen(grant.meetingId)) {
+        const post = meetingHub.agreedPost(grant.meetingId, tabId)
+        if (post === null) deliveryGrants.delete(tabId)
+        else grant.agreedPost = post
+      }
+    }
     // Hidden reviewers the desktop started for a meeting end with it, however it closed.
     reapMeetingReviewers()
     broadcastState()
@@ -4426,7 +4440,7 @@ async function loadForgeEvidenceForGroup(
   if (!endpoint) return { supported: false }
   const runner = await meetingGitRunner().catch(() => null)
   const verifiedEndpoint = process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE
-    ? (endpoint as ParsedForgeEndpoint & { forge: 'github' | 'gitea' | 'gitlab' })
+    ? { ...endpoint, forge: endpoint.forge === 'probe' ? 'gitea' as const : endpoint.forge }
     : await resolveVerifiedForgeKind({ endpoint, projectCwd: group.projectPath, runner })
   if (!verifiedEndpoint) return { supported: false }
   const snapshot = await fetchForgePullEvidence({
@@ -5112,6 +5126,7 @@ async function startTempReviewersFlow(options: {
   context?: string | undefined
   requireConsent: boolean
   askedFromPrompt?: { number: number | null; repository: string | null; prUrl?: string | null } | null
+  delivery?: { grant: DeliveryGrant; current: () => boolean }
 }): Promise<{ ok: boolean; message: string; hostKey?: string }> {
   const runner = await meetingGitRunner()
   if (!runner || options.profile.general) {
@@ -5176,6 +5191,25 @@ async function startTempReviewersFlow(options: {
     }
   }
   const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
+
+  if (options.delivery) {
+    const { grant } = options.delivery
+    if (origin !== grant.origin || prNumber === null || !prUrl) {
+      return { ok: false, message: 'The PR or Git origin does not match the agreed delivery.' }
+    }
+    const expectedEndpoint = resolveTrustedForgeEndpoint({ origin, prNumber, prUrl: null })
+    const requestedEndpoint = resolveTrustedForgeEndpoint({ origin: '', prNumber, prUrl, allowHttpOrigin: explicitHttpOriginFromGitOrigin(origin) })
+    if (!expectedEndpoint || requestedEndpoint?.httpOrigin !== expectedEndpoint.httpOrigin
+      || requestedEndpoint.repoPath.toLowerCase() !== grant.target.repository) {
+      return { ok: false, message: 'Pass the pull request URL from the agreed repository on origin.' }
+    }
+    const evidence = await loadForgeEvidenceForGroup({
+      origin, prNumber, prUrl, repository, projectPath: checkoutRoot,
+    }).catch(() => null)
+    if (!evidence?.supported || !matchesDeliveryPull(evidence.snapshot, grant.target, prNumber, revisions.head, revisions.base)) {
+      return { ok: false, message: 'The host could not verify the open PR, its author and its exact agreed repository, branches and revisions.' }
+    }
+  }
 
   if (options.hostTabId) {
     const existingForHost = tempReviewers.activeForHost(options.hostTabId)
@@ -5359,6 +5393,9 @@ async function startTempReviewersFlow(options: {
   if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
     return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
   }
+  if (options.delivery && !options.delivery.current()) {
+    return { ok: false, message: 'The authorized delivery turn is no longer active.' }
+  }
   let created: { group: TempReviewerGroup; hostKey: string }
   try {
     created = tempReviewers.createGroup({
@@ -5446,15 +5483,35 @@ async function startTempReviewersCommand(
   if (!profile || profile.general) {
     return { ok: false, message: 'Start temporary PR reviewers from a project workspace.' }
   }
+  const folder = managedTabs.get(tab.id)?.session.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path
   let asked: ReturnType<typeof prReviewAndFixRequest> = null
+  let delivery: Parameters<typeof startTempReviewersFlow>[0]['delivery']
   if (!tab.cli) {
-    const prompt = meetingReader(tab.id).activePersonPrompt
+    const reader = meetingReader(tab.id)
+    const prompt = reader.activePersonPrompt
     asked = prompt === null ? null : prReviewAndFixRequest(prompt)
     if (!asked) {
-      return { ok: false, message: 'Ask in a new message of your own, for example "/review-and-fix-pr" or "review and fix PR 42".' }
+      const grant = deliveryGrants.get(tab.id)
+      const current = (): boolean => {
+        const journal = meetingJournalTurns.get(tab.id)
+        const session = managedTabs.get(tab.id)?.session
+        const cwd = session?.sessionCwd
+        return grant !== undefined && deliveryGrants.get(tab.id) === grant && session?.sessionBindingReady === true && cwd != null
+          && journal?.session === session && journal.sessionId === sessionId && !journal.stopping
+          && journal.promptsBefore !== undefined && reader.desktopPromptCount > journal.promptsBefore
+          && reader.activePersonPrompt === null
+          && deliveryGrantMatches({
+            grant, sessionId, profileId: tab.workspaceProfileId, checkout: resolve(cwd),
+            wake: meetingOutbox.inTurn(tab.id), agreedPost: grant.agreedPost ?? null, now: Date.now(),
+          })
+      }
+      if (!grant || !current()) {
+        return { ok: false, message: 'Start reviewers from the agreed delivery turn, or ask in a new message of your own, for example "review and fix PR 42".' }
+      }
+      asked = { number: null, repository: repositoryLabelFromOrigin(grant.origin, grant.target.repository) }
+      delivery = { grant, current }
     }
   }
-  const folder = managedTabs.get(tab.id)?.session.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile.path
   const res = await startTempReviewersFlow({
     profile,
     hostTabId: tab.id,
@@ -5466,8 +5523,56 @@ async function startTempReviewersCommand(
     context: request.text,
     requireConsent: Boolean(tab.cli),
     askedFromPrompt: asked,
+    ...(delivery ? { delivery } : {}),
   })
+  if (res.ok && delivery && deliveryGrants.get(tab.id) === delivery.grant) deliveryGrants.delete(tab.id)
   return { ok: res.ok, message: res.message }
+}
+
+async function prepareNativeDelivery(
+  checkout: string,
+  profileId: string,
+  sessionId: string,
+  target: DeliveryTarget,
+): Promise<Omit<DeliveryGrant, 'meetingId' | 'expiresAt' | 'agreedPost'>> {
+  const runner = await meetingGitRunner()
+  if (!runner) throw new MeetingError('Git is unavailable for the delivery preflight.')
+  const git = async (args: string[]): Promise<string[]> => {
+    const result = await runner.run({ cwd: checkout, args, kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 })
+    if (result.exitCode !== 0 || result.stdoutTruncated) throw new MeetingError('Could not verify the Git workspace, origin or delivery refs.')
+    return result.stdout.toString('utf8').trim().split(/\r?\n/).filter(Boolean)
+  }
+  const [[root], fetchUrls, pushUrls] = await Promise.all([
+    git(['rev-parse', '--show-toplevel']),
+    git(['remote', 'get-url', '--all', 'origin']),
+    git(['remote', 'get-url', '--push', '--all', 'origin']),
+  ])
+  const origin = fetchUrls[0]
+  const pushUrl = pushUrls[0]
+  if (!root || resolve(root) !== checkout || fetchUrls.length !== 1 || pushUrls.length !== 1 || !origin || !pushUrl) {
+    throw new MeetingError('Delivery requires the repository root and one fetch and push destination on origin.')
+  }
+  const endpoint = resolveTrustedForgeEndpoint({ origin, prNumber: 1, prUrl: null })
+  const pushEndpoint = resolveTrustedForgeEndpoint({ origin: pushUrl, prNumber: 1, prUrl: null })
+  if (!endpoint || !pushEndpoint || endpoint.httpOrigin !== pushEndpoint.httpOrigin
+    || endpoint.repoPath.toLowerCase() !== target.repository || pushEndpoint.repoPath.toLowerCase() !== target.repository) {
+    throw new MeetingError('Delivery requires the same agreed repository for fetch and push.')
+  }
+  const verified = await resolveVerifiedForgeKind({ endpoint, projectCwd: checkout, runner }).catch(() => null)
+  if (!verified || verified.forge === 'gitlab' || (verified.forge === 'gitea' && !await isVerifiedGitea(verified, checkout, runner).catch(() => false))) {
+    throw new MeetingError('Could not verify GitHub, Gitee or Gitea as the delivery provider.')
+  }
+  const baseRef = `refs/heads/${target.base}`
+  const headRef = `refs/heads/${target.head}`
+  const [remoteRefs, localTaskRefs] = await Promise.all([
+    git(['ls-remote', '--heads', 'origin', baseRef, headRef]),
+    git(['for-each-ref', '--format=%(refname)', headRef]),
+  ])
+  if (!remoteRefs.some(ref => ref.split('\t')[1] === baseRef)
+    || remoteRefs.some(ref => ref.split('\t')[1] === headRef) || localTaskRefs.includes(headRef)) {
+    throw new MeetingError('Delivery requires an existing remote target and a new task branch.')
+  }
+  return { sessionId, profileId, checkout, origin, target }
 }
 
 async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?: string): Promise<
@@ -7219,8 +7324,26 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           void writeAppLog(`Meeting start rejected: ${diagnostic}`).catch(() => {})
           return { ok: false, message: `${rejection}\nDiagnostics: ${diagnostic}` }
         }
+        const prompt = reader.activePersonPrompt
+        let delivery: Awaited<ReturnType<typeof prepareNativeDelivery>> | undefined
+        if (!currentTab.cli && isDeliverPrRequest(prompt)) {
+          const target = readDeliveryTarget(request.text)
+          const binding = session.bindingDiagnostic
+          const cwd = session.sessionCwd
+          if (!target || !request.reviewers || request.changes !== null || binding.kind !== 'bound' || !session.sessionBindingReady || cwd === null) {
+            return { ok: false, message: 'Start the delivery meeting with reviewers, a bound plan target, and no attached changes.' }
+          }
+          delivery = await prepareNativeDelivery(resolve(cwd), currentTab.workspaceProfileId, binding.sessionId, target)
+          const currentCwd = session.sessionCwd
+          if (reader.activePersonPrompt !== prompt || managedTabs.get(tabId)?.session !== session
+            || session.bindingDiagnostic.kind !== 'bound' || session.bindingDiagnostic.sessionId !== binding.sessionId
+            || currentCwd === null || resolve(currentCwd) !== delivery.checkout) {
+            return { ok: false, message: 'The session or user request changed during delivery preflight.' }
+          }
+        }
         session.commitSessionBinding()
         const meeting = meetingHub.start(meetingParty(tabId), { topic: request.topic, post: request.text, changes: request.changes }, meetingReader(tabId).usage)
+        if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
         linkTaskContext(tabId,{meetingId:meeting.id})
         const pause = meetingRecipientPause(session)
         // No reply can arrive until the person acts (or the desktop verifies), and only the agent's answer reaches them now.
@@ -7237,6 +7360,13 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
       case 'round':
       case 'propose-close': {
         const current = meetingHub.meetingOf(tabId)
+        const delivery = deliveryGrants.get(tabId)
+        if (command === 'propose-close' && delivery && current?.id === delivery.meetingId) {
+          const target = readDeliveryTarget(request.text)
+          if (!target || target.repository !== delivery.target.repository || target.base !== delivery.target.base || target.head !== delivery.target.head) {
+            return { ok: false, message: 'The closing proposal must include the same delivery repository, base and task branch as the opening plan.' }
+          }
+        }
         const hostSessionId = currentTab.lastSessionId
         const scope = current ? `meeting/${current.id}` : null
         const priorIds = scope && hostSessionId && deliveryJournal && !deliveryError
@@ -7258,6 +7388,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
       }
       case 'end':
         meetingHub.end(tabId)
+        deliveryGrants.delete(tabId)
         scheduleMeetingPump(0)
         return { ok: true, message: 'The meeting is closed.' }
       case 'status': {
@@ -7299,6 +7430,7 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
   if (prompt) promptDrafts.get(tabId)?.commandOpensNoDialog()
   // Every live prompt starts a turn, the desktop's and a meeting's too: any of them can end in edited files.
   if (prompt) noteTurn((turns) => turns.promptStarted(tabId, prompt.content))
+  if (prompt && !prompt.desktop) deliveryGrants.delete(tabId)
   if (!prompt || prompt.desktop || prompt.content.startsWith(MEETING_MARKER_PREFIX)) return
   endAutomatic(tabId,false)
   const journalRun=meetingJournalTurns.get(tabId)
@@ -7355,6 +7487,7 @@ function onMeetingIdle(tabId: string): void {
 }
 
 function forgetMeetingSession(tabId: string): void {
+  deliveryGrants.delete(tabId)
   meetingTurnsTakenOver.delete(tabId)
   clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
   endAutomatic(tabId,false)

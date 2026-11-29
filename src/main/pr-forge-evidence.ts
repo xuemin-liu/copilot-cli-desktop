@@ -24,8 +24,10 @@ export interface ForgeEvidenceItem {
   createdAtMs: number | null
 }
 
+type SupportedForge = 'github' | 'gitee' | 'gitea' | 'gitlab'
+
 export interface ForgePullEvidenceSnapshot {
-  forge: 'github' | 'gitea' | 'gitlab'
+  forge: SupportedForge
   open: boolean
   merged: boolean
   head: string
@@ -34,10 +36,18 @@ export interface ForgePullEvidenceSnapshot {
   actorId: string | number | null
   actorLogin: string | null
   items: ForgeEvidenceItem[]
+  pull?: {
+    number: number
+    authorId: number | null
+    headRef: string
+    baseRef: string
+    headRepo: string
+    baseRepo: string
+  }
 }
 
 export interface ParsedForgeEndpoint {
-  forge: 'github' | 'gitea' | 'gitlab' | 'probe'
+  forge: SupportedForge | 'probe'
   httpOrigin: string
   host: string
   hostname: string
@@ -153,11 +163,11 @@ export function resolveTrustedForgeEndpoint(options: {
     return null
   }
 
-  const forge: ParsedForgeEndpoint['forge'] = /\/merge_requests\//i.test(pathStr)
-    ? 'gitlab'
-    : hostname === 'github.com'
-      ? 'github'
-      : 'probe'
+  const forge: ParsedForgeEndpoint['forge'] = hostname === 'gitee.com'
+    ? 'gitee'
+    : /\/merge_requests\//i.test(pathStr)
+      ? 'gitlab'
+      : hostname === 'github.com' ? 'github' : 'probe'
 
   let repoPath = parsedOrigin?.repoPath ?? ''
   if (!repoPath && parsedUrl) {
@@ -223,6 +233,7 @@ async function readHostBoundGitCredentials(
   const username = fields.get('username') ?? ''
   const password = fields.get('password') ?? ''
   if (!password) return {}
+  if (endpoint.forge === 'gitee') return { authorization: `Bearer ${password}` }
   if (endpoint.forge === 'gitlab' && (!username || username === 'oauth2')) {
     return { 'private-token': password }
   }
@@ -261,6 +272,10 @@ function matchesConfiguredEnvOrigin(
 function readOriginBoundEnvCredentials(
   endpoint: Pick<ParsedForgeEndpoint, 'forge' | 'protocol' | 'httpOrigin' | 'host'>,
 ): Record<string, string> {
+  if (endpoint.forge === 'gitee') {
+    const token = process.env.GITEE_TOKEN?.trim()
+    return token && endpoint.httpOrigin === 'https://gitee.com' ? { authorization: `Bearer ${token}` } : {}
+  }
   if (endpoint.forge === 'gitea') {
     const giteaTok = (process.env.GITEA_TOKEN || '').trim()
     if (giteaTok && matchesConfiguredEnvOrigin(endpoint, ['GITEA_URL', 'GITEA_HOST'])) {
@@ -373,7 +388,7 @@ async function safeForgePaginateArray(
   httpOrigin: string,
   basePath: string,
   authHeaders: Record<string, string>,
-  forge: 'gitea' | 'gitlab',
+  forge: 'gitee' | 'gitea' | 'gitlab',
   maxPages = 50,
 ): Promise<unknown[]> {
   const results: unknown[] = []
@@ -382,9 +397,10 @@ async function safeForgePaginateArray(
   let nextPageNum = 1
   for (let pageCount = 1; ; pageCount += 1) {
     const sep = basePath.includes('?') ? '&' : '?'
-    const defaultPageParam = forge === 'gitlab' ? `per_page=${requestedPageSize}&page=${nextPageNum}` : `limit=${requestedPageSize}&page=${nextPageNum}`
+    const defaultPageParam = `${forge === 'gitea' ? 'limit' : 'per_page'}=${requestedPageSize}&page=${nextPageNum}`
     const requestPath = nextExplicitPath ?? `${basePath}${sep}${defaultPageParam}`
     const { data, headers } = await safeForgeFetchResponse(httpOrigin, requestPath, authHeaders)
+    if (!Array.isArray(data) && forge === 'gitee') throw new Error('Gitee returned invalid PR comment evidence.')
     if (!Array.isArray(data) || data.length === 0) break
     results.push(...data)
     const nextInfo = parseNextPageFromHeaders(headers, httpOrigin, results.length, data.length, requestedPageSize)
@@ -611,10 +627,10 @@ export async function resolveVerifiedForgeKind(options: {
   endpoint: ParsedForgeEndpoint
   projectCwd: string
   runner: GitRunner | null
-}): Promise<(ParsedForgeEndpoint & { forge: 'github' | 'gitea' | 'gitlab' }) | null> {
+}): Promise<(ParsedForgeEndpoint & { forge: SupportedForge }) | null> {
   const { endpoint, projectCwd, runner } = options
   if (endpoint.forge !== 'probe') {
-    return endpoint as ParsedForgeEndpoint & { forge: 'github' | 'gitea' | 'gitlab' }
+    return { ...endpoint, forge: endpoint.forge }
   }
   const cached = probedOriginKinds.get(endpoint.httpOrigin)
   if (cached) {
@@ -677,14 +693,35 @@ export async function resolveVerifiedForgeKind(options: {
   return null
 }
 
+/** The generic v1 version check also matches compatible servers such as Forgejo. */
+export async function isVerifiedGitea(endpoint: ParsedForgeEndpoint, projectCwd: string, runner: GitRunner): Promise<boolean> {
+  const auth = await readCredentialsViaGit(runner, projectCwd, endpoint)
+  const info = await safeForgeGetJson(endpoint.httpOrigin, '/api/v1/nodeinfo', auth, 6_000) as { software?: { name?: string } } | null
+  return info?.software?.name?.toLowerCase() === 'gitea'
+}
+
 function parseTimestampMs(raw: unknown): number | null {
   if (typeof raw !== 'string' || !raw.trim()) return null
   const ms = Date.parse(raw)
   return Number.isFinite(ms) ? ms : null
 }
 
+type PullRef = { sha?: string; ref?: string; repo?: { id?: number; full_name?: string } | null }
+
+function pullIdentity(pull: Record<string, unknown>, head: PullRef, base: PullRef): NonNullable<ForgePullEvidenceSnapshot['pull']> {
+  const user = pull.user as { id?: number } | undefined
+  return {
+    number: Number(pull.number),
+    authorId: user?.id ?? null,
+    headRef: typeof head.ref === 'string' ? head.ref : '',
+    baseRef: typeof base.ref === 'string' ? base.ref : '',
+    headRepo: typeof head.repo?.full_name === 'string' ? head.repo.full_name : '',
+    baseRepo: typeof base.repo?.full_name === 'string' ? base.repo.full_name : '',
+  }
+}
+
 export async function fetchForgePullEvidence(options: {
-  endpoint: ParsedForgeEndpoint & { forge: 'github' | 'gitea' | 'gitlab' }
+  endpoint: ParsedForgeEndpoint & { forge: SupportedForge }
   userDataDir: string
   projectCwd: string
   runner: GitRunner | null
@@ -724,8 +761,8 @@ export async function fetchForgePullEvidence(options: {
         runGhEnterpriseJson(endpoint.hostname, `repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true) as Promise<unknown[]>,
       ])
     }
-    const headObj = (pullRaw.head ?? {}) as { sha?: string; repo?: { id?: number } | null }
-    const baseObj = (pullRaw.base ?? {}) as { sha?: string; repo?: { id?: number } | null }
+    const headObj = (pullRaw.head ?? {}) as PullRef
+    const baseObj = (pullRaw.base ?? {}) as PullRef
     const items: ForgeEvidenceItem[] = []
     for (const r of Array.isArray(reviewsRaw) ? reviewsRaw : []) {
       const rec = r as Record<string, unknown>
@@ -779,10 +816,49 @@ export async function fetchForgePullEvidence(options: {
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
       items,
+      pull: pullIdentity(pullRaw, headObj, baseObj),
     }
   }
 
   const authHeaders = await readCredentialsViaGit(runner, projectCwd, endpoint)
+  if (endpoint.forge === 'gitee') {
+    const pullApi = `/api/v5/repos/${endpoint.repoPath}/pulls/${endpoint.prNumber}`
+    const [pullRaw, meRaw, comments] = await Promise.all([
+      safeForgeGetJson(endpoint.httpOrigin, pullApi, authHeaders) as Promise<Record<string, unknown>>,
+      safeForgeGetJson(endpoint.httpOrigin, '/api/v5/user', authHeaders).catch(() => null) as Promise<{ id?: number; login?: string } | null>,
+      safeForgePaginateArray(endpoint.httpOrigin, `${pullApi}/comments`, authHeaders, 'gitee'),
+    ])
+    const head = (pullRaw.head ?? {}) as PullRef
+    const base = (pullRaw.base ?? {}) as PullRef
+    const items = comments.map((comment): ForgeEvidenceItem => {
+      const item = comment as Record<string, unknown>
+      const user = item.user as { id?: number; login?: string } | undefined
+      const inline = Boolean(item.path) || item.diff_position_id != null
+      const commit = item.original_commit_id || item.commit_id
+      return {
+        kind: inline ? 'inline' : 'issue',
+        id: Number(item.id),
+        user: user?.login ?? '',
+        userId: user?.id ?? null,
+        body: typeof item.body === 'string' ? item.body : '',
+        commitId: inline && typeof commit === 'string' ? commit.toLowerCase() : null,
+        createdAtMs: parseTimestampMs(item.updated_at ?? item.created_at),
+      }
+    })
+    const merged = Boolean(pullRaw.merged_at) || pullRaw.state === 'merged'
+    return {
+      forge: 'gitee',
+      open: pullRaw.state === 'open' && !merged,
+      merged,
+      head: String(head.sha ?? '').toLowerCase(),
+      base: String(base.sha ?? '').toLowerCase(),
+      sameRepo: Number.isSafeInteger(base.repo?.id) && base.repo?.id === head.repo?.id,
+      actorId: meRaw?.id ?? null,
+      actorLogin: meRaw?.login ?? null,
+      items,
+      pull: pullIdentity(pullRaw, head, base),
+    }
+  }
   if (endpoint.forge === 'gitea') {
     const repoApi = `/api/v1/repos/${endpoint.repoPath}`
     const [pullRaw, meRaw, reviewsRaw, issueRaw] = await Promise.all([
@@ -791,8 +867,8 @@ export async function fetchForgePullEvidence(options: {
       safeForgePaginateArray(endpoint.httpOrigin, `${repoApi}/pulls/${endpoint.prNumber}/reviews`, authHeaders, 'gitea'),
       safeForgePaginateArray(endpoint.httpOrigin, `${repoApi}/issues/${endpoint.prNumber}/comments`, authHeaders, 'gitea'),
     ])
-    const headObj = (pullRaw.head ?? {}) as { sha?: string; repo?: { id?: number } | null }
-    const baseObj = (pullRaw.base ?? {}) as { sha?: string; repo?: { id?: number } | null }
+    const headObj = (pullRaw.head ?? {}) as PullRef
+    const baseObj = (pullRaw.base ?? {}) as PullRef
     const items: ForgeEvidenceItem[] = []
     const seenInlineIds = new Set<number>()
     for (const r of reviewsRaw) {
@@ -868,6 +944,7 @@ export async function fetchForgePullEvidence(options: {
       actorId: meRaw?.id ?? null,
       actorLogin: meRaw?.login ?? null,
       items,
+      pull: pullIdentity(pullRaw, headObj, baseObj),
     }
   }
 

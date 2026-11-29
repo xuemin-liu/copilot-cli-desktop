@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Forge-agnostic check for new/edited review feedback, revision moves (head and base), and verified current-(head, base) approvals
-// across GitHub, self-hosted Gitea/Forgejo, and GitLab.
+// across GitHub, Gitee, self-hosted Gitea/Forgejo, and GitLab.
 //
-//   node pr-poll.mjs <pr-or-url> <state-file> [--repo OWNER/REPO] [--pr-url URL] [--origin URL] [--forge github|gitea|gitlab]
+//   node pr-poll.mjs <pr-or-url> <state-file> [--repo OWNER/REPO] [--pr-url URL] [--origin URL] [--forge github|gitee|gitea|gitlab]
 //                                             [--allow-http-origin ORIGIN] [--marker "<prefix>"] [--invert] [--watch-head]
 //                                             [--allow-approver LOGIN]... [--require-tag "[Reviewer]"]... [--strict-reviewer-tags] [--snapshot]
 //   node pr-poll.mjs <pr-or-url> <state-file> ... --init
@@ -336,8 +336,8 @@ async function evaluateOnce({ prArg, stateFile }) {
 async function main() {
   if (argv[0] === '--guide') {
     const role = argv[1]
-    if (argv.length !== 2 || !['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting'].includes(role)) {
-      console.error('usage: pr-poll.mjs --guide review-pr|fix-pr|review-and-fix-pr|review-meeting')
+    if (argv.length !== 2 || !['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'deliver-pr'].includes(role)) {
+      console.error('usage: pr-poll.mjs --guide review-pr|fix-pr|review-and-fix-pr|review-meeting|deliver-pr')
       process.exitCode = 2
       return
     }
