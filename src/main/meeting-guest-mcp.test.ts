@@ -18,7 +18,7 @@ const REPLY_SENT = `Reply sent. Call meeting_next for the next message; ${STAY}.
 const JOIN_FIRST = 'Call meeting_join first, with the meeting id or invitation the person gave you, or meeting_start to host a meeting. After a restart, pass the seat key you were given as the invitation.'
 
 /** A hub with a host, guests wired to it as main wires them, and an MCP client talking to `handleMcpMessage`. */
-function meeting(): {
+function meeting(ids: string[] = []): {
   hub: MeetingHub; mailbox: GuestMailbox; deps: GuestDeps; sessions: GuestMcpSessions; files: Map<string, string>; toHost: string[]
   rpc(sessionId: string | undefined, method: string, params?: unknown, id?: number | null): Promise<McpAnswer>
   tool(sessionId: string, name: string, args?: Record<string, unknown>): Promise<{ text: string; isError: boolean }>
@@ -37,7 +37,7 @@ function meeting(): {
     changed: () => mailbox.closeEnded((id) => hub.isOpen(id)),
     notify: () => {},
     sessionIdOf: (tabId) => tabId,
-  }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), realTimers, () => 'K7QF')
+  }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), realTimers, () => ids.shift() ?? 'K7QF')
   const deps: GuestDeps = {
     ready: () => true,
     isOpen: (id) => hub.isOpen(id),
@@ -531,7 +531,7 @@ test('a start waiting on its folder check holds the session: an overlapping star
   const desktop = restarted(mailbox, { ...deps, checkFolder: () => held })
   const session = await desktop.open('claude-code')
   const first = desktop.tool(session, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: 'D:\\api' })
-  const underWay = 'Your meeting_start is still under way: wait for its answer.'
+  const underWay = `Your meeting is still starting: it is waiting for the desktop to check the project folder D:\\api. Call meeting_next to wait for it; it answers with the meeting id and your seat key once the meeting is open, and ${STAY}.`
   assert.equal(await desktop.tool(session, 'meeting_start', { topic: 'other', post: 'Plan B' }), underWay)
   assert.equal(await desktop.tool(session, 'meeting_join', { meeting: 'K7QF' }), underWay)
   assert.equal(hub.views().length, 0, 'nothing started meanwhile')
@@ -882,4 +882,442 @@ test('pr_reviewers_* MCP tools drive forge-agnostic PR review rounds and preserv
     `round:${'c'.repeat(40)}:🤖 Fixed buffer wrap.`,
     'finish:approved',
   ])
+})
+
+/** A promise a test settles when it wants: the person's answer, Git, the hidden reviewers' preparation. */
+function held<T>(): { promise: Promise<T>; settle(value: T): void; fail(error: Error): void } {
+  let settle!: (value: T) => void
+  let fail!: (error: Error) => void
+  const promise = new Promise<T>((resolveHeld, rejectHeld) => { settle = resolveHeld; fail = rejectHeld })
+  return { promise, settle, fail }
+}
+
+/** Tool calls on sessions whose `meeting_start` answers after `limitMs`, each call with its own signal when a test gives one. */
+function starts(mailbox: GuestMailbox, deps: GuestDeps, limitMs = 40, wake = false): {
+  sessions: GuestMcpSessions
+  open(client?: string): Promise<string>
+  call(session: string, name: string, args?: Record<string, unknown>, signal?: AbortSignal, tabTag?: () => Promise<string | null>): Promise<{ text: string; isError: boolean }>
+} {
+  const sessions = new GuestMcpSessions(undefined, limitMs)
+  if (wake) sessions.wakeUrl = (key) => `http://127.0.0.1:9/meeting-wake/${key}`
+  let id = 1
+  return {
+    sessions,
+    open: async (client = 'claude-code') => (await handleMcpMessage(sessions, mailbox, deps, undefined, { jsonrpc: '2.0', id: id++, method: 'initialize', params: { clientInfo: { name: client } } })).sessionId!,
+    call: async (session, name, args = {}, signal, tabTag) => {
+      const answer = await handleMcpMessage(sessions, mailbox, deps, session, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name, arguments: args } }, signal, null, tabTag)
+      const result = (answer.body as { result: { content: Array<{ text: string }>; isError?: boolean } }).result
+      return { text: result.content.map((part) => part.text).join('\n'), isError: result.isError === true }
+    },
+  }
+}
+
+const soon = (ms = 5): Promise<void> => new Promise((resolveSoon) => setTimeout(resolveSoon, ms))
+const ATTACH = 'D:\\api'
+const STILL_ATTACH = `Your meeting is still starting: it is waiting for the person's answer to the desktop's question about attaching the uncommitted changes of ${ATTACH}. Call meeting_next to wait for it; it answers with the meeting id and your seat key once the meeting is open, and ${STAY}.`
+
+test('a start held on the person past the limit says what it waits on, refuses to act meanwhile, and meeting_next hands its answer over once (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise })
+  const host = await desk.open()
+  assert.deepEqual(await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true }), { text: STILL_ATTACH, isError: false })
+  assert.equal(hub.views().length, 0, 'nothing opened yet')
+  assert.deepEqual(await desk.call(host, 'meeting_status'), { text: STILL_ATTACH, isError: false }, 'not "Start the meeting first"')
+  assert.deepEqual(await desk.call(host, 'meeting_start', { topic: 'other', post: 'Plan B' }), { text: STILL_ATTACH, isError: false })
+  assert.deepEqual(await desk.call(host, 'meeting_end'), { text: `meeting_end did not run: ${STILL_ATTACH}`, isError: true })
+  assert.deepEqual(await desk.call(host, 'meeting_leave'), { text: `meeting_leave did not run: ${STILL_ATTACH}`, isError: true })
+  assert.equal(mailbox.seatsOf('').length, 1, 'the seat stays')
+
+  const waiting = desk.call(host, 'meeting_next', { wait_seconds: 5 })
+  await soon()
+  allow.settle(true)
+  const opened = await waiting
+  assert.equal(opened.isError, false)
+  assert.match(opened.text, /^Meeting K7QF is open\. Tell the person its id now/)
+  assert.ok(keyOf(opened.text), 'with the seat key')
+  assert.equal(hub.views().length, 1)
+  assert.equal((await desk.call(host, 'meeting_status')).text, 'status of K7QF', 'handed over once')
+  assert.match((await desk.call(host, 'meeting_next', { wait_seconds: 1 })).text, /^Nothing yet\./)
+})
+
+test('a start answer nobody received waits for a live call: an aborted start, meeting_next or status leaves it (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise }, 10_000)
+  const host = await desk.open()
+  const own = new AbortController()
+  const first = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true }, own.signal)
+  await soon()
+  own.abort()
+  await first
+  const poll = new AbortController()
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 5 }, poll.signal)
+  await soon()
+  poll.abort()
+  await polling
+  allow.settle(true)
+  await soon(20)
+  const gone = new AbortController()
+  gone.abort()
+  await desk.call(host, 'meeting_status', {}, gone.signal)
+  const status = await desk.call(host, 'meeting_status')
+  assert.match(status.text, /^Meeting K7QF is open\./, 'the first live call gets it')
+  assert.ok(keyOf(status.text))
+  assert.equal((await desk.call(host, 'meeting_status')).text, 'status of K7QF')
+})
+
+test('a client gone while the tab is looked up leaves the start answer for the next call (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const desk = starts(mailbox, deps, 10_000)
+  const host = await desk.open('antigravity')
+  const gone = new AbortController()
+  const tag = '0123456789abcdef0123456789abcdef'
+  const lookup = held<string | null>()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH }, gone.signal, () => lookup.promise)
+  await soon(20)
+  gone.abort()
+  lookup.settle(tag)
+  await starting
+  const status = await desk.call(host, 'meeting_status', {}, undefined, async () => tag)
+  assert.match(status.text, /^Meeting K7QF is open\./, 'not used up by the call whose client went away')
+  assert.equal(mailbox.seatsOf('K7QF').find((seat) => seat.kind === 'host')?.desktopTag, tag, 'the tab is still associated')
+})
+
+test('a fast start and a meeting_next waiting on it hand its answer over through exactly one of them (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise }, 10_000)
+  const host = await desk.open()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 1 })
+  await soon()
+  allow.settle(true)
+  const answers = [await starting, await polling]
+  assert.equal(answers.filter((answer) => /^Meeting K7QF is open\./.test(answer.text)).length, 1, answers.map((answer) => answer.text).join(' | '))
+})
+
+test('a late start answer brings the wake-up for Claude Code even through meeting_status (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise }, 40, true)
+  const host = await desk.open('claude-code')
+  const pending = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  assert.doesNotMatch(pending.text, /meeting-wake/, 'no meeting to wake for yet')
+  allow.settle(true)
+  await soon(20)
+  const status = await desk.call(host, 'meeting_status')
+  assert.match(status.text, /^Meeting K7QF is open\./)
+  assert.match(status.text, /Keep a wake-up running, once: start this[^\n]*meeting-wake\//)
+})
+
+test('meeting_start again after its meeting opened: the same post gets its id and seat key, another post is still refused (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const desk = starts(mailbox, deps, 10_000)
+  const host = await desk.open()
+  const first = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+  const key = keyOf(first.text)
+  const again = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+  assert.equal(again.isError, false)
+  assert.match(again.text, /^Meeting K7QF is open\./)
+  assert.ok(again.text.includes(key))
+  assert.ok(again.text.endsWith('Your earlier meeting_start opened it with this post; send a changed post with meeting_round.'))
+  assert.doesNotMatch(again.text, /meeting_end/)
+  assert.deepEqual(await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v2', folder: ATTACH }), { text: 'You are already in meeting K7QF. Close it with meeting_end first.', isError: true })
+})
+
+test('hidden reviewers prepared past the limit: the meeting id comes at once, and their result later (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const host = await desk.open()
+  const first = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })
+  assert.equal(first.isError, false)
+  assert.match(first.text, /^Meeting K7QF is open\. Tell the person its id now/)
+  assert.ok(first.text.endsWith('The desktop is still preparing the hidden reviewers: meeting_next or meeting_status gives the result.'))
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+  await soon(20)
+  const result = await desk.call(host, 'meeting_status')
+  assert.match(result.text, /^Meeting K7QF is open\./)
+  assert.ok(result.text.endsWith('Hidden reviewer sessions for meeting K7QF: Codex CLI.'))
+})
+
+test('a start with the person\'s invitation, held on Git: no seat key promised, and a refusal leaves the invitation usable (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const git = held<string>()
+  let gitCalls = 0
+  const desk = starts(mailbox, { ...deps, changes: () => { gitCalls++; return gitCalls === 1 ? git.promise : Promise.resolve('diff') } })
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  const host = await desk.open()
+  const pending = await desk.call(host, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  assert.deepEqual(pending, { text: `Your meeting is still starting: it is waiting for the desktop to read the uncommitted changes of ${ATTACH}. Call meeting_next to wait for it; it answers with the meeting id once the meeting is open, and ${STAY}.`, isError: false })
+  git.fail(new Error('git status failed'))
+  await soon(20)
+  assert.deepEqual(await desk.call(host, 'meeting_status'), { text: 'git status failed', isError: true })
+  assert.equal(hub.views().length, 0)
+  const retried = await desk.call(host, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  assert.match(retried.text, /^Meeting K7QF is open\./, 'the invitation still starts it')
+})
+
+test('a declined attach question is answered once, and the seat it took is closed (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  allow.settle(false)
+  const refused = await desk.call(host, 'meeting_next', { wait_seconds: 5 })
+  assert.equal(refused.isError, true)
+  assert.match(refused.text, /^The person has not allowed attaching the uncommitted changes of D:\\api\./)
+  assert.deepEqual(await desk.call(host, 'meeting_status'), { text: JOIN_FIRST, isError: true })
+  assert.equal(mailbox.seatsOf('').length, 0)
+  assert.equal(hub.views().length, 0)
+})
+
+test('a start answered late whose meeting then ended reports the meeting closed, not open (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  allow.settle(true)
+  await soon(20)
+  assert.equal((await desk.call(host, 'meeting_end')).text, 'The meeting is closed.')
+  assert.doesNotMatch((await desk.call(host, 'meeting_status')).text, /is open/)
+})
+
+test('a start the person takes long over is not swept as an unused invitation, but a seat closed meanwhile opens nothing (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  const seat = mailbox.seatsOf('')[0]!
+  seat.createdAt -= 16 * 60_000
+  mailbox.sweep()
+  assert.equal(seat.closed, null, 'still waiting on the person')
+  allow.settle(true)
+  assert.match((await desk.call(host, 'meeting_next', { wait_seconds: 5 })).text, /^Meeting K7QF is open\./)
+
+  const other = held<boolean>()
+  const second = starts(mailbox, { ...deps, approveChanges: () => other.promise })
+  const guest = await second.open()
+  await second.call(guest, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH, changes: true })
+  const waiting = mailbox.seatsOf('')[0]!
+  mailbox.close(waiting.id, 'The person removed this agent from the meeting.')
+  other.settle(true)
+  const closed = await second.call(guest, 'meeting_next', { wait_seconds: 5 })
+  assert.equal(closed.isError, false, 'a closed seat is told it is closed, as any tool tells it')
+  assert.equal(closed.text, 'The person removed this agent from the meeting.')
+  assert.equal(hub.views().length, 1, 'no second meeting')
+})
+
+test('an Antigravity seat recovered by its key in another tab moves to that tab; a start answer given again does not look twice (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const first = '0123456789abcdef0123456789abcdef', second = 'fedcba9876543210fedcba9876543210'
+  let lookups = 0
+  const tabA = async (): Promise<string> => { lookups++; return first }
+  const host = await desk.open('antigravity')
+  const opened = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, undefined, tabA)
+  const key = keyOf(opened.text.replace(/ The desktop is still preparing the hidden reviewers: meeting_next or meeting_status gives the result\.$/, ''))
+  const seat = () => mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  assert.equal(seat().desktopTag, first)
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+  await soon(20)
+  assert.match((await desk.call(host, 'meeting_status', {}, undefined, tabA)).text, /Hidden reviewer sessions/)
+  assert.equal(lookups, 1, 'the start answer given again does not look the tab up again')
+
+  const moved = await desk.open('antigravity')
+  assert.match((await desk.call(moved, 'meeting_join', { invitation: key }, undefined, async () => second)).text, /^Rejoined meeting K7QF as host/)
+  assert.equal(seat().desktopTag, second, 'the recovered seat follows the tab it is in now')
+})
+
+test('cancelled calls spend none of the wake-up asks: the first live answer still brings it (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise }, 10_000, true)
+  const host = await desk.open('claude-code')
+  const own = new AbortController()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, own.signal)
+  await soon(20)
+  own.abort()
+  await starting
+  for (let poll = 0; poll < 3; poll++) {
+    const gone = new AbortController()
+    const polling = desk.call(host, 'meeting_next', { wait_seconds: 5 }, gone.signal)
+    await soon()
+    gone.abort()
+    await polling
+  }
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+  await soon(20)
+  const live = await desk.call(host, 'meeting_status')
+  assert.match(live.text, /^Meeting K7QF is open\./)
+  assert.match(live.text, /Keep a wake-up running, once: start this[^\n]*meeting-wake\//, 'the asks were not used up by calls nobody read')
+})
+
+test('a start whose meeting closes while its tab is looked up does not answer that it is open (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const desk = starts(mailbox, deps, 10_000)
+  const host = await desk.open('antigravity')
+  const lookup = held<string | null>()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH }, undefined, () => lookup.promise)
+  await soon(20)
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  hub.end(seat.id)
+  lookup.settle('0123456789abcdef0123456789abcdef')
+  const answer = await starting
+  assert.doesNotMatch(answer.text, /is open/)
+  assert.doesNotMatch((await desk.call(host, 'meeting_status')).text, /is open/)
+})
+
+test('a meeting closed while its hidden reviewers are prepared reports closed, and the session can start another (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  let reviewerStarts = 0
+  const desk = starts(mailbox, { ...deps, startReviewers: () => { reviewerStarts++; return reviewerStarts === 1 ? prepared.promise : Promise.resolve('') } })
+  const host = await desk.open()
+  assert.match((await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })).text, /^Meeting K7QF is open\./)
+  assert.equal((await desk.call(host, 'meeting_end')).text, 'The meeting is closed.')
+  const status = await desk.call(host, 'meeting_status')
+  assert.doesNotMatch(status.text, /still starting|is open/)
+  assert.doesNotMatch((await desk.call(host, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })).text, /still starting/, 'not held by the closed meeting')
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+})
+
+test('a start with an invitation is that invitation\'s, even with the post of a meeting the session opened (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const desk = starts(mailbox, deps, 10_000)
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+  assert.deepEqual(await desk.call(host, 'meeting_start', { invitation: 'f'.repeat(64), topic: 'login race', post: 'Plan v1' }), { text: 'This invitation is not known to the desktop. Ask the person for a new one.', isError: true })
+})
+
+test('a seat closed while the person is asked is granted nothing, and its changes are not read (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  let reads = 0
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise, changes: async () => { reads++; return 'diff' } })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  const seat = mailbox.seatsOf('')[0]!
+  mailbox.close(seat.id, 'The person removed this agent from the meeting.')
+  allow.settle(true)
+  assert.deepEqual(await desk.call(host, 'meeting_next', { wait_seconds: 5 }), { text: 'The person removed this agent from the meeting.', isError: false })
+  assert.equal(reads, 0)
+  assert.equal(seat.granted, false)
+  assert.equal(hub.views().length, 0)
+})
+
+test('an early open-meeting answer is checked again after the tab lookup: a meeting closed meanwhile is not reported open (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const host = await desk.open('antigravity')
+  const lookup = held<string | null>()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, undefined, () => lookup.promise)
+  await soon(80)
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  hub.end(seat.id)
+  lookup.settle('0123456789abcdef0123456789abcdef')
+  assert.doesNotMatch((await starting).text, /is open/)
+  prepared.settle('')
+})
+
+test('an unknown invitation does not take the unread answer of the session\'s earlier start (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  allow.settle(true)
+  await soon(20)
+  assert.deepEqual(await desk.call(host, 'meeting_start', { invitation: 'f'.repeat(64), topic: 'login race', post: 'Plan v1' }), { text: 'This invitation is not known to the desktop. Ask the person for a new one.', isError: true })
+  assert.match((await desk.call(host, 'meeting_status')).text, /^Meeting K7QF is open\./, 'the earlier start\'s answer is still there to give')
+})
+
+test('a meeting_next whose start answer another call took keeps to its own wait (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise }, 10_000)
+  const host = await desk.open()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  await soon()
+  const began = Date.now()
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 1 })
+  setTimeout(() => allow.settle(true), 650)
+  const [started, polled] = [await starting, await polling]
+  const took = Date.now() - began
+  assert.match(started.text, /^Meeting K7QF is open\./, 'the start call took the answer')
+  assert.match(polled.text, /^Nothing yet\./)
+  assert.ok(took < 1_400, `meeting_next answered after ${took} ms, past its 1 s wait`)
+})
+
+test('another invitation during hidden-reviewer preparation is told to wait, without the earlier meeting\'s id or seat key (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const host = await desk.open()
+  const opened = await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })
+  assert.match(opened.text, /^Meeting K7QF is open\./)
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  const other = await desk.call(host, 'meeting_start', { invitation: token, topic: 'cache', post: 'Plan C' })
+  assert.equal(other.isError, true)
+  assert.ok(other.text.startsWith('Your earlier meeting_start is still under way. Call meeting_next to wait for it, then call meeting_start with this invitation again'))
+  assert.doesNotMatch(other.text, /K7QF|seat key/)
+  prepared.settle('')
+})
+
+test('calls already waiting on hidden-reviewer preparation hear that the meeting closed (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise }, 10_000)
+  const host = await desk.open()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })
+  await soon(20)
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 20 })
+  await soon(20)
+  const began = Date.now()
+  hub.end(mailbox.seatsOf('K7QF').find((seat) => seat.kind === 'host')!.id)
+  const [started, polled] = [await starting, await polling]
+  assert.ok(Date.now() - began < 2_000, 'neither waits out its deadline')
+  for (const answer of [started, polled]) assert.doesNotMatch(answer.text, /still starting|is open/, answer.text)
+  assert.doesNotMatch((await desk.call(host, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })).text, /still under way|still starting/, 'the session is free again')
+  prepared.settle('')
+})
+
+test('a meeting_next waiting on reviewer preparation that ends just after its meeting closed says it closed, not "Nothing yet" (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 1 })
+  await soon(20)
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  hub.end(seat.id)
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+  const polled = await polling
+  assert.doesNotMatch(polled.text, /^Nothing yet|still starting|is open/, polled.text)
+  assert.equal(polled.text, mailbox.seat(seat.id)!.closed)
+})
+
+test('a poll about a closed meeting does not carry the wake-up of the meeting the session opened since (#314)', async () => {
+  const { hub, mailbox, deps } = meeting(['K7QF', 'M2NB'])
+  const prepared = held<string>()
+  let reviewerStarts = 0
+  const desk = starts(mailbox, { ...deps, startReviewers: () => { reviewerStarts++; return reviewerStarts === 1 ? prepared.promise : Promise.resolve('') } }, 40, true)
+  const host = await desk.open('claude-code')
+  assert.match((await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })).text, /^Meeting K7QF is open\./)
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 20 })
+  await soon(20)
+  const first = mailbox.seatsOf('K7QF').find((seat) => seat.kind === 'host')!
+  hub.end(first.id)
+  const second = await desk.call(host, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })
+  assert.match(second.text, /^Meeting M2NB is open\./)
+  const polled = await polling
+  assert.equal(polled.text, mailbox.seat(first.id)!.closed, 'only the closed meeting\'s text, with no wake-up for M2NB')
+  prepared.settle('')
 })
