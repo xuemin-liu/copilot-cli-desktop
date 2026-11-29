@@ -1549,7 +1549,7 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
   await h.refreshRecords(tabId)
   terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
   await h.request('desktop:write-tab', tabId, '\x1b[A')
-  h.queueMeetingDelivery(tabId, 'post')
+  // Keep the background pump idle while the recalled prompt's quiet period elapses.
   await pause(5_200)
   const written = terminal.written.length
 
@@ -1560,6 +1560,7 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
   const gate = new Promise<void>(resolve => { release = resolve })
   let reading = false
   reader.read = async (...args) => { reading = true; await gate; return read(...args) }
+  h.queueMeetingDelivery(tabId, 'post')
   const pumping = h.pumpMeetingDelivery()
   await waitFor(() => reading, value => value, 'the recipient check is reading the store')
   const queued = (await h.request('desktop:get-state')).workflowDeliveries?.find(delivery => delivery.state === 'queued')
@@ -1569,11 +1570,11 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
   await pumping
   reader.read = read
   assert.deepEqual(terminal.written.slice(written), [], 'no Ctrl+C for a message that is no longer waiting')
-  h.queueMeetingDelivery(tabId, 'post')
 
   // The same CLI resumes the other conversation in its existing folder: only a fresh read of the store sees it.
   await writeFile(lockPath(FORK), '')
   await appendFile(sessionPath(FORK), line('session.resume', { resumeTime: new Date().toISOString() }))
+  h.queueMeetingDelivery(tabId, 'post')
   await h.pumpMeetingDelivery()
   assert.deepEqual(terminal.written.slice(written), [], 'no Ctrl+C, and no paste, while another conversation may receive them')
 
