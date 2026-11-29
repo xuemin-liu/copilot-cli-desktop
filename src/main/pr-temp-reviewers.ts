@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { parseSafeHttpUrl } from './external-targets.js'
 import { helpListsFlag, otherCliModelSelection, type PerCliConfig } from './agent-cli-settings.js'
+import type { DeliveryTarget } from './deliver-pr.js'
 import type { PermissionPreset } from './permission-presets.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import type { ReviewerArea } from './pr-review-launch.js'
@@ -682,6 +683,7 @@ export interface TempReviewerGroup {
   initialBase: string
   baseMovedInGroup: boolean
   origin: string
+  deliveryTarget?: DeliveryTarget
   stage: 'starting' | 'active' | 'ended'
   outcome: 'approved' | 'merged' | 'closed' | 'stopped' | null
   notice: string | null
@@ -804,6 +806,7 @@ export class TempReviewerRegistry {
     reviewers: readonly ResolvedReviewer[]
     allowAll: boolean
     origin: string
+    deliveryTarget?: DeliveryTarget
   }): { group: TempReviewerGroup; hostKey: string } {
     if (init.reviewers.length === 0) throw new Error('Choose at least one PR reviewer')
     if (!init.origin.trim()) {
@@ -883,6 +886,7 @@ export class TempReviewerRegistry {
       initialBase: init.base,
       baseMovedInGroup: false,
       origin: init.origin,
+      ...(init.deliveryTarget ? { deliveryTarget: init.deliveryTarget } : {}),
       stage: 'starting',
       outcome: null,
       notice: null,

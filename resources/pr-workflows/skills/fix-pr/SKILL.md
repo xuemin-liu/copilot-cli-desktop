@@ -14,6 +14,7 @@ This workflow applies to **any remote Git repository and PR/MR host** (GitHub, s
 2. Access the PR using the tool or API matching that repository:
    - **GitHub (`github.com` or GitHub Enterprise)**: `gh pr view`, `gh api`, and (when `$COPILOT_DESKTOP_PR_TOOLS` is set) `pr-poll.mjs`.
    - **Gitea / Forgejo (including self-hosted servers such as `http://<host>:<port>/<owner>/<repo>`)**: `tea` CLI if installed, `pr-poll.mjs` when `$COPILOT_DESKTOP_PR_TOOLS` is set (pass `--pr-url <url>` or `--forge gitea`), or REST API (`/api/v1/repos/<owner>/<repo>/pulls/<index>`, `/reviews`, `/comments`) authenticated via environment token or credentials from `git credential fill`.
+   - **Gitee** uses the bundled polling helper with the full PR URL or REST v5 under `/api/v5/repos/<owner>/<repo>/pulls/<number>`. Read paginated PR comments and post replies through the PR comments endpoint. If an in-place reply is unavailable, link the finding from the PR conversation reply.
    - **GitLab**: `glab` CLI if installed, `pr-poll.mjs` when `$COPILOT_DESKTOP_PR_TOOLS` is set (pass `--pr-url <url>` or `--forge gitlab`), or `/api/v4/projects/<url-encoded-path>/merge_requests/<iid>` (`/discussions`, `/notes`, `/approvals`).
    - **Bitbucket / Azure DevOps / other hosts**: matching CLI or REST API + `git credential fill`.
 3. If the user omitted the PR/MR number, resolve the open PR/MR for the current branch on that host. Inspect existing feedback immediately rather than waiting for a later poll.
@@ -53,7 +54,7 @@ Also stop if the PR merges or closes, the user cancels the loop, or an explicit 
 
 When waiting for reviewer re-review after pushing or when no feedback has arrived yet:
 - Use an async shell waiter so completion wakes this session without burning turns:
-  - On GitHub, Gitea/Forgejo, or GitLab when `$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs` and `$COPILOT_DESKTOP_PR_STATE` are available:
+  - On GitHub, Gitee, Gitea/Forgejo, or GitLab when `$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs` and `$COPILOT_DESKTOP_PR_STATE` are available:
     1. Capture a snapshot first (`node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" <pr> <state-file> --pr-url <url> --snapshot`).
     2. After handling feedback, advance the state file explicitly with `--through` and the handled `snapshotId`: `node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" <pr> <state-file> --pr-url <url> --mark --through <maxReviewId>,<maxInlineId>,<maxIssueId> --head <full-head-sha> --base <full-base-sha> --snapshot-id <snapshotId>` (`--mark` requires `--through R,I,C`; passing `--snapshot-id` acknowledges the exact snapshot you handled). The three ids are `highest.maxReviewId`, `highest.maxInlineId` and `highest.maxIssueId` in the output of the snapshot or wait you handled, and `snapshotId` is its top-level `snapshotId`.
     3. Wait for new or edited reviewer comments/approvals, or a moved `head` or `base`, with `node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs" <pr> <state-file> --pr-url <url> --wait 60 --watch-head`.

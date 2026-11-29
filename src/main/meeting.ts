@@ -295,6 +295,12 @@ export class MeetingHub {
     return this.meetings.get(id)?.folder ?? null
   }
 
+  /** The exact proposal that received a positive vote in this host's meeting. */
+  agreedPost(id: string, hostTabId: string): string | null {
+    const meeting = this.meetings.get(id)
+    return meeting?.host.tabId === hostTabId && meeting.outcome === 'agreed' ? meeting.post : null
+  }
+
   views(): MeetingView[] {
     this.forgetOldMeetings()
     return [...this.meetings.values()].map((meeting) => ({

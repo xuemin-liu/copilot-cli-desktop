@@ -83,15 +83,12 @@ function parsePrHttpUrl(rawUrl) {
     const segName = segments[prIdx].toLowerCase()
     if (segName === 'pull-requests' || segName === 'pullrequest') {
       throw new Error(
-        `Unsupported forge URL (${parsed.origin}${parsed.pathname}): pr-poll.mjs / pr-approve.mjs supports GitHub, Gitea/Forgejo, and GitLab; query Bitbucket or Azure DevOps directly.`,
+        `Unsupported forge URL (${parsed.origin}${parsed.pathname}): pr-poll.mjs / pr-approve.mjs supports GitHub, Gitee, Gitea/Forgejo, and GitLab; query Bitbucket or Azure DevOps directly.`,
       )
     }
     const repoPath = segments.slice(0, prIdx).filter((s) => s !== '_git').join('/')
-    const forgeHint = parsed.hostname.toLowerCase() === 'github.com' || segName === 'pull'
-      ? 'github'
-      : segName === 'pulls'
-        ? 'gitea'
-        : null
+    const hostname = parsed.hostname.toLowerCase()
+    const forgeHint = hostname === 'gitee.com' ? 'gitee' : hostname === 'github.com' || segName === 'pull' ? 'github' : 'gitea'
     return {
       forgeHint,
       protocol: parsed.protocol.replace(/:$/, '').toLowerCase(),
@@ -169,8 +166,8 @@ export function resolveForgeEndpoint({
   }
 
   const explicitForge = forgeOption ? String(forgeOption).trim().toLowerCase() : ''
-  if (explicitForge && !['github', 'gitea', 'gitlab'].includes(explicitForge)) {
-    throw new Error('Unsupported --forge value (expected github, gitea, or gitlab).')
+  if (explicitForge && !['github', 'gitee', 'gitea', 'gitlab'].includes(explicitForge)) {
+    throw new Error('Unsupported --forge value (expected github, gitee, gitea, or gitlab).')
   }
 
   let httpOrigin = parsedUrl?.httpOrigin ?? null
@@ -209,7 +206,7 @@ export function resolveForgeEndpoint({
     && (hostname === 'bitbucket.org' || hostname === 'dev.azure.com' || hostname.endsWith('.visualstudio.com') || parsedOrigin?.repoPath?.includes('/_git/'))
   ) {
     throw new Error(
-      `Unsupported forge host (${hostname}): pr-poll.mjs / pr-approve.mjs supports GitHub, Gitea/Forgejo, and GitLab; query Bitbucket or Azure DevOps directly.`,
+      `Unsupported forge host (${hostname}): pr-poll.mjs / pr-approve.mjs supports GitHub, Gitee, Gitea/Forgejo, and GitLab; query Bitbucket or Azure DevOps directly.`,
     )
   }
   const effectiveHost = parsedUrl?.host
@@ -234,7 +231,7 @@ export function resolveForgeEndpoint({
     || ''
   )
 
-  const forge = explicitForge
+  const forge = (hostname === 'gitee.com' ? 'gitee' : explicitForge)
     || parsedUrl?.forgeHint
     || (hostname === 'github.com' ? 'github' : 'gitea')
 
@@ -276,6 +273,10 @@ function matchesConfiguredEnvOrigin(endpoint, envVarNames) {
 }
 
 function readOriginBoundEnvCredential(endpoint) {
+  if (endpoint.forge === 'gitee') {
+    const token = (process.env.GITEE_TOKEN || '').trim()
+    return token && endpoint.httpOrigin === 'https://gitee.com' ? { kind: 'bearer', token } : null
+  }
   if (endpoint.forge === 'gitea') {
     const giteaTok = (process.env.GITEA_TOKEN || '').trim()
     if (giteaTok && matchesConfiguredEnvOrigin(endpoint, ['GITEA_URL', 'GITEA_HOST'])) {
@@ -328,6 +329,7 @@ export function readForgeCredentials(endpoint) {
     const username = fields.get('username') ?? ''
     const password = fields.get('password') ?? ''
     if (password) {
+      if (endpoint.forge === 'gitee') return { kind: 'bearer', token: password }
       if (endpoint.forge === 'gitlab') {
         return username && username !== 'oauth2'
           ? { kind: 'basic', basic: Buffer.from(`${username}:${password}`, 'utf8').toString('base64') }
@@ -357,15 +359,16 @@ export async function forgeFetchJson(endpoint, apiPath, { method = 'GET', body =
   if (fullUrl.origin.toLowerCase() !== endpoint.httpOrigin.toLowerCase()) {
     throw new Error('Forge API path escaped configured origin.')
   }
+  const form = body instanceof URLSearchParams
   const headers = {
     accept: 'application/json',
     ...buildAuthHeaders(cred),
-    ...(body !== undefined ? { 'content-type': 'application/json; charset=utf-8' } : {}),
+    ...(body !== undefined && !form ? { 'content-type': 'application/json; charset=utf-8' } : {}),
   }
   const res = await fetch(fullUrl, {
     method,
     headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    body: form || body === undefined ? body : JSON.stringify(body),
     redirect: 'manual',
     signal: AbortSignal.timeout(60_000),
   })
@@ -390,8 +393,8 @@ function parseNextPageFromHeaders(headers, httpOrigin, totalLoaded, currentPageC
     while ((match = linkPattern.exec(linkHeader)) !== null) {
       const target = match[1].trim()
       const params = match[2]
-      const relMatch = /;\s*rel=(?:"([^"]+)"|([^\s;]+))/i.exec(params)
-      const relTokens = (relMatch?.[1] ?? relMatch?.[2] ?? '').toLowerCase().split(/\s+/)
+      const relMatch = /;\s*rel=(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(params)
+      const relTokens = (relMatch?.[1] ?? relMatch?.[2] ?? relMatch?.[3] ?? '').toLowerCase().split(/\s+/)
       if (relTokens.includes('next')) {
         const parsedNext = new URL(target, `${httpOrigin}/`)
         if (parsedNext.origin.toLowerCase() !== httpOrigin.toLowerCase()) {
@@ -423,14 +426,16 @@ function parseNextPageFromHeaders(headers, httpOrigin, totalLoaded, currentPageC
 
 export async function forgePaginateArray(endpoint, basePath, cred, maxPages = 50) {
   const results = []
+  const usesPerPage = endpoint.forge === 'gitlab' || endpoint.forge === 'gitee'
   const requestedPageSize = endpoint.forge === 'gitlab' ? 100 : 50
   let nextExplicitPath
   let nextPageNum = 1
   for (let pageCount = 1; ; pageCount += 1) {
     const sep = basePath.includes('?') ? '&' : '?'
-    const defaultPageParam = endpoint.forge === 'gitlab' ? `per_page=${requestedPageSize}&page=${nextPageNum}` : `limit=${requestedPageSize}&page=${nextPageNum}`
+    const defaultPageParam = `${usesPerPage ? 'per_page' : 'limit'}=${requestedPageSize}&page=${nextPageNum}`
     const requestPath = nextExplicitPath ?? `${basePath}${sep}${defaultPageParam}`
     const { data, headers } = await forgeFetchJson(endpoint, requestPath, { cred })
+    if (!Array.isArray(data) && endpoint.forge === 'gitee') throw new Error('Gitee returned invalid PR comment evidence.')
     if (!Array.isArray(data) || data.length === 0) break
     results.push(...data)
     const nextInfo = parseNextPageFromHeaders(headers, endpoint.httpOrigin, results.length, data.length, requestedPageSize)
@@ -523,6 +528,61 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
   const cred = readForgeCredentials(endpoint)
   if (!endpoint.repoPath) {
     throw new Error('Pass --repo <owner/repo> or run inside a Git checkout with remote "origin".')
+  }
+
+  if (endpoint.forge === 'gitee') {
+    const pullApi = `/api/v5/repos/${endpoint.repoPath}/pulls/${endpoint.prNumber}`
+    const [{ data: pull }, { data: actor }, comments] = await Promise.all([
+      forgeFetchJson(endpoint, pullApi, { cred }),
+      includeActor ? forgeFetchJson(endpoint, '/api/v5/user', { cred }).catch(() => ({ data: null })) : { data: null },
+      forgePaginateArray(endpoint, `${pullApi}/comments`, cred),
+    ])
+    const inline = []
+    const issue = []
+    for (const comment of comments) {
+      const updatedAt = comment.updated_at ?? comment.created_at ?? ''
+      const body = comment.body ?? ''
+      const item = {
+        id: Number(comment.id),
+        user: comment.user?.login ?? '',
+        userId: comment.user?.id ?? null,
+        body,
+        updatedAt,
+        versionKey: itemVersionKey({ updatedAt, body }),
+        url: comment.html_url ?? pull.html_url,
+      }
+      if (comment.path || comment.diff_position_id != null) {
+        inline.push({
+          ...item,
+          path: comment.path ?? '',
+          line: comment.new_line ?? comment.position ?? null,
+          commitId: (comment.original_commit_id || comment.commit_id || '').toLowerCase() || null,
+          inReplyTo: comment.in_reply_to_id ?? null,
+        })
+      } else {
+        issue.push(item)
+      }
+    }
+    return {
+      forge: 'gitee',
+      repo: endpoint.repoPath,
+      prNumber: endpoint.prNumber,
+      meta: {
+        state: pull.merged_at || pull.state === 'merged' ? 'MERGED' : pull.state === 'open' ? 'OPEN' : 'CLOSED',
+        headRefOid: String(pull.head?.sha ?? '').toLowerCase(),
+        headRefName: String(pull.head?.ref ?? ''),
+        baseRefOid: String(pull.base?.sha ?? '').toLowerCase(),
+        baseRefName: String(pull.base?.ref ?? ''),
+        sameRepo: Number.isSafeInteger(pull.base?.repo?.id) && pull.base.repo.id === pull.head?.repo?.id,
+        authorId: pull.user?.id ?? null,
+        authorLogin: pull.user?.login ?? null,
+        actorId: actor?.id ?? null,
+        actorLogin: actor?.login ?? null,
+      },
+      reviews: [],
+      inline,
+      issue,
+    }
   }
 
   if (endpoint.forge === 'gitea') {

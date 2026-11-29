@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingSettings, type MeetingTimers } from './meeting.js'
+import { deliveryGrantMatches, isDeliverPrRequest, readDeliveryTarget } from './deliver-pr.js'
+import { MeetingTurnReader } from './meeting-turns.js'
 
 /** The Copilot session id behind each test tab; a saved meeting remembers sessions by these. */
 const SESSIONS: Record<string, string> = {
@@ -72,6 +74,42 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
 const host = { tabId: 'tab-host', title: 'fix login race', folder: 'D:\\api' }
 const reviewerB = { tabId: 'tab-b', title: 'review opus', folder: 'D:\\api' }
 const reviewerC = { tabId: 'tab-c', title: 'review gpt', folder: 'D:\\web' }
+
+test('a native delivery resumes from the voted plan in its own meeting wake', () => {
+  const h = harness()
+  const reader = new MeetingTurnReader()
+  const user = (content: string, interactionId: string): string => JSON.stringify({ type: 'user.message', data: { content, interactionId } })
+  reader.consume(user('/deliver-pr Add a bundled skill', 'request'))
+  assert.equal(isDeliverPrRequest(reader.activePersonPrompt), true)
+  const metadata = '<!-- deliver-pr {"repository":"Owner/Repo","base":"main","head":"feat/single-task"} -->'
+  const openingPlan = metadata + '\nImplement and test the skill.'
+  const votedPlan = metadata + '\nImplement and test the skill. Include package discovery.'
+  const target = readDeliveryTarget(openingPlan)!
+  const { id } = h.hub.start(host, { topic: 'Delivery plan', post: openingPlan, changes: null })
+  const grant = { meetingId: id, sessionId: SESSIONS['tab-host']!, profileId: 'here', checkout: host.folder,
+    origin: 'https://github.com/Owner/Repo.git', target, expiresAt: 2_000 }
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Include package discovery.')
+  h.hub.post('tab-host', 'propose-close', votedPlan, null)
+  assert.equal(h.hub.agreedPost(id, 'tab-host'), null)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE')
+  const wake = h.last('tab-host')
+  reader.finish()
+  reader.expectDesktopPrompt(wake.text)
+  assert.equal(reader.consume(user(wake.text, 'wake'))?.desktop, true)
+  assert.equal(isDeliverPrRequest(reader.activePersonPrompt), false)
+  const agreedPost = h.hub.agreedPost(id, 'tab-host')
+  assert.equal(agreedPost, votedPlan)
+  assert.equal(h.hub.agreedPost(id, 'tab-c'), null)
+  const attempt = { grant, sessionId: grant.sessionId, profileId: grant.profileId, checkout: grant.checkout, wake, agreedPost, now: 1_000 }
+  assert.equal(deliveryGrantMatches(attempt), true)
+  assert.equal(deliveryGrantMatches({ ...attempt, wake: { ...wake, meetingId: 'OTHER' } }), false)
+  assert.equal(deliveryGrantMatches({ ...attempt, wake: { ...wake, kind: 'digest' } }), false)
+  assert.equal(deliveryGrantMatches({ ...attempt, agreedPost: null }), false)
+  assert.equal(deliveryGrantMatches({ ...attempt, agreedPost: votedPlan.replace('"main"', '"release"') }), false)
+  assert.equal(deliveryGrantMatches({ ...attempt, sessionId: SESSIONS['tab-c'] }), false)
+  assert.equal(deliveryGrantMatches({ ...attempt, now: 2_000 }), false)
+})
 
 test('a meeting opens with an id, waits for someone to join, and gives each session the meeting folder', () => {
   const h = harness()
