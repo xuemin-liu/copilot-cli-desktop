@@ -146,7 +146,7 @@ export class PromptDraft {
       // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
       const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && sentNothing
       // The approval is read from the screen's text, which ordinary output can match: typed text may have gone to the prompt.
-      const answersApproval = this.answeringApproval && !this.typedSinceEnter && !prefix && !mayHaveRecalled
+      const answersApproval = this.answeringApproval && !this.typedSinceEnter && sentNothing
       const toDialog = this.pickerShowing || inDialog || answersApproval
       this.answeringApproval = false
       this.typedSinceEnter = false
