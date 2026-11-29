@@ -371,10 +371,10 @@ test('prepareSpawn forwards worktree and main repo trustFolders to claudeTrusted
   })
 })
 
-test('Windows Antigravity wrapper handles non-ASCII userDataDir via UTF-16 env vars', async (t) => {
+test('Windows Antigravity wrapper handles non-ASCII and literal percent userDataDir via UTF-16 env vars', async (t) => {
   if (process.platform !== 'win32') return t.skip('Windows-only cmd.exe wrapper check')
   await withTempDir(async (dir) => {
-    const userData = join(dir, 'dir-测试é', 'Copilot CLI Desktop')
+    const userData = join(dir, 'dir-测试é & profile-%QUOTA_REVIEW_SUFFIX%', 'Copilot CLI Desktop')
     const cwd = join(dir, 'repo')
     const agyHome = join(dir, 'gemini', 'antigravity-cli')
     await mkdir(cwd, { recursive: true })
@@ -398,16 +398,16 @@ test('Windows Antigravity wrapper handles non-ASCII userDataDir via UTF-16 env v
       })
       assert.ok(prepared)
       const settingsJson = JSON.parse(await readFile(prepared.args[1]!, 'utf8')) as { statusLine: { command: string } }
-      assert.equal(settingsJson.statusLine.command, 'call %COPILOT_DESKTOP_QUOTA_RUN%')
+      assert.equal(settingsJson.statusLine.command, '%COPILOT_DESKTOP_QUOTA_RUN%')
       assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_NODE)
       assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_SCRIPT)
       assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_CONFIG)
       assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_RUN)
 
       const run = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-        const child = spawn(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', settingsJson.statusLine.command], {
+        const child = spawn(process.env.COMSPEC || 'cmd.exe', ['/c', settingsJson.statusLine.command], {
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: { ...process.env, ...prepared.envAdditions },
+          env: { ...process.env, QUOTA_REVIEW_SUFFIX: 'SHOULD_NOT_EXPAND', ...prepared.envAdditions },
           windowsHide: true,
         })
         let stdout = ''
@@ -424,7 +424,7 @@ test('Windows Antigravity wrapper handles non-ASCII userDataDir via UTF-16 env v
         }))
       })
       assert.equal(run.status, 0, run.stderr)
-      assert.equal(events.length, 1, 'non-ASCII userDataDir wrapper must deliver telemetry')
+      assert.equal(events.length, 1, 'non-ASCII + literal percent userDataDir wrapper must deliver telemetry')
       assert.equal(events[0]?.cli, 'antigravity')
       await prepared.cleanupFiles()
     } finally {

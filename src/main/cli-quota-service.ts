@@ -409,6 +409,9 @@ export class CliQuotaService {
         this.expiryTimer = null
       }
       this.abortInFlight()
+      this.inFlight.clear()
+      this.lastAutoRefreshAt.clear()
+      this.lastManualRefreshAt.clear()
       for (const cli of SESSION_CLIS) this.refreshing[cli] = false
       this.emitState()
       return

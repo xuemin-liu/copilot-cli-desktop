@@ -699,7 +699,8 @@ export class CliStatuslineBridge {
       envAdditions[QUOTA_BRIDGE_NODE_ENV] = nodePath
       envAdditions[QUOTA_BRIDGE_SCRIPT_ENV] = this.bridgeScriptPath
       envAdditions[QUOTA_BRIDGE_CONFIG_ENV] = bridgeConfigPath
-      statusLineCommand = `call %${QUOTA_BRIDGE_AGY_CMD_ENV}%`
+      // Avoid `call`, which triggers a second %VAR% expansion pass and corrupts literal %NAME% path segments.
+      statusLineCommand = `%${QUOTA_BRIDGE_AGY_CMD_ENV}%`
     } else if (this.platform === 'win32') {
       // Claude Code on Windows executes statusLine.command through Git Bash.
       const toBashPath = (p: string): string => posixSingleQuote(p.replace(/\\/g, '/'))

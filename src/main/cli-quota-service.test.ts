@@ -270,3 +270,54 @@ test('decorateSnapshotForRead preserves unsupported staleReason even when an unb
     }
   })
 })
+
+test('re-enabling live quota tracking while a cancelled RPC is still settling starts a fresh refresh immediately', async () => {
+  await withTempDir(async (dir) => {
+    let callCount = 0
+    let releaseFirst!: () => void
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: join(dir, 'cop') }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => cli === 'copilot',
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      fetchCopilotQuota: async () => {
+        callCount++
+        if (callCount === 1) {
+          await new Promise<void>((resolve) => { releaseFirst = resolve })
+          return {
+            quotaSnapshots: {
+              chat: { entitlementRequests: 200, usedRequests: 198, remainingPercentage: 1, hasQuota: true, resetDate: '2026-12-01T00:00:00.000Z' },
+            },
+          }
+        }
+        return {
+          quotaSnapshots: {
+            chat: { entitlementRequests: 200, usedRequests: 40, remainingPercentage: 80, hasQuota: true, resetDate: '2026-12-01T00:00:00.000Z' },
+          },
+        }
+      },
+    })
+    await svc.start()
+    try {
+      const firstPending = svc.refresh('copilot', { manual: true })
+      await new Promise((r) => setTimeout(r, 20))
+      await svc.setEnabled(false)
+      await svc.setEnabled(true)
+      await new Promise((r) => setTimeout(r, 40))
+      releaseFirst()
+      await firstPending
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(callCount, 2, 're-enabling must start a fresh RPC instead of joining the cancelled call')
+      const snap = svc.snapshot().snapshots.copilot
+      assert.equal(snap.source, 'rpc')
+      assert.equal(snap.windows[0]?.usedPercent, 20)
+    } finally {
+      await svc.stop()
+    }
+  })
+})
