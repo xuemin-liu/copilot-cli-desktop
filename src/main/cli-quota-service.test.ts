@@ -381,3 +381,155 @@ test('successful Antigravity launch marks installed/awaiting-session, and off/on
     }
   })
 })
+
+test('off/on shows restart-required for tabs after a no-telemetry turn and alongside retained windows after reported quota', async () => {
+  await withTempDir(async (dir) => {
+    const agyHome = join(dir, 'gemini', 'antigravity-cli')
+    const cwd = join(dir, 'repo')
+    await mkdir(agyHome, { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    const openTabs = new Map<string, 'claude' | 'antigravity'>()
+    let emitTelemetry!: (event: import('./cli-statusline-bridge.js').StatusLineTelemetryEvent) => void
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => [...openTabs.values()].some((c) => c === cli),
+      getRunningStatusLineTabs: () => [...openTabs.entries()].map(([tabId, cli]) => ({ tabId, cli })),
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      createBridge: (onTelemetry) => {
+        emitTelemetry = onTelemetry
+        return new CliStatuslineBridge(dir, onTelemetry, { findNode: async () => process.execPath })
+      },
+    })
+    await svc.start()
+    try {
+      // Scenario A: tab completes a turn without telemetry, then tracking toggles off -> on.
+      const prepA = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-no-tel',
+        cli: 'antigravity',
+        cwd,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(prepA.prepared)
+      openTabs.set('tab-no-tel', 'antigravity')
+      svc.noteRegularTabOpened('antigravity')
+      svc.noteTabActivityCompleted('tab-no-tel', 'antigravity')
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-no-tel']?.staleReason, 'no-telemetry')
+
+      await svc.setEnabled(false)
+      await svc.setEnabled(true)
+      const afterNoTel = svc.snapshot()
+      assert.equal(afterNoTel.tabDiagnostics?.['tab-no-tel']?.staleReason, 'restart-required')
+      assert.equal(afterNoTel.snapshots.antigravity.staleReason, 'restart-required')
+      openTabs.delete('tab-no-tel')
+      svc.noteRegularTabExited('antigravity', 'tab-no-tel')
+      await prepA.prepared.cleanupFiles()
+
+      // Scenario B: tab reports 96% quota, then tracking toggles off -> on.
+      const prepB = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-96',
+        cli: 'antigravity',
+        cwd,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(prepB.prepared)
+      openTabs.set('tab-96', 'antigravity')
+      svc.noteRegularTabOpened('antigravity')
+      emitTelemetry({
+        spawnId: prepB.prepared.spawnId,
+        tabId: 'tab-96',
+        cli: 'antigravity',
+        contextKey: 'ctx',
+        generation: svc.bridge.currentGeneration(),
+        observedAt: new Date().toISOString(),
+        payload: { quota: { gemini_pro: { remaining_fraction: 0.04, reset_in_seconds: 3600 } } },
+      })
+      assert.equal(svc.snapshot().snapshots.antigravity.windows[0]?.usedPercent, 96)
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-96'], undefined)
+
+      await svc.setEnabled(false)
+      await svc.setEnabled(true)
+      const afterQuota = svc.snapshot()
+      assert.equal(afterQuota.snapshots.antigravity.windows[0]?.usedPercent, 96)
+      assert.equal(afterQuota.snapshots.antigravity.staleReason, 'restart-required')
+      assert.equal(afterQuota.tabDiagnostics?.['tab-96']?.staleReason, 'restart-required')
+      await prepB.prepared.cleanupFiles()
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
+test('per-tab diagnostics preserve a blocked workspace policy message alongside a bridged tab in another workspace', async () => {
+  await withTempDir(async (dir) => {
+    const agyHome = join(dir, 'gemini', 'antigravity-cli')
+    const blockedRepo = join(dir, 'repo-blocked')
+    const cleanRepo = join(dir, 'repo-clean')
+    await mkdir(agyHome, { recursive: true })
+    await mkdir(join(blockedRepo, '.gemini'), { recursive: true })
+    await mkdir(cleanRepo, { recursive: true })
+    await writeFile(join(blockedRepo, '.gemini', 'settings.json'), JSON.stringify({
+      statusLine: { type: 'command', command: 'echo BLOCKED' },
+    }))
+    const openTabs = new Map<string, 'claude' | 'antigravity'>()
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => [...openTabs.values()].some((c) => c === cli),
+      getRunningStatusLineTabs: () => [...openTabs.entries()].map(([tabId, cli]) => ({ tabId, cli })),
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      createBridge: (onTelemetry) => new CliStatuslineBridge(dir, onTelemetry, { findNode: async () => process.execPath }),
+    })
+    await svc.start()
+    try {
+      const prepBlocked = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-blocked',
+        cli: 'antigravity',
+        cwd: blockedRepo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.equal(prepBlocked.prepared, null)
+      assert.equal(prepBlocked.skipReason, 'policy-blocked')
+      openTabs.set('tab-blocked', 'antigravity')
+      svc.noteRegularTabOpened('antigravity')
+
+      const prepClean = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-clean',
+        cli: 'antigravity',
+        cwd: cleanRepo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(prepClean.prepared)
+      openTabs.set('tab-clean', 'antigravity')
+      svc.noteRegularTabOpened('antigravity')
+
+      const state = svc.snapshot()
+      // Blocked tab keeps its exact policy diagnostic; bridged tab has no spurious restart-required/unsupported diagnostic.
+      assert.equal(state.tabDiagnostics?.['tab-blocked']?.staleReason, 'unsupported')
+      assert.match(state.tabDiagnostics?.['tab-blocked']?.message ?? '', /policy blocks automatic quota telemetry/i)
+      assert.equal(state.tabDiagnostics?.['tab-clean'], undefined)
+      assert.equal(state.snapshots.antigravity.staleReason, 'awaiting-session')
+      await prepClean.prepared.cleanupFiles()
+    } finally {
+      await svc.stop()
+    }
+  })
+})

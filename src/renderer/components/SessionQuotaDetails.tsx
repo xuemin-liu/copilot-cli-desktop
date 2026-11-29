@@ -95,52 +95,57 @@ export function SessionQuotaDetails({
       {snapshot.windows.length === 0 ? (
         <p className="session-quota-empty">{emptyStatusMessage(snapshot)}</p>
       ) : (
-        <div className="session-quota-windows">
-          {snapshot.windows.map((window) => {
-            const expired = isQuotaWindowExpired(window, nowMs)
-            const severity = window.disabled || window.unlimited || expired || snapshot.provisional
-              ? 'normal'
-              : quotaPercentSeverity(window.usedPercent)
-            const resetText = expired
-              ? 'reset'
-              : formatQuotaReset(window.resetsAt, nowMs)
-            const pctValue = window.usedPercent !== null ? Math.round(window.usedPercent) : null
-            const valueText = window.disabled
-              ? 'Disabled'
-              : window.unlimited
-                ? 'Unlimited'
-                : expired
-                  ? 'Reset'
-                  : pctValue !== null
-                    ? `${pctValue}%${window.usedCount != null && window.limitCount != null && window.limitCount > 0 ? ` (${window.usedCount}/${window.limitCount})` : ''}`
-                    : '—'
-            const barWidth = window.disabled || window.unlimited || expired || window.usedPercent === null
-              ? 0
-              : Math.min(100, Math.max(0, window.usedPercent))
+        <>
+          {(snapshot.staleReason === 'restart-required' || snapshot.staleReason === 'unsupported' || snapshot.staleReason === 'no-telemetry') && (
+            <p className="session-quota-empty">{emptyStatusMessage(snapshot)}</p>
+          )}
+          <div className="session-quota-windows">
+            {snapshot.windows.map((window) => {
+              const expired = isQuotaWindowExpired(window, nowMs)
+              const severity = window.disabled || window.unlimited || expired || snapshot.provisional
+                ? 'normal'
+                : quotaPercentSeverity(window.usedPercent)
+              const resetText = expired
+                ? 'reset'
+                : formatQuotaReset(window.resetsAt, nowMs)
+              const pctValue = window.usedPercent !== null ? Math.round(window.usedPercent) : null
+              const valueText = window.disabled
+                ? 'Disabled'
+                : window.unlimited
+                  ? 'Unlimited'
+                  : expired
+                    ? 'Reset'
+                    : pctValue !== null
+                      ? `${pctValue}%${window.usedCount != null && window.limitCount != null && window.limitCount > 0 ? ` (${window.usedCount}/${window.limitCount})` : ''}`
+                      : '—'
+              const barWidth = window.disabled || window.unlimited || expired || window.usedPercent === null
+                ? 0
+                : Math.min(100, Math.max(0, window.usedPercent))
 
-            return (
-              <div key={window.id} className={`session-quota-row session-quota-row-${severity}`}>
-                <div className="session-quota-row-top">
-                  <span className="session-quota-label">{window.label}</span>
-                  <span className="session-quota-value">{valueText}</span>
+              return (
+                <div key={window.id} className={`session-quota-row session-quota-row-${severity}`}>
+                  <div className="session-quota-row-top">
+                    <span className="session-quota-label">{window.label}</span>
+                    <span className="session-quota-value">{valueText}</span>
+                  </div>
+                  {!window.disabled && !window.unlimited && window.usedPercent !== null && (
+                    <div className="session-quota-bar" aria-hidden="true">
+                      <div
+                        className={`session-quota-bar-fill session-quota-bar-${severity}`}
+                        style={{ width: `${barWidth}%` }}
+                      />
+                    </div>
+                  )}
+                  {resetText && !window.disabled && (
+                    <div className="session-quota-reset">
+                      {expired ? 'Reset — awaiting update' : `Resets ${resetText}`}
+                    </div>
+                  )}
                 </div>
-                {!window.disabled && !window.unlimited && window.usedPercent !== null && (
-                  <div className="session-quota-bar" aria-hidden="true">
-                    <div
-                      className={`session-quota-bar-fill session-quota-bar-${severity}`}
-                      style={{ width: `${barWidth}%` }}
-                    />
-                  </div>
-                )}
-                {resetText && !window.disabled && (
-                  <div className="session-quota-reset">
-                    {expired ? 'Reset — awaiting update' : `Resets ${resetText}`}
-                  </div>
-                )}
-              </div>
-            )
-          })}
-        </div>
+              )
+            })}
+          </div>
+        </>
       )}
     </section>
   )

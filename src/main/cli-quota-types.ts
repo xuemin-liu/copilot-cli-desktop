@@ -53,10 +53,29 @@ export interface CliQuotaSnapshot {
   windows: CliQuotaWindow[]
 }
 
+export interface CliQuotaTabDiagnostic {
+  staleReason: 'restart-required' | 'unsupported' | 'no-telemetry'
+  message: string | null
+}
+
 export interface CliQuotasState {
   enabled: boolean
   refreshing: Partial<Record<SessionCli, boolean>>
   snapshots: Record<SessionCli, CliQuotaSnapshot>
+  /** Per-tab status-line bridge diagnostics (setup skip reason, retired token restart prompt, or no-telemetry). */
+  tabDiagnostics?: Record<string, CliQuotaTabDiagnostic>
+}
+
+export function applyTabQuotaDiagnostic(
+  snapshot: CliQuotaSnapshot,
+  diagnostic: CliQuotaTabDiagnostic | undefined,
+): CliQuotaSnapshot {
+  if (!diagnostic) return snapshot
+  return {
+    ...snapshot,
+    staleReason: diagnostic.staleReason,
+    error: diagnostic.message ?? snapshot.error,
+  }
 }
 
 export function emptyCliQuotaSnapshot(cli: SessionCli, installed = false): CliQuotaSnapshot {
@@ -76,7 +95,7 @@ export function emptyCliQuotaSnapshot(cli: SessionCli, installed = false): CliQu
 export function emptyCliQuotasState(enabled = true): CliQuotasState {
   const snapshots = {} as Record<SessionCli, CliQuotaSnapshot>
   for (const cli of SESSION_CLIS) snapshots[cli] = emptyCliQuotaSnapshot(cli, false)
-  return { enabled, refreshing: {}, snapshots }
+  return { enabled, refreshing: {}, snapshots, tabDiagnostics: {} }
 }
 
 /** Whether a quota window's reset timestamp has already passed at `nowMs`. */

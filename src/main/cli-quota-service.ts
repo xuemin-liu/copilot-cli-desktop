@@ -18,6 +18,7 @@ import {
   emptyCliQuotaSnapshot,
   isQuotaWindowExpired,
   type CliQuotaSnapshot,
+  type CliQuotaTabDiagnostic,
   type CliQuotasState,
   type CliQuotaStaleReason,
 } from './cli-quota-types.js'
@@ -56,6 +57,7 @@ export interface CliQuotaServiceDeps {
   getBaseEnv?: () => NodeJS.ProcessEnv
   hasOpenRegularTab: (cli: SessionCli) => boolean
   hasUnbridgedRunningTab?: (cli: StatusLineCli) => boolean
+  getRunningStatusLineTabs?: () => Array<{ tabId: string; cli: StatusLineCli }>
   onChange: (state: CliQuotasState) => void
   diagnostic?: (message: string) => void
   now?: () => number
@@ -274,6 +276,7 @@ export class CliQuotaService {
   private readonly lastManualRefreshAt = new Map<SessionCli, number>()
   private readonly seenTelemetryTabs = new Set<string>()
   private readonly noTelemetryTabs = new Set<string>()
+  private readonly tabSkipDiagnostics = new Map<string, { cli: StatusLineCli; message: string }>()
   private pollTimer: NodeJS.Timeout | null = null
   private startupTimer: NodeJS.Timeout | null = null
   private expiryTimer: NodeJS.Timeout | null = null
@@ -315,18 +318,46 @@ export class CliQuotaService {
 
   snapshot(): CliQuotasState {
     const nowMs = this.now()
+    const runningTabs = this.deps.getRunningStatusLineTabs?.() ?? null
+    const tabDiagnostics: Record<string, CliQuotaTabDiagnostic> = {}
+    if (this.enabled) {
+      if (runningTabs) {
+        for (const tab of runningTabs) {
+          const skip = this.tabSkipDiagnostics.get(tab.tabId)
+          if (skip) {
+            tabDiagnostics[tab.tabId] = { staleReason: 'unsupported', message: skip.message }
+          } else if (!this.bridge.hasActiveUnretiredSpawnForTab(tab.tabId)) {
+            tabDiagnostics[tab.tabId] = { staleReason: 'restart-required', message: null }
+          } else if (this.noTelemetryTabs.has(tab.tabId) && !this.seenTelemetryTabs.has(tab.tabId)) {
+            tabDiagnostics[tab.tabId] = { staleReason: 'no-telemetry', message: null }
+          }
+        }
+      } else {
+        for (const [tabId, skip] of this.tabSkipDiagnostics) {
+          tabDiagnostics[tabId] = { staleReason: 'unsupported', message: skip.message }
+        }
+      }
+    }
     const snapshots = {} as Record<SessionCli, CliQuotaSnapshot>
     for (const cli of SESSION_CLIS) {
-      snapshots[cli] = this.decorateSnapshotForRead(this.snapshots[cli], nowMs)
+      const cliTabs = runningTabs && (cli === 'claude' || cli === 'antigravity')
+        ? runningTabs.filter((tab) => tab.cli === cli)
+        : null
+      snapshots[cli] = this.decorateSnapshotForRead(this.snapshots[cli], nowMs, cliTabs)
     }
     return {
       enabled: this.enabled,
       refreshing: { ...this.refreshing },
       snapshots,
+      tabDiagnostics,
     }
   }
 
-  private decorateSnapshotForRead(source: CliQuotaSnapshot, nowMs: number): CliQuotaSnapshot {
+  private decorateSnapshotForRead(
+    source: CliQuotaSnapshot,
+    nowMs: number,
+    runningTabs: Array<{ tabId: string; cli: StatusLineCli }> | null = null,
+  ): CliQuotaSnapshot {
     const copy: CliQuotaSnapshot = {
       ...source,
       windows: source.windows.map((w) => ({ ...w })),
@@ -335,9 +366,22 @@ export class CliQuotaService {
       const hasTimedWindow = copy.windows.some((w) => Boolean(w.resetsAt))
       if (hasTimedWindow && !copy.staleReason) copy.staleReason = 'window-reset'
     }
-    if ((copy.cli === 'claude' || copy.cli === 'antigravity') && copy.source !== 'statusline' && copy.windows.length === 0) {
-      if ((copy.staleReason === null || copy.staleReason === 'awaiting-session') && this.deps.hasUnbridgedRunningTab?.(copy.cli)) {
+    if (this.enabled && (copy.cli === 'claude' || copy.cli === 'antigravity')) {
+      if (runningTabs !== null) {
+        if (runningTabs.length > 0) {
+          const anyBridged = runningTabs.some((tab) => this.bridge.hasActiveUnretiredSpawnForTab(tab.tabId))
+          const allNeedRestart = runningTabs.every((tab) => !this.tabSkipDiagnostics.has(tab.tabId) && !this.bridge.hasActiveUnretiredSpawnForTab(tab.tabId))
+          if (allNeedRestart) {
+            copy.staleReason = 'restart-required'
+            copy.error = null
+          } else if (anyBridged && copy.staleReason === 'unsupported') {
+            copy.staleReason = copy.windows.length > 0 ? null : 'awaiting-session'
+            copy.error = null
+          }
+        }
+      } else if (copy.staleReason !== 'unsupported' && this.deps.hasUnbridgedRunningTab?.(copy.cli)) {
         copy.staleReason = 'restart-required'
+        copy.error = null
       }
     }
     return copy
@@ -412,6 +456,7 @@ export class CliQuotaService {
       this.inFlight.clear()
       this.lastAutoRefreshAt.clear()
       this.lastManualRefreshAt.clear()
+      this.noTelemetryTabs.clear()
       for (const cli of SESSION_CLIS) this.refreshing[cli] = false
       this.emitState()
       return
@@ -450,8 +495,8 @@ export class CliQuotaService {
           installed: true,
           staleReason: current.staleReason === 'not-installed' ? 'awaiting-session' : current.staleReason,
         }
-        this.emitState()
       }
+      if (this.enabled) this.emitState()
       return
     }
     if (!this.enabled) return
@@ -468,6 +513,20 @@ export class CliQuotaService {
       this.bridge.retireTabTokens(tabId)
       this.seenTelemetryTabs.delete(tabId)
       this.noTelemetryTabs.delete(tabId)
+      this.tabSkipDiagnostics.delete(tabId)
+    }
+    if (cli === 'claude' || cli === 'antigravity') {
+      const current = this.snapshots[cli]
+      const stillBlocked = [...this.tabSkipDiagnostics.values()].some((entry) => entry.cli === cli)
+      if (!stillBlocked && current.staleReason === 'unsupported') {
+        this.snapshots[cli] = {
+          ...current,
+          staleReason: current.windows.length > 0 ? null : 'awaiting-session',
+          error: null,
+        }
+      }
+      if (this.enabled && !this.closed) this.emitState()
+      return
     }
     if (!this.enabled || this.closed) return
     if (cli === 'copilot' || cli === 'codex') {
@@ -487,8 +546,8 @@ export class CliQuotaService {
         installed: true,
         staleReason: 'no-telemetry',
       }
-      this.emitState()
     }
+    this.emitState()
   }
 
   async invalidateCopilotContext(): Promise<void> {
@@ -535,27 +594,36 @@ export class CliQuotaService {
       existingArgs: options.existingArgs,
     })
     if (result.prepared) {
+      this.tabSkipDiagnostics.delete(options.tabId)
       const current = this.snapshots[options.cli]
-      if (current.windows.length === 0 && (!current.installed || current.staleReason === 'not-installed' || current.staleReason === 'unsupported')) {
+      if (!current.installed || current.staleReason === 'not-installed') {
         this.snapshots[options.cli] = {
           ...current,
           installed: true,
-          staleReason: 'awaiting-session',
-          error: null,
+          staleReason: current.staleReason === 'not-installed' ? 'awaiting-session' : current.staleReason,
         }
-        this.emitState()
       }
+      this.emitState()
     } else if (result.skipReason && result.skipReason !== 'disabled') {
+      const message = this.describeSkipReason(options.cli, result.skipReason)
+      this.tabSkipDiagnostics.set(options.tabId, { cli: options.cli, message })
       const current = this.snapshots[options.cli]
-      if (current.windows.length === 0) {
+      const runningTabs = this.deps.getRunningStatusLineTabs?.().filter((tab) => tab.cli === options.cli) ?? []
+      const hasOtherBridgedTab = runningTabs.some((tab) => tab.tabId !== options.tabId && this.bridge.hasActiveUnretiredSpawnForTab(tab.tabId))
+      if (current.windows.length === 0 && !hasOtherBridgedTab) {
         this.snapshots[options.cli] = {
           ...current,
           installed: true,
           staleReason: 'unsupported',
-          error: this.describeSkipReason(options.cli, result.skipReason),
+          error: message,
         }
-        this.emitState()
+      } else if (!current.installed) {
+        this.snapshots[options.cli] = {
+          ...current,
+          installed: true,
+        }
       }
+      this.emitState()
     }
     return result
   }

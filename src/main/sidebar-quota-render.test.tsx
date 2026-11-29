@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { Sidebar } from '../renderer/components/Sidebar.js'
 import { SessionQuotaDetails } from '../renderer/components/SessionQuotaDetails.js'
 import { UsageSettings } from '../renderer/components/UsageSettings.js'
-import { emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
+import { applyTabQuotaDiagnostic, emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
 
@@ -245,6 +245,52 @@ test('SessionQuotaDetails renders aria-disabled refresh button, provisional badg
     />,
   )
   assert.match(emptyHtml, /No live limits reported by Claude Code yet/)
+
+  // Retained windows + restart-required diagnostic must display both the window and the restart guidance.
+  const retainedWithRestartHtml = renderToStaticMarkup(
+    <SessionQuotaDetails
+      snapshot={applyTabQuotaDiagnostic({
+        cli: 'antigravity',
+        installed: true,
+        planLabel: null,
+        source: 'statusline',
+        provisional: false,
+        updatedAt: new Date().toISOString(),
+        staleReason: null,
+        error: null,
+        windows: [{ id: 'gemini_pro', label: 'Gemini Pro', usedPercent: 96, remainingPercent: 4, resetsAt: future }],
+      }, { staleReason: 'restart-required', message: null })}
+    />,
+  )
+  assert.match(retainedWithRestartHtml, /Restart this Antigravity CLI tab to report live limits/)
+  assert.match(retainedWithRestartHtml, /96%/)
+
+  // Per-tab diagnostics keep a blocked workspace tab's policy reason separate from a bridged tab's menu.
+  const sharedBase = {
+    cli: 'antigravity' as const,
+    installed: true,
+    planLabel: null,
+    source: 'none' as const,
+    provisional: false,
+    updatedAt: null,
+    staleReason: 'awaiting-session' as const,
+    error: null,
+    windows: [],
+  }
+  const blockedMenuHtml = renderToStaticMarkup(
+    <SessionQuotaDetails
+      snapshot={applyTabQuotaDiagnostic(sharedBase, {
+        staleReason: 'unsupported',
+        message: 'Antigravity CLI settings or hooks policy blocks automatic quota telemetry.',
+      })}
+    />,
+  )
+  const bridgedMenuHtml = renderToStaticMarkup(
+    <SessionQuotaDetails snapshot={applyTabQuotaDiagnostic(sharedBase, undefined)} />,
+  )
+  assert.match(blockedMenuHtml, /policy blocks automatic quota telemetry/)
+  assert.match(bridgedMenuHtml, /Awaiting first turn in Antigravity CLI/)
+  assert.doesNotMatch(bridgedMenuHtml, /Restart this Antigravity CLI tab/)
 })
 
 test('UsageSettings renders Live CLI quotas section, toggle, and all 4 CLIs', () => {

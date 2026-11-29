@@ -7,7 +7,7 @@ import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
 import { describeSessionPermission, SESSION_PERMISSION_MODE_INFO } from '../../main/permission-modes.js'
 import { isCliVersionChanged, isCopilotVersionOutdated } from '../../main/copilot-version.js'
 import { sessionCliLabel, type OtherCli, type SessionCli } from '../../main/session-cli.js'
-import { CLI_QUOTA_WARN_PERCENT, evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
+import { CLI_QUOTA_WARN_PERCENT, applyTabQuotaDiagnostic, evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
 import { formatActivityLabel, formatElapsed } from '../../main/activity-label.js'
 import { SessionQuotaDetails } from './SessionQuotaDetails.js'
 import { RemoveIcon } from './Icons.js'
@@ -452,10 +452,13 @@ export function Sidebar({
           onClick={() => { setOpenActionsTabId(null); onCloseTab(tab.id) }}>×</button>
       </div>
     )
-    const quotaRegion = quotaSnapshot ? (
+    const tabQuotaSnapshot = quotaSnapshot
+      ? applyTabQuotaDiagnostic(quotaSnapshot, cliQuotas?.tabDiagnostics?.[tab.id])
+      : undefined
+    const quotaRegion = tabQuotaSnapshot ? (
       <div className="sidebar-session-quota-region">
         <SessionQuotaDetails
-          snapshot={quotaSnapshot}
+          snapshot={tabQuotaSnapshot}
           refreshing={cliQuotas?.refreshing[tabCli] === true}
           nowMs={now}
           compact
