@@ -108,6 +108,8 @@ export interface GuestSeat {
   codexThread: string | null
   /** The desktop tab this agent runs in, by the tag in the address the desktop launched it with: the tab shows the seat. */
   desktopTag: string | null
+  /** Hash of a Claude Code start wake key that now follows this host seat, even after a desktop restart. */
+  startWakeHash?: string
   /**
    * The desktop made this seat for a hidden reviewer session it started itself. Such a session does not come back
    * after a restart, so neither does its seat (see `restore`).
@@ -482,9 +484,18 @@ export class GuestMailbox {
     if (seat.desktopTag !== tag) { seat.desktopTag = tag; this.changed() }
   }
 
+  /** Keep a start wake command working after it takes over as the opened meeting's watch. */
+  rememberStartWake(seat: GuestSeat, key: string): void {
+    seat.startWakeHash = hashGuestToken(key)
+    this.changed()
+  }
+
   /** The seat a wake-up command belongs to, or null. */
   seatOfWakeKey(key: string): GuestSeat | null {
-    for (const seat of this.seats.values()) if (guestWakeKey(seat) === key) return seat
+    const startHash = key.startsWith('start-') ? hashGuestToken(key) : null
+    for (const seat of this.seats.values()) {
+      if (startHash === null ? guestWakeKey(seat) === key : seat.startWakeHash === startHash) return seat
+    }
     return null
   }
 
@@ -819,6 +830,7 @@ export class GuestMailbox {
         codexThread: typeof value.codexThread === 'string' && /^[0-9a-f-]{36}$/i.test(value.codexThread) ? value.codexThread : null,
         // Tags are made fresh each run; the agent's next tool call in its relaunched tab names the new one.
         desktopTag: null,
+        ...(kind === 'host' && typeof value.startWakeHash === 'string' && /^[0-9a-f]{64}$/.test(value.startWakeHash) ? { startWakeHash: value.startWakeHash } : {}),
         ...(managed ? { managed: true } : {}),
       })
     }
