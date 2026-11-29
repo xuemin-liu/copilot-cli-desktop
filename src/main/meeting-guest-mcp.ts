@@ -755,8 +755,13 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     // Another call (another session, or the helper) is starting this invitation's meeting. This one waits for it without
     // taking the seat, then follows how it went: it binds only to a meeting that opened.
     if (name === 'meeting_start' && seat.kind === 'host' && seat.meetingId === '' && seat.closed === null && mailbox.startRunning(seat.id)) {
+      const before = { seatId: session.seatId, start: session.start }
       await mailbox.startDone(seat.id, sessions.startAnswerMs, signal)
       if (signal?.aborted) return toolText('The call was cancelled.', true)
+      // The session took another seat while this call waited (another start or join): it stays there.
+      if (session.seatId !== before.seatId || session.start !== before.start) {
+        return toolText('This session started or joined another meeting while this call waited, so it was not bound to the meeting of this invitation.', true)
+      }
       if (seat.closed === null && seat.meetingId !== '') {
         session.seatId = seat.id
         session.seatKey = null
@@ -765,6 +770,8 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
         return toolText(joinedText(seat))
       }
       const outcome = startOutcome(mailbox, seat, 'mcp', 'call meeting_start with this invitation again now', 'call meeting_start with this invitation again now')
+      // Not bound to this invitation's seat: the session's own seat (another meeting, if any) gets no wake-up from this answer.
+      call.noWake = true
       return toolText(outcome.message, !outcome.ok)
     }
     session.seatId = seat.id

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { MeetingHub, realMeetingTimers } from './meeting.js'
 import { meetingWaitingOn } from './meeting-contact.js'
-import { GuestMailbox, GUEST_PAGE_CHARS, GUEST_STAY_IN_TURN, guestDeliveryText, handleGuestRequest, type GuestDeps } from './meeting-guests.js'
+import { GuestMailbox, GUEST_PAGE_CHARS, GUEST_STAY_IN_TURN, guestDeliveryText, handleGuestRequest, SHARED_READ_MS, type GuestDeps } from './meeting-guests.js'
 import { agentName, GUEST_MCP_TOOLS, GuestMcpServer, GuestMcpSessions, handleMcpMessage, type McpAnswer } from './meeting-guest-mcp.js'
 import { loopbackPeerPid } from './loopback-peer.js'
 import { roundPaths } from './meeting-messages.js'
@@ -1518,4 +1518,103 @@ test('over the helper a start with changes answers within its time, and a second
   assert.match((await next).message, /^Meeting K7QF is open, started by your other call with this invitation\./)
   assert.equal(reads, 1, 'the retry used the read the first call began')
   assert.equal(hub.views().length, 1)
+})
+
+/** A mailbox clock a test moves by hand: `advance` moves it, and runs the timers that are due unless told not to. */
+function handClock(): { timers: { now(): number; set(callback: () => void, ms: number): () => void }; advance(ms: number, fire?: boolean): void } {
+  let now = 1_000_000
+  const due: Array<{ at: number; callback: () => void; live: boolean }> = []
+  return {
+    timers: {
+      now: () => now,
+      set: (callback, ms) => { const entry = { at: now + ms, callback, live: true }; due.push(entry); return () => { entry.live = false } },
+    },
+    advance(ms, fire = true) {
+      now += ms
+      if (!fire) return
+      for (const entry of due.filter((candidate) => candidate.live && candidate.at <= now)) { entry.live = false; entry.callback() }
+    },
+  }
+}
+
+test('a result that comes after the deadline, before its timer ran, is too late for that call (#355)', async () => {
+  const clock = handClock()
+  const mailbox = new GuestMailbox(clock.timers)
+  const { seat } = mailbox.invite('K7QF', 'Codex', null)
+  const work = held<string>()
+  const holding = mailbox.hold(seat.id, work.promise, clock.timers.now() + 100)
+  clock.advance(200, false)
+  work.settle('diff')
+  assert.deepEqual(await holding, { done: false })
+  const fresh = held<string>()
+  const inTime = mailbox.hold(seat.id, fresh.promise, clock.timers.now() + 100)
+  fresh.settle('diff')
+  assert.deepEqual(await inTime, { done: true, value: 'diff' })
+})
+
+test('a kept read of the changes expires on its own, retried or not, and its Git stops (#355)', async () => {
+  const clock = handClock()
+  const mailbox = new GuestMailbox(clock.timers)
+  const { seat } = mailbox.invite('K7QF', 'Codex', null)
+  let stopped: AbortSignal | null = null
+  void mailbox.sharedRead(seat.id, 'round:a', (signal) => { stopped = signal; return new Promise<string>(() => {}) })
+  clock.advance(SHARED_READ_MS - 1)
+  assert.equal(stopped!.aborted, false)
+  clock.advance(2)
+  assert.equal(stopped!.aborted, true, 'nobody retried, and it ended all the same')
+})
+
+test('a session that took another meeting while waiting on an invitation\'s start is not moved to it (#355)', async () => {
+  const { mailbox, deps } = meeting(['M2NB', 'K7QF'])
+  const git = held<string>()
+  const desk = starts(mailbox, { ...deps, changes: () => git.promise }, 40)
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  const first = await desk.open('claude-code')
+  await desk.call(first, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  const slow = starts(mailbox, deps, 10_000)
+  const other = await slow.open('codex')
+  const pending = slow.call(other, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  await soon()
+  assert.match((await slow.call(other, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })).text, /^Meeting M2NB is open\./)
+  git.settle('diff')
+  assert.deepEqual(await pending, { text: 'This session started or joined another meeting while this call waited, so it was not bound to the meeting of this invitation.', isError: true })
+  assert.equal((await slow.call(other, 'meeting_status')).text, 'status of M2NB', 'it stays in its own meeting')
+})
+
+test('a reviewer may still be asked to read the changes of a meeting that closed normally (#355)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  let asked = 0
+  const desk = starts(mailbox, { ...deps, approveMaterial: async () => { asked++; return 'allowed' as const } })
+  hub.start({ tabId: 'tab-host', title: 'fix login race', folder: ATTACH }, { topic: 'login', post: 'Plan v1', changes: 'diff --git a/login b/login\n' })
+  const reviewer = await desk.open('codex')
+  await desk.call(reviewer, 'meeting_join', { meeting: 'K7QF' })
+  hub.end('tab-host')
+  const shown = await desk.call(reviewer, 'meeting_show', { name: 'changes', round: 1 })
+  assert.equal(asked, 1, 'the person is asked')
+  assert.match(shown.text, /diff --git a\/login b\/login/)
+})
+
+test('the transcript read when the meeting closes is returned, not "not shown yet" (#355)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const written = held<string | null>()
+  const desk = starts(mailbox, { ...deps, material: (id, name, round) => name === 'transcript' ? written.promise : deps.material(id, name, round) })
+  hub.start({ tabId: 'tab-host', title: 'fix login race', folder: ATTACH }, { topic: 'login', post: 'Plan v1', changes: null })
+  const reviewer = await desk.open('codex')
+  await desk.call(reviewer, 'meeting_join', { meeting: 'K7QF' })
+  const reading = desk.call(reviewer, 'meeting_show', { name: 'transcript' })
+  await soon()
+  hub.end('tab-host')
+  written.settle('# The transcript')
+  assert.equal((await reading).text, '# The transcript\n[end]')
+})
+
+test('a round superseded by a newer post says so, even while it still waited on the person (#355)', async () => {
+  const allow = held<'allowed' | 'denied'>()
+  const h = await openHost({ approve: () => allow.promise, answerMs: 300 })
+  const older = h.desk.call(h.host, 'meeting_round', { post: 'Plan v2', changes: true })
+  await soon()
+  assert.equal((await h.desk.call(h.host, 'meeting_round', { post: 'Plan v3' })).isError, false)
+  assert.deepEqual(await older, { text: 'Superseded by your newer call; nothing was posted from this one.', isError: true })
+  assert.deepEqual(h.posts.map((post) => post.text), ['Plan v3'])
+  allow.settle('denied')
 })

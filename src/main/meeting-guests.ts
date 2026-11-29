@@ -52,8 +52,6 @@ const BUSY_RETRY_MS = 2_000
 interface SharedQuestion {
   answer: Promise<'allowed' | 'denied' | 'dropped'>
   waiting: number
-  lastEntry: number
-  patience: number
   stop(): void
 }
 
@@ -63,6 +61,8 @@ interface SharedRead {
   startedAt: number
   controller: AbortController
   promise: Promise<string>
+  /** Stops the expiry timer. */
+  expire(): void
 }
 
 const CLOSED = 'The meeting is closed.'
@@ -269,6 +269,8 @@ export class GuestMailbox {
    * closing or the desktop going away. `done: false` when it did not settle in that time; a rejection comes as `error`.
    */
   hold<T>(seatId: string, promise: Promise<T>, deadline: number | null, signal?: AbortSignal): Promise<{ done: true; value: T } | { done: true; error: unknown } | { done: false }> {
+    // Already past it: not even a result at hand counts for this call.
+    if (deadline !== null && this.timers.now() >= deadline) return Promise.resolve({ done: false })
     return new Promise((resolveHold) => {
       let over = false
       const ms = deadline === null ? null : Math.max(0, deadline - this.timers.now())
@@ -278,7 +280,8 @@ export class GuestMailbox {
         if (over) return
         over = true
         wait.end()
-        resolveHold(result)
+        // Settled after the deadline, before its timer ran: too late for this call all the same (a retry gets it).
+        resolveHold(deadline !== null && this.timers.now() > deadline ? { done: false } : result)
       }
       promise.then((value) => settle({ done: true, value }), (error: unknown) => settle({ done: true, error }))
     })
@@ -288,32 +291,35 @@ export class GuestMailbox {
    * The person's answer to a question about the seat (`kind`: attaching its folder's changes, or reading the meeting's),
    * shared by every call that needs it, so a retry joins the open question instead of asking again. It grants the seat
    * itself on "allow" while the seat is open, so a late answer counts though every call has gone. While another question is
-   * on the person's screen it asks again every few seconds, but only while a call waits, or one came within `patience`;
+   * on the person's screen it asks again every few seconds, but only while a call waits;
    * after that it is dropped unasked. Call `leave` when the call stops waiting.
    */
-  question(seat: GuestSeat, kind: 'attach' | 'read', ask: () => Promise<GrantOutcome>, patience: number): { answer: Promise<'allowed' | 'denied' | 'dropped'>; leave(): void } {
+  question(seat: GuestSeat, kind: 'attach' | 'read', ask: () => Promise<GrantOutcome>): { answer: Promise<'allowed' | 'denied' | 'dropped'>; leave(): void } {
     const key = `${seat.id}:${kind}`
     let entry = this.questions.get(key)
     if (!entry) {
-      const created: SharedQuestion = { answer: Promise.resolve('dropped'), waiting: 0, lastEntry: this.timers.now(), patience, stop: () => {} }
+      const created: SharedQuestion = { answer: Promise.resolve('dropped'), waiting: 0, stop: () => {} }
       let stopped = false
       let wake = (): void => {}
       created.stop = () => { stopped = true; wake() }
+      // A reviewer still reads a meeting that closed normally, so it may still be asked about its changes then.
+      const open = (): boolean => seat.closed === null || (kind === 'read' && seat.closed === CLOSED)
       created.answer = (async (): Promise<'allowed' | 'denied' | 'dropped'> => {
         try {
           for (;;) {
-            if (stopped || seat.closed !== null) return 'dropped'
+            if (stopped || !open()) return 'dropped'
             let outcome: GrantOutcome
             try { outcome = await ask() } catch { outcome = 'denied' }
-            if (outcome === 'allowed') { if (seat.closed === null) this.grant(seat); return 'allowed' }
+            if (outcome === 'allowed') { if (open()) this.grant(seat); return 'allowed' }
             if (outcome === 'denied') return 'denied'
+            // Nothing was on the screen for it yet, so nobody loses anything when it is not put any more.
+            if (created.waiting === 0) return 'dropped'
             await new Promise<void>((resolveSleep) => {
               const cancel = this.timers.set(() => { wake = () => {}; resolveSleep() }, BUSY_RETRY_MS)
               wake = () => { cancel(); wake = () => {}; resolveSleep() }
               if (stopped) wake()
             })
-            // Nothing was on the screen for it yet, so nobody loses anything if it is not put any more.
-            if (created.waiting === 0 && this.timers.now() - created.lastEntry > created.patience) return 'dropped'
+            if (created.waiting === 0) return 'dropped'
           }
         } finally {
           if (this.questions.get(key) === created) this.questions.delete(key)
@@ -324,8 +330,6 @@ export class GuestMailbox {
     }
     const shared = entry
     shared.waiting++
-    shared.lastEntry = this.timers.now()
-    shared.patience = Math.max(shared.patience, patience)
     let left = false
     return { answer: shared.answer, leave: () => { if (!left) { left = true; shared.waiting-- } } }
   }
@@ -340,13 +344,15 @@ export class GuestMailbox {
     if (current && current.key === key && this.timers.now() - current.startedAt < SHARED_READ_MS) return current.promise
     this.dropRead(seatId)
     const controller = new AbortController()
-    const entry: SharedRead = { key, startedAt: this.timers.now(), controller, promise: Promise.resolve('') }
+    const entry: SharedRead = { key, startedAt: this.timers.now(), controller, promise: Promise.resolve(''), expire: () => {} }
     entry.promise = read(controller.signal).catch((error: unknown) => {
       if (this.reads.get(seatId) === entry) this.reads.delete(seatId)
       throw error
     })
     // Nobody may be waiting on it any more; a failure is reported to whoever is.
     entry.promise.catch(() => {})
+    // Too old to reuse after this, retried or not: its Git stops, and its patch is not kept.
+    entry.expire = this.timers.set(() => { if (this.reads.get(seatId) === entry) this.dropRead(seatId) }, SHARED_READ_MS)
     this.reads.set(seatId, entry)
     return entry.promise
   }
@@ -356,6 +362,7 @@ export class GuestMailbox {
     const entry = this.reads.get(seatId)
     if (!entry) return
     this.reads.delete(seatId)
+    entry.expire()
     entry.controller.abort()
   }
 
@@ -708,11 +715,14 @@ export class GuestMailbox {
     this.queues.delete(seatId)
     this.wake(seatId)
     this.endWatchers(seatId, 'closed')
-    // Nothing waits on its question, read or start any more: each says the seat is closed.
-    this.endAll(this.holds, seatId)
+    // Nothing waits on its start or read any more. A removed seat's calls and questions end too; a meeting that closed
+    // normally is still read by its reviewers, so a look at its changes, and the question that allows it, go on.
     this.endAll(this.startWaits, seatId)
-    for (const kind of ['attach', 'read'] as const) this.questions.get(`${seatId}:${kind}`)?.stop()
     this.dropRead(seatId)
+    if (message !== CLOSED) {
+      this.endAll(this.holds, seatId)
+      for (const kind of ['attach', 'read'] as const) this.questions.get(`${seatId}:${kind}`)?.stop()
+    } else this.questions.get(`${seatId}:attach`)?.stop()
     this.changed()
   }
 
@@ -964,15 +974,19 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       const later = (what: string): GuestResponse => ({ ok: false, message: `The changes are not shown yet: ${what}. Review the post meanwhile, then call ${guestMaterialCall(via, name, round)} again now; ${GUEST_STAY_IN_TURN}.` })
       // The person removed this seat while it waited (a closed meeting's material stays readable).
       const removed = (): boolean => seat.closed !== null && seat.closed !== CLOSED
-      const read = await mailbox.hold(seat.id, deps.material(seat.meetingId, name, round), deadline, signal)
-      if (removed()) return { ok: true, message: mailbox.closing(seat) }
-      if (!read.done) return later('the desktop is still preparing them')
-      if ('error' in read) throw read.error
-      const text = read.value
+      // Only the changes are bounded: the post, the replies and the transcript are read as before, however long that takes.
+      let text: string | null
+      if (name === 'changes') {
+        const read = await mailbox.hold(seat.id, deps.material(seat.meetingId, name, round), deadline, signal)
+        if (removed()) return { ok: true, message: mailbox.closing(seat) }
+        if (!read.done) return later('the desktop is still preparing them')
+        if ('error' in read) throw read.error
+        text = read.value
+      } else text = await deps.material(seat.meetingId, name, round)
       // Whether a round has changes is in its message already, so saying there are none tells nothing, and asks nobody.
       if (text === null) return { ok: false, message: name === 'transcript' ? 'There is no transcript yet.' : `Round ${round} has no ${name}.` }
       if (name === 'changes' && seat.kind === 'reviewer' && !seat.granted) {
-        const asked = mailbox.question(seat, 'read', () => deps.approveMaterial?.(seat) ?? Promise.resolve('denied' as const), deadline! - mailbox.now())
+        const asked = mailbox.question(seat, 'read', () => deps.approveMaterial?.(seat) ?? Promise.resolve('denied' as const))
         const answer = await mailbox.hold(seat.id, asked.answer, deadline, signal).finally(() => asked.leave())
         if (removed()) return { ok: true, message: mailbox.closing(seat) }
         if (!answer.done) return later('the person has not answered yet whether you may read the changes this meeting shares')
@@ -999,6 +1013,9 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       let changes: string | null = null
       if (command === 'round') {
         const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `round:${postKey(text)}` })
+        // A newer call (whose post may have stopped this one's read) answers for the round: this one only says so.
+        if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
+        if (!mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
         if (got.kind === 'refused') return got.response
         if (got.kind === 'later') {
           const again = via === 'mcp' ? 'Call meeting_round again now with the same post' : 'Run round again now with the same post'
@@ -1069,8 +1086,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if (!seat.granted) {
     const stage = `the person's answer to the desktop's question about attaching the uncommitted changes of ${folder}`
     mailbox.setStartStage(seat.id, stage)
-    const asked = mailbox.question(seat, 'attach', () => deps.approveChanges?.(seat) ?? Promise.resolve('denied' as const),
-      call.deadline === null ? Number.POSITIVE_INFINITY : call.deadline - mailbox.now())
+    const asked = mailbox.question(seat, 'attach', () => deps.approveChanges?.(seat) ?? Promise.resolve('denied' as const))
     let answer: Awaited<ReturnType<typeof mailbox.hold<'allowed' | 'denied' | 'dropped'>>>
     try { answer = await mailbox.hold(seat.id, asked.answer, call.deadline, call.signal) } finally { asked.leave(); mailbox.setStartStage(seat.id, null) }
     // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.
