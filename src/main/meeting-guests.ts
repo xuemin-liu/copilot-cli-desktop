@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { cleanRole, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, MEETING_HELPER_COMMAND, roundPaths } from './meeting-messages.js'
 import { GUEST_QUIET_MS, type GuestContact } from './meeting-contact.js'
 import type { MeetingDelivery, MeetingTimers } from './meeting.js'
+import type { GrantOutcome } from './meeting-grants.js'
 
 /**
  * Outside agents in meetings (docs/meeting-guests-plan.md). A Copilot tab is driven by the desktop: it types the message
@@ -37,6 +38,33 @@ export const GUEST_ENDPOINT_FILE = 'endpoint.json'
 export const GUEST_WAKE_GRACE_MS = 60_000
 /** Background commands waiting to wake one seat. An agent needs one; more would each cost it a turn. */
 const MAX_WATCHERS_PER_SEAT = 4
+/**
+ * How long a round, a reviewer's look at the changes, or a start over the helper waits on the person and Git before it
+ * answers "not done yet": under the clients' limits (MCP clients set up with 60 s; the helper's own 30 s).
+ */
+export function guestAnswerMs(via: GuestChannel): number { return via === 'mcp' ? 40_000 : 20_000 }
+/** A read of a folder's changes is reused by a retry of the same operation only while it is this young. */
+export const SHARED_READ_MS = 2 * 60_000
+/** While another question is on the person's screen, a seat's question is put again this often. */
+const BUSY_RETRY_MS = 2_000
+
+/** A question to the person about one seat, and the calls waiting on its answer. */
+interface SharedQuestion {
+  answer: Promise<'allowed' | 'denied' | 'dropped'>
+  /** The calls waiting on it, by their deadline (null: none), whether each is still the call that will act, and its signal. */
+  callers: Set<{ deadline: number | null; current?: (() => boolean) | undefined; signal?: AbortSignal | undefined }>
+  stop(): void
+}
+
+/** A read of a seat folder's changes, for one operation (the same round or start, retried). */
+interface SharedRead {
+  key: string
+  startedAt: number
+  controller: AbortController
+  promise: Promise<string>
+  /** Stops the expiry timer. */
+  expire(): void
+}
 
 const CLOSED = 'The meeting is closed.'
 /**
@@ -143,10 +171,25 @@ export class GuestMailbox {
   private readonly spent = new Set<string>()
   /** How many background commands each seat has started: one registering is the agent doing what it was asked. */
   private readonly watchStarts = new Map<string, number>()
-  /** Host seats whose start is running, which may wait on the person for as long as they take: never swept meanwhile. */
-  private readonly starting = new Set<string>()
+  /**
+   * Host seats whose start is running, by the token of the call that runs it: one start of a seat at a time, and a seat that
+   * may wait on the person for as long as they take is never swept meanwhile.
+   */
+  private readonly starting = new Map<string, symbol>()
   /** What a running start waits on, in words for the agent. Memory only, never saved with the seats. */
   private readonly startStages = new Map<string, string>()
+  /** Calls waiting for a seat's running start to end. */
+  private readonly startWaits = new Map<string, Set<() => void>>()
+  /** The person's open question about a seat, shared by every call that needs its answer. Memory only. */
+  private readonly questions = new Map<string, SharedQuestion>()
+  /** Each seat's read of its folder's changes, for the operation that began it. Memory only. */
+  private readonly reads = new Map<string, SharedRead>()
+  /** Each seat's newest round or close proposal: an older call never posts after it. */
+  private readonly tickets = new Map<string, number>()
+  /** Calls waiting on a question or a read of a seat: they end when the seat closes or the desktop goes away. */
+  private readonly holds = new Map<string, Set<() => void>>()
+  /** A host's waits to attach its changes to a post (the question, the Git read): over once its meeting closes. */
+  private readonly attachHolds = new Map<string, Set<() => void>>()
 
   /**
    * `format` words a hub message for a seat as `next` hands it out, for the channel the seat uses then. Messages are kept as
@@ -192,10 +235,192 @@ export class GuestMailbox {
     this.changed()
   }
 
-  /** A host seat's start began (`true`) or ended. */
-  startRunning(seatId: string, running: boolean): void {
-    if (running) this.starting.add(seatId)
-    else { this.starting.delete(seatId); this.startStages.delete(seatId) }
+  /** The mailbox's clock, which deadlines are measured on. */
+  now(): number {
+    return this.timers.now()
+  }
+
+  /** A call begins the seat's start: its token, or null when another call's start of the seat is running. */
+  beginStartRun(seatId: string): symbol | null {
+    if (this.starting.has(seatId)) return null
+    const owner = Symbol('start')
+    this.starting.set(seatId, owner)
+    return owner
+  }
+
+  /** The call that began the seat's start is done with it. Only that call ends it, and its stage goes with it. */
+  endStartRun(seatId: string, owner: symbol): void {
+    if (this.starting.get(seatId) !== owner) return
+    this.starting.delete(seatId)
+    this.startStages.delete(seatId)
+    this.endAll(this.startWaits, seatId)
+  }
+
+  /** A start of the seat is running, in some call. */
+  startRunning(seatId: string): boolean {
+    return this.starting.has(seatId)
+  }
+
+  /** Waits up to `ms` for the seat's running start to end; less when `signal` fires, the seat closes or the desktop goes away. */
+  startDone(seatId: string, ms: number, signal?: AbortSignal): Promise<void> {
+    if (!this.starting.has(seatId) || signal?.aborted) return Promise.resolve()
+    return this.waitIn(this.startWaits, seatId, ms, signal).then(() => {})
+  }
+
+  /**
+   * Waits for `promise` until `deadline` (a time on the mailbox clock; null for none), the call's `signal`, the seat
+   * closing or the desktop going away. `done: false` when it did not settle in that time; a rejection comes as `error`.
+   * An `attach` wait (for changes to attach to a post) also ends when the meeting closes normally.
+   */
+  hold<T>(seatId: string, promise: Promise<T>, deadline: number | null, signal?: AbortSignal, attach = false): Promise<{ done: true; value: T } | { done: true; error: unknown } | { done: false }> {
+    // Already past it: not even a result at hand counts for this call.
+    if (deadline !== null && this.timers.now() >= deadline) return Promise.resolve({ done: false })
+    return new Promise((resolveHold) => {
+      let over = false
+      const ms = deadline === null ? null : Math.max(0, deadline - this.timers.now())
+      const wait = this.waitHandle(attach ? this.attachHolds : this.holds, seatId, ms, signal)
+      void wait.ended.then(() => { if (!over) { over = true; resolveHold({ done: false }) } })
+      const settle = (result: { done: true; value: T } | { done: true; error: unknown }): void => {
+        if (over) return
+        over = true
+        wait.end()
+        // Settled after the deadline, before its timer ran: too late for this call all the same (a retry gets it).
+        resolveHold(deadline !== null && this.timers.now() >= deadline ? { done: false } : result)
+      }
+      promise.then((value) => settle({ done: true, value }), (error: unknown) => settle({ done: true, error }))
+    })
+  }
+
+  /**
+   * The person's answer to a question about the seat (`kind`: attaching its folder's changes, or reading the meeting's),
+   * shared by every call that needs it, so a retry joins the open question instead of asking again. It grants the seat
+   * itself on "allow" while the seat is open, so a late answer counts though every call has gone. While another question is
+   * on the person's screen it asks again every few seconds, but only while a call waits;
+   * after that it is dropped unasked. Call `leave` when the call stops waiting.
+   */
+  question(seat: GuestSeat, kind: 'attach' | 'read', ask: (wanted: () => boolean) => Promise<GrantOutcome>, deadline: number | null, current?: () => boolean, signal?: AbortSignal): { answer: Promise<'allowed' | 'denied' | 'dropped'>; leave(): void } {
+    const key = `${seat.id}:${kind}`
+    const caller = { deadline, current, signal }
+    let entry = this.questions.get(key)
+    if (entry) entry.callers.add(caller)
+    else {
+      const created: SharedQuestion = { answer: Promise.resolve('dropped'), callers: new Set(), stop: () => {} }
+      let stopped = false
+      let wake = (): void => {}
+      created.stop = () => { stopped = true; wake() }
+      // A reviewer still reads a meeting that closed normally, so it may still be asked about its changes then.
+      const open = (): boolean => seat.closed === null || (kind === 'read' && seat.closed === CLOSED)
+      // Only a call that can still use the answer counts: one past its deadline, or cancelled, has gone, though its cleanup
+      // may not have run.
+      // A stopped question (its seat closed, the desktop going away) is not wanted either, whatever its callers' deadlines.
+      const wanted = (): boolean => !stopped && open() && [...created.callers].some((waiting) => (waiting.deadline === null || waiting.deadline > this.timers.now()) && waiting.current?.() !== false && waiting.signal?.aborted !== true)
+      // The first caller counts before the first question is put: it is asked whether anyone still waits, just before the window opens.
+      created.callers.add(caller)
+      created.answer = (async (): Promise<'allowed' | 'denied' | 'dropped'> => {
+        try {
+          for (;;) {
+            if (stopped || !open()) return 'dropped'
+            let outcome: GrantOutcome
+            try { outcome = await ask(wanted) } catch { outcome = 'denied' }
+            if (outcome === 'allowed') { if (open()) this.grant(seat); return 'allowed' }
+            if (outcome === 'denied') return 'denied'
+            // Nothing was on the screen for it yet, so nobody loses anything when it is not put any more.
+            if (!wanted()) return 'dropped'
+            await new Promise<void>((resolveSleep) => {
+              const cancel = this.timers.set(() => { wake = () => {}; resolveSleep() }, BUSY_RETRY_MS)
+              wake = () => { cancel(); wake = () => {}; resolveSleep() }
+              if (stopped) wake()
+            })
+            if (!wanted()) return 'dropped'
+          }
+        } finally {
+          if (this.questions.get(key) === created) this.questions.delete(key)
+        }
+      })()
+      this.questions.set(key, created)
+      entry = created
+    }
+    const shared = entry
+    return { answer: shared.answer, leave: () => { shared.callers.delete(caller) } }
+  }
+
+  /**
+   * The seat's read of its folder's changes for the operation `key` (the same round or start, retried): a call joins the read
+   * that is running, or reuses its result, while the read is younger than `SHARED_READ_MS`. Another key or an older read
+   * starts again, and stops the one before. A failed read is not kept. `dropRead` ends it.
+   */
+  sharedRead(seatId: string, key: string, read: (signal: AbortSignal) => Promise<string>): Promise<string> {
+    const current = this.reads.get(seatId)
+    if (current && current.key === key && this.timers.now() - current.startedAt < SHARED_READ_MS) return current.promise
+    this.dropRead(seatId)
+    const controller = new AbortController()
+    const entry: SharedRead = { key, startedAt: this.timers.now(), controller, promise: Promise.resolve(''), expire: () => {} }
+    entry.promise = read(controller.signal).catch((error: unknown) => {
+      if (this.reads.get(seatId) === entry) this.reads.delete(seatId)
+      throw error
+    })
+    // Nobody may be waiting on it any more; a failure is reported to whoever is.
+    entry.promise.catch(() => {})
+    // Too old to reuse after this, retried or not: its Git stops, and its patch is not kept.
+    entry.expire = this.timers.set(() => { if (this.reads.get(seatId) === entry) this.dropRead(seatId) }, SHARED_READ_MS)
+    this.reads.set(seatId, entry)
+    return entry.promise
+  }
+
+  /** The seat's read is over: a post or start used it (or went out without it), or the seat closed. Its Git stops. */
+  dropRead(seatId: string): void {
+    const entry = this.reads.get(seatId)
+    if (!entry) return
+    this.reads.delete(seatId)
+    entry.expire()
+    entry.controller.abort()
+  }
+
+  /** A round or close proposal of the seat begins: its ticket. */
+  takeTicket(seatId: string): number {
+    const ticket = (this.tickets.get(seatId) ?? 0) + 1
+    this.tickets.set(seatId, ticket)
+    return ticket
+  }
+
+  /** No newer round or close proposal of the seat began since `ticket`. */
+  newestTicket(seatId: string, ticket: number): boolean {
+    return this.tickets.get(seatId) === ticket
+  }
+
+  /** Every call waiting in `waits` for the seat ends now. */
+  private endAll(waits: Map<string, Set<() => void>>, seatId: string): void {
+    for (const end of [...waits.get(seatId) ?? []]) end()
+  }
+
+  /** Waits in `waits` for the seat until ended, `ms` passes (null: no limit) or `signal` fires. */
+  private waitIn(waits: Map<string, Set<() => void>>, seatId: string, ms: number | null, signal?: AbortSignal): Promise<void> {
+    return this.waitHandle(waits, seatId, ms, signal).ended
+  }
+
+  /** A wait in `waits` for the seat, and `end` to stop it early (its timer and listener go with it). */
+  private waitHandle(waits: Map<string, Set<() => void>>, seatId: string, ms: number | null, signal?: AbortSignal): { ended: Promise<void>; end(): void } {
+    let end = (): void => {}
+    const ended = new Promise<void>((resolveWait) => {
+      const set = waits.get(seatId) ?? new Set<() => void>()
+      waits.set(seatId, set)
+      let cancel = (): void => {}
+      let over = false
+      end = (): void => {
+        if (over) return
+        over = true
+        cancel()
+        signal?.removeEventListener('abort', end)
+        set.delete(end)
+        if (!set.size && waits.get(seatId) === set) waits.delete(seatId)
+        resolveWait()
+      }
+      set.add(end)
+      if (ms !== null) cancel = this.timers.set(end, ms)
+      signal?.addEventListener('abort', end, { once: true })
+      if (signal?.aborted) end()
+    })
+    return { ended, end: () => end() }
   }
 
   /** What the seat's running start waits on now, or null. */
@@ -500,6 +725,17 @@ export class GuestMailbox {
     this.queues.delete(seatId)
     this.wake(seatId)
     this.endWatchers(seatId, 'closed')
+    // Nothing waits on its start or read any more. A removed seat's calls and questions end too; a meeting that closed
+    // normally is still read by its reviewers, so a look at its changes, and the question that allows it, go on.
+    this.endAll(this.startWaits, seatId)
+    this.dropRead(seatId)
+    // Changes to attach to a post have no meeting to go to any more.
+    this.endAll(this.attachHolds, seatId)
+    this.questions.get(`${seatId}:attach`)?.stop()
+    if (message !== CLOSED) {
+      this.endAll(this.holds, seatId)
+      this.questions.get(`${seatId}:read`)?.stop()
+    }
     this.changed()
   }
 
@@ -521,6 +757,11 @@ export class GuestMailbox {
   release(): void {
     for (const waiter of [...this.waiters.values()]) waiter.cancel()
     for (const seatId of [...this.watchers.keys()]) this.endWatchers(seatId, null)
+    for (const seatId of [...this.holds.keys()]) this.endAll(this.holds, seatId)
+    for (const seatId of [...this.attachHolds.keys()]) this.endAll(this.attachHolds, seatId)
+    for (const seatId of [...this.startWaits.keys()]) this.endAll(this.startWaits, seatId)
+    for (const question of [...this.questions.values()]) question.stop()
+    for (const seatId of [...this.reads.keys()]) this.dropRead(seatId)
   }
 
   /** Unused invitations expire; closed seats are forgotten after a while. Returns the seats removed. */
@@ -531,7 +772,10 @@ export class GuestMailbox {
       if (seat.closed === null && !seat.joined && !this.starting.has(seat.id) && now - seat.createdAt > GUEST_UNUSED_SEAT_MS) this.close(seat.id, 'The invitation expired. Ask the person for a new one.')
       if (seat.closedAt !== null && now - seat.closedAt > GUEST_CLOSED_SEAT_MS) removed.push(seat)
     }
-    for (const seat of removed) { this.seats.delete(seat.id); this.waiters.get(seat.id)?.cancel(); this.woken.delete(seat.id); this.spent.delete(seat.id); this.watchStarts.delete(seat.id) }
+    for (const seat of removed) {
+      this.seats.delete(seat.id); this.waiters.get(seat.id)?.cancel(); this.woken.delete(seat.id); this.spent.delete(seat.id); this.watchStarts.delete(seat.id)
+      this.tickets.delete(seat.id); this.dropRead(seat.id)
+    }
     if (removed.length) this.changed()
     return removed
   }
@@ -615,15 +859,17 @@ export interface GuestDeps {
   status(seat: GuestSeat): string
   /** Whom its meeting waits for, in a sentence; null when that is not known. */
   waitingOn(seat: GuestSeat): string | null
-  /** The uncommitted changes of the host's folder (`seat.folder`). Throws with a message to show. */
-  changes(seat: GuestSeat): Promise<string>
+  /** The uncommitted changes of the host's folder (`seat.folder`). Throws with a message to show. `signal` stops the read. */
+  changes(seat: GuestSeat, signal?: AbortSignal): Promise<string>
   /**
    * Asks the person whether a host that named its own folder may attach that folder's uncommitted changes. Left out,
-   * the answer is no.
+   * the answer is no. `busy`: another question is on the person's screen, so this one was not put.
    */
-  approveChanges?(seat: GuestSeat): Promise<boolean>
+  approveChanges?(seat: GuestSeat, wanted?: () => boolean): Promise<GrantOutcome>
   /** Asks the person whether a reviewer that joined with only the meeting's id may read the changes it shares. */
-  approveMaterial?(seat: GuestSeat): Promise<boolean>
+  approveMaterial?(seat: GuestSeat, wanted?: () => boolean): Promise<GrantOutcome>
+  /** How long a round, a look at the changes or a helper start waits before it answers "not done yet"; tests make it short. */
+  answerMs?(via: GuestChannel): number
   /**
    * The folder as the system names it, with every link followed. A folder an agent named is kept in this form, so what
    * the person is shown and allows is what is read, now and in every later round, however a link is pointed afterwards.
@@ -684,9 +930,11 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
   if (seat.kind === 'reviewer' && HOST_COMMANDS.includes(command)) return { ok: false, message: 'This invitation is for reviewing. Hosting a meeting needs a host invitation from the person.' }
   if (seat.kind === 'host') {
     if (command === 'reply') return { ok: false, message: `As the host, answer with ${via === 'mcp' ? 'meeting_round, meeting_propose_close or meeting_end' : 'round, propose-close or end'}.` }
+    // Another call (the helper's earlier one, or another session) is starting this invitation's meeting: say how that goes.
+    if (seat.meetingId === '' && command !== 'start' && mailbox.startRunning(seat.id)) return startElsewhere(mailbox, seat, command, fields, signal, via)
     if (seat.meetingId === '' && command !== 'start') return { ok: false, message: `Start the meeting first, with ${via === 'mcp' ? 'meeting_start' : 'start'}.` }
     if (seat.meetingId !== '' && command === 'start') return { ok: false, message: `This invitation already started meeting ${seat.meetingId}.` }
-    if (command === 'start') return hostStart(mailbox, deps, seat, fields, via)
+    if (command === 'start') return hostStart(mailbox, deps, seat, fields, via, signal)
   }
   if (!deps.isOpen(seat.meetingId)) {
     mailbox.close(seat.id, CLOSED)
@@ -734,15 +982,37 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       const offset = Number(fields.offset ?? 0)
       if (!Number.isInteger(round) || round < 1 || round > 1000 || !Number.isInteger(offset) || offset < 0) return { ok: false, message: 'The round and offset take whole numbers.' }
       // The changes are someone's uncommitted work. A seat taken with only the meeting's id reads them once the person
-      // has said so; the post, the replies and the transcript are what the meeting is for.
-      const text = await deps.material(seat.meetingId, name, round)
+      // has said so; the post, the replies and the transcript are what the meeting is for. Looking at them answers within a
+      // client's limit: what is not ready by then is asked for again.
+      const deadline = name === 'changes' ? mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via)) : null
+      const later = (what: string): GuestResponse => ({ ok: false, message: `The changes are not shown yet: ${what}. Review the post meanwhile, then call ${guestMaterialCall(via, name, round, offset)} again now; ${GUEST_STAY_IN_TURN}.` })
+      // The person removed this seat while it waited (a closed meeting's material stays readable).
+      const removed = (): boolean => seat.closed !== null && seat.closed !== CLOSED
+      // Only the changes are bounded: the post, the replies and the transcript are read as before, however long that takes.
+      let text: string | null
+      if (name === 'changes') {
+        const read = await mailbox.hold(seat.id, deps.material(seat.meetingId, name, round), deadline, signal)
+        if (removed()) return { ok: true, message: mailbox.closing(seat) }
+        if (!read.done) return later('the desktop is still preparing them')
+        if ('error' in read) throw read.error
+        text = read.value
+      } else text = await deps.material(seat.meetingId, name, round)
       // Whether a round has changes is in its message already, so saying there are none tells nothing, and asks nobody.
       if (text === null) return { ok: false, message: name === 'transcript' ? 'There is no transcript yet.' : `Round ${round} has no ${name}.` }
+      // Its time ran out on the way here: no question is put and no page goes out for this call; the retry gets them.
+      const late = (): boolean => deadline !== null && mailbox.now() >= deadline
+      if (late()) return later('the desktop is still preparing them')
       if (name === 'changes' && seat.kind === 'reviewer' && !seat.granted) {
-        if (!(await deps.approveMaterial?.(seat) ?? false)) {
+        // A cancelled call puts no question: a "no" to it would hold back the next live call's question for minutes.
+        if (signal?.aborted) return { ok: false, message: 'The call was cancelled.' }
+        const asked = mailbox.question(seat, 'read', (wanted) => deps.approveMaterial?.(seat, wanted) ?? Promise.resolve('denied' as const), deadline, undefined, signal)
+        const answer = await mailbox.hold(seat.id, asked.answer, deadline, signal).finally(() => asked.leave())
+        if (removed()) return { ok: true, message: mailbox.closing(seat) }
+        if (!answer.done) return later('the person has not answered yet whether you may read the changes this meeting shares')
+        if (!('value' in answer) || answer.value !== 'allowed') {
           return { ok: false, message: 'The person has not allowed you to read the changes this meeting shares. Review the post, or ask the person to allow it in Copilot CLI Desktop and try again.' }
         }
-        mailbox.grant(seat)
+        if (late()) return later('the person has not answered yet whether you may read the changes this meeting shares')
       }
       const page = text.slice(offset, offset + GUEST_PAGE_CHARS)
       const end = offset + page.length
@@ -757,10 +1027,40 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
     case 'propose-close': {
       const text = postText(fields)
       if (typeof text !== 'string') return text
-      const changes = command === 'round' ? await hostChanges(mailbox, deps, seat, fields) : null
-      if (changes !== null && typeof changes !== 'string') return changes
+      // Only the newest call posts, and only within its own time: a call the agent gave up on never posts after its retry.
+      // A round that waits (on the person, on Git) holds a ticket from its start. One that posts at once takes its ticket
+      // only once its post was accepted: a refused close proposal must not supersede a round still under way.
+      const waits = command === 'round' && wantsChanges(fields.changes)
+      const ticket = waits ? mailbox.takeTicket(seat.id) : null
+      const deadline = mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via))
+      let changes: string | null = null
+      if (command === 'round') {
+        const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `round:${postKey(text)}`, current: () => ticket === null || mailbox.newestTicket(seat.id, ticket) })
+        // A newer call (whose post may have stopped this one's read) answers for the round: this one only says so.
+        // A cancelled call's answer reaches nobody: it must not take a close's one-time notice from the next live call.
+        if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
+        // Closed meanwhile (a vote, Remove): the close's notice, once, as on any call of a closed seat.
+        if (got.kind === 'closed' || seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
+        if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
+        if (got.kind === 'refused') return got.response
+        const later = (waitingFor: string): GuestResponse => {
+          const again = via === 'mcp' ? 'Call meeting_round again now with the same post' : 'Run round again now with the same post'
+          return { ok: false, message: `Nothing was posted yet: the desktop is waiting for ${waitingFor}. ${again}: it picks up where this one stopped. Do not ${via === 'mcp' ? 'call meeting_next' : 'run next'} first: that counts as not answering.` }
+        }
+        if (got.kind === 'later') return later(got.waitingFor)
+        // Its time ran out on the way here after all: the read stays for the retry, and nothing goes out from this call.
+        if (got.changes !== null && mailbox.now() >= deadline) return later(`Git to read the uncommitted changes of ${seat.folder}`)
+        changes = got.changes
+      }
+      if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
+      if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
+      if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
       const answer = deps.post(seat, command, text, changes)
       if (!answer.ok) return { ok: false, message: outsideHostWords(answer.message, via) }
+      // Posted: any round still under way from before is superseded now.
+      if (ticket === null) mailbox.takeTicket(seat.id)
+      // A read of the changes was for this post or one before it: the next round reads afresh.
+      mailbox.dropRead(seat.id)
       // The replies it had are answered; that turn of the host's is over.
       const answered = mailbox.answer(seat.id)
       mailbox.dropHostNotices(seat.id, seat.meetingId)
@@ -794,43 +1094,134 @@ function postText(fields: Record<string, unknown>): string | GuestResponse {
   return text
 }
 
-/** The host's changes when it asked for them, from the folder the person picked; null when it did not ask. */
-async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>): Promise<string | null | GuestResponse> {
-  if (!wantsChanges(fields.changes)) return null
-  if (seat.folder === null) return { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' }
-  // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
-  if (!seat.granted) {
-    mailbox.setStartStage(seat.id, `the person's answer to the desktop's question about attaching the uncommitted changes of ${seat.folder}`)
-    let allowed: boolean
-    try { allowed = await deps.approveChanges?.(seat) ?? false } finally { mailbox.setStartStage(seat.id, null) }
-    // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.
-    if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
-    if (!allowed) {
-      return { ok: false, message: `The person has not allowed attaching the uncommitted changes of ${seat.folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` }
-    }
-    mailbox.grant(seat)
-  }
-  mailbox.setStartStage(seat.id, `the desktop to read the uncommitted changes of ${seat.folder}`)
-  try { return await deps.changes(seat) } catch (error) { return { ok: false, message: error instanceof Error ? error.message : String(error) } }
-  finally { mailbox.setStartStage(seat.id, null) }
+/** What reading the host's changes came to: the changes (null when it did not ask), a refusal, or what it still waits on. */
+/** `closed`: the seat closed meanwhile. The caller answers with `mailbox.closing`, once, so a close's one-time notice (the
+ * agreed items of a vote) reaches the agent. */
+type ChangesOutcome = { kind: 'ready'; changes: string | null } | { kind: 'refused'; response: GuestResponse } | { kind: 'later'; waitingFor: string } | { kind: 'closed' }
+
+/** How a call that reads changes is bounded: its channel, its deadline (null: none), its signal and its operation's key. */
+interface ChangesCall {
+  via: GuestChannel
+  deadline: number | null
+  signal?: AbortSignal | undefined
+  key: string
+  /** The call is still the one that will post (no newer round superseded it): checked before Git starts. */
+  current?: () => boolean
 }
 
-async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, via: GuestChannel): Promise<GuestResponse> {
+/** A short, stable key for a post's text, so a retry of the same round or start finds its read. */
+function postKey(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, 32)
+}
+
+/**
+ * The host's changes when it asked for them, from the folder the person picked. The person's answer and the read are shared
+ * by the seat's calls, so a retry joins them; a call stops waiting at its deadline, and the work goes on for its retry.
+ */
+async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, call: ChangesCall): Promise<ChangesOutcome> {
+  if (!wantsChanges(fields.changes)) return { kind: 'ready', changes: null }
+  const folder = seat.folder
+  if (folder === null) return { kind: 'refused', response: { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' } }
+  // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
+  if (!seat.granted) {
+    // A cancelled call puts no question: a "no" to it would hold back the next live call's question for minutes.
+    if (call.signal?.aborted) return { kind: 'later', waitingFor: `the person's answer about attaching the uncommitted changes of ${folder}` }
+    const stage = `the person's answer to the desktop's question about attaching the uncommitted changes of ${folder}`
+    mailbox.setStartStage(seat.id, stage)
+    const asked = mailbox.question(seat, 'attach', (wanted) => deps.approveChanges?.(seat, wanted) ?? Promise.resolve('denied' as const), call.deadline, call.current, call.signal)
+    let answer: Awaited<ReturnType<typeof mailbox.hold<'allowed' | 'denied' | 'dropped'>>>
+    try { answer = await mailbox.hold(seat.id, asked.answer, call.deadline, call.signal, true) } finally { asked.leave(); mailbox.setStartStage(seat.id, null) }
+    // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.
+    if (seat.closed !== null) return { kind: 'closed' }
+    if (!answer.done) return { kind: 'later', waitingFor: stage }
+    if (!('value' in answer) || answer.value !== 'allowed') {
+      return { kind: 'refused', response: { ok: false, message: `The person has not allowed attaching the uncommitted changes of ${folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` } }
+    }
+  }
+  // A newer round superseded this call while the person was asked: the grant stands, but no Git is read for it.
+  if (call.current && !call.current()) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
+  // Out of time, or cancelled, on the way here: Git is not started for this call. A live retry starts it (or joins a read
+  // that began in time), and the grant stands for it.
+  if ((call.deadline !== null && mailbox.now() >= call.deadline) || call.signal?.aborted) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
+  mailbox.setStartStage(seat.id, `the desktop to read the uncommitted changes of ${folder}`)
+  let read: Awaited<ReturnType<typeof mailbox.hold<string>>>
+  try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, call.key, (signal) => deps.changes(seat, signal)), call.deadline, call.signal, true) }
+  finally { mailbox.setStartStage(seat.id, null) }
+  if (seat.closed !== null) return { kind: 'closed' }
+  if (!read.done) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
+  if ('error' in read) return { kind: 'refused', response: { ok: false, message: read.error instanceof Error ? read.error.message : String(read.error) } }
+  return { kind: 'ready', changes: read.value }
+}
+
+/**
+ * Starts the host seat's meeting. One start of a seat at a time: the call that begins it holds the seat's start until the
+ * meeting is open or the start failed. Over the helper the call answers within its time (the start's work goes on for
+ * a retry); over the tools it has no deadline, as its caller answers the agent in time and keeps the answer.
+ */
+async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, via: GuestChannel, signal?: AbortSignal): Promise<GuestResponse> {
   const text = postText(fields)
   if (typeof text !== 'string') return text
-  mailbox.startRunning(seat.id, true)
-  let changes: string | null | GuestResponse
-  try { changes = await hostChanges(mailbox, deps, seat, fields) } finally { mailbox.startRunning(seat.id, false) }
-  if (changes !== null && typeof changes !== 'string') return changes
-  // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.
-  if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
-  const started = deps.start(seat, typeof fields.topic === 'string' ? fields.topic : '', text, changes)
-  if ('error' in started) return { ok: false, message: started.error }
-  mailbox.started(seat, started.meetingId)
-  return {
-    ok: true,
-    message: `Meeting ${started.meetingId} is open. Tell the person its id now, in a message that does not end your turn: they add reviewers by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
+  const owner = mailbox.beginStartRun(seat.id)
+  if (owner === null) return startElsewhere(mailbox, seat, 'start', fields, signal, via)
+  try {
+    const topic = typeof fields.topic === 'string' ? fields.topic : ''
+    const deadline = via === 'helper' ? mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via)) : null
+    const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `start:${postKey(JSON.stringify([topic, text]))}` })
+    if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
+    if (got.kind === 'closed') return { ok: false, message: mailbox.closing(seat) }
+    if (got.kind === 'refused') return got.response
+    if (got.kind === 'later') return { ok: false, message: `Nothing was started yet: the desktop is waiting for ${got.waitingFor}. Run start again now with the same post: it picks up where this one stopped.` }
+    // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.
+    if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
+    if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
+    // Its time ran out on the way here after all: the read stays for the retry, and nothing is started from this call.
+    if (deadline !== null && got.changes !== null && mailbox.now() >= deadline) {
+      return { ok: false, message: `Nothing was started yet: the desktop is waiting for Git to read the uncommitted changes of ${seat.folder}. Run start again now with the same post: it picks up where this one stopped.` }
+    }
+    const started = deps.start(seat, topic, text, got.changes)
+    if ('error' in started) return { ok: false, message: started.error }
+    mailbox.started(seat, started.meetingId)
+    mailbox.dropRead(seat.id)
+    return {
+      ok: true,
+      message: `Meeting ${started.meetingId} is open. Tell the person its id now, in a message that does not end your turn: they add reviewers by telling another agent "join meeting ${started.meetingId}", or from the desktop. ${nextStep(via)} to wait for their replies; they arrive together, once per round. Answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.`,
+    }
+  } finally {
+    mailbox.endStartRun(seat.id, owner)
   }
+}
+
+/**
+ * A call on a host seat whose meeting another call is starting (the helper's earlier call, or another session with the
+ * same invitation). `next` and a second `start` wait for that start within their time, then say how it went; `status` says
+ * what it waits on; anything else did not run.
+ */
+async function startElsewhere(mailbox: GuestMailbox, seat: GuestSeat, command: GuestCommand, fields: Record<string, unknown>, signal: AbortSignal | undefined, via: GuestChannel): Promise<GuestResponse> {
+  const startAgain = via === 'mcp' ? 'call meeting_start with this invitation again now' : 'run start again now'
+  if (command === 'status') return { ok: true, message: `${startRunningText(mailbox, seat)} ${nextStep(via)} to wait for it; ${GUEST_STAY_IN_TURN}.` }
+  if (command !== 'next' && command !== 'start') return { ok: false, message: `${command} did not run: ${startRunningText(mailbox, seat)} ${nextStep(via)} to wait for it.` }
+  const seconds = command === 'next'
+    ? Math.round(Number(fields.wait ?? (via === 'mcp' ? GUEST_MCP_WAIT_SECONDS : GUEST_DEFAULT_WAIT_SECONDS)))
+    : Math.round(guestAnswerMs(via) / 1000)
+  const longest = via === 'mcp' ? GUEST_MCP_WAIT_SECONDS : GUEST_MAX_WAIT_SECONDS
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > longest) return { ok: false, message: `The wait takes 1 to ${longest} seconds.` }
+  await mailbox.startDone(seat.id, seconds * 1000, signal)
+  return startOutcome(mailbox, seat, via, startAgain, command === 'start' ? startAgain : `${nextStep(via).toLowerCase()} again`)
+}
+
+/** Where another call's start of this seat stands, in a sentence. */
+function startRunningText(mailbox: GuestMailbox, seat: GuestSeat): string {
+  return `The meeting of this invitation is still starting in another call: it is waiting for ${mailbox.startStage(seat.id) ?? 'the desktop to open the meeting'}.`
+}
+
+/** How another call's start of this seat went, after waiting on it: open, closed, failed, or still running. */
+export function startOutcome(mailbox: GuestMailbox, seat: GuestSeat, via: GuestChannel, startAgain: string, waitAgain: string): GuestResponse {
+  if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
+  if (seat.meetingId !== '') {
+    return { ok: true, message: `Meeting ${seat.meetingId} is open, started by your other call with this invitation. Tell the person its id now, in a message that does not end your turn. ${nextStep(via)} for the reviewers' replies; answer each round first, then ${nextStep(via).toLowerCase()} again; ${GUEST_STAY_IN_TURN}.` }
+  }
+  if (mailbox.startRunning(seat.id)) return { ok: true, message: `${startRunningText(mailbox, seat)} Then ${waitAgain}; ${GUEST_STAY_IN_TURN}.` }
+  return { ok: false, message: `The other start with this invitation did not open a meeting: ${startAgain}.` }
 }
 
 /** Where a guest's answer goes: a file the helper sends, or the argument of `meeting_reply`. A host answers with its commands. */

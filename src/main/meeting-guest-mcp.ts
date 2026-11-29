@@ -4,7 +4,7 @@ import { isJsonType, readBody } from './form-body.js'
 import { MEETING_ID_PATTERN } from './meeting.js'
 import { MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import {
-  cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS,
+  cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS, startOutcome,
   type GuestCommand, type GuestDeps, type GuestMailbox, type GuestSeat,
 } from './meeting-guests.js'
 import { CODEX_THREAD_PATTERN, GUEST_WAKE_PATH, guestWakeCommand, guestWakeRequest, guestWatchText, isClaudeCodeClient, isCodexClient } from './meeting-guest-wake.js'
@@ -185,7 +185,7 @@ const TOOL_COMMANDS: Record<string, GuestCommand> = {
  * `meeting_start` of this session is waiting (on the folder check or Git), so no other join or start may slip past the
  * one-meeting check meanwhile.
  */
-interface Session { seatId: string | null; usedAt: number; client: string | null; starting: boolean; prStarting: boolean; wakeAsks: number; wakeSeat: string | null; watchesSeen: number; seatKey: string | null; prHostKey: string | null; desktopTag: string | null; start: PendingStart | null }
+interface Session { seatId: string | null; usedAt: number; client: string | null; starting: boolean; prStarting: boolean; wakeAsks: number; wakeSeat: string | null; watchesSeen: number; seatKey: string | null; prHostKey: string | null; desktopTag: string | null; start: PendingStart | null; joins: number }
 
 /**
  * Clients cut a tool call off at about a minute (Copilot CLI's default is 30 s), and a start can wait on the person for as
@@ -265,7 +265,7 @@ export class GuestMcpSessions {
       this.sessions.delete(oldest)
     }
     const id = randomUUID()
-    this.sessions.set(id, { seatId: null, usedAt: this.now(), client, starting: false, prStarting: false, wakeAsks: 0, wakeSeat: null, watchesSeen: 0, seatKey: null, prHostKey: null, desktopTag, start: null })
+    this.sessions.set(id, { seatId: null, usedAt: this.now(), client, starting: false, prStarting: false, wakeAsks: 0, wakeSeat: null, watchesSeen: 0, seatKey: null, prHostKey: null, desktopTag, start: null, joins: 0 })
     return id
   }
 
@@ -335,13 +335,16 @@ export async function handleMcpMessage(
       const seat = session.seatId ? mailbox.seat(session.seatId) : null
       // Codex names its thread on every call, which is all it takes to wake it later.
       const thread = isRecord(params._meta) ? params._meta.threadId : null
-      if (seat && session.desktopTag !== null) mailbox.setDesktopTag(seat, session.desktopTag)
-      if (seat && isCodexClient(session.client) && typeof thread === 'string' && CODEX_THREAD_PATTERN.test(thread)) mailbox.setCodexThread(seat, thread)
+      // An answer about another seat than the session's (an unbound wait on an invitation) acted on no meeting of the
+      // session: it moves neither the meeting's tab nor the thread its wake-ups go to.
+      if (seat && !call.noWake && session.desktopTag !== null) mailbox.setDesktopTag(seat, session.desktopTag)
+      if (seat && !call.noWake && isCodexClient(session.client) && typeof thread === 'string' && CODEX_THREAD_PATTERN.test(thread)) mailbox.setCodexThread(seat, thread)
       // Antigravity shares one MCP URL across tabs. Resolve its connection only when it gets a meeting seat.
       // A start's answer can come twice (the open meeting early, then the reviewers' result): the tab is looked up once. A
       // join or start of its own looks again, since a seat recovered by its key may now be in another tab.
       const repeatedStart = (call.receipt !== null || call.startAnswer) && name !== 'meeting_start' && seat !== null && seat.desktopTag !== null
-      if (seat && session.desktopTag === null && !repeatedStart && antigravityTabTag && /^antigravity(?:[-_ ](?:cli|client))?$/i.test(session.client ?? '')
+      // An answer about another seat than the session's (an unbound wait on an invitation) moves no tab.
+      if (seat && session.desktopTag === null && !repeatedStart && !call.noWake && antigravityTabTag && /^antigravity(?:[-_ ](?:cli|client))?$/i.test(session.client ?? '')
         && (effective === 'meeting_join' || effective === 'meeting_start') && isRecord(result) && !result.isError && seat.closed === null) {
         const tag = await antigravityTabTag().catch(() => null)
         if (tag !== null && session.seatId === seat.id && seat.closed === null) mailbox.setDesktopTag(seat, tag)
@@ -717,6 +720,8 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
   }
   if (name.startsWith('meeting_')) detachClosedStart(session, mailbox)
   if (name === 'meeting_join' || name === 'meeting_start') {
+    // Counts every call that may bind the session to a seat: a call that waited binds only if none came since.
+    const joins = ++session.joins
     const pending = session.start
     // An invitation names its own start: only a start made with that same invitation is its retry, or hears about it.
     const named = typeof args.invitation === 'string' && args.invitation.trim() ? mailbox.seatOf(args.invitation.trim()) : null
@@ -752,6 +757,32 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     if (!seat) return toolText('This invitation is not known to the desktop. Ask the person for a new one.', true)
     if (name === 'meeting_join' && seat.kind === 'host' && seat.meetingId === '') return toolText('This is a host invitation: call meeting_start with it.', true)
     if (name === 'meeting_start' && seat.kind === 'reviewer') return toolText('This invitation is for reviewing: call meeting_join with it.', true)
+    // Another call (another session, or the helper) is starting this invitation's meeting. This one waits for it without
+    // taking the seat, then follows how it went: it binds only to a meeting that opened.
+    if (name === 'meeting_start' && seat.kind === 'host' && seat.meetingId === '' && seat.closed === null && mailbox.startRunning(seat.id)) {
+      // Unbound until it binds: however it ends otherwise (cancelled, superseded, still running), it touches no seat.
+      call.noWake = true
+      await mailbox.startDone(seat.id, sessions.startAnswerMs, signal)
+      if (signal?.aborted) return toolText('The call was cancelled.', true)
+      // Another start or join of this session came while this call waited, whatever it bound: the session stays as it is.
+      if (session.joins !== joins) {
+        return toolText('This session started or joined another meeting while this call waited, so it was not bound to the meeting of this invitation.', true)
+      }
+      if (seat.closed === null && seat.meetingId !== '') {
+        session.seatId = seat.id
+        session.seatKey = null
+        forgetOtherStart(session)
+        mailbox.seen(seat, 'mcp')
+        // Checked again after the tab lookup, like any start answer: the meeting may close, or the session move, meanwhile.
+        call.startSeat = seat.id
+        call.noWake = false
+        return toolText(joinedText(seat))
+      }
+      const outcome = startOutcome(mailbox, seat, 'mcp', 'call meeting_start with this invitation again now', 'call meeting_start with this invitation again now')
+      // Not bound to this invitation's seat: the session's own seat (another meeting, if any) gets no wake-up from this answer.
+      call.noWake = true
+      return toolText(outcome.message, !outcome.ok)
+    }
     session.seatId = seat.id
     session.seatKey = null
     forgetOtherStart(session)

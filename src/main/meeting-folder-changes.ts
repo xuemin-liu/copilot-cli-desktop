@@ -33,6 +33,8 @@ export interface FolderChangesDeps {
   maxOutputBytes?: number
   /** The home folder, whose repository is never the one attached; tests name a stand-in. */
   homeDirectory?: string
+  /** Ends the read: no more Git commands start, and a running one is stopped. Nobody wants its result any more. */
+  signal?: AbortSignal
 }
 
 export class FolderChangesError extends Error {
@@ -60,17 +62,19 @@ export async function folderChanges(folder: string, deps: FolderChangesDeps): Pr
   const git = (args: readonly string[]): Promise<GitRunResult> => deps.runner.run({
     cwd: root, args, kind: 'read', timeoutMs: GIT_TIMEOUT_MS, maxStdoutBytes: maxOutputBytes,
     environment: ceiling ? { extra: { GIT_CEILING_DIRECTORIES: ceiling } } : undefined,
+    signal: deps.signal,
   })
   /** A command that must succeed: its output, or an error that says why it did not. */
   const output = async (args: readonly string[], what: string, okCodes: readonly number[] = [0]): Promise<string> => {
     const result = await git(args)
+    if (deps.signal?.aborted || result.cancelled) throw new FolderChangesError('The read of the changes was stopped.')
     if (result.timedOut) throw new FolderChangesError(`Git did not answer within ${GIT_TIMEOUT_MS / 1000} s while reading ${what}.`)
     if (result.stdoutTruncated) throw new FolderChangesError(`The ${what} are larger than ${Math.round(maxOutputBytes / 1024 / 1024) || '<1'} MB, too large to attach. Describe them in the post instead.`)
     if (result.exitCode === null || !okCodes.includes(result.exitCode)) throw new FolderChangesError(`Git could not read the ${what}: ${result.stderr.trim().split(/\r?\n/, 1)[0] || `exit code ${result.exitCode}`}`)
     return result.stdout.toString('utf8')
   }
 
-  const scan = await scanRepoConfig(deps.runner, root, undefined, deps.trust)
+  const scan = await scanRepoConfig(deps.runner, root, deps.signal, deps.trust)
   if (scan.items.length > 0 && !(await deps.trust.isTrusted(root, scan.hash))) {
     throw new FolderChangesError(`The Git settings of ${root} name programs Git could run (${scan.items.map((item) => item.key).join(', ')}). The person has to review them in the Git panel first; then the changes can be attached.`)
   }
@@ -84,6 +88,7 @@ export async function folderChanges(folder: string, deps: FolderChangesDeps): Pr
   const untracked = (await output(['ls-files', '--others', '--exclude-standard', '-z', ...scope], 'new files')).split('\0').filter(Boolean)
   let included = 0
   for (const path of untracked) {
+    if (deps.signal?.aborted) throw new FolderChangesError('The read of the changes was stopped.')
     const size = await stat(join(root, path)).then((info) => info.isFile() ? info.size : null, () => null)
     if (included >= MAX_NEW_FILES || size === null || size > MAX_NEW_FILE_BYTES || patch.length > MAX_PATCH_CHARS) {
       patch += `# New file not included: ${path}\n`

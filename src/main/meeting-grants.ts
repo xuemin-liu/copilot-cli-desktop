@@ -20,6 +20,12 @@ export interface GrantQuestion {
 
 export type GrantAnswer = 'deny' | 'once' | 'always'
 
+/**
+ * What a request gets: the person allowed it, refused it (or could not be asked), or another question of the meeting tools
+ * is on the person's screen, so this one was not put. Busy is not a no: asked again later, the person may say yes.
+ */
+export type GrantOutcome = 'allowed' | 'denied' | 'busy'
+
 export interface MeetingGrantOptions {
   /** Where "always for this folder" is kept. */
   file: string
@@ -54,11 +60,15 @@ export class MeetingGrants {
     return this.remembered
   }
 
-  /** One question at a time, and none again soon after a "no". Anything that goes wrong is a "no". */
-  private async put(key: string, question: GrantQuestion): Promise<GrantAnswer> {
+  /**
+   * One question at a time, and none again soon after a "no". Anything that goes wrong is a "no". `wanted` is asked right
+   * before the window opens: a request nobody waits for any more is not put, and nothing is recorded for it.
+   */
+  private async put(key: string, question: GrantQuestion, wanted: () => boolean = () => true): Promise<GrantAnswer | 'busy'> {
     const refusedAt = this.denied.get(key)
     if (refusedAt !== undefined && this.now() - refusedAt < GRANT_DENIAL_MS) return 'deny'
-    if (this.asking) return 'deny'
+    // Another question is on screen: this one is not put and nothing is recorded, so it can be put once that one is answered.
+    if (this.asking || !wanted()) return 'busy'
     this.asking = true
     try {
       const answer = await this.options.ask(question).catch(() => 'deny' as const)
@@ -71,13 +81,13 @@ export class MeetingGrants {
   }
 
   /** May this agent attach the uncommitted changes of the folder it named? */
-  async attachChanges(agent: string, folder: string): Promise<boolean> {
+  async attachChanges(agent: string, folder: string, wanted?: () => boolean): Promise<GrantOutcome> {
     let canonical: string
-    try { canonical = await this.options.canonical(folder) } catch { return false }
+    try { canonical = await this.options.canonical(folder) } catch { return 'denied' }
     const key = pathKey(canonical)
     const remembered = await this.load()
-    if (remembered.has(key)) return true
-    const answer = await this.put(`attach\0${key}`, { kind: 'attach-changes', agent, folder: canonical, meetingId: null })
+    if (remembered.has(key)) return 'allowed'
+    const answer = await this.put(`attach\0${key}`, { kind: 'attach-changes', agent, folder: canonical, meetingId: null }, wanted)
     if (answer === 'always') {
       remembered.add(key)
       while (remembered.size > MAX_REMEMBERED) remembered.delete(remembered.values().next().value as string)
@@ -85,17 +95,20 @@ export class MeetingGrants {
       this.writes = this.writes.then(() => writeFileAtomic(this.options.file, body)).catch(() => undefined)
       await this.writes
     }
-    return answer !== 'deny'
+    return grantOutcome(answer)
   }
 
   /** May this agent, which joined with only the meeting's id, read the changes the meeting shares? */
-  async readChanges(agent: string, meetingId: string): Promise<boolean> {
+  async readChanges(agent: string, meetingId: string, wanted?: () => boolean): Promise<GrantOutcome> {
     // A "no" is remembered for the meeting, not the seat: a seat costs a caller nothing to take again, and a new one
     // must not bring the question back.
-    const answer = await this.put(`read\0${meetingId}`, { kind: 'read-changes', agent, folder: null, meetingId })
-    return answer !== 'deny'
+    return grantOutcome(await this.put(`read\0${meetingId}`, { kind: 'read-changes', agent, folder: null, meetingId }, wanted))
   }
 
   /** Folders whose changes may always be attached, for a settings view or a test. */
   async rememberedFolders(): Promise<string[]> { return [...await this.load()] }
+}
+
+function grantOutcome(answer: GrantAnswer | 'busy'): GrantOutcome {
+  return answer === 'busy' ? 'busy' : answer === 'deny' ? 'denied' : 'allowed'
 }
