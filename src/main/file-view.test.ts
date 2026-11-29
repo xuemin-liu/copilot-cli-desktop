@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import test from 'node:test'
-import { appendFile, mkdir, mkdtemp, readdir, realpath, rename, rm, symlink, truncate, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, truncate, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   canOpenWithDefaultApp, classifyFile, decodeText, FILE_ASSET_LIMIT, FILE_IMAGE_LIMIT, FILE_TEXT_LIMIT, fileOpenable, fileTabKey, FileWatchers, isInsideFolder, isSameFolder, locateInRoots,
-  normalizeRelativePath, openInRoot, readFileAsset, readFileView, readOpened, readViewerAsset, resolveInRoot,
+  normalizeRelativePath, openInRoot, readEmailAttachment, readFileAsset, readFileView, readOpened, readViewerAsset, resolveInRoot,
 } from './file-view.js'
+import { FILE_EMAIL_LIMIT } from './file-email.js'
+import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64')
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text)
@@ -76,6 +78,242 @@ test('text is decoded as UTF-8 or as UTF-16 by its byte order mark, without the 
   assert.equal(decodeText(new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69])), 'hi')
   assert.equal(decodeText(new Uint8Array([0xff, 0xfe, 0x68, 0x00, 0x69, 0x00])), 'hi')
   assert.equal(decodeText(new Uint8Array([0xfe, 0xff, 0x00, 0x68, 0x00, 0x69])), 'hi')
+})
+
+test('email view decodes nested MIME, headers, transfer encodings and attachment metadata', async () => {
+  const { base, root } = await fixture()
+  try {
+    const source = [
+      'From: =?UTF-8?B?Sm9zw6k=?= <sender@example.invalid>', 'To: Team: a@example.invalid, b@example.invalid;',
+      'Cc: copy@example.invalid', 'Date: Sat, 28 Nov 2026 09:00:00 -0600', 'Subject: =?UTF-8?B?Q2Fmw6k=?=',
+      'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=mixed', '', '--mixed',
+      'Content-Type: multipart/alternative; boundary=alt', '', '--alt',
+      'Content-Type: text/plain; charset=windows-1252', 'Content-Transfer-Encoding: quoted-printable', '', 'Caf=E9 =80',
+      '--alt', 'Content-Type: text/html; charset=utf-8', 'Content-Transfer-Encoding: base64', '',
+      Buffer.from('<p>Résumé</p>').toString('base64'), '--alt--', '--mixed', 'Content-Type: text/plain',
+      "Content-Disposition: attachment; filename*=UTF-8''caf%C3%A9.txt", 'Content-Transfer-Encoding: base64', '',
+      'YWJj', '--mixed', 'Content-Type: message/rfc822', 'Content-Disposition: attachment; filename=forward.eml', '',
+      'Subject: Forwarded', '', 'Forwarded text', '--mixed--', '',
+    ].join('\r\n')
+    const path = join(root, 'message.EML')
+    assert.equal(classifyFile('message.EML', bytes(source)).kind, 'eml')
+    assert.equal(classifyFile('message.eml', PNG).kind, 'image')
+    assert.equal(classifyFile('message.eml', bytes('%PDF-1.7')).kind, 'pdf')
+    assert.equal(classifyFile('message.eml', Uint8Array.of(0xd0, 0xcf, 0x11, 0xe0, 0, 0)).kind, 'other')
+    await writeFile(path, source)
+    const file = await readFileView(root, 'message.EML')
+    assert.ok(file.status === 'ok' && file.kind === 'eml' && file.email)
+    assert.equal(file.text, source)
+    assert.equal(file.email.from, 'José <sender@example.invalid>')
+    assert.equal(file.email.to, 'Team: a@example.invalid, b@example.invalid;')
+    assert.equal(file.email.cc, 'copy@example.invalid')
+    assert.equal(file.email.date, 'Sat, 28 Nov 2026 09:00:00 -0600')
+    assert.equal(file.email.subject, 'Café')
+    assert.equal(file.email.plain.trim(), 'Café €')
+    assert.equal(file.email.html.trim(), '<p>Résumé</p>')
+    assert.deepEqual(file.email.attachments[0], { name: 'café.txt', size: 3, openable: true })
+    assert.equal(file.email.attachments[1]?.name, 'forward.eml')
+    assert.equal(file.email.attachments[1]?.openable, false)
+    const attachment = await readEmailAttachment(root, 'message.EML', file.digest, 0)
+    assert.equal(attachment?.extension, 'txt')
+    assert.equal(Buffer.from(attachment!.bytes).toString(), 'abc')
+    for (const index of [-1, 0.5, 1, 2, Number.NaN]) assert.equal(await readEmailAttachment(root, 'message.EML', file.digest, index), null)
+    const timestamp = new Date('2026-11-28T15:00:00Z')
+    await utimes(path, timestamp, timestamp)
+    const before = await readFileView(root, 'message.EML')
+    assert.ok(before.status === 'ok' && before.kind === 'eml')
+    await writeFile(path, source.replace('YWJj', 'eHl6'))
+    await utimes(path, timestamp, timestamp)
+    assert.deepEqual(await readFileView(root, 'message.EML', before.revision), { status: 'unchanged' })
+    assert.equal(await readEmailAttachment(root, 'message.EML', before.digest, 0), null, 'same size and time cannot open different attachment bytes')
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('email view accepts legacy plain text and binary MIME, and keeps bounded failures readable in Source', async () => {
+  const { base, root } = await fixture()
+  try {
+    const path = join(root, 'plain.eml')
+    const source = 'Subject: Legacy\r\nContent-Type: text/plain; charset=shift_jis\r\nContent-Transfer-Encoding: base64\r\n\r\nk/qWew==\r\n'
+    await writeFile(path, source)
+    const plain = await readFileView(root, 'plain.eml')
+    assert.ok(plain.status === 'ok' && plain.kind === 'eml' && plain.email)
+    assert.equal(plain.email.plain.trim(), '日本')
+    assert.equal(plain.email.html, '')
+    assert.equal(plain.email.cc, '')
+    await writeFile(path, Buffer.concat([Buffer.from('Subject: Binary\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: binary\r\n\r\n'), Buffer.from([1, 0, 2])]))
+    const binary = await readFileView(root, 'plain.eml')
+    assert.ok(binary.status === 'ok' && binary.kind === 'eml' && binary.email)
+    const tooManyParts = 'Subject: Too many parts\nContent-Type: multipart/mixed; boundary=b\n\n' + '--b\n\nbody\n'.repeat(260) + '--b--\n'
+    for (const bad of ['This has no MIME headers.', 'Subject: ' + 'x'.repeat(129 * 1024), tooManyParts]) {
+      await writeFile(path, bad)
+      const result = await readFileView(root, 'plain.eml')
+      assert.ok(result.status === 'ok' && result.kind === 'eml')
+      assert.equal(result.email, null)
+      assert.equal(result.text, bad)
+    }
+    await writeFile(path, source)
+    await truncate(path, FILE_EMAIL_LIMIT + 1)
+    const large = await readFileView(root, 'plain.eml')
+    assert.ok(large.status === 'ok' && large.kind === 'other' && large.reason === 'too-large')
+    await writeFile(path, source)
+    const repaired = await readFileView(root, 'plain.eml')
+    assert.ok(repaired.status === 'ok' && repaired.kind === 'eml' && repaired.email)
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('only checked attachment types are openable, and an email outside the root cannot supply bytes', async () => {
+  const { base, root, outside } = await fixture()
+  try {
+    const attachments = [
+      ['notes.txt', Buffer.from('notes'), true], ['image.png', PNG, true], ['mismatch.gif', PNG, false],
+      ['bad.txt', Buffer.concat([Buffer.alloc(9000, 0x61), Buffer.from([0])]), false],
+      ['launch.iqy', Buffer.from('text'), false], ['x.exe.', Buffer.from('text'), false], ['NUL.txt', Buffer.from('text'), false],
+      ['../notes.txt', Buffer.from('text'), false], ['file.txt:stream', Buffer.from('text'), false],
+      ['file.txt ', Buffer.from('text'), false], ['book.pdf', Buffer.from('%PDF-1.7'), false],
+    ] as const
+    const message = ['Subject: Attachments', 'Content-Type: multipart/mixed; boundary=b', '',
+      ...attachments.flatMap(([name, content]) => ['--b', 'Content-Type: application/octet-stream',
+        `Content-Disposition: attachment; filename="${name}"`, 'Content-Transfer-Encoding: base64', '', content.toString('base64')]), '--b--', ''].join('\r\n')
+    await writeFile(join(root, 'attachments.eml'), message)
+    await writeFile(join(outside, 'attachments.eml'), message)
+    await symlink(outside, join(root, 'outside'), 'junction')
+    const file = await readFileView(root, 'attachments.eml')
+    assert.ok(file.status === 'ok' && file.kind === 'eml' && file.email)
+    assert.deepEqual(file.email.attachments.map(item => item.openable), attachments.map(([, , openable]) => openable))
+    assert.equal(await readEmailAttachment(root, 'outside/attachments.eml', file.digest, 0), null)
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('calendar attachments keep their exact transfer-decoded bytes and sizes', async () => {
+  const { base, root } = await fixture()
+  try {
+    const calendar = Buffer.from('BEGIN:VCALENDAR\r\nSUMMARY:Café\r\nEND:VCALENDAR')
+    for (const mime of ['text/calendar', 'application/ics']) {
+      const source = ['Subject: Calendar', `Content-Type: ${mime}; charset=utf-8`, 'Content-Disposition: attachment; filename=schedule.txt',
+        'Content-Transfer-Encoding: base64', '', calendar.toString('base64'), ''].join('\r\n')
+      await writeFile(join(root, 'calendar.eml'), source)
+      const file = await readFileView(root, 'calendar.eml')
+      assert.ok(file.status === 'ok' && file.kind === 'eml' && file.email)
+      assert.deepEqual(file.email.attachments, [{ name: 'schedule.txt', size: calendar.byteLength, openable: true }])
+      const attachment = await readEmailAttachment(root, 'calendar.eml', file.digest, 0)
+      assert.ok(attachment)
+      assert.deepEqual(Buffer.from(attachment.bytes), calendar)
+    }
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('attachments preserve real EOF bytes and parse messages with doubled carriage returns', async () => {
+  const { base, root } = await fixture()
+  try {
+    const path = join(root, 'endings.eml')
+    const part = (mime: string, encoding: string) =>
+      `Content-Type: ${mime}; charset=utf-8\r\nContent-Disposition: attachment; filename=notes.txt\r\nContent-Transfer-Encoding: ${encoding}\r\n\r\n`
+    const verify = async (source: string, expected: string, plain?: string): Promise<void> => {
+      await writeFile(path, source)
+      const file = await readFileView(root, 'endings.eml')
+      assert.ok(file.status === 'ok' && file.kind === 'eml' && file.email)
+      if (plain !== undefined) assert.equal(file.email.plain.trim(), plain)
+      const payload = Buffer.from(expected)
+      assert.deepEqual(file.email.attachments, [{ name: 'notes.txt', size: payload.byteLength, openable: true }])
+      const attachment = await readEmailAttachment(root, 'endings.eml', file.digest, 0)
+      assert.ok(attachment)
+      assert.deepEqual(Buffer.from(attachment.bytes), payload)
+    }
+    for (const [mime, encoding, raw, decoded] of [
+      ['text/plain', '7bit', 'notes', 'notes'],
+      ['text/calendar', '8bit', 'SUMMARY:Café', 'SUMMARY:Café'],
+      ['text/plain', 'quoted-printable', 'notes=21', 'notes!'],
+    ] as const) {
+      for (const ending of ['', '\r\n']) {
+        await verify(`Subject: Attachment\r\n${part(mime, encoding)}${raw}${ending}`, decoded + ending)
+      }
+    }
+    await verify(`Subject: Attachment\r\n${part('text/plain', 'binary')}notes\r`, 'notes\r')
+    const multipart = (encoding: string, raw: string) => [
+      'Subject: Multipart', 'Content-Type: multipart/mixed; boundary=b', '', '--b', 'Content-Type: text/plain', '',
+      'Body text', '--b', `${part('text/plain', encoding)}${raw}`, '--b--', '',
+    ].join('\r\n')
+    for (const ending of ['', '\r', '\r\n']) {
+      await verify(multipart('7bit', 'notes').trimEnd() + ending, 'notes', 'Body text')
+    }
+    for (const newline of ['\n', '\r\n', '\r\r\n']) {
+      await verify(multipart('7bit', 'notes').replaceAll('\r\n', newline), 'notes', 'Body text')
+      await verify(multipart('binary', 'notes\r').replaceAll('\r\n', newline), 'notes\r', 'Body text')
+      const withPreamble = multipart('binary', 'notes\r').replace('\r\n\r\n--b', '\r\n\r\nPreamble\r\n--b').replaceAll('\r\n', newline)
+      for (const suffix of ['\n', '\r\n', '\r\r\n']) {
+        await verify(withPreamble.replace(`Preamble${newline}--b${newline}`, `Preamble${newline}--b${suffix}`), 'notes\r', 'Body text')
+      }
+    }
+    const attachmentHeaders = part('text/plain', 'binary')
+    const lfHeaders = attachmentHeaders.replaceAll('\r\n', '\n')
+    const crlfBoundaries = multipart('binary', 'notes').replace(attachmentHeaders, lfHeaders)
+    await verify(crlfBoundaries, 'notes', 'Body text')
+    await verify(crlfBoundaries.trimEnd(), 'notes', 'Body text')
+    const lfBoundaries = multipart('binary', 'notes\r').replaceAll('\r\n', '\n').replace(lfHeaders, attachmentHeaders)
+    await verify(lfBoundaries, 'notes\r', 'Body text')
+    const lfSecondOpening = multipart('binary', 'notes').replace(`\r\n--b\r\n${attachmentHeaders}`, `\r\n--b\n${attachmentHeaders}`)
+    await verify(lfSecondOpening, 'notes', 'Body text')
+    for (const payload of ['notes', 'notes\r']) {
+      const throughClosing = multipart('binary', payload).trimEnd()
+      await verify(throughClosing, payload, 'Body text')
+      for (const suffix of ['\n', '\r\n', '\r\r\n']) {
+        await verify(`${throughClosing}${suffix}Ignored epilogue`, payload, 'Body text')
+      }
+    }
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('an email read refused by the bounded queue can be retried without changing the file', async () => {
+  const { base, root } = await fixture()
+  try {
+    await writeFile(join(root, 'queue.eml'), 'Subject: Queue\r\n\r\nBody\r\n')
+    const results = await Promise.all(Array.from({ length: 16 }, () => readFileView(root, 'queue.eml')))
+    assert.ok(results.some(result => result.status === 'busy'))
+    const retried = await readFileView(root, 'queue.eml')
+    assert.ok(retried.status === 'ok' && retried.kind === 'eml' && retried.email)
+    assert.equal(retried.email.subject, 'Queue')
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('staged attachments are read-only, marked where supported, and cleaned on launch failure or expiry', async () => {
+  const { base } = await fixture()
+  try {
+    const data = { extension: 'txt', bytes: bytes('notes') } as const
+    let launched = ''
+    await openStagedEmailAttachment(base, data, async path => {
+      launched = path
+      assert.equal(await readFile(path, 'utf8'), 'notes')
+      assert.equal((await stat(path)).mode & 0o222, 0)
+      if (process.platform === 'win32') assert.match(await readFile(`${path}:Zone.Identifier`, 'utf8'), /ZoneId=3/)
+      if (process.platform === 'darwin') assert.match(execFileSync('/usr/bin/xattr', ['-p', 'com.apple.quarantine', path], { encoding: 'utf8' }), /Copilot CLI Desktop/)
+      return ''
+    })
+    assert.ok(launched.endsWith('attachment.txt'))
+    await assert.rejects(openStagedEmailAttachment(base, data, async () => 'Launch failed'), /Launch failed/)
+    await assert.rejects(openStagedEmailAttachment(base, data, async () => { throw new Error('Authorization revoked') }), /Authorization revoked/)
+    assert.equal(await pruneEmailAttachments(base), 1, 'failed launches leave no staged copy')
+    assert.equal(await pruneEmailAttachments(base, Date.now() + 25 * 60 * 60 * 1_000), 0)
+    await assert.rejects(readFile(launched), { code: 'ENOENT' })
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
+test('the staging cap can make room after the grace period while keeping recently opened copies', async () => {
+  const { base } = await fixture()
+  try {
+    const root = join(base, 'email-attachments')
+    await mkdir(root, { mode: 0o700 })
+    const names = Array.from({ length: 24 }, (_, index) => `attachment-${String(index).padStart(6, '0')}`)
+    for (const name of names) await mkdir(join(root, name), { mode: 0o700 })
+    const data = { extension: 'txt', bytes: bytes('notes') } as const
+    await assert.rejects(openStagedEmailAttachment(base, data, async () => ''), /opened recently/)
+    const older = new Date(Date.now() - 11 * 60 * 1_000)
+    await utimes(join(root, names[0]!), older, older)
+    await openStagedEmailAttachment(base, data, async () => '')
+    const retained = await readdir(root)
+    assert.equal(retained.length, 24)
+    assert.ok(!retained.includes(names[0]!))
+    assert.ok(names.slice(1).every(name => retained.includes(name)))
+  } finally { await rm(base, { recursive: true, force: true }) }
 })
 
 test('a saved path is kept only when it stays under its root', () => {

@@ -1939,6 +1939,19 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .file-image img { margin:auto; max-width:100%; max-height:100%; object-fit:contain; }
 .file-image-actual img { max-width:none; max-height:none; }
 .file-markdown { flex:1; min-height:0; overflow:auto; padding:16px 22px 40px; font-size:14px; line-height:1.6; overflow-wrap:anywhere; contain:paint; }
+.file-email { display:flex; flex:1; flex-direction:column; min-height:0; overflow:auto; }
+.file-email-headers { margin:0; padding:12px 16px; overflow-wrap:anywhere; }
+.file-email-headers > div { display:grid; grid-template-columns:56px minmax(0,1fr); gap:8px; margin:3px 0; }
+.file-email-headers dt, .file-email-attachments li > span, .file-email-note { color:#a5b1c3; }
+.file-email-headers dd { margin:0; }
+.file-email-attachments { border-top:1px solid #303640; padding:8px 16px; }
+.file-email-attachments h2 { margin:0 0 4px; font-size:13px; }
+.file-email-attachments ul { list-style:none; margin:0; padding:0; }
+.file-email-attachments li { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; padding:3px 0; overflow-wrap:anywhere; }
+.file-email-attachments li > span { font-size:11px; }
+.file-email-frame { flex:1; min-height:12rem; width:100%; border:0; border-top:1px solid #303640; }
+.file-email-plain, .file-email-note { margin:0; padding:14px 16px; border-top:1px solid #303640; }
+.file-email-plain { font:inherit; line-height:1.55; white-space:pre-wrap; overflow-wrap:anywhere; }
 .file-markdown > :first-child { margin-top:0; }
 .file-markdown h1, .file-markdown h2, .file-markdown h3, .file-markdown h4, .file-markdown h5, .file-markdown h6 { margin:1.4em 0 .6em; line-height:1.25; color:#f0f6fc; }
 .file-markdown h1 { font-size:1.8em; padding-bottom:.3em; border-bottom:1px solid #303640; }

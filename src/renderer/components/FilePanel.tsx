@@ -6,6 +6,7 @@ import { errorMessage } from '../errors.js'
 import { findRanges, formatFileSize, loadViewer, type PdfHandle, type TextViewer } from '../file-viewers.js'
 import { convertOffice, guessDelimiter, parseDelimited, sheetHtml, type OfficeProblem, type SheetData } from '../file-documents.js'
 import { sourceWindow } from '../file-source-lines.js'
+import { FileEmail } from './FileEmail.js'
 
 type Shown = Extract<FileViewResult, { status: 'ok' }>
 const escapeHtml = (text: string): string => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -54,7 +55,7 @@ interface Props { profileId: string; tab: ToolTab; active: boolean; onClose(): v
 
 /** Shows one file in the right panel: rendered Markdown, colored code, a picture, or a card for anything else. */
 export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Element {
-  const [view, setView] = useState<FileViewResult | null>(null)
+  const [view, setView] = useState<Exclude<FileViewResult, { status: 'busy' | 'unchanged' }> | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [source, setSource] = useState(false)
@@ -65,6 +66,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const [query, setQuery] = useState('')
   const [match, setMatch] = useState({ index: 0, count: 0 })
   const request = useRef(0)
+  const retryRead = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const shown = useRef<string | null>(null)
   const body = useRef<HTMLDivElement>(null)
   const findInput = useRef<HTMLInputElement>(null)
@@ -85,11 +87,16 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const jumped = useRef(0)
 
   const load = useCallback(async (force: boolean): Promise<void> => {
+    clearTimeout(retryRead.current)
     const current = ++request.current
     try {
       const result = await window.copilotDesktop.fileRead(profileId, tab.id, force ? null : shown.current)
       // A read that finishes after a newer one started would put old content back.
       if (current !== request.current || result.status === 'unchanged') return
+      if (result.status === 'busy') {
+        retryRead.current = setTimeout(() => { if (current === request.current) void load(force) }, 250)
+        return
+      }
       shown.current = result.status === 'ok' ? result.revision : null
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }
@@ -105,13 +112,21 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     // Told to read again: also ask to be watched again. A change of Settings > File links can have stopped the watch of
     // this tab while it stayed on screen; the main process watches only a file it allows, and the same path is kept as is.
     const stop = window.copilotDesktop.onFileChanged(id => { if (id === tab.id) { void load(false); setWatching(profileId, tab.id, true) } })
-    return () => { stop(); setWatching(profileId, tab.id, false) }
+    return () => {
+      request.current++
+      clearTimeout(retryRead.current)
+      stop()
+      setWatching(profileId, tab.id, false)
+    }
   }, [active, load, profileId, tab.id])
 
   const file = view?.status === 'ok' ? view : null
-  const text = file && (file.kind === 'text' || file.kind === 'markdown' || file.kind === 'csv' || file.kind === 'notebook') ? file : null
+  const email = file?.kind === 'eml' ? file : null
+  const text = file && 'text' in file ? file : null
   // Markdown, CSV and notebooks have a rendered view and their text as the Source view.
-  const rendered = text !== null && text.kind !== 'text' && !source
+  const rendered = text !== null && text.kind !== 'text' && text.kind !== 'eml' && !source
+  const emailPreview = source ? null : email?.email ?? null
+  const showCode = text !== null && !rendered && !emailPreview
   const binary = file && (file.kind === 'docx' || file.kind === 'xlsx') ? file : null
   const officeRevision = binary?.revision ?? null
   const officeKind = binary?.kind ?? null
@@ -173,7 +188,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const target = jump > 0 ? line : undefined
   useEffect(() => { if (jump > 0 && line) setSource(true) }, [jump, line])
   const codeHtml = useMemo(() => {
-    if (!text || rendered) return ''
+    if (!text || !showCode) return ''
     const lines = viewer ? viewer.highlight(text.text, text.language) : text.text.replace(/\r\n?/g, '\n').split('\n').map(escapeHtml)
     // A very long file is drawn in part: see `sourceWindow`. Line numbers stay the file's own.
     const shown = sourceWindow(lines.length, target)
@@ -183,7 +198,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
       const number = shown.start + offset + 1
       return `<div class="file-line${number === target ? ' file-line-target' : ''}"><span class="file-ln">${number}</span><span class="file-lc">${line || ' '}</span></div>`
     }).join('') + note
-  }, [text, rendered, viewer, target])
+  }, [text, showCode, viewer, target])
   // The rendered view as HTML; null while it is not ready. A notebook that cannot be rendered is shown as its source.
   const [renderProblem, setRenderProblem] = useState<string | null>(null)
   const sheets = office && 'sheets' in office ? office.sheets : null
@@ -260,6 +275,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
 
   // Find: marks are drawn with the CSS highlight registry, so the file's own HTML is never changed.
   const richView = rendered || (office !== null && !('problem' in office))
+  const findable = showCode || richView || (pdf !== null && !pdfProblem)
   const content = richView ? markdownHtml : codeHtml
   useEffect(() => {
     const root = body.current
@@ -295,13 +311,19 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const step = (by: number): void => pdfRevision ? pdfView.current?.find(query, by < 0) : setMatch(current => current.count ? { ...current, index: (current.index + by + current.count) % current.count } : current)
   const openFind = (): void => { setFinding(true); requestAnimationFrame(() => { findInput.current?.focus(); findInput.current?.select() }) }
   const onKeyDown = (event: KeyboardEvent): void => {
-    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f' && (text || pdf || richView || finding)) { event.preventDefault(); event.stopPropagation(); openFind() }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f' && findable) { event.preventDefault(); event.stopPropagation(); openFind() }
     else if (event.key === 'Escape' && finding) { event.preventDefault(); setFinding(false); (pdf ? pdfBox : body).current?.focus() }
   }
 
   const command = (name: 'reveal' | 'open' | 'copy-path'): void => {
     setNotice(null)
     void window.copilotDesktop.fileCommand(profileId, tab.id, name).then(() => { if (name === 'copy-path') setNotice('Path copied') }, error => setNotice(errorMessage(error)))
+  }
+  const openAttachment = async (index: number): Promise<void> => {
+    if (!email) return
+    setNotice(null)
+    try { await window.copilotDesktop.fileOpenEmailAttachment(profileId, tab.id, email.digest, index) }
+    catch (error) { setNotice(errorMessage(error)) }
   }
   // Links never navigate this window: web links go to the system browser, links to other files open in a File tab.
   const onLink = (event: ReactMouseEvent): void => {
@@ -326,6 +348,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   }
 
   const path = tab.file?.path ?? tab.title
+  const emailProblem = email && !email.email ? 'This email could not be read. Showing its source.' : null
   return <div className="file-panel" onKeyDown={onKeyDown}>
     <div className="file-panel-header">
       <div className="file-panel-title" title={file?.path ?? path}>
@@ -333,22 +356,22 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
         <span>{path}{file ? ` · ${formatFileSize(file.size)}` : ''}{pdf && pdfPage ? ` · page ${pdfPage.current} of ${pdfPage.total}` : ''}</span>
       </div>
       <div className="file-panel-actions">
-        {text && text.kind !== 'text' && !renderProblem && <button type="button" aria-pressed={source} title={source ? 'Show the rendered view' : 'Show the text of the file'} onClick={() => setSource(value => !value)}>{source ? text.kind === 'csv' ? 'Table' : 'Rendered' : 'Source'}</button>}
-        {text && !rendered && <button type="button" aria-pressed={wrap} title="Wrap long lines" onClick={() => setWrap(value => !value)}>Wrap</button>}
+        {text && text.kind !== 'text' && !renderProblem && !emailProblem && <button type="button" aria-pressed={source} title={source ? 'Show the rendered view' : 'Show the text of the file'} onClick={() => setSource(value => !value)}>{source ? text.kind === 'csv' ? 'Table' : 'Rendered' : 'Source'}</button>}
+        {showCode && <button type="button" aria-pressed={wrap} title="Wrap long lines" onClick={() => setWrap(value => !value)}>Wrap</button>}
         {file?.kind === 'image' && <button type="button" aria-pressed={actualSize} title={actualSize ? 'Fit the picture to the panel' : 'Show the picture at its own size'} onClick={() => setActualSize(value => !value)}>{actualSize ? 'Fit' : 'Actual size'}</button>}
         {pdf && !pdfProblem && <>
           <button type="button" aria-label="Zoom out" title="Zoom out" onClick={() => pdfView.current?.zoom(-1)}>−</button>
           <button type="button" aria-label="Zoom in" title="Zoom in" onClick={() => pdfView.current?.zoom(1)}>+</button>
           <button type="button" title="Fit the page to the panel's width" onClick={() => pdfView.current?.zoom(0)}>Fit width</button>
         </>}
-        {(text || richView || (pdf && !pdfProblem)) && <button type="button" title="Find in this file (Ctrl+F)" onClick={openFind}>Find</button>}
+        {findable && <button type="button" title="Find in this file (Ctrl+F)" onClick={openFind}>Find</button>}
         <button type="button" title="Read the file again" onClick={() => { setNotice(null); void load(true) }}>Reload</button>
         {file && <button type="button" title={file.path} onClick={() => command('copy-path')}>Copy path</button>}
         {file && <button type="button" onClick={() => command('reveal')}>Reveal in folder</button>}
         {file?.openable && <button type="button" onClick={() => command('open')}>Open with default app</button>}
       </div>
     </div>
-    {finding && (text || richView || (pdf && !pdfProblem)) && <div className="file-find" role="search">
+    {finding && findable && <div className="file-find" role="search">
       <input ref={findInput} aria-label="Find in file" placeholder="Find" value={query} onChange={event => setQuery(event.target.value)}
         onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); step(event.shiftKey ? -1 : 1) } }} />
       <span role="status">{query ? match.count ? `${match.index + 1} of ${match.count}${match.count >= 2_000 ? '+' : ''}` : 'No results' : ''}</span>
@@ -356,9 +379,9 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
       <button type="button" aria-label="Next match" title="Next (Enter)" disabled={!match.count} onClick={() => step(1)}>↓</button>
       <button type="button" aria-label="Close find" onClick={() => setFinding(false)}>×</button>
     </div>}
-    {(notice || failure || renderProblem) && <div className="file-panel-notice" role="status">{failure ?? notice ?? renderProblem}</div>}
+    {(notice || failure || renderProblem || emailProblem) && <div className="file-panel-notice" role="status">{failure ?? notice ?? renderProblem ?? emailProblem}</div>}
     {view === null && !failure && <div className="file-panel-status" role="status">Opening…</div>}
-    {view && view.status !== 'ok' && view.status !== 'unchanged' && <div className="file-panel-status" role="status">
+    {view && view.status !== 'ok' && <div className="file-panel-status" role="status">
       <p>{GONE[view.status]}</p><p className="file-panel-path">{path}</p>
       <div><button type="button" onClick={() => { void load(true) }}>Try again</button><button type="button" onClick={onClose}>Close tab</button></div>
     </div>}
@@ -397,7 +420,8 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     {text && rendered && (markdownHtml === null
       ? <div className="file-panel-status" role="status">Opening…</div>
       : <div className={`file-markdown${text.kind === 'csv' ? ' file-table-view' : text.kind === 'notebook' ? ' file-notebook' : ''}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
-    {text && !rendered && <div className={`file-code${wrap ? ' file-code-wrap' : ''}`} tabIndex={0} ref={body} role="region" aria-label={`Contents of ${tab.title}`}
+    {emailPreview && <FileEmail email={emailPreview} viewer={viewer} openAttachment={openAttachment} />}
+    {showCode && <div className={`file-code${wrap ? ' file-code-wrap' : ''}`} tabIndex={0} ref={body} role="region" aria-label={`Contents of ${tab.title}`}
       dangerouslySetInnerHTML={{ __html: codeHtml }} />}
   </div>
 }

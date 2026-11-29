@@ -8,3 +8,5 @@ allowBuilds:
   koffi: false
   node-pty: true
   ssh2: false
+patchedDependencies:
+  postal-mime@4.2.1: patches/postal-mime@4.2.1.patch

@@ -118,7 +118,8 @@ import {
 } from './copilot-resources.js'
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { isLocalFilesystemPath, isPathWithinRoot, isSessionTabId, parseSafeHttpUrl } from './external-targets.js'
-import { fileOpenable, isSameFolder, locateInRoots, readViewerAsset, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
+import { fileOpenable, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
+import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
 import { projectActivity } from './git-branch.js'
@@ -8824,6 +8825,9 @@ function createWindow(
   window.webContents.on('will-navigate', (event, targetUrl) => {
     if (targetUrl !== shellUrl()) event.preventDefault()
   })
+  window.webContents.on('will-frame-navigate', event => {
+    if (!event.isMainFrame && event.url !== 'about:srcdoc') event.preventDefault()
+  })
   window.on('close', (event) => {
     if (explicitQuitRequested || desktopConfig.closeBehavior === 'quit') return
     if (desktopConfig.closeBehavior === 'tray' && tray && !tray.isDestroyed()) {
@@ -10146,6 +10150,25 @@ ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId:
   if (!trusted) return { status: 'root-missing' }
   return readFileView(file.root, file.path, typeof known === 'string' && known.length <= 64 ? known : null)
 })
+let openingEmailAttachment = false
+ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: unknown, toolTabId: unknown, digest: unknown, index: unknown): Promise<void> => {
+  assertMainWindowSender(event)
+  if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof digest !== 'string' || typeof index !== 'number') throw new Error('Invalid attachment request')
+  if (openingEmailAttachment) throw new Error('An email attachment is already opening')
+  openingEmailAttachment = true
+  try {
+    const { file, trusted } = await trustedFile(profileId, toolTabId)
+    if (!trusted) throw new Error('The email is no longer available')
+    const attachment = await readEmailAttachment(file.root, file.path, digest, index)
+    if (!attachment) throw new Error('This attachment cannot be opened. Reload the email if it changed.')
+    await openStagedEmailAttachment(app.getPath('userData'), attachment, async path => {
+      const current = await trustedFile(profileId, toolTabId)
+      if (!current.trusted || current.file.root !== file.root || current.file.path !== file.path) throw new Error('The email is no longer available')
+      projectTools().fileTab(profileId, toolTabId)
+      return shell.openPath(path)
+    })
+  } finally { openingEmailAttachment = false }
+})
 ipcMain.handle('desktop:file-asset', async (event, profileId: unknown, toolTabId: unknown, href: unknown): Promise<string | null> => {
   assertMainWindowSender(event)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
@@ -10800,6 +10823,12 @@ if (!app.requestSingleInstanceLock()) {
     }
     void sweepReviewerAreas().catch(()=>{})
     // Keep DevTools settings from sessions closed last launch before their partitions are pruned.
+    const pruneEmailStages = (): void => {
+      void pruneEmailAttachments(app.getPath('userData')).catch(error => writeAppLog(`Could not prune staged email attachments: ${String(error)}`).catch(() => undefined))
+    }
+    pruneEmailStages()
+    const emailStageCleanup = setInterval(pruneEmailStages, 60 * 60 * 1_000).unref()
+    app.once('will-quit', () => clearInterval(emailStageCleanup))
     try { shareDevtoolsSettings(app.getPath('userData')) }
     catch (error) { void writeAppLog(`Could not share DevTools settings: ${String(error)}`).catch(() => {}) }
     // Browser profiles referenced only by an unreadable or recovered config must survive until the hold is released.

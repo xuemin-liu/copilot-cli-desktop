@@ -178,6 +178,7 @@ export interface CopilotDesktopBridge {
   openFile(source: { tabId: string } | { profileId: string; fileTabId: string } | { profileId: string; folder: string }, path: string,
     location?: { line?: number; column?: number; reveal?: boolean } | null): Promise<import('../main/file-view.js').OpenFileResult>
   fileRead(profileId: string, tabId: string, known?: string | null): Promise<import('../main/file-view.js').FileViewResult>
+  fileOpenEmailAttachment(profileId: string, tabId: string, digest: string, index: number): Promise<void>
   /** A picture a Markdown file refers to, as a data URL; null when it is not a local picture under the same root. */
   fileAsset(profileId: string, tabId: string, href: string): Promise<string | null>
   /** A data file shipped with the app that the PDF viewer needs for some documents (character maps, standard fonts, image decoders). */

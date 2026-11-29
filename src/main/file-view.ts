@@ -2,9 +2,10 @@ import { constants, watch, type FSWatcher } from 'node:fs'
 import { lstat, open, realpath, stat, type FileHandle } from 'node:fs/promises'
 import { caseInsensitivePaths, hostPath, isSameOrInside, pathKey, samePath } from './host-path.js'
 import { isLocalFilesystemPath, isPathWithinRoot } from './external-targets.js'
+import { emailDigest, FILE_EMAIL_LIMIT, parseEmail, type EmailPreview, type OpenableEmailAttachment } from './file-email.js'
 
 /** What a File tab shows. `other` is the card for files with no viewer. */
-export type FileViewKind = 'text' | 'markdown' | 'csv' | 'notebook' | 'image' | 'pdf' | 'docx' | 'xlsx' | 'other'
+export type FileViewKind = 'text' | 'markdown' | 'csv' | 'notebook' | 'eml' | 'image' | 'pdf' | 'docx' | 'xlsx' | 'other'
 /** Why a file gets the card instead of a view. */
 export type FileCardReason = 'unsupported' | 'too-large' | 'binary'
 
@@ -22,6 +23,7 @@ interface FileFacts {
 export type FileViewResult =
   /** Text kinds. A CSV is shown as a table and a notebook rendered, each with its text as the Source view. */
   | (FileFacts & { status: 'ok'; kind: 'text' | 'markdown' | 'csv' | 'notebook'; text: string; language: string | null })
+  | (FileFacts & { status: 'ok'; kind: 'eml'; text: string; language: null; email: EmailPreview | null; digest: string })
   /** Word and Excel files. The panel hands these bytes to a worker that reads them. */
   | (FileFacts & { status: 'ok'; kind: 'docx' | 'xlsx'; bytes: Uint8Array })
   /** The whole document. The panel hands these bytes to the PDF viewer, which parses them in a worker. */
@@ -30,6 +32,8 @@ export type FileViewResult =
   | (FileFacts & { status: 'ok'; kind: 'other'; reason: FileCardReason })
   /** The file is the same as the copy the tab already shows. */
   | { status: 'unchanged' }
+  /** A bounded email parser queue is full. Retry without caching this result. */
+  | { status: 'busy' }
   | { status: 'missing' | 'root-missing' | 'outside' | 'directory' }
 
 export type OpenFileResult =
@@ -45,7 +49,7 @@ export const FILE_CSV_LIMIT = 10 * 1024 * 1024
 export const FILE_NOTEBOOK_LIMIT = 20 * 1024 * 1024
 const LIMITS: Record<Exclude<FileViewKind, 'other'>, number> = {
   text: FILE_TEXT_LIMIT, markdown: FILE_TEXT_LIMIT, csv: FILE_CSV_LIMIT, notebook: FILE_NOTEBOOK_LIMIT, image: FILE_IMAGE_LIMIT,
-  pdf: FILE_PDF_LIMIT, docx: FILE_OFFICE_LIMIT, xlsx: FILE_OFFICE_LIMIT,
+  pdf: FILE_PDF_LIMIT, docx: FILE_OFFICE_LIMIT, xlsx: FILE_OFFICE_LIMIT, eml: FILE_EMAIL_LIMIT,
 }
 export const FILE_ASSET_LIMIT = 10 * 1024 * 1024
 export const FILE_TAB_LIMIT = 20
@@ -123,6 +127,15 @@ export function classifyFile(name: string, head: Uint8Array): { kind: FileViewKi
     if (extension === 'docx') return { kind: 'docx', language: null, mime: null }
     if (extension === 'xlsx' || extension === 'xlsm') return { kind: 'xlsx', language: null, mime: null }
     return { kind: 'other', language: null, mime: null, reason: 'unsupported' }
+  }
+  if (extension === 'eml') {
+    // MIME can contain binary data after its headers. A binary file with no email header stays a binary file.
+    const start = Buffer.from(head).toString('latin1')
+    const headers = start.split(/\r?\n\r?\n|\r\r/, 1)[0] ?? ''
+    if (text || (!headers.includes('\0') && /^(?:\xef\xbb\xbf)?[!-9;-~]+:/.test(headers))) {
+      return { kind: 'eml', language: null, mime: 'message/rfc822' }
+    }
+    return { kind: 'other', language: null, mime: null, reason: 'binary' }
   }
   if (!text) return { kind: 'other', language: null, mime: null, reason: 'binary' }
   if (MARKDOWN.has(extension)) return { kind: 'markdown', language: 'markdown', mime: null }
@@ -283,10 +296,32 @@ export async function readFileView(root: string, relative: string, known?: strin
     if (file.size > limit) return { ...facts, status: 'ok', kind: 'other', reason: 'too-large' }
     const bytes = head.length < SNIFF_BYTES ? head : await readOpened(file, limit)
     if (bytes.length > limit) return { ...facts, status: 'ok', kind: 'other', reason: 'too-large' }
+    if (type.kind === 'eml') {
+      const result = await parseEmail(bytes)
+      if (result === 'busy') return { status: 'busy' }
+      return { ...facts, status: 'ok', kind: 'eml', text: decodeText(bytes), language: null,
+        email: result && 'preview' in result ? result.preview : null, digest: emailDigest(bytes) }
+    }
     if (type.kind === 'pdf' || type.kind === 'docx' || type.kind === 'xlsx') return { ...facts, status: 'ok', kind: type.kind, bytes }
     if (type.kind === 'image') return { ...facts, status: 'ok', kind: 'image', dataUrl: `data:${type.mime};base64,${Buffer.from(bytes).toString('base64')}` }
     return { ...facts, status: 'ok', kind: type.kind, text: decodeText(bytes), language: type.language }
   } catch { return { status: 'missing' } } finally { await file.handle.close().catch(() => undefined) }
+}
+
+/** Reparse the same bounded bytes that produced the displayed attachment list. */
+export async function readEmailAttachment(root: string, relative: string, digest: string, index: number): Promise<OpenableEmailAttachment | null> {
+  if (!/^[a-f0-9]{64}$/.test(digest) || !Number.isSafeInteger(index) || index < 0) return null
+  const opened = await openInRoot(root, relative)
+  if (!opened.ok) return null
+  const file = opened.file
+  let bytes: Uint8Array
+  try {
+    if (file.size > FILE_EMAIL_LIMIT || extensionOf(hostPath.basename(file.absolute)) !== 'eml') return null
+    bytes = await readOpened(file, FILE_EMAIL_LIMIT)
+  } finally { await file.handle.close().catch(() => undefined) }
+  if (bytes.length > FILE_EMAIL_LIMIT || emailDigest(bytes) !== digest || classifyFile(file.absolute, bytes.subarray(0, SNIFF_BYTES)).kind !== 'eml') return null
+  const result = await parseEmail(bytes, index)
+  return result && result !== 'busy' && 'attachment' in result && canOpenWithDefaultApp(`attachment.${result.attachment.extension}`) ? result.attachment : null
 }
 
 /** Whether Open with default app may start this file: the same answer the panel got when it read the file. */
