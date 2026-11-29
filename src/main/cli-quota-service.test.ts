@@ -699,14 +699,14 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       await new Promise((r) => setTimeout(r, 80))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
 
-      // Clear draft with Ctrl+C, then try empty Enter and a slash command (/help).
-      svc.noteTabInput('tab-pty', 'antigravity', '\x03\r/help\r')
+      // Clear draft with Ctrl+C, then try empty Enter, slash command + menu navigation, and Claude shell mode (`! echo`).
+      svc.noteTabInput('tab-pty', 'antigravity', '\x03\r/help\r\x1b[B\r! echo hello\r')
       svc.noteTabOutput('tab-pty', 'antigravity')
       await new Promise((r) => setTimeout(r, 80))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
 
-      // Submitting an actual non-slash prompt followed by output that settles marks no-telemetry.
-      svc.noteTabInput('tab-pty', 'antigravity', 'hello world\r')
+      // Recalling a prompt from history (Up + Enter on empty prompt) followed by output settling marks no-telemetry.
+      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[A\r')
       svc.noteTabOutput('tab-pty', 'antigravity')
       await new Promise((r) => setTimeout(r, 90))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty']?.staleReason, 'no-telemetry')
@@ -714,7 +714,7 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       svc.noteRegularTabExited('antigravity', 'tab-pty')
       await prep1.prepared.cleanupFiles()
 
-      // 2. Startup status-line callback ({}) before any turn stays awaiting-session; post-API turn ({ apiResponded: true }) marks no-telemetry.
+      // 2. Startup and mid-turn empty ({}) callbacks without apiResponded stay awaiting-session; post-API turn ({ apiResponded: true }) marks no-telemetry.
       const prep2 = await svc.prepareStatusLineSpawn({
         tabId: 'tab-empty-hook',
         cli: 'claude',
@@ -728,6 +728,20 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       liveTabs.set('tab-empty-hook', 'claude')
       svc.noteRegularTabOpened('claude', { tabId: 'tab-empty-hook', bridged: true, skipReason: null })
       // Startup callback with no rate_limits and no apiResponded must NOT trigger no-telemetry.
+      emitTelemetry({
+        spawnId: prep2.prepared.spawnId,
+        tabId: 'tab-empty-hook',
+        cli: 'claude',
+        contextKey: 'ctx',
+        generation: svc.bridge.currentGeneration(),
+        observedAt: new Date().toISOString(),
+        payload: {},
+      })
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-empty-hook'], undefined)
+      assert.equal(svc.snapshot().snapshots.claude.staleReason, 'awaiting-session')
+
+      // Empty callback arriving between prompt submit and first response (e.g. permission-mode toggle) must NOT mark no-telemetry early.
+      svc.noteTabInput('tab-empty-hook', 'claude', 'explain this file\r')
       emitTelemetry({
         spawnId: prep2.prepared.spawnId,
         tabId: 'tab-empty-hook',
@@ -796,6 +810,78 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       const afterRestart = svc.snapshot()
       assert.equal(afterRestart.tabDiagnostics?.['tab-restart']?.staleReason, 'restart-required')
       assert.equal(afterRestart.tabDiagnostics?.['tab-restart']?.message, null)
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
+test('startup persisted cache load does not overwrite a live quota refresh that completes concurrently', async () => {
+  await withTempDir(async (dir) => {
+    const copHome = join(dir, 'cop')
+    const { quotaContextHash } = await import('./cli-quota-parse.js')
+    const contextHash = quotaContextHash('copilot', { copilotHome: copHome, providerType: 'github', offline: '0' })
+    const future = new Date(Date.now() + 3_600_000).toISOString()
+    await writeFile(join(dir, 'cli-quotas.json'), JSON.stringify({
+      version: 1,
+      entries: {
+        copilot: {
+          contextHash,
+          snapshot: {
+            cli: 'copilot',
+            installed: true,
+            planLabel: 'GitHub Copilot',
+            source: 'rpc',
+            provisional: false,
+            updatedAt: new Date(Date.now() - 60_000).toISOString(),
+            staleReason: null,
+            error: null,
+            windows: [{ id: 'chat', label: 'Chat', usedPercent: 5, remainingPercent: 95, resetsAt: future }],
+          },
+        },
+      },
+    }))
+
+    let envCalls = 0
+    let releaseCacheEnv!: () => void
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => {
+        envCalls++
+        if (envCalls === 1) {
+          await new Promise<void>((resolve) => { releaseCacheEnv = resolve })
+        }
+        return { env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }
+      },
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => cli === 'copilot',
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      fetchCopilotQuota: async () => ({
+        quotaSnapshots: {
+          chat: { entitlementRequests: 200, usedRequests: 196, remainingPercentage: 2, hasQuota: true, resetDate: future },
+        },
+      }),
+    })
+
+    const startPromise = svc.start()
+    try {
+      await new Promise((r) => setTimeout(r, 40))
+      const liveState = await svc.refresh('copilot', { manual: true })
+      assert.equal(liveState.snapshots.copilot.source, 'rpc')
+      assert.equal(liveState.snapshots.copilot.windows[0]?.usedPercent, 98)
+      assert.equal(evaluateCliQuotaSeverity(liveState.snapshots.copilot).severity, 'critical')
+
+      releaseCacheEnv()
+      await startPromise
+      const afterStart = svc.snapshot().snapshots.copilot
+      assert.equal(afterStart.source, 'rpc')
+      assert.equal(afterStart.provisional, false)
+      assert.equal(afterStart.windows[0]?.usedPercent, 98)
+      assert.equal(evaluateCliQuotaSeverity(afterStart).severity, 'critical')
     } finally {
       await svc.stop()
     }

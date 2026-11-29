@@ -3224,19 +3224,23 @@ async function startOtherCliTab(
     // Before the checks below: they must hold after this wait too, or two launches could both pass the tab limit.
     configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
     if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
-      const prep = await cliQuotaService.prepareStatusLineSpawn({
-        tabId: id,
-        cli,
-        cwd,
-        trustFolders: worktreeRoot ? [cwd, profile.path] : [cwd],
-        helpText: await otherCliHelp(resolution),
-        existingArgs: configArgs,
-        deferDiagnostic: true,
-      }).catch(() => ({ prepared: null, skipReason: null }))
-      quotaSkipReason = prep.skipReason
-      if (prep.prepared) {
-        quotaSpawn = prep.prepared
-        configArgs = [...configArgs, ...quotaSpawn.args]
+      if (!desktopConfig.showCliUsage) {
+        quotaSkipReason = 'disabled'
+      } else {
+        const prep = await cliQuotaService.prepareStatusLineSpawn({
+          tabId: id,
+          cli,
+          cwd,
+          trustFolders: worktreeRoot ? [cwd, profile.path] : [cwd],
+          helpText: await otherCliHelp(resolution),
+          existingArgs: configArgs,
+          deferDiagnostic: true,
+        }).catch(() => ({ prepared: null, skipReason: null }))
+        quotaSkipReason = prep.skipReason
+        if (prep.prepared) {
+          quotaSpawn = prep.prepared
+          configArgs = [...configArgs, ...quotaSpawn.args]
+        }
       }
     }
   } catch (error) {
@@ -7730,19 +7734,23 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       let quotaSpawn: PreparedStatusLineSpawn | null = null
       let quotaSkipReason: StatusLineBridgeSkipReason | null = null
       if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
-        const prep = await cliQuotaService.prepareStatusLineSpawn({
-          tabId,
-          cli,
-          cwd,
-          trustFolders: linked ? [cwd, savedProfile.path] : [cwd],
-          helpText: await otherCliHelp(resolution),
-          existingArgs: configArgs,
-          deferDiagnostic: true,
-        }).catch(() => ({ prepared: null, skipReason: null }))
-        quotaSkipReason = prep.skipReason
-        if (prep.prepared) {
-          quotaSpawn = prep.prepared
-          configArgs = [...configArgs, ...quotaSpawn.args]
+        if (!desktopConfig.showCliUsage) {
+          quotaSkipReason = 'disabled'
+        } else {
+          const prep = await cliQuotaService.prepareStatusLineSpawn({
+            tabId,
+            cli,
+            cwd,
+            trustFolders: linked ? [cwd, savedProfile.path] : [cwd],
+            helpText: await otherCliHelp(resolution),
+            existingArgs: configArgs,
+            deferDiagnostic: true,
+          }).catch(() => ({ prepared: null, skipReason: null }))
+          quotaSkipReason = prep.skipReason
+          if (prep.prepared) {
+            quotaSpawn = prep.prepared
+            configArgs = [...configArgs, ...quotaSpawn.args]
+          }
         }
       }
       let replacement: PtySession

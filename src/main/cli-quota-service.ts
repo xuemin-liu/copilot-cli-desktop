@@ -288,7 +288,7 @@ export class CliQuotaService {
   private readonly seenTelemetryTabs = new Set<string>()
   private readonly noTelemetryTabs = new Map<string, StatusLineCli>()
   private readonly pendingTurnTabs = new Map<string, { cli: StatusLineCli; sawOutput: boolean; timer: NodeJS.Timeout | null }>()
-  private readonly tabInputState = new Map<string, { inBracketedPaste: boolean; draft: string }>()
+  private readonly tabInputState = new Map<string, { inBracketedPaste: boolean; draft: string; recalled: boolean; afterSlashCommand: boolean }>()
   private readonly tabSkipDiagnostics = new Map<string, { cli: StatusLineCli; message: string }>()
   private pollTimer: NodeJS.Timeout | null = null
   private startupTimer: NodeJS.Timeout | null = null
@@ -590,17 +590,28 @@ export class CliQuotaService {
     if (!text) return
     let state = this.tabInputState.get(tabId)
     if (!state) {
-      state = { inBracketedPaste: false, draft: '' }
+      state = { inBracketedPaste: false, draft: '', recalled: false, afterSlashCommand: false }
       this.tabInputState.set(tabId, state)
     }
     const appendDraft = (ch: string): void => {
+      state.recalled = false
+      state.afterSlashCommand = false
       if (state.draft.length < 256) state.draft += ch
     }
     const submitDraft = (): void => {
       const trimmed = state.draft.trimStart()
+      const wasRecalled = state.recalled && !state.afterSlashCommand
       state.draft = ''
-      if (trimmed.length > 0 && !trimmed.startsWith('/')) {
-        this.noteTabPromptSubmitted(tabId, cli)
+      state.recalled = false
+      if (trimmed.length > 0) {
+        state.afterSlashCommand = trimmed.startsWith('/')
+        // Ignore slash commands (`/help`) and Claude local shell commands (`! echo hi`).
+        if (!trimmed.startsWith('/') && !trimmed.startsWith('!')) {
+          this.noteTabPromptSubmitted(tabId, cli)
+        }
+      } else {
+        state.afterSlashCommand = false
+        if (wasRecalled) this.noteTabPromptSubmitted(tabId, cli)
       }
     }
     for (let i = 0; i < text.length;) {
@@ -633,16 +644,28 @@ export class CliQuotaService {
         const rest = text.slice(i)
         const csi = CSI_SEQ_PREFIX.exec(rest)
         if (csi) {
+          const seq = csi[0]
           // Plain Kitty Enter (`\x1b[13u` / `\x1b[13;1u`) submits; modified Enter (Shift/Alt/Ctrl) does not.
-          if (csi[0] === '\x1b[13u' || csi[0] === '\x1b[13;1u') submitDraft()
-          i += csi[0].length
+          if (seq === '\x1b[13u' || seq === '\x1b[13;1u') {
+            submitDraft()
+          } else if ((seq === '\x1b[A' || seq === '\x1b[B') && state.draft.length === 0 && !state.afterSlashCommand) {
+            // Up/Down on an empty prompt recalls a prompt from command history (not while navigating a slash menu).
+            state.recalled = true
+          }
+          i += seq.length
           continue
         }
         const ss3 = SS3_SEQ_PREFIX.exec(rest)
         if (ss3) {
-          i += ss3[0].length
+          const seq = ss3[0]
+          if ((seq === '\x1bOA' || seq === '\x1bOB') && state.draft.length === 0 && !state.afterSlashCommand) {
+            state.recalled = true
+          }
+          i += seq.length
           continue
         }
+        // Standalone Esc dismisses an open slash-command dialog.
+        state.afterSlashCommand = false
         i++
         continue
       }
@@ -659,6 +682,8 @@ export class CliQuotaService {
       }
       if (ch === '\x03' || ch === '\x04') {
         state.draft = ''
+        state.recalled = false
+        state.afterSlashCommand = false
         this.clearPendingTurn(tabId)
         i++
         continue
@@ -666,11 +691,13 @@ export class CliQuotaService {
       if (ch === '\x15') {
         const lastNl = state.draft.lastIndexOf('\n')
         state.draft = lastNl >= 0 ? state.draft.slice(0, lastNl + 1) : ''
+        state.recalled = false
         i++
         continue
       }
       if (ch === '\x7f' || ch === '\b') {
         state.draft = state.draft.slice(0, -1)
+        state.recalled = false
         i++
         continue
       }
@@ -849,11 +876,10 @@ export class CliQuotaService {
       ? parseClaudeStatusLineQuota(event.payload, event.observedAt)
       : parseAntigravityStatusLineQuota(event.payload, event.observedAt)
     if (!parsed) {
-      // Only treat an empty status-line payload as missing telemetry when there is evidence of an actual turn
-      // (either the CLI reported API response metadata or the user submitted a prompt in this tab).
-      // Startup/resume/mode-toggle callbacks before the first API response omit quota fields and stay awaiting-session.
-      const apiResponded = event.payload.apiResponded === true
-      if ((apiResponded || this.pendingTurnTabs.has(event.tabId)) && !this.seenTelemetryTabs.has(event.tabId)) {
+      // Only treat an empty status-line payload as missing telemetry when the CLI reported explicit API response
+      // evidence (`apiResponded: true`). Startup/resume/permission-mode callbacks omit response metadata and must
+      // leave any pending turn open for the completion path.
+      if (event.payload.apiResponded === true && !this.seenTelemetryTabs.has(event.tabId)) {
         this.noteTabActivityCompleted(event.tabId, event.cli)
       }
       return
@@ -895,9 +921,13 @@ export class CliQuotaService {
       if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') return
       const env = this.baseEnv()
       const copEnv = await this.deps.getCopilotEnv().catch(() => null)
+      if (this.closed || !this.enabled) return
       for (const cli of SESSION_CLIS) {
         const entry = parsed.entries[cli]
         if (!entry || typeof entry.contextHash !== 'string' || !entry.snapshot || entry.snapshot.cli !== cli) continue
+        const existing = this.snapshots[cli]
+        // Never overwrite live RPC/statusline results or newer data that arrived while startup awaited env resolution.
+        if (existing.source !== 'none' || existing.updatedAt !== null || existing.windows.length > 0) continue
         const expectedHash = cli === 'copilot'
           ? (copEnv ? this.computeCopilotContextHash(copEnv.env, copEnv.providerType, copEnv.offline) : null)
           : this.computeContextHashForOtherCli(cli, env)
