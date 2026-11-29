@@ -2467,6 +2467,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
     const profileId = tabsState.tabs.find((tab) => tab.id === id)?.workspaceProfileId
     if (profileId) gitService?.requestRefresh(profileId)
     if (session.activity === 'idle') observe(refreshSessionNames(), 'Could not read session names')
+    // A turn that ended (an abort, say) took any approval it asked for with it: the next Enter is no answer to one.
+    if (session.activity === 'idle') promptDrafts.get(id)?.approvalEnded()
     if (session.activity === 'idle') onMeetingIdle(id)
     if (session.activity === 'idle') noteTurn((turns) => turns.idle(id))
     if (session.activity === 'idle') {

@@ -253,6 +253,9 @@ export class PromptDraft {
    * Enter, which answers the approval, from counting as a prompt sent. */
   suppressContext(): void { this.contextText = null; this.answeringApproval = true }
 
+  /** The turn that asked for an approval ended without it being answered here: the next Enter sends a prompt again. */
+  approvalEnded(): void { this.answeringApproval = false }
+
   private noteContextText(text: string): void {
     if (text === '\r' || text === '\x03') { this.contextText = ''; return }
     if (this.contextText === null) return
