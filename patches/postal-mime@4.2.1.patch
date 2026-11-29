@@ -1,5 +1,5 @@
 diff --git a/dist/cjs/mime-node.js b/dist/cjs/mime-node.js
-index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..29ec6863edc30cc1875b6c3742ad8b5e3414dc1b 100644
+index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..0337996e9ed10ec25460177e1b3ac1ae0b9bef24 100644
 --- a/dist/cjs/mime-node.js
 +++ b/dist/cjs/mime-node.js
 @@ -59,6 +59,7 @@ const CONTENT_HEADERS = new Set([
@@ -24,6 +24,16 @@ index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..29ec6863edc30cc1875b6c3742ad8b5e
          // The decoder buffers every body line it received, so keeping it around
          // retains a second copy of the content for the lifetime of the node.
          // Nothing reads it once the node is finished, so release it here.
+@@ -666,6 +672,9 @@ class MimeNode {
+                 // add line to body. processHeaders installs a decoder before the state
+                 // becomes body, and the only time the decoder is released is finalize,
+                 // which moves the state on to finished, so the guard only narrows the type
++                if (this.contentType.multipart && this.multipartLineBreakWidth === undefined && lineBreak.at(-1) === 0x0a) {
++                    this.preambleLineBreakWidth = lineBreak.length;
++                }
+                 if (this.contentDecoder) {
+                     this.contentDecoder.update(line, lineBreak);
+                 }
 diff --git a/dist/cjs/pass-through-decoder.js b/dist/cjs/pass-through-decoder.js
 index 755a1a713eedabc521e9dc50da76f4f469db3e69..a916e1d39cb84e1f0028f6cb5d1755e07bbb4fac 100644
 --- a/dist/cjs/pass-through-decoder.js
@@ -46,7 +56,7 @@ index 755a1a713eedabc521e9dc50da76f4f469db3e69..a916e1d39cb84e1f0028f6cb5d1755e0
                  this.runEnd += pending.byteLength;
              }
 diff --git a/dist/cjs/postal-mime.js b/dist/cjs/postal-mime.js
-index 18cbc21c7ef664ac8183248b289e7de5dca13d72..076046ef64c7b124371ac51184489bb68ea18aa7 100644
+index 18cbc21c7ef664ac8183248b289e7de5dca13d72..1e3ff9dd0965d1e6c5c948e45cacc18d4958e67c 100644
 --- a/dist/cjs/postal-mime.js
 +++ b/dist/cjs/postal-mime.js
 @@ -48,8 +48,6 @@ function renderEntry(textEntry, textType, convert) {
@@ -58,12 +68,14 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..076046ef64c7b124371ac51184489bb6
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -155,10 +153,13 @@ class PostalMime {
+@@ -155,10 +153,15 @@ class PostalMime {
              else {
                  // finalize any open child nodes (should be just one though)
                  await match.node.finalizeChildNodes(true);
-+                // The first opening delimiter establishes the framing of its multipart.
-+                const boundaryLineBreakWidth = (match.node.multipartLineBreakWidth ??= lineBreak.at(-1) === 0x0a ? lineBreak.length : 2);
++                // The CRLF leading into the first delimiter is part of it. A preamble
++                // makes that width observable without inspecting the attachment payload.
++                const openingWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
++                const boundaryLineBreakWidth = (match.node.multipartLineBreakWidth ??= match.node.preambleLineBreakWidth ?? openingWidth);
                  this.currentNode = new mime_node_js_1.default({
                      postalMime: this,
                      parentNode: match.node,
@@ -73,7 +85,7 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..076046ef64c7b124371ac51184489bb6
                  });
              }
              if (isFinal) {
-@@ -195,12 +196,11 @@ class PostalMime {
+@@ -195,12 +198,11 @@ class PostalMime {
                  };
              }
          }
@@ -90,7 +102,7 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..076046ef64c7b124371ac51184489bb6
          };
      }
      // Records a text part or a nested message under the node that selects it
-@@ -323,15 +323,8 @@ class PostalMime {
+@@ -323,15 +325,8 @@ class PostalMime {
                  if (node.contentType.parsed.params.method) {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
@@ -109,7 +121,7 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..076046ef64c7b124371ac51184489bb6
              }
              // Regular attachments
 diff --git a/dist/esm/mime-node.js b/dist/esm/mime-node.js
-index 59c5fd195d6e58276e6957816d0653a8f7866ace..ee049a821da336bb5f3cf7c6f53e60a37ddf182c 100644
+index 59c5fd195d6e58276e6957816d0653a8f7866ace..e92895623404b69e0e0bcb977008d964c931ee55 100644
 --- a/dist/esm/mime-node.js
 +++ b/dist/esm/mime-node.js
 @@ -54,6 +54,7 @@ const CONTENT_HEADERS = new Set([
@@ -134,6 +146,16 @@ index 59c5fd195d6e58276e6957816d0653a8f7866ace..ee049a821da336bb5f3cf7c6f53e60a3
          // The decoder buffers every body line it received, so keeping it around
          // retains a second copy of the content for the lifetime of the node.
          // Nothing reads it once the node is finished, so release it here.
+@@ -661,6 +667,9 @@ export default class MimeNode {
+                 // add line to body. processHeaders installs a decoder before the state
+                 // becomes body, and the only time the decoder is released is finalize,
+                 // which moves the state on to finished, so the guard only narrows the type
++                if (this.contentType.multipart && this.multipartLineBreakWidth === undefined && lineBreak.at(-1) === 0x0a) {
++                    this.preambleLineBreakWidth = lineBreak.length;
++                }
+                 if (this.contentDecoder) {
+                     this.contentDecoder.update(line, lineBreak);
+                 }
 diff --git a/dist/esm/pass-through-decoder.js b/dist/esm/pass-through-decoder.js
 index 4d493af67ed6aecf6c6d306f012099d58c7a5944..da3e809cff8f9ca48e11613e135a678f42062721 100644
 --- a/dist/esm/pass-through-decoder.js
@@ -156,7 +178,7 @@ index 4d493af67ed6aecf6c6d306f012099d58c7a5944..da3e809cff8f9ca48e11613e135a678f
                  this.runEnd += pending.byteLength;
              }
 diff --git a/dist/esm/postal-mime.js b/dist/esm/postal-mime.js
-index 3bf437a165fa4050bf371a2970b4222c313143a9..51d04bd1023bdb81d148c5b0561e5151433407d9 100644
+index 3bf437a165fa4050bf371a2970b4222c313143a9..b3ef45b20b3016ea5e2bef57e9bf981723549ceb 100644
 --- a/dist/esm/postal-mime.js
 +++ b/dist/esm/postal-mime.js
 @@ -41,8 +41,6 @@ function renderEntry(textEntry, textType, convert) {
@@ -168,12 +190,14 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..51d04bd1023bdb81d148c5b0561e5151
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -148,10 +146,13 @@ export default class PostalMime {
+@@ -148,10 +146,15 @@ export default class PostalMime {
              else {
                  // finalize any open child nodes (should be just one though)
                  await match.node.finalizeChildNodes(true);
-+                // The first opening delimiter establishes the framing of its multipart.
-+                const boundaryLineBreakWidth = (match.node.multipartLineBreakWidth ??= lineBreak.at(-1) === 0x0a ? lineBreak.length : 2);
++                // The CRLF leading into the first delimiter is part of it. A preamble
++                // makes that width observable without inspecting the attachment payload.
++                const openingWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
++                const boundaryLineBreakWidth = (match.node.multipartLineBreakWidth ??= match.node.preambleLineBreakWidth ?? openingWidth);
                  this.currentNode = new MimeNode({
                      postalMime: this,
                      parentNode: match.node,
@@ -183,7 +207,7 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..51d04bd1023bdb81d148c5b0561e5151
                  });
              }
              if (isFinal) {
-@@ -188,12 +189,11 @@ export default class PostalMime {
+@@ -188,12 +191,11 @@ export default class PostalMime {
                  };
              }
          }
@@ -200,7 +224,7 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..51d04bd1023bdb81d148c5b0561e5151
          };
      }
      // Records a text part or a nested message under the node that selects it
-@@ -316,15 +316,8 @@ export default class PostalMime {
+@@ -316,15 +318,8 @@ export default class PostalMime {
                  if (node.contentType.parsed.params.method) {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
@@ -219,7 +243,7 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..51d04bd1023bdb81d148c5b0561e5151
              }
              // Regular attachments
 diff --git a/src/mime-node.ts b/src/mime-node.ts
-index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..0c49a18b0a0f421949cc2b778f92770b5fa960f7 100644
+index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..3473cf2d99254c66ab447f28af421d65f5801064 100644
 --- a/src/mime-node.ts
 +++ b/src/mime-node.ts
 @@ -18,6 +18,7 @@ export interface MimeNodeOptions {
@@ -230,12 +254,13 @@ index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..0c49a18b0a0f421949cc2b778f92770b
  }
  
  type ContentDecoder = PassThroughDecoder | Base64Decoder | QPDecoder;
-@@ -92,12 +93,15 @@ export default class MimeNode {
+@@ -92,12 +93,16 @@ export default class MimeNode {
      contentDescription?: string | undefined;
      headers: Header[];
      rawHeaderLines: HeaderLine[];
 +    boundaryLineBreakWidth: number;
 +    multipartLineBreakWidth?: number;
++    preambleLineBreakWidth?: number;
      contentDecoder: ContentDecoder | null;
      /** decoded body, set by finalize() */
      content: ArrayBuffer | null;
@@ -246,7 +271,7 @@ index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..0c49a18b0a0f421949cc2b778f92770b
  
          this.postalMime = options.postalMime;
  
-@@ -195,7 +199,12 @@ export default class MimeNode {
+@@ -195,7 +200,12 @@ export default class MimeNode {
  
          await this.finalizeChildNodes(boundaryEnded);
  
@@ -260,6 +285,16 @@ index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..0c49a18b0a0f421949cc2b778f92770b
  
          // The decoder buffers every body line it received, so keeping it around
          // retains a second copy of the content for the lifetime of the node.
+@@ -779,6 +789,9 @@ export default class MimeNode {
+                 // add line to body. processHeaders installs a decoder before the state
+                 // becomes body, and the only time the decoder is released is finalize,
+                 // which moves the state on to finished, so the guard only narrows the type
++                if (this.contentType.multipart && this.multipartLineBreakWidth === undefined && lineBreak.at(-1) === 0x0a) {
++                    this.preambleLineBreakWidth = lineBreak.length;
++                }
+                 if (this.contentDecoder) {
+                     this.contentDecoder.update(line, lineBreak);
+                 }
 diff --git a/src/pass-through-decoder.ts b/src/pass-through-decoder.ts
 index dfcf1b05b85fb4ab1b0b6af9604311e479ba8a30..d364fc590fa1733c3a5f9a101af56838dce3a12b 100644
 --- a/src/pass-through-decoder.ts
@@ -282,7 +317,7 @@ index dfcf1b05b85fb4ab1b0b6af9604311e479ba8a30..d364fc590fa1733c3a5f9a101af56838
                  this.runEnd += pending.byteLength;
              } else {
 diff --git a/src/postal-mime.ts b/src/postal-mime.ts
-index 69e275de0c73e05e5707ecbf7f0d517108be6193..6b4eb3d259210f7a0ab71bc7138e6ad8cbfdc231 100644
+index 69e275de0c73e05e5707ecbf7f0d517108be6193..c791e5379b1d4b74bc07d053100f2995a394b49d 100644
 --- a/src/postal-mime.ts
 +++ b/src/postal-mime.ts
 @@ -75,9 +75,6 @@ function renderEntry(textEntry: TextEntryItem, textType: TextType, convert: bool
@@ -295,12 +330,14 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..6b4eb3d259210f7a0ab71bc7138e6ad8
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -257,11 +254,14 @@ export default class PostalMime {
+@@ -257,11 +254,16 @@ export default class PostalMime {
              } else {
                  // finalize any open child nodes (should be just one though)
                  await match.node.finalizeChildNodes(true);
-+                // The first opening delimiter establishes the framing of its multipart.
-+                const boundaryLineBreakWidth = (match.node.multipartLineBreakWidth ??= lineBreak.at(-1) === 0x0a ? lineBreak.length : 2);
++                // The CRLF leading into the first delimiter is part of it. A preamble
++                // makes that width observable without inspecting the attachment payload.
++                const openingWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
++                const boundaryLineBreakWidth = (match.node.multipartLineBreakWidth ??= match.node.preambleLineBreakWidth ?? openingWidth);
  
                  this.currentNode = new MimeNode({
                      postalMime: this,
@@ -311,7 +348,7 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..6b4eb3d259210f7a0ab71bc7138e6ad8
                  });
              }
  
-@@ -290,14 +290,11 @@ export default class PostalMime {
+@@ -290,14 +292,11 @@ export default class PostalMime {
      readLine(): { bytes: Uint8Array<ArrayBuffer>; lineBreak: Uint8Array<ArrayBuffer>; done: boolean } {
          let startPos = this.readPos;
          let endPos = this.readPos;
@@ -326,7 +363,7 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..6b4eb3d259210f7a0ab71bc7138e6ad8
              if (c === 0x0a) {
                  return {
                      bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
-@@ -307,12 +304,11 @@ export default class PostalMime {
+@@ -307,12 +306,11 @@ export default class PostalMime {
              }
          }
  
@@ -343,7 +380,7 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..6b4eb3d259210f7a0ab71bc7138e6ad8
          };
      }
  
-@@ -455,15 +451,8 @@ export default class PostalMime {
+@@ -455,15 +453,8 @@ export default class PostalMime {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
  

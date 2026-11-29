@@ -239,6 +239,10 @@ test('attachments preserve real EOF bytes and parse messages with doubled carria
     for (const newline of ['\n', '\r\n', '\r\r\n']) {
       await verify(multipart('7bit', 'notes').replaceAll('\r\n', newline), 'notes', 'Body text')
       await verify(multipart('binary', 'notes\r').replaceAll('\r\n', newline), 'notes\r', 'Body text')
+      const withPreamble = multipart('binary', 'notes\r').replace('\r\n\r\n--b', '\r\n\r\nPreamble\r\n--b').replaceAll('\r\n', newline)
+      for (const suffix of ['\n', '\r\n', '\r\r\n']) {
+        await verify(withPreamble.replace(`Preamble${newline}--b${newline}`, `Preamble${newline}--b${suffix}`), 'notes\r', 'Body text')
+      }
     }
     const attachmentHeaders = part('text/plain', 'binary')
     const lfHeaders = attachmentHeaders.replaceAll('\r\n', '\n')
