@@ -152,7 +152,10 @@ const chunks = [];
 let capturedBytes = 0;
 let truncated = false;
 
-function hasApiResponse(obj) {
+function hasApiResponse(cli, obj) {
+  if (cli === 'antigravity' && typeof obj.agent_state === 'string' && obj.agent_state.toLowerCase() !== 'idle') {
+    return false;
+  }
   if (obj.cost && typeof obj.cost === 'object' && typeof obj.cost.total_api_duration_ms === 'number' && obj.cost.total_api_duration_ms > 0) {
     return true;
   }
@@ -172,7 +175,7 @@ function sanitize(cli, raw) {
   let obj;
   try { obj = JSON.parse(raw); } catch { return null; }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-  const emptyResult = hasApiResponse(obj) ? { apiResponded: true } : {};
+  const emptyResult = hasApiResponse(cli, obj) ? { apiResponded: true } : {};
   if (cli === 'claude') {
     const limits = obj.rate_limits;
     if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return emptyResult;

@@ -287,6 +287,8 @@ export class CliQuotaService {
   private pollTimer: NodeJS.Timeout | null = null
   private startupTimer: NodeJS.Timeout | null = null
   private expiryTimer: NodeJS.Timeout | null = null
+  private cacheLoaded = false
+  private pendingPersistAfterLoad = false
   private persistQueue = Promise.resolve()
 
   constructor(private readonly deps: CliQuotaServiceDeps) {
@@ -489,6 +491,11 @@ export class CliQuotaService {
       return
     }
     await this.bridge.start()
+    if (!this.cacheLoaded) {
+      const startVersions = { ...this.snapshotVersions }
+      await this.loadPersistedCache(startVersions)
+      await this.seedCodexFromRollout(startVersions.codex)
+    }
     this.startPollingTimer()
     this.scheduleExpiryTimer()
     this.emitState()
@@ -762,10 +769,22 @@ export class CliQuotaService {
       }
     } catch {
       // Missing or malformed cache is ignored cleanly; live fetches rebuild it.
+    } finally {
+      if (!this.closed && this.enabled) {
+        this.cacheLoaded = true
+        if (this.pendingPersistAfterLoad) {
+          this.pendingPersistAfterLoad = false
+          this.queuePersist()
+        }
+      }
     }
   }
 
   private queuePersist(): void {
+    if (!this.cacheLoaded) {
+      this.pendingPersistAfterLoad = true
+      return
+    }
     const entries: Partial<Record<SessionCli, PersistedQuotaEntry>> = {}
     for (const cli of SESSION_CLIS) {
       const hash = this.contextHashes[cli]

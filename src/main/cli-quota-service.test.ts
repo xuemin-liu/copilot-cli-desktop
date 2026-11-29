@@ -801,14 +801,16 @@ test('status-line tabs stay awaiting-session until explicit completion or quota 
 test('startup persisted cache load does not overwrite a live quota refresh that completes concurrently', async () => {
   await withTempDir(async (dir) => {
     const copHome = join(dir, 'cop')
+    const claudeHome = join(dir, 'claude-home')
     const { quotaContextHash } = await import('./cli-quota-parse.js')
-    const contextHash = quotaContextHash('copilot', { copilotHome: copHome, providerType: 'github', offline: '0' })
+    const copContextHash = quotaContextHash('copilot', { copilotHome: copHome, providerType: 'github', offline: '0' })
+    const claudeContextHash = quotaContextHash('claude', { claudeConfigDir: claudeHome })
     const future = new Date(Date.now() + 3_600_000).toISOString()
     await writeFile(join(dir, 'cli-quotas.json'), JSON.stringify({
       version: 1,
       entries: {
         copilot: {
-          contextHash,
+          contextHash: copContextHash,
           snapshot: {
             cli: 'copilot',
             installed: true,
@@ -821,6 +823,20 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
             windows: [{ id: 'chat', label: 'Chat', usedPercent: 5, remainingPercent: 95, resetsAt: future }],
           },
         },
+        claude: {
+          contextHash: claudeContextHash,
+          snapshot: {
+            cli: 'claude',
+            installed: true,
+            planLabel: 'Claude Max',
+            source: 'statusline',
+            provisional: false,
+            updatedAt: new Date(Date.now() - 60_000).toISOString(),
+            staleReason: null,
+            error: null,
+            windows: [{ id: 'five_hour', label: '5h', usedPercent: 60, remainingPercent: 40, resetsAt: future }],
+          },
+        },
       },
     }))
 
@@ -830,6 +846,7 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       userDataDir: dir,
       initialEnabled: true,
       skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
       getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
       getCopilotEnv: async () => {
         envCalls++
@@ -859,13 +876,36 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
 
       releaseCacheEnv()
       await startPromise
-      const afterStart = svc.snapshot().snapshots.copilot
-      assert.equal(afterStart.source, 'rpc')
-      assert.equal(afterStart.provisional, false)
-      assert.equal(afterStart.windows[0]?.usedPercent, 98)
-      assert.equal(evaluateCliQuotaSeverity(afterStart).severity, 'critical')
+      const afterStart = svc.snapshot()
+      assert.equal(afterStart.snapshots.copilot.source, 'rpc')
+      assert.equal(afterStart.snapshots.copilot.provisional, false)
+      assert.equal(afterStart.snapshots.copilot.windows[0]?.usedPercent, 98)
+      assert.equal(evaluateCliQuotaSeverity(afterStart.snapshots.copilot).severity, 'critical')
+      assert.equal(afterStart.snapshots.claude.windows[0]?.usedPercent, 60)
     } finally {
       await svc.stop()
+    }
+
+    // Reopening the service must retain BOTH the refreshed Copilot 98% and Claude's previously persisted 60%.
+    const svc2 = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svc2.start()
+    try {
+      const reopened = svc2.snapshot()
+      assert.equal(reopened.snapshots.copilot.windows[0]?.usedPercent, 98)
+      assert.equal(reopened.snapshots.claude.windows[0]?.usedPercent, 60)
+    } finally {
+      await svc2.stop()
     }
   })
 

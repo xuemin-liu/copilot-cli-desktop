@@ -558,6 +558,40 @@ test('bridge distinguishes startup payloads from post-API payloads without rate_
       assert.deepEqual(events[1]?.payload, { apiResponded: true })
 
       await prepared.cleanupFiles()
+
+      // Antigravity: working callback with token counts and no quota must NOT emit apiResponded;
+      // idle callback with token counts and no quota DOES emit { apiResponded: true }.
+      const agyHome = join(dir, 'gemini', 'antigravity-cli')
+      await mkdir(agyHome, { recursive: true })
+      const { prepared: agyPrepared } = await bridge.prepareSpawn({
+        tabId: 'tab-agy-state',
+        cli: 'antigravity',
+        cwd,
+        contextKey: 'ctx-agy-state',
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(agyPrepared)
+      const agyConfigPath = agyPrepared.args[1]!.replace(/-settings\.json$/, '-bridge.json')
+
+      const workingRun = await runNodeAsync([bridgeJs, agyConfigPath], JSON.stringify({
+        agent_state: 'working',
+        context_window: { current_usage: { input_tokens: 512 } },
+      }))
+      assert.equal(workingRun.status, 0, workingRun.stderr)
+      assert.equal(events.length, 3)
+      assert.deepEqual(events[2]?.payload, {})
+
+      const idleRun = await runNodeAsync([bridgeJs, agyConfigPath], JSON.stringify({
+        agent_state: 'idle',
+        context_window: { current_usage: { input_tokens: 512 } },
+      }))
+      assert.equal(idleRun.status, 0, idleRun.stderr)
+      assert.equal(events.length, 4)
+      assert.deepEqual(events[3]?.payload, { apiResponded: true })
+
+      await agyPrepared.cleanupFiles()
     } finally {
       await bridge.stop()
     }
