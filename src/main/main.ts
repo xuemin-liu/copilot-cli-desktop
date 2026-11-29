@@ -4078,12 +4078,12 @@ const guestDeps: GuestDeps = {
     const view = meetingHub.views().find((meeting) => meeting.id === seat.meetingId)
     return view ? meetingWaitingOn(view, seat.id) : null
   },
-  changes: async (seat) => {
+  changes: async (seat, signal) => {
     const runner = await meetingGitRunner()
     if (!runner) throw new Error('Git is not available on this computer, so no changes can be attached.')
-    return folderChanges(seat.folder!, { runner, trust: gitTrustStore() })
+    return folderChanges(seat.folder!, { runner, trust: gitTrustStore(), ...(signal ? { signal } : {}) })
   },
-  approveChanges: (seat) => seat.folder === null ? Promise.resolve(false) : meetingGrants().attachChanges(seat.name, seat.folder),
+  approveChanges: (seat) => seat.folder === null ? Promise.resolve('denied' as const) : meetingGrants().attachChanges(seat.name, seat.folder),
   approveMaterial: (seat) => meetingGrants().readChanges(seat.name, seat.meetingId),
   canonicalFolder: (folder) => realPathNative(folder),
   checkFolder: async (folder) => {

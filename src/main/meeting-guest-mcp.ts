@@ -4,7 +4,7 @@ import { isJsonType, readBody } from './form-body.js'
 import { MEETING_ID_PATTERN } from './meeting.js'
 import { MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import {
-  cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS,
+  cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS, startOutcome,
   type GuestCommand, type GuestDeps, type GuestMailbox, type GuestSeat,
 } from './meeting-guests.js'
 import { CODEX_THREAD_PATTERN, GUEST_WAKE_PATH, guestWakeCommand, guestWakeRequest, guestWatchText, isClaudeCodeClient, isCodexClient } from './meeting-guest-wake.js'
@@ -752,6 +752,21 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     if (!seat) return toolText('This invitation is not known to the desktop. Ask the person for a new one.', true)
     if (name === 'meeting_join' && seat.kind === 'host' && seat.meetingId === '') return toolText('This is a host invitation: call meeting_start with it.', true)
     if (name === 'meeting_start' && seat.kind === 'reviewer') return toolText('This invitation is for reviewing: call meeting_join with it.', true)
+    // Another call (another session, or the helper) is starting this invitation's meeting. This one waits for it without
+    // taking the seat, then follows how it went: it binds only to a meeting that opened.
+    if (name === 'meeting_start' && seat.kind === 'host' && seat.meetingId === '' && seat.closed === null && mailbox.startRunning(seat.id)) {
+      await mailbox.startDone(seat.id, sessions.startAnswerMs, signal)
+      if (signal?.aborted) return toolText('The call was cancelled.', true)
+      if (seat.closed === null && seat.meetingId !== '') {
+        session.seatId = seat.id
+        session.seatKey = null
+        forgetOtherStart(session)
+        mailbox.seen(seat, 'mcp')
+        return toolText(joinedText(seat))
+      }
+      const outcome = startOutcome(mailbox, seat, 'mcp', 'call meeting_start with this invitation again now', 'call meeting_start with this invitation again now')
+      return toolText(outcome.message, !outcome.ok)
+    }
     session.seatId = seat.id
     session.seatKey = null
     forgetOtherStart(session)
