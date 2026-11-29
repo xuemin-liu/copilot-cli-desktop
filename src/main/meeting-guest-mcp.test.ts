@@ -175,7 +175,7 @@ interface HttpAnswer { status: number; body: string; headers: Record<string, str
 
 function http(port: number, method: string, headers: Record<string, string>, body?: string, path = '/mcp', signal?: AbortSignal): Promise<HttpAnswer> {
   return new Promise((resolveCall, reject) => {
-    const outgoing = request({ host: '127.0.0.1', port, path, method, headers, signal }, (response) => {
+    const outgoing = request({ host: '127.0.0.1', port, path, method, headers, signal, agent: false }, (response) => {
       const chunks: Buffer[] = []
       response.on('data', (chunk: Buffer) => chunks.push(chunk))
       response.on('end', () => resolveCall({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8'), headers: response.headers }))
@@ -1125,10 +1125,27 @@ test('a waiting meeting_next gets the start result before a Claude wake can ask 
     await until(() => mailbox.watching(seat.id), 'the same connection is now watching the meeting')
     mailbox.woke(seat.id)
     assert.match((await wake).body, /Meeting K7QF has a message for you\. Call meeting_next/)
-    const reconnected = client.wake(path)
+
+    const port = Number(new URL(server.url()!).port)
+    const dropped = assert.rejects(client.wake(path), { code: 'ECONNRESET' })
     await until(() => mailbox.watching(seat.id), 'curl can reconnect using the same key')
-    mailbox.woke(seat.id)
-    assert.match((await reconnected).body, /Meeting K7QF has a message for you/)
+    const saved = mailbox.serialize()
+    assert.equal(saved.includes(path.split('/').at(-1)!), false, 'the raw wake key is not saved')
+    await server.close()
+    await dropped
+
+    const restored = new GuestMailbox(realTimers)
+    restored.restore(JSON.parse(saved))
+    const restarted = new GuestMcpServer(restored, deps)
+    try {
+      assert.equal(await restarted.listen(port), port)
+      const reconnected = http(port, 'POST', {}, undefined, path)
+      await until(() => restored.watching(seat.id), 'the same curl URL watches the restored seat before an MCP session reconnects')
+      restored.woke(seat.id)
+      assert.match((await reconnected).body, /Meeting K7QF has a message for you/)
+    } finally {
+      await restarted.close()
+    }
   } finally {
     folder.settle(null)
     await server.close()

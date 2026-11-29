@@ -224,8 +224,6 @@ interface StartWake {
   key: string
   asks: number
   watch: ((end: StartWakeEnd) => void) | null
-  /** The same command now follows the open seat, including if curl reconnects. */
-  followsSeat: boolean
 }
 
 type StartWakeEnd = string | GuestSeat | null
@@ -444,7 +442,7 @@ function withWakeRequest(sessions: GuestMcpSessions, session: Session, mailbox: 
 function withStartWakeRequest(sessions: GuestMcpSessions, session: Session, pending: PendingStart, result: unknown, countAsk: (count: () => void) => void): unknown {
   if (session.start !== pending || pending.delivered || !sessions.wakeUrl || !isClaudeCodeClient(session.client)
     || !isRecord(result) || result.isError || !Array.isArray(result.content)) return result
-  const wake = pending.wake ??= { key: `start-${randomBytes(16).toString('hex')}`, asks: 0, watch: null, followsSeat: false }
+  const wake = pending.wake ??= { key: `start-${randomBytes(16).toString('hex')}`, asks: 0, watch: null }
   if (wake.watch || wake.asks >= MAX_WAKE_ASKS) return result
   countAsk(() => { if (session.start === pending && !wake.watch) wake.asks++ })
   return { ...result, content: [...result.content, { type: 'text', text: guestStartWakeRequest(guestWakeCommand(sessions.wakeUrl(wake.key))) }] }
@@ -659,7 +657,7 @@ function finishStartReply(session: Session, mailbox: GuestMailbox, pending: Pend
     const wake = pending.wake
     if (wake) {
       const seat = keepWake ? startWakeSeat(session, mailbox, pending) : null
-      wake.followsSeat = seat !== null
+      if (seat) mailbox.rememberStartWake(seat, wake.key)
       wake.watch?.(seat ?? closedStartWake(mailbox, pending) ?? START_WAKE_DELIVERED)
     }
   } else {
@@ -1153,21 +1151,17 @@ export class GuestMcpServer {
     if (!this.deps.ready()) { response.writeHead(503, { 'cache-control': 'no-store', 'retry-after': '5' }); response.end(); return }
     const gone = new AbortController()
     response.once('close', () => { if (!response.writableFinished) gone.abort(); this.changed() })
-    let seat: GuestSeat | null
-    if (key.startsWith('start-')) {
+    let seat = this.mailbox.seatOfWakeKey(key)
+    if (!seat && key.startsWith('start-')) {
       const start = this.sessions.startForWake(key)
       const wake = start?.pending.wake
       if (!start || !wake) { text(404, START_WAKE_ENDED); return }
-      const end = wake.followsSeat
-        ? startWakeSeat(start.session, this.mailbox, start.pending) ?? closedStartWake(this.mailbox, start.pending) ?? START_WAKE_ENDED
-        : await watchStart(start.session, this.mailbox, start.pending, wake, gone.signal)
+      const end = await watchStart(start.session, this.mailbox, start.pending, wake, gone.signal)
       if (end === null) { response.destroy(); return }
       if (typeof end === 'string') { text(200, end); return }
       seat = end
-    } else {
-      seat = this.mailbox.seatOfWakeKey(key)
-      if (!seat) { text(404, 'This wake-up belongs to no meeting seat any more; there is nothing to wait for.'); return }
     }
+    if (!seat) { text(404, 'This wake-up belongs to no meeting seat any more; there is nothing to wait for.'); return }
     const watching = this.mailbox.watch(seat.id, gone.signal)
     this.changed()
     const end = await watching
