@@ -30,8 +30,8 @@ test('routing hints select only root sessions locked by the pinned CLI process, 
     await create(A, 11)
     assert.deepEqual(await reader.read(A), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: true })
     await create(B, 11)
-    assert.deepEqual(await reader.read(A, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false })
-    assert.deepEqual(await reader.read(B, A), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: false })
+    assert.deepEqual(await reader.read(A, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false, retained: true })
+    assert.deepEqual(await reader.read(B, A), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: false, retained: true })
     await create(C, 12)
     assert.deepEqual(await reader.read(B, C), { kind: 'unknown' }, 'a nested CLI cannot impersonate the pinned CLI')
     const unanchored = new SessionBindingReader(root, 10, async () => processes, pid => processes.has(pid))
@@ -97,8 +97,8 @@ test('a store above 10,000 sessions stays bound and repeated reads reuse discove
     for (let count = 0; count < 10; count++) assert.equal((await reader.read(A)).kind, 'bound')
     assert.equal(scans, 1, 'steady-state reads do not enumerate the whole store')
     await writeFile(join(root, B, 'inuse.11.lock'), '')
-    assert.deepEqual(await reader.read(A, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false }, 'resumed old directory is checked directly')
-    assert.deepEqual(await reader.read(B, A), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: false }, 'retained hints remain known')
+    assert.deepEqual(await reader.read(A, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false, retained: true }, 'resumed old directory is checked directly')
+    assert.deepEqual(await reader.read(B, A), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: false, retained: true }, 'retained hints remain known')
     await rm(join(root, B, 'inuse.11.lock'))
     assert.equal((await reader.read(A, B)).kind, 'unknown', 'a cache hit never verifies a removed lock')
     now += 30_000
@@ -124,6 +124,43 @@ test('failed and unanchored process discovery backs off without preventing a new
     await writeFile(join(root, A, 'inuse.11.lock'), '')
     assert.equal((await reader.read(A)).kind, 'bound', 'new locks are checked without a fresh process snapshot')
     assert.equal(queries, 2)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('closing a retained conversation makes delivery ready again, also from the cached inventory the periodic sweep uses (#351)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'session-binding-recovered-'))
+  let now = 1_000_000
+  const reader = new SessionBindingReader(root, 10, async () => new Set([10, 11]), () => true, { now: () => now })
+  try {
+    for (const id of [A, B]) {
+      await mkdir(join(root, id))
+      await writeFile(join(root, id, 'events.jsonl'), line('session.start', { sessionId: id, startTime: new Date().toISOString() }))
+      await writeFile(join(root, id, 'inuse.11.lock'), '')
+    }
+    assert.deepEqual(await reader.read(B, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false, retained: true })
+    assert.deepEqual(await reader.read(B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false, retained: true })
+    const modified = (await stat(root)).mtimeMs
+    await rm(join(root, A, 'inuse.11.lock'))
+    assert.equal((await stat(root)).mtimeMs, modified, 'closing a conversation leaves the store directory unchanged')
+    now += 10_000
+    assert.deepEqual(await reader.read(B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: true }, 'the cached inventory is rechecked lock by lock')
+    assert.deepEqual(await reader.read(B, undefined, true), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: true })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('closing the conversation in the meeting instead moves the binding to the one left (#351)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'session-binding-host-closed-'))
+  const reader = new SessionBindingReader(root, 10, async () => new Set([10, 11]), () => true)
+  try {
+    for (const id of [A, B]) {
+      await mkdir(join(root, id))
+      await writeFile(join(root, id, 'events.jsonl'), line('session.start', { sessionId: id, startTime: new Date().toISOString() }))
+      await writeFile(join(root, id, 'inuse.11.lock'), '')
+    }
+    assert.deepEqual(await reader.read(B, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false, retained: true })
+    await rm(join(root, B, 'inuse.11.lock'))
+    // The tab follows A, and its meeting seat goes with B: the recovery step says to keep the conversation in the meeting.
+    assert.deepEqual(await reader.read(B), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: true })
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
@@ -158,6 +195,6 @@ test('delivery verification discovers a resumed existing directory without a cal
     await appendFile(join(root, B, 'events.jsonl'), line('session.resume', { resumeTime: new Date().toISOString() }))
     assert.equal((await stat(root)).mtimeMs, modified)
     // Monitoring may reuse discovery, but that snapshot must not authorize terminal delivery.
-    assert.deepEqual(await reader.read(A, undefined, true), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: false })
+    assert.deepEqual(await reader.read(A, undefined, true), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: false, retained: true })
   } finally { await rm(root, { recursive: true, force: true }) }
 })

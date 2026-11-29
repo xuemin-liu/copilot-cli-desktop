@@ -325,7 +325,7 @@ if (!process.versions.electron) {
     const switched = await until('the switched seat to leave', async () => { const group = await groupOf(meetingB); return group?.seats[0].verdict === 'incomplete' ? group : null }, 50_000)
     // A reason about who would receive the message: the switch itself, or a recipient the desktop can no longer prove.
     // "It did not take the message" (typed, never recorded) would mean the round was put into some prompt.
-    assert.match(switched.seats[0].error, /changed to another conversation, so it left the meeting|did not reach it for \d+ minute\(s\): (Close the other running conversations|Its session is changing)/)
+    assert.match(switched.seats[0].error, /changed to another conversation, so it left the meeting|did not reach it for \d+ minute\(s\): (Keep the conversation in this meeting open|The desktop is still verifying this conversation|Its session is changing)/)
     assert.ok(switched.seats[0].tabId, 'its tab stays for the person to look at')
     console.log('[paths] the switched seat left with: ' + switched.seats[0].error)
     assert.match((await hostB('meeting_status')).text, /- Copilot CLI: left/)

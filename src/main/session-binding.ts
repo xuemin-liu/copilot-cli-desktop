@@ -6,7 +6,8 @@ import { readSessionStart } from './session-store-discovery.js'
 import { ownedProcessIds } from './process-tree.js'
 import { visitSessionHistoryLines } from './session-history.js'
 
-export type SessionBinding = { kind: 'bound'; sessionId: string; ownerPid: number; deliveryReady: boolean }
+/** `retained`: the CLI holds other root conversations too (delivery is then never ready); absent when it holds only this one. */
+export type SessionBinding = { kind: 'bound'; sessionId: string; ownerPid: number; deliveryReady: boolean; retained?: true }
   | { kind: 'unknown' } | { kind: 'unavailable' } | { kind: 'deferred' }
 
 interface BindingReaderOptions {
@@ -182,7 +183,8 @@ export class SessionBindingReader {
       this.failure = 'requested-session-not-owned'; return { kind: 'unknown' }
     }
     // A tab's terminal input cannot target one of several retained sessions. Pause automatic deliveries in that case.
-    return { kind: 'bound', sessionId, ownerPid, deliveryReady: complete && sessions.length === 1 }
+    // `retained` says why, from this same read: a failed inventory also pauses, with no other conversation to close.
+    return { kind: 'bound', sessionId, ownerPid, deliveryReady: complete && sessions.length === 1, ...(sessions.length > 1 ? { retained: true as const } : {}) }
   }
 }
 
