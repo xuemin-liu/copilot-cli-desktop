@@ -115,6 +115,12 @@ export class MeetingOutbox {
     return false
   }
 
+  /** The next pump could type something here: a message no person discarded and nothing settled, with no turn of its own running. */
+  canDeliver(tabId: string): boolean {
+    const queue = this.queues.get(tabId)
+    return Boolean(queue && !queue.inTurn && queue.items.some((delivery) => !this.deps.settled?.(tabId, delivery)))
+  }
+
   /** Recipients that could receive an item on the next pump; no inventory work for running turns or settling commands. */
   readyTabs(): string[] {
     return [...this.queues].filter(([, queue]) => queue.items.length && !queue.inTurn && this.deps.now() >= queue.settleUntil)

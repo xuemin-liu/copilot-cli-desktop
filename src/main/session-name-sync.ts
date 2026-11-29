@@ -68,6 +68,10 @@ const NON_TEXT_INPUT = /\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\
 const NO_TEXT_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1456789](?:;\d+)?~)|\x1b)+$/
 // Up and Down: these recall an earlier prompt into the box.
 const RECALL_KEYS = /^(?:\x1b(?:\[[AB]|O[AB]))+$/
+/** Submissions kept while the session has not recorded them. */
+const MAX_UNRECORDED = 32
+/** A prompt's text as typed and as the session records it, compared whole: line endings and surrounding space aside. */
+const recordedText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
 
 /**
  * What the prompt box holds, as far as the keys pressed can tell. The desktop types into the session only while it is empty,
@@ -84,6 +88,27 @@ export class PromptDraft {
   private lastInputAt = 0
   private pickerShowing: boolean
   private commandSubmitted = false
+  /**
+   * What each submission not yet recorded by the session said, oldest first; null where that is not known. The session records
+   * prompts in the order they were sent, so a record belongs to the oldest of these that may have its text, and the ones before
+   * it got none (a command that opened a dialog, say). A command still waiting here behind an identical one, or behind one whose
+   * text is not known, is not proven by that one's record.
+   */
+  private unrecorded: Array<{ id: number; text: string | null }> = []
+  private submissions = 0
+  /** Submissions dropped from `unrecorded` at its cap: each stands for any text, ahead of every entry left. */
+  private droppedUnrecorded = 0
+  /** The entry of the Enter that set `commandSubmitted`; null when that Enter added none. Only its own record proves it. */
+  private commandEntry: number | null = null
+  /** Something other than moving through a dialog went in since the last Enter: text, a paste, Tab, a caret key. */
+  private typedSinceEnter = false
+  /** Up or Down went in while the flag was set and a dialog's hints were shown, so it was taken as the dialog's. */
+  private recallUnderHints = false
+  /** How far those keys would have moved back through the prompt history (Ups less Downs, never below none): any Up may have
+   * put an earlier prompt in the box, but Down alone recalls nothing from an empty one. */
+  private recallDepth = 0
+  /** The session asked for an approval: the next Enter answers it. */
+  private answeringApproval = false
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
@@ -106,11 +131,49 @@ export class PromptDraft {
     const last = text.at(-1)
     // Alt+Enter (`ESC CR`) adds a line to the draft rather than sending it.
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
+      const prefix = text.slice(0, -1)
+      // An Up taken as a dialog's or an approval's may have recalled a prompt instead, whatever the screen says now: its Enter
+      // may send it.
+      const mayHaveRecalled = this.recallDepth > 0
+      // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
+      const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
       this.content = 'empty'
       this.typedChars = 0
+      // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
+      this.contextText = ''
+      // An Enter on the session picker, or that answers an approval, chooses something there: no prompt. So does one where a
+      // command's dialog shows its hints, when only keys that move through a dialog went in since the command. Anything typed
+      // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
+      const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && sentNothing
+      // The approval is read from the screen's text, which ordinary output can match: typed text may have gone to the prompt.
+      const answersApproval = this.answeringApproval && !this.typedSinceEnter && sentNothing
+      const toDialog = this.pickerShowing || inDialog || answersApproval
+      this.answeringApproval = false
+      this.typedSinceEnter = false
+      this.recallDepth = 0
+      this.commandEntry = null
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
-    } else this.noteContent(text, dialogShown)
+      if (last === '\r' && !toDialog) {
+        const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
+        // An empty box sends nothing to record.
+        if (submitted !== '') {
+          const id = ++this.submissions
+          this.unrecorded.push({ id, text: submitted })
+          if (this.commandSubmitted) this.commandEntry = id
+        }
+        // A dropped entry may still be recorded later: each one counted here takes the next record, so that record cannot be
+        // taken for a newer submission's.
+        if (this.unrecorded.length > MAX_UNRECORDED) {
+          this.unrecorded.shift()
+          this.droppedUnrecorded++
+        }
+      }
+      this.recallUnderHints = false
+    } else {
+      if (!NO_TEXT_KEYS.test(text) && !RECALL_KEYS.test(text)) this.typedSinceEnter = true
+      this.noteContent(text, dialogShown)
+    }
     if (last === '\r') this.pickerShowing = false
   }
 
@@ -118,13 +181,20 @@ export class PromptDraft {
     if (NO_TEXT_KEYS.test(text)) {
       // With text in the box the caret may have moved, so a later Backspace may not delete what it seems to.
       if (this.content === 'typed') this.typedChars = null
-      // Esc closes a dialog, and is what the person is told to press.
-      if (/^\x1b+$/.test(text)) this.commandSubmitted = false
+      // Esc closes a dialog, and is what the person is told to press. It dismisses an approval too: the next Enter sends a prompt.
+      if (/^\x1b+$/.test(text)) { this.clearCommand(); this.endApproval() }
       return
     }
     if (RECALL_KEYS.test(text)) {
+      // They move an approval's selection while it waits, and leave the prompt box as it was.
+      // The approval may be ordinary output read as one, though, so how far they would have gone back through history is kept.
+      if (this.answeringApproval) { this.countRecall(text); return }
       // In a dialog these move its selection, and clearing the box would close it.
-      if (this.commandSubmitted && dialogShown) return
+      if (this.commandSubmitted && dialogShown) {
+        this.recallUnderHints = true
+        this.countRecall(text)
+        return
+      }
       if (this.commandSubmitted) { this.content = 'typed'; this.typedChars = null; return } // Which of the two is not known.
       if (this.content === 'empty') this.content = 'recalled'
       else if (this.content === 'typed') this.typedChars = null
@@ -155,7 +225,34 @@ export class PromptDraft {
   get afterCommand(): boolean { return this.commandSubmitted }
 
   /** The desktop typed that command itself, and it is known to open no dialog. */
-  commandOpensNoDialog(): void { this.commandSubmitted = false }
+  commandOpensNoDialog(): void { this.clearCommand() }
+
+  /**
+   * The session recorded a prompt with this text, the person's or the desktop's. It belongs to the oldest unrecorded submission
+   * that may have that text: one with that text, or one whose text is not known. When that is the entry of the Enter that set
+   * the flag, and its text is known, the command started a turn rather than opening a dialog, and the flag is cleared. An Enter
+   * that set the flag without an entry (taken as a dialog's) is proven by no record. This proves only that the command opened no
+   * dialog, not that nothing showed a dialog's hints since: an Up or Down taken as a dialog's then may have gone to the prompt
+   * box, so the box counts as holding unknown text.
+   */
+  promptRecorded(content: string): void {
+    const recorded = recordedText(content)
+    if (recorded && this.droppedUnrecorded > 0) { this.droppedUnrecorded--; return }
+    const at = recorded ? this.unrecorded.findIndex((submitted) => submitted.text === null || submitted.text === recorded) : -1
+    if (at < 0) return
+    const entry = this.unrecorded[at]!
+    this.unrecorded.splice(0, at + 1)
+    if (entry.text === null || entry.id !== this.commandEntry || !this.commandSubmitted) return
+    const recalled = this.recallUnderHints
+    this.clearCommand()
+    if (recalled) { this.content = 'typed'; this.typedChars = null }
+  }
+
+  private clearCommand(): void {
+    this.commandSubmitted = false
+    this.commandEntry = null
+    this.recallUnderHints = false
+  }
 
   /** Only attach to a known ordinary prompt with the caret at its end. Commands, history/picker navigation and
    * unrecognized editing sequences must keep their native Enter behavior. */
@@ -164,8 +261,22 @@ export class PromptDraft {
     return !this.pickerShowing && !!text && !text.startsWith('/') && !text.startsWith('!')
   }
 
-  /** Approval input can clear the CLI's badge before its Enter arrives. Keep that entire response free of context. */
-  suppressContext(): void { this.contextText = null }
+  /** Approval input can clear the CLI's badge before its Enter arrives. Keep that entire response free of context, and its
+   * Enter, which answers the approval, from counting as a prompt sent. */
+  suppressContext(): void { this.contextText = null; this.answeringApproval = true }
+
+  /** The turn that asked for an approval ended without it being answered here: the next Enter sends a prompt again. */
+  approvalEnded(): void { this.endApproval() }
+
+  /** With the approval gone and the box known to be empty, what is typed next is followed again. */
+  private endApproval(): void {
+    if (this.answeringApproval && this.content === 'empty' && this.recallDepth === 0 && this.contextText === null) this.contextText = ''
+    this.answeringApproval = false
+  }
+
+  private countRecall(text: string): void {
+    for (const [, key] of text.matchAll(/\x1b[[O]([AB])/g)) this.recallDepth = key === 'A' ? this.recallDepth + 1 : Math.max(0, this.recallDepth - 1)
+  }
 
   private noteContextText(text: string): void {
     if (text === '\r' || text === '\x03') { this.contextText = ''; return }

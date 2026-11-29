@@ -2535,6 +2535,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
     if (profileId) gitService?.requestRefresh(profileId)
     if (session.activity === 'idle') {
       observe(refreshSessionNames(), 'Could not read session names')
+      // A turn that ended (an abort, say) took any approval it asked for with it: the next Enter is no answer to one.
+      promptDrafts.get(id)?.approvalEnded()
       onMeetingIdle(id)
       noteTurn((turns) => turns.idle(id))
       if (activeTab && !activeTab.remote && !activeTab.tempReviewer && !activeTab.reviewer
@@ -3887,10 +3889,17 @@ function meetingBlockReason(tabId: string): string | null {
 }
 
 /** Only history is in the box, and nothing the person wrote: clear it, as nobody can recover a stalled meeting from a key they forgot. */
-function clearRecalledPrompt(tabId: string): void {
+async function clearRecalledPrompt(tabId: string): Promise<void> {
   const session = managedTabs.get(tabId)?.session
   const draft = promptDrafts.get(tabId)
-  if (!session || !draft?.recalled || session.activity !== 'idle' || heldInput.has(tabId) || !draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)) return
+  const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
+  const clearable = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId
+    && draft?.recalled === true && session?.activity === 'idle' && !heldInput.has(tabId) && draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)
+    && meetingOutbox.canDeliver(tabId)
+  if (!session || !draft || !sessionId || !clearable()) return
+  // Ctrl+C is input too: it goes only to a recipient verified just now, never to another conversation the CLI keeps running.
+  const ready = await session.prepareMeetingDelivery(sessionId)
+  if (!ready() || !clearable()) return
   session.write('\x03')
   draft.note('\x03')
 }
@@ -3955,7 +3964,7 @@ async function pumpMeetingOutbox(): Promise<void> {
       meetingPumpAgain = false
       try {
         await Promise.all(meetingOutbox.readyTabs().map(async tabId => {
-          clearRecalledPrompt(tabId)
+          await clearRecalledPrompt(tabId)
           const next=meetingOutbox.next(tabId)
           if(next){await meetingWrites.get(next.meetingId);if(meetingWriteFailures.has(next.meetingId))return}
           const session = managedTabs.get(tabId)?.session
@@ -7454,6 +7463,9 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
   const reader = meetingReader(tabId)
   const prompt = reader.consume(line, live)
   const usage = reader.takeUsageChange()
+  // Every prompt the CLI records is one the terminal sent, whatever conversation the tab is bound to; it may prove the last
+  // command started a turn. This holds while a switch waits for a helper call too, and whether that call is accepted or not.
+  if (prompt) promptDrafts.get(tabId)?.promptRecorded(prompt.content)
   if (managedTabs.get(tabId)?.session.sessionBindingPending) return
   if (usage) meetingHub.usage(tabId, usage)
   // A live user.message proves the submitted prompt started a conversation turn rather than opening a slash-command dialog.

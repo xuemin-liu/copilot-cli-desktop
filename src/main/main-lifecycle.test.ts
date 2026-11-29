@@ -1269,6 +1269,336 @@ test('a conversation whose session store could not be listed is not told to clos
   assert.equal(h.meetingBlockReason(hostId), verifying)
 }))
 
+/** A reviewer tab that left FORK's conversation with /resume: its CLI still keeps the first one running in the sidebar. */
+async function resumedReviewer(harness: Harness, directory: string) {
+  const { profile } = configure(harness, directory)
+  profile.defaultResumeMode = 'new'
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
+  const lockPath = (id: string) => join(dirname(sessionPath(id)), 'inuse.11.lock')
+  async function writeSession(id: string, startTime: string, events = ''): Promise<void> {
+    await mkdir(dirname(sessionPath(id)), { recursive: true })
+    await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime }) + events)
+  }
+  const host = await harness.createMain()
+  const hostId = host.activeTabId!
+  const hostLog = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
+  await writeSession(hostLog, new Date().toISOString(), line('user.message', { content: 'Start a meeting about this plan' }))
+  assert.equal((await harness.meetingCommand(hostId, 'start', undefined, 'Review this proposal from the host')).ok, true)
+  const meetingId = (await harness.request('desktop:get-state')).meetings![0]!.id
+
+  await writeSession(FORK, '2026-10-29T00:00:00Z')
+  const reviewer = await harness.request('desktop:create-tab', 'new', profile.id)
+  const tabId = reviewer.activeTabId!
+  const original = reviewer.tabs.find(tab => tab.id === tabId)!.lastSessionId!
+  const terminal = harness.spawns[1]!
+  await writeSession(original, new Date().toISOString())
+  await writeFile(lockPath(original), '')
+  harness.configureBinding(tabId, 10, [10, 11])
+  await harness.refreshRecords(tabId)
+  await writeFile(lockPath(FORK), '')
+  await appendFile(sessionPath(FORK), line('session.resume', { resumeTime: new Date().toISOString() }))
+
+  const { port, token } = JSON.parse(await readFile(terminal.env.COPILOT_DESKTOP_MEETING_STATE!, 'utf8'))
+  const helper = async (command: 'join' | 'start', body: object = {}): Promise<MeetingResponse> => {
+    const response = await fetch(`http://127.0.0.1:${port}/${command}`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: FORK, ...body }),
+    })
+    assert.equal(response.status, 200)
+    return response.json() as Promise<MeetingResponse>
+  }
+  /** Keys typed through the desktop, as the person types them. */
+  const type = async (...keys: string[]): Promise<void> => { for (const key of keys) await harness.request('desktop:write-tab', tabId, key) }
+  const record = (content: string, interactionId: string) => appendFile(sessionPath(FORK), line('user.message', { content, interactionId }))
+  const finishTurn = async (interactionId: string) => {
+    await appendFile(sessionPath(FORK), line('assistant.turn_start', { turnId: interactionId })
+      + line('assistant.message', { interactionId, content: 'Done.', phase: 'final_answer', toolRequests: [] })
+      + line('assistant.turn_end', { turnId: interactionId }))
+    await harness.refreshRecords(tabId)
+  }
+  // The turn's spinner said "Esc to cancel" after the prompt's footer last drew: hints a dialog would show too.
+  const staleHints = () => terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Thinking (Esc to cancel)\r\n')
+  const closeOther = async () => { await rm(lockPath(original)); await harness.refreshRecords(tabId) }
+  const material = (written: string[]) => written.some(text => text.includes('Review this proposal from the host'))
+  /** Records of the conversation the tab still follows, before the switch. */
+  const inOriginal = async (events: Array<[string, object]>) => {
+    await appendFile(sessionPath(original), events.map(([type, data]) => line(type, data)).join(''))
+    await harness.refreshRecords(tabId)
+  }
+  return { meetingId, tabId, terminal, helper, type, record, finishTurn, staleHints, closeOther, material, inOriginal }
+}
+
+test('a slash-command join that switches the tab to the resumed conversation clears its dialog flag, so delivery resumes once the other conversation closes (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  // The earlier conversation's turn asked for an approval, answered with Enter.
+  r.terminal.emitData('Allow this command?')
+  assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.status, 'approval-needed')
+  await r.type('\r')
+  // Then the person resumed the conversation with /resume, moving through its picker and choosing with Enter.
+  await r.type(...'/resume', '\r')
+  r.terminal.emitData(' Resume a session  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+  await r.type('\x1b[B', '\r')
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  // Right and Enter on the empty box send nothing.
+  await r.type('\x1b[C', '\r')
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.staleHints()
+  await pause(1600)
+  assert.match(harness.meetingBlockReason(r.tabId) ?? '', /^Keep the conversation in this meeting open/, 'the retained conversation is the reason, not a dialog')
+
+  // Up recalls history once the command is known to have opened no dialog. While the other conversation is retained, no
+  // Ctrl+C goes in to clear it, and nothing is pasted.
+  await r.type('\x1b[A')
+  const written = r.terminal.written.length
+  await pause(5_200)
+  await harness.pumpMeetingDelivery()
+  assert.deepEqual(r.terminal.written.slice(written), [], 'no input reaches a terminal that another conversation may receive')
+
+  await r.closeOther()
+  await waitFor(async () => {
+    await harness.pumpMeetingDelivery()
+    return r.terminal.written.slice(written)
+  }, input => input[0] === '\x03' && r.material(input), 'the recalled prompt is cleared, then the material is typed')
+}))
+
+test('a slash-command start that switches the tab clears its dialog flag too (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = '/review-meeting plan for the login race'
+  await r.type(...prompt, '\r')
+  await r.record(prompt, 'start')
+  const started = await r.helper('start', { topic: 'Login race', text: 'Plan v1', changes: null })
+  assert.equal(started.ok, true, started.message)
+  await r.finishTurn('start')
+  r.staleHints()
+  await pause(1600)
+  assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the accepted command opened no dialog')
+}))
+
+for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt', 'before the record of the accepted prompt, under stale hints',
+  'before the record of the accepted prompt, finished with Tab under stale hints',
+  'before the record of the accepted prompt, after a caret move under stale hints',
+  'before the record of the accepted prompt, in one chunk with its Enter under stale hints',
+  'the same command again before its record', 'the same command again after the first was sent with a caret edit',
+  'the same command again after the first was sent with a caret edit and an empty Enter under stale hints',
+  'the same command again after 31 commands that got no record']) {
+  test(`a newer slash command typed ${when} keeps its dialog flag after the switch (#352)`, async () => fixture(async (harness, directory) => {
+    const r = await resumedReviewer(harness, directory)
+    const prompt = `/review-meeting join meeting ${r.meetingId}`
+    const newer = when.includes('31 commands') ? [...Array.from({ length: 31 }, () => ['/add-dir .', '\r']).flat(), prompt, '\r']
+      : when.startsWith('the same') ? [prompt, '\r'] : when.includes('with Tab') ? ['/mo', '\t', '\r']
+      : when.includes('caret move') ? ['/model', '\x1b[D', '\x1b[C', '\r'] : when.includes('one chunk') ? ['/model\r'] : ['/model', '\r']
+    // Left and back: the text is unchanged, but the desktop no longer knows it.
+    await r.type(prompt, ...(when.includes('caret edit') ? ['\x1b[D', '\x1b[C'] : []), '\r')
+    // The accepted command's turn shows "Esc to cancel" as the newer one is typed.
+    if (when.endsWith('stale hints')) r.staleHints()
+    if (when.includes('empty Enter')) await r.type('\r')
+    if (!when.startsWith('after')) await r.type(...newer)
+    await r.record(prompt, 'join')
+    if (when.startsWith('after')) await r.type(...newer)
+    const joined = await r.helper('join')
+    assert.equal(joined.ok, true, joined.message)
+    await r.finishTurn('join')
+    // /model drew its picker after the footer.
+    r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+    await pause(1600)
+    const written = r.terminal.written.length
+    await r.closeOther()
+    await harness.pumpMeetingDelivery()
+    assert.equal(harness.meetingBlockReason(r.tabId), 'It may have a menu or dialog open. Close it with Esc, and the message goes in.')
+    assert.deepEqual(r.terminal.written.slice(written), [], 'nothing is typed into the picker')
+  }))
+}
+
+test('two late records of submissions dropped at the cap cannot prove the newest join (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  await r.type('hello', '\r', prompt, '\r')
+  await r.type(...Array.from({ length: 30 }, () => ['/add-dir .', '\r']).flat())
+  await r.type(prompt, '\r')
+  await r.record('hello', 'hello')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+  await pause(1600)
+  const written = r.terminal.written.length
+  await r.closeOther()
+  await harness.pumpMeetingDelivery()
+  assert.equal(harness.meetingBlockReason(r.tabId), 'It may have a menu or dialog open. Close it with Esc, and the message goes in.')
+  assert.deepEqual(r.terminal.written.slice(written), [], 'both records may belong to the dropped submissions')
+}))
+
+for (const ended of ['dismissed with Esc', 'ended by an aborted turn', 'answered with Enter']) for (const moved of [false, true]) test(`after an approval ${moved ? 'moved through with Down and ' : ''}${ended}, a slash-command join clears its own dialog flag (#352)`, async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  if (ended === 'answered with Enter') {
+    r.terminal.emitData('Allow this command?')
+    if (moved) await r.type('\x1b[B')
+    await r.type('\r')
+  } else if (ended === 'dismissed with Esc') {
+    r.terminal.emitData('Allow this command?')
+    if (moved) await r.type('\x1b[B')
+    await r.type('\x1b')
+  } else {
+    await r.inOriginal([['user.message', { content: 'fix tests', interactionId: 'fix' }], ['assistant.turn_start', { turnId: 'fix' }]])
+    r.terminal.emitData('Allow this command?')
+    if (moved) await r.type('\x1b[B')
+    await r.inOriginal([['abort', {}]])
+  }
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.staleHints()
+  await pause(1600)
+  const written = r.terminal.written.length
+  await r.closeOther()
+  await waitFor(async () => {
+    await harness.pumpMeetingDelivery()
+    return r.terminal.written.slice(written)
+  }, input => r.material(input), 'the join started a turn, so the material is typed')
+}))
+
+for (const redraw of ['the footer', 'only the prompt line', 'an approval dismissed with Esc', 'an approval whose turn was aborted', 'a recall with Up before stale hints appear', 'output that only looks like an approval', 'output that only looks like an approval, with the join recalled with Up', 'output that only looks like an approval, with the join recalled with Up before the badge']) test(`a join sent after ${redraw.startsWith('an approval') || redraw.startsWith('a recall') || redraw.startsWith('output') ? redraw : `a recall with Up under stale hints and a redraw of ${redraw}`} cannot prove a repeat of it (#352)`, async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  if (redraw.startsWith('output that only looks like an approval')) {
+    // Ordinary output matches the approval heuristic; no approval waits, and the join goes to the prompt, typed or recalled.
+    const badge = () => r.terminal.emitData('Documentation example: Allow this command?\r\n\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    if (redraw.endsWith('before the badge')) {
+      await r.type('\x1b[A')
+      badge()
+      assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.status, 'approval-needed')
+      await r.type('\r')
+    } else {
+      badge()
+      if (redraw.endsWith('recalled with Up')) await r.type('\x1b[A', '\r')
+      else await r.type(prompt, '\r')
+    }
+  } else if (redraw === 'a recall with Up before stale hints appear') {
+    await r.type('/other', '\r')
+    // No hints show as Up recalls the join; the turn's "Esc to cancel" shows before Enter.
+    r.terminal.emitData(`\x1b[?2004h> ${prompt}\r\n <- open sidebar | / commands\r\n`)
+    await r.type('\x1b[A')
+    r.staleHints()
+    await r.type('\r')
+  } else if (redraw === 'an approval whose turn was aborted') {
+    await r.inOriginal([['user.message', { content: 'fix tests', interactionId: 'fix' }], ['assistant.turn_start', { turnId: 'fix' }]])
+    r.terminal.emitData('Allow this command?')
+    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.status, 'approval-needed')
+    // The turn ends with the approval unanswered: no key went in.
+    await r.inOriginal([['abort', {}]])
+    r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await r.type(prompt, '\r')
+  } else if (redraw === 'an approval dismissed with Esc') {
+    r.terminal.emitData('Allow this command?')
+    await r.type('\x1b')
+    r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await r.type(prompt, '\r')
+  } else {
+    await r.type('/other', '\r')
+    r.staleHints()
+    await r.type('\x1b[A')
+    // The recalled join is drawn in the box: with the footer the hints are gone, with only the prompt line they stay.
+    r.terminal.emitData(redraw === 'the footer' ? `\x1b[?2004h> ${prompt}\r\n <- open sidebar | / commands\r\n` : `\x1b[2K\r> ${prompt}`)
+    await r.type('\r')
+  }
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+  await pause(1600)
+  const written = r.terminal.written.length
+  await r.closeOther()
+  await harness.pumpMeetingDelivery()
+  assert.equal(harness.meetingBlockReason(r.tabId), 'It may have a menu or dialog open. Close it with Esc, and the message goes in.')
+  assert.deepEqual(r.terminal.written.slice(written), [], 'the record may be the recalled join\'s, so nothing is typed')
+}))
+
+test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no other conversation in its CLI (#352)', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
+  const lockPath = (id: string) => join(dirname(sessionPath(id)), 'inuse.7700.lock')
+  const tab = await h.createMain()
+  const tabId = tab.activeTabId!
+  const sessionId = tab.tabs.find(candidate => candidate.id === tabId)!.lastSessionId!
+  const terminal = h.spawns[0]!
+  for (const id of [sessionId, FORK]) {
+    await mkdir(dirname(sessionPath(id)), { recursive: true })
+    await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime: new Date().toISOString() }))
+  }
+  await appendFile(sessionPath(sessionId), line('user.message', { content: 'hello', interactionId: 'one' })
+    + line('assistant.turn_start', { turnId: 'one' })
+    + line('assistant.message', { interactionId: 'one', phase: 'final_answer', content: 'Hi.' })
+    + line('assistant.turn_end', { turnId: 'one' }))
+  await writeFile(lockPath(sessionId), '')
+  h.configureBinding(tabId, 7700, [7700])
+  await h.refreshRecords(tabId)
+  terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await h.request('desktop:write-tab', tabId, '\x1b[A')
+  h.queueMeetingDelivery(tabId, 'post')
+  await pause(5_200)
+  const written = terminal.written.length
+
+  // The person discards the handoff the clear was for while the check reads the store: nothing is left to make room for.
+  const reader = h.bindingReader(tabId) as unknown as { read: (...args: unknown[]) => Promise<unknown> }
+  const read = reader.read.bind(reader)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let reading = false
+  reader.read = async (...args) => { reading = true; await gate; return read(...args) }
+  const pumping = h.pumpMeetingDelivery()
+  await waitFor(() => reading, value => value, 'the recipient check is reading the store')
+  const queued = (await h.request('desktop:get-state')).workflowDeliveries?.find(delivery => delivery.state === 'queued')
+  assert.ok(queued, 'the handoff is in the journal')
+  await h.request('desktop:delivery-action', queued!.id, 'discard')
+  release()
+  await pumping
+  reader.read = read
+  assert.deepEqual(terminal.written.slice(written), [], 'no Ctrl+C for a message that is no longer waiting')
+  h.queueMeetingDelivery(tabId, 'post')
+
+  // The same CLI resumes the other conversation in its existing folder: only a fresh read of the store sees it.
+  await writeFile(lockPath(FORK), '')
+  await appendFile(sessionPath(FORK), line('session.resume', { resumeTime: new Date().toISOString() }))
+  await h.pumpMeetingDelivery()
+  assert.deepEqual(terminal.written.slice(written), [], 'no Ctrl+C, and no paste, while another conversation may receive them')
+
+  await rm(lockPath(FORK))
+  await h.refreshRecords(tabId)
+  await waitFor(async () => {
+    await h.pumpMeetingDelivery()
+    return terminal.written.slice(written)
+  }, input => input[0] === '\x03' && input.some(text => text.includes('automatic meeting material')), 'alone again, the recalled prompt is cleared and the material typed')
+}))
+
+test('a slash-command join refused while the tab switches clears its dialog flag too, once the switch commits by itself (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = '/review-meeting join meeting ZZZZ'
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  assert.equal((await r.helper('join')).ok, false, 'there is no such meeting')
+  await r.finishTurn('join')
+  r.staleHints()
+  await pause(1600)
+  await r.closeOther()
+  assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.lastSessionId, FORK, 'alone, the resumed conversation is the tab\'s')
+  assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the command started a turn, so no dialog holds back composed tasks')
+}))
+
 test('an overlapping stale control cannot close the meeting accepted by another retained session', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.defaultResumeMode = 'new'
