@@ -89,7 +89,8 @@ if (!process.versions.electron) {
     const errors = []
     // While the sanitizer parses a file in a detached document, Chromium reports each inline handler it meets as blocked by
     // the page's policy. Nothing runs (window.pwned is checked below) and the handler is not in the output.
-    const quiet = message => !/Autofill|DevTools|Executing inline event handler violates/.test(message)
+    // The email sandbox check also deliberately attempts one blocked script in the frame.
+    const quiet = message => !/Autofill|DevTools|Executing inline event handler violates|Blocked script execution in 'about:srcdoc' because the document's frame is sandboxed/.test(message)
     win.webContents.on('console-message', details => { if (details.level === 'error') errors.push(details.message) })
     const ui = code => win.webContents.executeJavaScript(code).catch(error => { throw new Error(`${error}\n${code}`) })
     const shot = async name => writeFile(join(out, name), (await win.webContents.capturePage()).toPNG())
