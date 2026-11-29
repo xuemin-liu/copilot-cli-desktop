@@ -790,6 +790,16 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     const claimed = claimStart(session, mailbox, pending, call)
     if (claimed !== null) return claimed
     if (!pending.settled) return pendingStartAnswer(mailbox, pending, call)
+    // This call is about the start it waited on: its seat closed, or the session started another meeting meanwhile, so it
+    // says that, and never reads the session's current seat (another meeting's message would be given to the wrong call).
+    if (remaining !== undefined) {
+      const own = pending.seatId ? mailbox.seat(pending.seatId) : null
+      if (own && own.closed !== null) {
+        if (session.start === pending) session.start = null
+        return toolText(mailbox.closing(own))
+      }
+      if (pending.seatId !== null && session.seatId !== pending.seatId) return toolText('The meeting your meeting_start opened is no longer this session\'s.')
+    }
     if (remaining !== undefined && remaining < 1) return toolText(`Nothing yet. Call meeting_next again; ${GUEST_STAY_IN_TURN}.`)
   } else if (pending && session.starting && !startOpened(mailbox, pending)) {
     // Nothing a meeting tool does can happen before the meeting exists; say so rather than act on a seat without one.

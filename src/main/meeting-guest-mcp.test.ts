@@ -1287,3 +1287,19 @@ test('calls already waiting on hidden-reviewer preparation hear that the meeting
   assert.doesNotMatch((await desk.call(host, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })).text, /still under way|still starting/, 'the session is free again')
   prepared.settle('')
 })
+
+test('a meeting_next waiting on reviewer preparation that ends just after its meeting closed says it closed, not "Nothing yet" (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 1 })
+  await soon(20)
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  hub.end(seat.id)
+  prepared.settle('Hidden reviewer sessions for meeting K7QF: Codex CLI.')
+  const polled = await polling
+  assert.doesNotMatch(polled.text, /^Nothing yet|still starting|is open/, polled.text)
+  assert.equal(polled.text, mailbox.seat(seat.id)!.closed)
+})
