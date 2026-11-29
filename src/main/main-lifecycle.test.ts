@@ -1243,6 +1243,163 @@ test('a conversation whose session store could not be listed is not told to clos
   assert.equal(h.meetingBlockReason(hostId), verifying)
 }))
 
+/** A reviewer tab that left FORK's conversation with /resume: its CLI still keeps the first one running in the sidebar. */
+async function resumedReviewer(harness: Harness, directory: string) {
+  const { profile } = configure(harness, directory)
+  profile.defaultResumeMode = 'new'
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
+  const lockPath = (id: string) => join(dirname(sessionPath(id)), 'inuse.11.lock')
+  async function writeSession(id: string, startTime: string, events = ''): Promise<void> {
+    await mkdir(dirname(sessionPath(id)), { recursive: true })
+    await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime }) + events)
+  }
+  const host = await harness.createMain()
+  const hostId = host.activeTabId!
+  const hostLog = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
+  await writeSession(hostLog, new Date().toISOString(), line('user.message', { content: 'Start a meeting about this plan' }))
+  assert.equal((await harness.meetingCommand(hostId, 'start', undefined, 'Review this proposal from the host')).ok, true)
+  const meetingId = (await harness.request('desktop:get-state')).meetings![0]!.id
+
+  await writeSession(FORK, '2026-10-29T00:00:00Z')
+  const reviewer = await harness.request('desktop:create-tab', 'new', profile.id)
+  const tabId = reviewer.activeTabId!
+  const original = reviewer.tabs.find(tab => tab.id === tabId)!.lastSessionId!
+  const terminal = harness.spawns[1]!
+  await writeSession(original, new Date().toISOString())
+  await writeFile(lockPath(original), '')
+  harness.configureBinding(tabId, 10, [10, 11])
+  await harness.refreshRecords(tabId)
+  await writeFile(lockPath(FORK), '')
+  await appendFile(sessionPath(FORK), line('session.resume', { resumeTime: new Date().toISOString() }))
+
+  const { port, token } = JSON.parse(await readFile(terminal.env.COPILOT_DESKTOP_MEETING_STATE!, 'utf8'))
+  const helper = async (command: 'join' | 'start', body: object = {}): Promise<MeetingResponse> => {
+    const response = await fetch(`http://127.0.0.1:${port}/${command}`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: FORK, ...body }),
+    })
+    assert.equal(response.status, 200)
+    return response.json() as Promise<MeetingResponse>
+  }
+  /** Keys typed through the desktop, as the person types them. */
+  const type = async (...keys: string[]): Promise<void> => { for (const key of keys) await harness.request('desktop:write-tab', tabId, key) }
+  const record = (content: string, interactionId: string) => appendFile(sessionPath(FORK), line('user.message', { content, interactionId }))
+  const finishTurn = async (interactionId: string) => {
+    await appendFile(sessionPath(FORK), line('assistant.turn_start', { turnId: interactionId })
+      + line('assistant.message', { interactionId, content: 'Done.', phase: 'final_answer', toolRequests: [] })
+      + line('assistant.turn_end', { turnId: interactionId }))
+    await harness.refreshRecords(tabId)
+  }
+  // The turn's spinner said "Esc to cancel" after the prompt's footer last drew: hints a dialog would show too.
+  const staleHints = () => terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Thinking (Esc to cancel)\r\n')
+  const closeOther = async () => { await rm(lockPath(original)); await harness.refreshRecords(tabId) }
+  const material = (written: string[]) => written.some(text => text.includes('Review this proposal from the host'))
+  return { meetingId, tabId, terminal, helper, type, record, finishTurn, staleHints, closeOther, material }
+}
+
+test('a slash-command join that switches the tab to the resumed conversation clears its dialog flag, so delivery resumes once the other conversation closes (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.staleHints()
+  await pause(1600)
+  assert.match(harness.meetingBlockReason(r.tabId) ?? '', /^Keep the conversation in this meeting open/, 'the retained conversation is the reason, not a dialog')
+
+  // Up recalls history once the command is known to have opened no dialog. While the other conversation is retained, no
+  // Ctrl+C goes in to clear it, and nothing is pasted.
+  await r.type('\x1b[A')
+  const written = r.terminal.written.length
+  await pause(5_200)
+  await harness.pumpMeetingDelivery()
+  assert.deepEqual(r.terminal.written.slice(written), [], 'no input reaches a terminal that another conversation may receive')
+
+  await r.closeOther()
+  await waitFor(async () => {
+    await harness.pumpMeetingDelivery()
+    return r.terminal.written.slice(written)
+  }, input => input[0] === '\x03' && r.material(input), 'the recalled prompt is cleared, then the material is typed')
+}))
+
+test('a slash-command start that switches the tab clears its dialog flag too (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = '/review-meeting plan for the login race'
+  await r.type(...prompt, '\r')
+  await r.record(prompt, 'start')
+  const started = await r.helper('start', { topic: 'Login race', text: 'Plan v1', changes: null })
+  assert.equal(started.ok, true, started.message)
+  await r.finishTurn('start')
+  r.staleHints()
+  await pause(1600)
+  assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the accepted command opened no dialog')
+}))
+
+for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt']) {
+  test(`a newer slash command typed ${when} keeps its dialog flag after the switch (#352)`, async () => fixture(async (harness, directory) => {
+    const r = await resumedReviewer(harness, directory)
+    const prompt = `/review-meeting join meeting ${r.meetingId}`
+    await r.type(prompt, '\r')
+    if (when.startsWith('before')) await r.type('/model', '\r')
+    await r.record(prompt, 'join')
+    if (when.startsWith('after')) await r.type('/model', '\r')
+    const joined = await r.helper('join')
+    assert.equal(joined.ok, true, joined.message)
+    await r.finishTurn('join')
+    // /model drew its picker after the footer.
+    r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+    await pause(1600)
+    const written = r.terminal.written.length
+    await r.closeOther()
+    await harness.pumpMeetingDelivery()
+    assert.equal(harness.meetingBlockReason(r.tabId), 'It may have a menu or dialog open. Close it with Esc, and the message goes in.')
+    assert.deepEqual(r.terminal.written.slice(written), [], 'nothing is typed into the picker')
+  }))
+}
+
+test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no other conversation in its CLI (#352)', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
+  const lockPath = (id: string) => join(dirname(sessionPath(id)), 'inuse.7700.lock')
+  const tab = await h.createMain()
+  const tabId = tab.activeTabId!
+  const sessionId = tab.tabs.find(candidate => candidate.id === tabId)!.lastSessionId!
+  const terminal = h.spawns[0]!
+  for (const id of [sessionId, FORK]) {
+    await mkdir(dirname(sessionPath(id)), { recursive: true })
+    await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime: new Date().toISOString() }))
+  }
+  await appendFile(sessionPath(sessionId), line('user.message', { content: 'hello', interactionId: 'one' })
+    + line('assistant.turn_start', { turnId: 'one' })
+    + line('assistant.message', { interactionId: 'one', phase: 'final_answer', content: 'Hi.' })
+    + line('assistant.turn_end', { turnId: 'one' }))
+  await writeFile(lockPath(sessionId), '')
+  h.configureBinding(tabId, 7700, [7700])
+  await h.refreshRecords(tabId)
+  terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await h.request('desktop:write-tab', tabId, '\x1b[A')
+  h.queueMeetingDelivery(tabId, 'post')
+  await pause(5_200)
+  // The same CLI resumes the other conversation in its existing folder: only a fresh read of the store sees it.
+  const written = terminal.written.length
+  await writeFile(lockPath(FORK), '')
+  await appendFile(sessionPath(FORK), line('session.resume', { resumeTime: new Date().toISOString() }))
+  await h.pumpMeetingDelivery()
+  assert.deepEqual(terminal.written.slice(written), [], 'no Ctrl+C, and no paste, while another conversation may receive them')
+
+  await rm(lockPath(FORK))
+  await h.refreshRecords(tabId)
+  await waitFor(async () => {
+    await h.pumpMeetingDelivery()
+    return terminal.written.slice(written)
+  }, input => input[0] === '\x03' && input.some(text => text.includes('automatic meeting material')), 'alone again, the recalled prompt is cleared and the material typed')
+}))
+
 test('an overlapping stale control cannot close the meeting accepted by another retained session', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.defaultResumeMode = 'new'

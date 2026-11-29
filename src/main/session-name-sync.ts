@@ -84,6 +84,14 @@ export class PromptDraft {
   private lastInputAt = 0
   private pickerShowing: boolean
   private commandSubmitted = false
+  /**
+   * The text of the command that set `commandSubmitted`, or null when it is not known. Only the Enter that sets the flag sets
+   * this, and every clear of the flag clears it: while the flag is set, this is that same submission's text or null, never an
+   * earlier or later one's.
+   */
+  private submittedCommand: string | null = null
+  /** Up or Down went in while the flag was set and a dialog's hints were shown, so it was taken as the dialog's. */
+  private recallUnderHints = false
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
@@ -108,8 +116,13 @@ export class PromptDraft {
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
       this.content = 'empty'
       this.typedChars = 0
+      // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
+      this.contextText = ''
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
+      const prefix = text.slice(0, -1)
+      this.submittedCommand = this.commandSubmitted && before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? before + prefix : null
+      this.recallUnderHints = false
     } else this.noteContent(text, dialogShown)
     if (last === '\r') this.pickerShowing = false
   }
@@ -119,12 +132,12 @@ export class PromptDraft {
       // With text in the box the caret may have moved, so a later Backspace may not delete what it seems to.
       if (this.content === 'typed') this.typedChars = null
       // Esc closes a dialog, and is what the person is told to press.
-      if (/^\x1b+$/.test(text)) this.commandSubmitted = false
+      if (/^\x1b+$/.test(text)) this.clearCommand()
       return
     }
     if (RECALL_KEYS.test(text)) {
       // In a dialog these move its selection, and clearing the box would close it.
-      if (this.commandSubmitted && dialogShown) return
+      if (this.commandSubmitted && dialogShown) { this.recallUnderHints = true; return }
       if (this.commandSubmitted) { this.content = 'typed'; this.typedChars = null; return } // Which of the two is not known.
       if (this.content === 'empty') this.content = 'recalled'
       else if (this.content === 'typed') this.typedChars = null
@@ -155,7 +168,29 @@ export class PromptDraft {
   get afterCommand(): boolean { return this.commandSubmitted }
 
   /** The desktop typed that command itself, and it is known to open no dialog. */
-  commandOpensNoDialog(): void { this.commandSubmitted = false }
+  commandOpensNoDialog(): void { this.clearCommand() }
+
+  /**
+   * The session recorded `content` as a prompt of the person's. When that is the text of the command that set the flag, the
+   * command started a turn rather than opening a dialog, and the flag is cleared. Any other text, or a command whose text is not
+   * known, leaves it set. This proves only that the command opened no dialog, not that nothing showed a dialog's hints since:
+   * an Up or Down taken as a dialog's then may have gone to the prompt box, so the box counts as holding unknown text.
+   */
+  promptRecorded(content: string | null): void {
+    const normal = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
+    if (!this.commandSubmitted || this.submittedCommand === null || content === null) return
+    const submitted = normal(this.submittedCommand)
+    if (!submitted || submitted !== normal(content)) return
+    const recalled = this.recallUnderHints
+    this.clearCommand()
+    if (recalled) { this.content = 'typed'; this.typedChars = null }
+  }
+
+  private clearCommand(): void {
+    this.commandSubmitted = false
+    this.submittedCommand = null
+    this.recallUnderHints = false
+  }
 
   /** Only attach to a known ordinary prompt with the caret at its end. Commands, history/picker navigation and
    * unrecognized editing sequences must keep their native Enter behavior. */

@@ -2560,6 +2560,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
       meetingOutbox.forget(id)
       onMeetingCopilotSeatSwitched(id)
     }
+    // A binding committed after a helper call: the person's prompt read while it was pending did not clear the command flag.
+    promptDrafts.get(id)?.promptRecorded(meetingReaders.get(id)?.activePersonPrompt ?? null)
     tabsState = setTabSessionId(tabsState, id, sessionId)
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
     if (!tab?.remote && !tab?.cli) usageService?.associate(sessionId, tab?.sideChat === true)
@@ -3750,10 +3752,16 @@ function meetingBlockReason(tabId: string): string | null {
 }
 
 /** Only history is in the box, and nothing the person wrote: clear it, as nobody can recover a stalled meeting from a key they forgot. */
-function clearRecalledPrompt(tabId: string): void {
+async function clearRecalledPrompt(tabId: string): Promise<void> {
   const session = managedTabs.get(tabId)?.session
   const draft = promptDrafts.get(tabId)
-  if (!session || !draft?.recalled || session.activity !== 'idle' || heldInput.has(tabId) || !draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)) return
+  const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
+  const clearable = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId
+    && draft?.recalled === true && session?.activity === 'idle' && !heldInput.has(tabId) && draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)
+  if (!session || !draft || !sessionId || !clearable()) return
+  // Ctrl+C is input too: it goes only to a recipient verified just now, never to another conversation the CLI keeps running.
+  const ready = await session.prepareMeetingDelivery(sessionId)
+  if (!ready() || !clearable()) return
   session.write('\x03')
   draft.note('\x03')
 }
@@ -3818,7 +3826,7 @@ async function pumpMeetingOutbox(): Promise<void> {
       meetingPumpAgain = false
       try {
         await Promise.all(meetingOutbox.readyTabs().map(async tabId => {
-          clearRecalledPrompt(tabId)
+          await clearRecalledPrompt(tabId)
           const next=meetingOutbox.next(tabId)
           if(next){await meetingWrites.get(next.meetingId);if(meetingWriteFailures.has(next.meetingId))return}
           const session = managedTabs.get(tabId)?.session
