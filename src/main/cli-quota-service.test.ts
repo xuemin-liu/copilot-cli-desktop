@@ -639,7 +639,7 @@ test('no-telemetry hint stays scoped to the tab that completed a turn, rejected 
   })
 })
 
-test('status-line tabs detect no-telemetry via prompt/output quiet and empty bridge payloads, and restart clears old policy diagnostics', async () => {
+test('status-line tabs stay awaiting-session until explicit completion or quota payload, and restart clears old policy diagnostics', async () => {
   await withTempDir(async (dir) => {
     const agyHome = join(dir, 'gemini', 'antigravity-cli')
     const repo = join(dir, 'repo')
@@ -651,7 +651,6 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       userDataDir: dir,
       initialEnabled: true,
       skipStartupDeferredRefresh: true,
-      turnQuietMs: 40,
       getCopilotResolution: () => null,
       getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
       getOtherCliResolution: async () => null,
@@ -670,56 +669,10 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
     })
     await svc.start()
     try {
-      // 1. Prompt submitted + PTY output goes quiet without telemetry -> marks no-telemetry without activity: 'idle'.
+      // 1. Startup/mid-turn empty ({}) callbacks stay awaiting-session even across long response pauses;
+      // a delayed live quota response populates cleanly without flashing no-telemetry.
       const prep1 = await svc.prepareStatusLineSpawn({
-        tabId: 'tab-pty',
-        cli: 'antigravity',
-        cwd: repo,
-        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
-        helpText: '--settings',
-        existingArgs: [],
-        deferDiagnostic: true,
-      })
-      assert.ok(prep1.prepared)
-      liveTabs.set('tab-pty', 'antigravity')
-      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-pty', bridged: true, skipReason: null })
-      // Startup banner output before any prompt must NOT trigger no-telemetry.
-      svc.noteTabOutput('tab-pty', 'antigravity')
-      await new Promise((r) => setTimeout(r, 80))
-      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
-
-      // Bracketed multiline paste, Alt+Enter, Shift+Enter, bare LF, empty Enter, and slash commands must NOT arm no-telemetry.
-      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[200~line one\r\nline two\x1b[201~')
-      svc.noteTabOutput('tab-pty', 'antigravity')
-      await new Promise((r) => setTimeout(r, 80))
-      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
-
-      svc.noteTabInput('tab-pty', 'antigravity', '\x1b\rline three\x1b[13;2u\n')
-      svc.noteTabOutput('tab-pty', 'antigravity')
-      await new Promise((r) => setTimeout(r, 80))
-      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
-
-      // Clear draft with Ctrl+C, then try empty Enter, open slash menu navigation (dialogShown: true), and Claude shell mode (`! echo`).
-      svc.noteTabInput('tab-pty', 'antigravity', '\x03\r/help\r')
-      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[B\r', true)
-      svc.noteTabInput('tab-pty', 'antigravity', '! echo hello\r')
-      svc.noteTabOutput('tab-pty', 'antigravity')
-      await new Promise((r) => setTimeout(r, 80))
-      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
-
-      // After a non-menu slash command (`/clear` with dialogShown: false), Up + Enter still recalls history and marks no-telemetry.
-      svc.noteTabInput('tab-pty', 'antigravity', '/clear\r')
-      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[A\r', false)
-      svc.noteTabOutput('tab-pty', 'antigravity')
-      await new Promise((r) => setTimeout(r, 90))
-      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty']?.staleReason, 'no-telemetry')
-      liveTabs.delete('tab-pty')
-      svc.noteRegularTabExited('antigravity', 'tab-pty')
-      await prep1.prepared.cleanupFiles()
-
-      // 2. Startup and mid-turn empty ({}) callbacks without apiResponded stay awaiting-session; post-API turn ({ apiResponded: true }) marks no-telemetry.
-      const prep2 = await svc.prepareStatusLineSpawn({
-        tabId: 'tab-empty-hook',
+        tabId: 'tab-slow',
         cli: 'claude',
         cwd: repo,
         env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude-home') },
@@ -727,50 +680,76 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
         existingArgs: [],
         deferDiagnostic: true,
       })
+      assert.ok(prep1.prepared)
+      liveTabs.set('tab-slow', 'claude')
+      svc.noteRegularTabOpened('claude', { tabId: 'tab-slow', bridged: true, skipReason: null })
+      emitTelemetry({
+        spawnId: prep1.prepared.spawnId,
+        tabId: 'tab-slow',
+        cli: 'claude',
+        contextKey: 'ctx',
+        generation: svc.bridge.currentGeneration(),
+        observedAt: new Date().toISOString(),
+        payload: {},
+      })
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-slow'], undefined)
+      assert.equal(svc.snapshot().snapshots.claude.staleReason, 'awaiting-session')
+
+      // Slow first response delivers live quota later.
+      emitTelemetry({
+        spawnId: prep1.prepared.spawnId,
+        tabId: 'tab-slow',
+        cli: 'claude',
+        contextKey: 'ctx',
+        generation: svc.bridge.currentGeneration(),
+        observedAt: new Date().toISOString(),
+        payload: { rate_limits: { five_hour: { used_percentage: 25, resets_at: Math.floor((Date.now() + 3_600_000) / 1000) } } },
+      })
+      assert.equal(svc.snapshot().snapshots.claude.windows[0]?.usedPercent, 25)
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-slow'], undefined)
+      liveTabs.delete('tab-slow')
+      svc.noteRegularTabExited('claude', 'tab-slow')
+      await prep1.prepared.cleanupFiles()
+
+      // 2. Post-API response without quota fields ({ apiResponded: true }) marks no-telemetry immediately.
+      const prep2 = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-empty-hook',
+        cli: 'antigravity',
+        cwd: repo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
       assert.ok(prep2.prepared)
-      liveTabs.set('tab-empty-hook', 'claude')
-      svc.noteRegularTabOpened('claude', { tabId: 'tab-empty-hook', bridged: true, skipReason: null })
-      // Startup callback with no rate_limits and no apiResponded must NOT trigger no-telemetry.
+      liveTabs.set('tab-empty-hook', 'antigravity')
+      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-empty-hook', bridged: true, skipReason: null })
       emitTelemetry({
         spawnId: prep2.prepared.spawnId,
         tabId: 'tab-empty-hook',
-        cli: 'claude',
+        cli: 'antigravity',
         contextKey: 'ctx',
         generation: svc.bridge.currentGeneration(),
         observedAt: new Date().toISOString(),
         payload: {},
       })
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-empty-hook'], undefined)
-      assert.equal(svc.snapshot().snapshots.claude.staleReason, 'awaiting-session')
+      assert.equal(svc.snapshot().snapshots.antigravity.staleReason, 'awaiting-session')
 
-      // Empty callback arriving between prompt submit and first response (e.g. permission-mode toggle) must NOT mark no-telemetry early.
-      svc.noteTabInput('tab-empty-hook', 'claude', 'explain this file\r')
       emitTelemetry({
         spawnId: prep2.prepared.spawnId,
         tabId: 'tab-empty-hook',
-        cli: 'claude',
-        contextKey: 'ctx',
-        generation: svc.bridge.currentGeneration(),
-        observedAt: new Date().toISOString(),
-        payload: {},
-      })
-      assert.equal(svc.snapshot().tabDiagnostics?.['tab-empty-hook'], undefined)
-      assert.equal(svc.snapshot().snapshots.claude.staleReason, 'awaiting-session')
-
-      // Actual API response without rate_limits (e.g. API-key auth) reports apiResponded: true -> marks no-telemetry.
-      emitTelemetry({
-        spawnId: prep2.prepared.spawnId,
-        tabId: 'tab-empty-hook',
-        cli: 'claude',
+        cli: 'antigravity',
         contextKey: 'ctx',
         generation: svc.bridge.currentGeneration(),
         observedAt: new Date().toISOString(),
         payload: { apiResponded: true },
       })
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-empty-hook']?.staleReason, 'no-telemetry')
-      assert.equal(svc.snapshot().snapshots.claude.staleReason, 'no-telemetry')
+      assert.equal(svc.snapshot().snapshots.antigravity.staleReason, 'no-telemetry')
       liveTabs.delete('tab-empty-hook')
-      svc.noteRegularTabExited('claude', 'tab-empty-hook')
+      svc.noteRegularTabExited('antigravity', 'tab-empty-hook')
       await prep2.prepared.cleanupFiles()
 
       // 3. Policy-blocked tab restarts with tracking OFF after policy removal; re-enabling shows restart-required, NOT old policy warning.
@@ -930,11 +909,24 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
         }
         return { env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }
       },
-      getOtherCliResolution: async () => null,
-      hasOpenRegularTab: (cli) => cli === 'copilot',
+      getOtherCliResolution: async (cli) => cli === 'codex'
+        ? { cli: 'codex', command: 'codex', prefixArgs: [], resolvedPath: 'codex', version: '0.1.0', error: null }
+        : null,
+      hasOpenRegularTab: (cli) => cli === 'copilot' || cli === 'codex',
       onChange: () => {},
-      readCodexRolloutSeed: async () => null,
+      readCodexRolloutSeed: async () => ({
+        cli: 'codex',
+        installed: true,
+        planLabel: 'Plus',
+        source: 'rollout',
+        provisional: true,
+        updatedAt: new Date(Date.now() - 30_000).toISOString(),
+        staleReason: null,
+        error: null,
+        windows: [{ id: 'codex:primary', label: '5h', usedPercent: 45, remainingPercent: 55, resetsAt: future }],
+      }),
       fetchCopilotQuota: async () => { throw new CopilotRpcError('Method not found', -32601) },
+      fetchCodexRateLimits: async () => { throw new CopilotRpcError('Method not found', -32601) },
     })
 
     const startPromise = svc.start()
@@ -944,12 +936,20 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       assert.equal(liveState.snapshots.copilot.staleReason, 'unsupported')
       assert.equal(liveState.snapshots.copilot.windows.length, 0)
 
+      // Also complete a Codex -32601 unsupported refresh BEFORE loadPersistedCache finishes and seedCodexFromRollout begins.
+      const codexState = await svc.refresh('codex', { manual: true })
+      assert.equal(codexState.snapshots.codex.staleReason, 'unsupported')
+      assert.equal(codexState.snapshots.codex.windows.length, 0)
+
       releaseCacheEnv()
       await startPromise
-      const afterStart = svc.snapshot().snapshots.copilot
-      assert.equal(afterStart.staleReason, 'unsupported')
-      assert.equal(afterStart.windows.length, 0)
-      assert.match(afterStart.error ?? '', /Update Copilot CLI/i)
+      const afterStart = svc.snapshot()
+      assert.equal(afterStart.snapshots.copilot.staleReason, 'unsupported')
+      assert.equal(afterStart.snapshots.copilot.windows.length, 0)
+      assert.match(afterStart.snapshots.copilot.error ?? '', /Update Copilot CLI/i)
+      assert.equal(afterStart.snapshots.codex.staleReason, 'unsupported')
+      assert.equal(afterStart.snapshots.codex.windows.length, 0)
+      assert.match(afterStart.snapshots.codex.error ?? '', /Update Codex CLI/i)
     } finally {
       await svc.stop()
     }

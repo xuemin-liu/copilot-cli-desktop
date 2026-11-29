@@ -2611,12 +2611,6 @@ function wireSessionEvents(id: string, session: PtySession): void {
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
     sessionOutputSequences.set(id, sequence)
     tabsState = touchTab(tabsState, id)
-    if (managedTabs.get(id)?.session === session) {
-      const logTab = tabsState.tabs.find((candidate) => candidate.id === id)
-      if (logTab && !logTab.remote && !logTab.tempReviewer && !logTab.reviewer && (logTab.cli === 'claude' || logTab.cli === 'antigravity')) {
-        cliQuotaService?.noteTabOutput(id, logTab.cli)
-      }
-    }
     scheduleActivityBroadcast()
     observe(sessionLogs.write(id, chunk), 'Could not write session log')
     const window = sessionWindows.get(id) ?? mainWindow
@@ -9694,18 +9688,12 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
       heldInput.delete(tabId)
       session.write('\r')
       draft.note('\r')
-      if (tab && !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity')) {
-        cliQuotaService?.noteTabPromptSubmitted(tabId, tab.cli)
-      }
       for (const input of queued) { draft.note(input); session.write(input) }
     }, 300)
     return { gitCursorContextAttached: true }
   }
   promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
   managedTabs.get(tabId)?.session.write(data)
-  if (tab && !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity')) {
-    cliQuotaService?.noteTabInput(tabId, tab.cli, data, session !== undefined && dialogOnScreen(session.recentOutputText))
-  }
   return { gitCursorContextAttached: false }
 })
 ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown): void => {

@@ -41,11 +41,7 @@ const AUTO_COOLDOWN_MS = 60_000
 const MANUAL_COOLDOWN_MS = 5_000
 const ROLLOUT_CHUNK_BYTES = 64 * 1024
 const ROLLOUT_MAX_TAIL_BYTES = 512 * 1024
-const DEFAULT_TURN_QUIET_MS = 2_500
 const ROLLOUT_PATTERN = /^rollout-.*\.jsonl$/i
-const NON_TEXT_TERMINAL_INPUT = /\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[\??\d+;\d+R|\x1b\[[?>]?[\d;]*c|\x1b\[\??[\d;]*\$y|\x1b\[\??\d+n/g
-const CSI_SEQ_PREFIX = /^\x1b\[[0-9;?]*[ -/]*[@-~]/
-const SS3_SEQ_PREFIX = /^\x1bO[@-~]/
 const MAX_RPC_STDOUT_BYTES = 4 * 1024 * 1024
 
 interface PersistedQuotaEntry {
@@ -71,7 +67,6 @@ export interface CliQuotaServiceDeps {
   onChange: (state: CliQuotasState) => void
   diagnostic?: (message: string) => void
   now?: () => number
-  turnQuietMs?: number
   skipStartupDeferredRefresh?: boolean
   fetchCopilotQuota?: (resolution: CopilotResolution, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<unknown>
   fetchCodexRateLimits?: (resolution: AgentCliResolution, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<unknown>
@@ -288,8 +283,6 @@ export class CliQuotaService {
   private readonly lastManualRefreshAt = new Map<SessionCli, number>()
   private readonly seenTelemetryTabs = new Set<string>()
   private readonly noTelemetryTabs = new Map<string, StatusLineCli>()
-  private readonly pendingTurnTabs = new Map<string, { cli: StatusLineCli; sawOutput: boolean; timer: NodeJS.Timeout | null }>()
-  private readonly tabInputState = new Map<string, { inBracketedPaste: boolean; draft: string; recalled: boolean; afterSlashCommand: boolean }>()
   private readonly tabSkipDiagnostics = new Map<string, { cli: StatusLineCli; message: string }>()
   private pollTimer: NodeJS.Timeout | null = null
   private startupTimer: NodeJS.Timeout | null = null
@@ -313,9 +306,10 @@ export class CliQuotaService {
   async start(): Promise<void> {
     if (this.closed) return
     if (this.enabled) {
+      const startVersions = { ...this.snapshotVersions }
       await this.bridge.start()
-      await this.loadPersistedCache()
-      await this.seedCodexFromRollout()
+      await this.loadPersistedCache(startVersions)
+      await this.seedCodexFromRollout(startVersions.codex)
       this.scheduleExpiryTimer()
       this.emitState()
       if (!this.deps.skipStartupDeferredRefresh) {
@@ -490,8 +484,6 @@ export class CliQuotaService {
       this.lastAutoRefreshAt.clear()
       this.lastManualRefreshAt.clear()
       this.noTelemetryTabs.clear()
-      this.clearAllPendingTurns()
-      this.tabInputState.clear()
       for (const cli of SESSION_CLIS) this.refreshing[cli] = false
       this.emitState()
       return
@@ -555,8 +547,6 @@ export class CliQuotaService {
       this.bridge.retireTabTokens(tabId)
       this.seenTelemetryTabs.delete(tabId)
       this.noTelemetryTabs.delete(tabId)
-      this.clearPendingTurn(tabId)
-      this.tabInputState.delete(tabId)
       this.tabSkipDiagnostics.delete(tabId)
     }
     if (cli === 'claude' || cli === 'antigravity') {
@@ -578,181 +568,8 @@ export class CliQuotaService {
     }
   }
 
-  /**
-   * Parses raw terminal input written to a Claude Code or Antigravity tab and arms turn-completion
-   * tracking only on an actual submitted non-slash prompt (ignoring bracketed pastes, Alt/Shift+Enter,
-   * draft line breaks, non-text terminal reports, empty Enters, slash/shell commands, and open menus).
-   */
-  noteTabInput(tabId: string, cli: StatusLineCli, data: string, dialogShown = false): void {
-    if (!this.enabled || this.closed) return
-    if (this.seenTelemetryTabs.has(tabId) || this.noTelemetryTabs.has(tabId)) return
-    if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
-    const text = data.replace(NON_TEXT_TERMINAL_INPUT, '')
-    if (!text) return
-    let state = this.tabInputState.get(tabId)
-    if (!state) {
-      state = { inBracketedPaste: false, draft: '', recalled: false, afterSlashCommand: false }
-      this.tabInputState.set(tabId, state)
-    }
-    const menuOpen = state.afterSlashCommand && dialogShown
-    const appendDraft = (ch: string): void => {
-      state.recalled = false
-      state.afterSlashCommand = false
-      if (state.draft.length < 256) state.draft += ch
-    }
-    const submitDraft = (): void => {
-      const trimmed = state.draft.trimStart()
-      const wasRecalled = state.recalled && !(state.afterSlashCommand && dialogShown)
-      state.draft = ''
-      state.recalled = false
-      if (trimmed.length > 0) {
-        state.afterSlashCommand = trimmed.startsWith('/')
-        // Ignore slash commands (`/help`) and Claude local shell commands (`! echo hi`).
-        if (!trimmed.startsWith('/') && !trimmed.startsWith('!')) {
-          this.noteTabPromptSubmitted(tabId, cli)
-        }
-      } else {
-        state.afterSlashCommand = false
-        if (wasRecalled) this.noteTabPromptSubmitted(tabId, cli)
-      }
-    }
-    for (let i = 0; i < text.length;) {
-      if (text.startsWith('\x1b[200~', i)) {
-        state.inBracketedPaste = true
-        i += 6
-        continue
-      }
-      if (text.startsWith('\x1b[201~', i)) {
-        state.inBracketedPaste = false
-        i += 6
-        continue
-      }
-      if (state.inBracketedPaste) {
-        const ch = text[i]!
-        if (ch === '\r' || ch === '\n') appendDraft('\n')
-        else if (ch.charCodeAt(0) >= 0x20) appendDraft(ch)
-        i++
-        continue
-      }
-      const ch = text[i]!
-      if (ch === '\x1b') {
-        const next = text[i + 1]
-        if (next === '\r' || next === '\n') {
-          // Alt+Enter inserts a newline in the draft without submitting.
-          appendDraft('\n')
-          i += 2
-          continue
-        }
-        const rest = text.slice(i)
-        const csi = CSI_SEQ_PREFIX.exec(rest)
-        if (csi) {
-          const seq = csi[0]
-          // Plain Kitty Enter (`\x1b[13u` / `\x1b[13;1u`) submits; modified Enter (Shift/Alt/Ctrl) does not.
-          if (seq === '\x1b[13u' || seq === '\x1b[13;1u') {
-            submitDraft()
-          } else if ((seq === '\x1b[A' || seq === '\x1b[B') && state.draft.length === 0 && !menuOpen) {
-            // Up/Down on an empty prompt recalls a prompt from command history (only suppressed while a menu is open).
-            state.afterSlashCommand = false
-            state.recalled = true
-          }
-          i += seq.length
-          continue
-        }
-        const ss3 = SS3_SEQ_PREFIX.exec(rest)
-        if (ss3) {
-          const seq = ss3[0]
-          if ((seq === '\x1bOA' || seq === '\x1bOB') && state.draft.length === 0 && !menuOpen) {
-            state.afterSlashCommand = false
-            state.recalled = true
-          }
-          i += seq.length
-          continue
-        }
-        // Standalone Esc dismisses an open slash-command dialog.
-        state.afterSlashCommand = false
-        i++
-        continue
-      }
-      if (ch === '\r') {
-        submitDraft()
-        i++
-        continue
-      }
-      if (ch === '\n') {
-        // Bare LF (Ctrl+J) inserts a draft line break rather than submitting.
-        appendDraft('\n')
-        i++
-        continue
-      }
-      if (ch === '\x03' || ch === '\x04') {
-        state.draft = ''
-        state.recalled = false
-        state.afterSlashCommand = false
-        this.clearPendingTurn(tabId)
-        i++
-        continue
-      }
-      if (ch === '\x15') {
-        const lastNl = state.draft.lastIndexOf('\n')
-        state.draft = lastNl >= 0 ? state.draft.slice(0, lastNl + 1) : ''
-        state.recalled = false
-        i++
-        continue
-      }
-      if (ch === '\x7f' || ch === '\b') {
-        state.draft = state.draft.slice(0, -1)
-        state.recalled = false
-        i++
-        continue
-      }
-      if (ch.charCodeAt(0) >= 0x20) appendDraft(ch)
-      i++
-    }
-  }
-
-  noteTabPromptSubmitted(tabId: string, cli: StatusLineCli): void {
-    if (!this.enabled || this.closed) return
-    if (this.seenTelemetryTabs.has(tabId) || this.noTelemetryTabs.has(tabId)) return
-    if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
-    const existing = this.pendingTurnTabs.get(tabId)
-    if (existing?.timer) clearTimeout(existing.timer)
-    this.pendingTurnTabs.set(tabId, { cli, sawOutput: false, timer: null })
-  }
-
-  noteTabOutput(tabId: string, cli: StatusLineCli): void {
-    if (!this.enabled || this.closed) return
-    const pending = this.pendingTurnTabs.get(tabId)
-    if (!pending || pending.cli !== cli) return
-    if (this.seenTelemetryTabs.has(tabId) || this.noTelemetryTabs.has(tabId) || !this.bridge.hasActiveUnretiredSpawnForTab(tabId)) {
-      this.clearPendingTurn(tabId)
-      return
-    }
-    pending.sawOutput = true
-    if (pending.timer) clearTimeout(pending.timer)
-    const quietMs = Math.max(10, this.deps.turnQuietMs ?? DEFAULT_TURN_QUIET_MS)
-    pending.timer = setTimeout(() => {
-      this.pendingTurnTabs.delete(tabId)
-      this.noteTabActivityCompleted(tabId, cli)
-    }, quietMs)
-    pending.timer.unref()
-  }
-
-  private clearPendingTurn(tabId: string): void {
-    const pending = this.pendingTurnTabs.get(tabId)
-    if (pending?.timer) clearTimeout(pending.timer)
-    this.pendingTurnTabs.delete(tabId)
-  }
-
-  private clearAllPendingTurns(): void {
-    for (const pending of this.pendingTurnTabs.values()) {
-      if (pending.timer) clearTimeout(pending.timer)
-    }
-    this.pendingTurnTabs.clear()
-  }
-
   noteTabActivityCompleted(tabId: string, cli: StatusLineCli): void {
     if (!this.enabled || this.closed) return
-    this.clearPendingTurn(tabId)
     if (this.seenTelemetryTabs.has(tabId)) return
     if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
     this.noTelemetryTabs.set(tabId, cli)
@@ -882,15 +699,13 @@ export class CliQuotaService {
       : parseAntigravityStatusLineQuota(event.payload, event.observedAt)
     if (!parsed) {
       // Only treat an empty status-line payload as missing telemetry when the CLI reported explicit API response
-      // evidence (`apiResponded: true`). Startup/resume/permission-mode callbacks omit response metadata and must
-      // leave any pending turn open for the completion path.
+      // evidence (`apiResponded: true`). Startup/resume/permission-mode callbacks omit response metadata and stay
+      // in `awaiting-session` without prematurely reporting `no-telemetry`.
       if (event.payload.apiResponded === true && !this.seenTelemetryTabs.has(event.tabId)) {
         this.noteTabActivityCompleted(event.tabId, event.cli)
       }
       return
     }
-    this.clearPendingTurn(event.tabId)
-    this.tabInputState.delete(event.tabId)
     this.seenTelemetryTabs.add(event.tabId)
     this.noTelemetryTabs.delete(event.tabId)
     const current = this.snapshots[event.cli]
@@ -920,8 +735,7 @@ export class CliQuotaService {
     })
   }
 
-  private async loadPersistedCache(): Promise<void> {
-    const startVersions = { ...this.snapshotVersions }
+  private async loadPersistedCache(startVersions: Record<SessionCli, number>): Promise<void> {
     try {
       const raw = await readFile(this.cachePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<PersistedQuotaFile>
@@ -966,8 +780,7 @@ export class CliQuotaService {
       .catch((error) => { this.diagnostic(`Could not persist CLI quotas: ${String(error)}`) })
   }
 
-  private async seedCodexFromRollout(): Promise<void> {
-    const startCodexVersion = this.snapshotVersions.codex
+  private async seedCodexFromRollout(startCodexVersion: number): Promise<void> {
     const env = this.baseEnv()
     const root = codexSessionsRoot(env)
     const contextHash = this.computeContextHashForOtherCli('codex', env)
@@ -1176,8 +989,6 @@ export class CliQuotaService {
       clearTimeout(this.expiryTimer)
       this.expiryTimer = null
     }
-    this.clearAllPendingTurns()
-    this.tabInputState.clear()
     this.abortInFlight()
     await Promise.allSettled([this.bridge.stop(), this.persistQueue])
   }
