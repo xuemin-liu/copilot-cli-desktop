@@ -518,3 +518,15 @@ test('an Up under hints keeps its Enter counted even while the hints stay, and E
   dismissed.promptRecorded(join)
   assert.equal(dismissed.afterCommand, false)
 })
+
+test('once an unanswered approval is gone, a command typed in the empty box is followed again (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  for (const end of ['Esc', 'idle']) {
+    const draft = new PromptDraft()
+    draft.suppressContext()
+    if (end === 'Esc') draft.note('\x1b', 1000); else draft.approvalEnded()
+    draft.note(join, 1001); draft.note('\r', 1002)
+    draft.promptRecorded(join)
+    assert.equal(draft.afterCommand, false, `after ${end}, the join's own record proves it`)
+  }
+})

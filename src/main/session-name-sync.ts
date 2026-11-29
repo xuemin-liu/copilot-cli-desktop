@@ -174,7 +174,7 @@ export class PromptDraft {
       // With text in the box the caret may have moved, so a later Backspace may not delete what it seems to.
       if (this.content === 'typed') this.typedChars = null
       // Esc closes a dialog, and is what the person is told to press. It dismisses an approval too: the next Enter sends a prompt.
-      if (/^\x1b+$/.test(text)) { this.clearCommand(); this.answeringApproval = false }
+      if (/^\x1b+$/.test(text)) { this.clearCommand(); this.endApproval() }
       return
     }
     if (RECALL_KEYS.test(text)) {
@@ -254,7 +254,13 @@ export class PromptDraft {
   suppressContext(): void { this.contextText = null; this.answeringApproval = true }
 
   /** The turn that asked for an approval ended without it being answered here: the next Enter sends a prompt again. */
-  approvalEnded(): void { this.answeringApproval = false }
+  approvalEnded(): void { this.endApproval() }
+
+  /** With the approval gone and the box known to be empty, what is typed next is followed again. */
+  private endApproval(): void {
+    if (this.answeringApproval && this.content === 'empty' && this.contextText === null) this.contextText = ''
+    this.answeringApproval = false
+  }
 
   private noteContextText(text: string): void {
     if (text === '\r' || text === '\x03') { this.contextText = ''; return }

@@ -1387,6 +1387,33 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
   }))
 }
 
+for (const ended of ['dismissed with Esc', 'ended by an aborted turn']) test(`after an unanswered approval ${ended}, a slash-command join clears its own dialog flag (#352)`, async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  if (ended === 'dismissed with Esc') {
+    r.terminal.emitData('Allow this command?')
+    await r.type('\x1b')
+  } else {
+    await r.inOriginal([['user.message', { content: 'fix tests', interactionId: 'fix' }], ['assistant.turn_start', { turnId: 'fix' }]])
+    r.terminal.emitData('Allow this command?')
+    await r.inOriginal([['abort', {}]])
+  }
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.staleHints()
+  await pause(1600)
+  const written = r.terminal.written.length
+  await r.closeOther()
+  await waitFor(async () => {
+    await harness.pumpMeetingDelivery()
+    return r.terminal.written.slice(written)
+  }, input => r.material(input), 'the join started a turn, so the material is typed')
+}))
+
 for (const redraw of ['the footer', 'only the prompt line', 'an approval dismissed with Esc', 'an approval whose turn was aborted']) test(`a join sent after ${redraw.startsWith('an approval') ? redraw : `a recall with Up under stale hints and a redraw of ${redraw}`} cannot prove a repeat of it (#352)`, async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`
