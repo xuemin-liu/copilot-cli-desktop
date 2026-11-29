@@ -34,6 +34,8 @@ export interface AgentCliResolution {
   resolvedPath: string | null
   version: string | null
   error: string | null
+  /** A candidate was found, but its launch command or version could not be verified. */
+  probeFailed?: true
   pathAdditions?: string[]
 }
 
@@ -163,6 +165,7 @@ export async function resolveAgentCli(cli: OtherCli, deps: AgentCliResolveDeps =
   return {
     cli, command: bin, prefixArgs: [], resolvedPath: null, version: null,
     error: [`${sessionCliLabel(cli)} was not found. ${agentCliInstallHint(cli)}`, ...attempts].join('\n'),
+    ...(attempts.length > 0 ? { probeFailed: true } : {}),
   }
 }
 

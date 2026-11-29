@@ -375,6 +375,52 @@ test('restored status-line tabs check installation automatically, including when
   })
 })
 
+test('Settings can recheck installation immediately after a version probe fails or a CLI is missing', async () => {
+  await withTempDir(async (dir) => {
+    const cli = { cli: 'antigravity' as const, command: 'agy', prefixArgs: [], resolvedPath: 'agy' }
+    let resolution: AgentCliResolution | null = { ...cli, version: null, error: 'Version probe failed', probeFailed: true }
+    let lookups = 0
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async (target) => {
+        if (target !== 'antigravity') return null
+        lookups++
+        return resolution
+      },
+      hasOpenRegularTab: (target) => target === 'antigravity',
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svc.start()
+    try {
+      const unchecked = (await svc.refresh('antigravity')).snapshots.antigravity
+      assert.equal(unchecked.installed, null)
+      assert.equal(unchecked.staleReason, null)
+
+      resolution = null
+      svc.noteSettingsOpen(true)
+      svc.noteSettingsOpen(true)
+      assert.equal(lookups, 2)
+      const missing = (await svc.refresh('antigravity')).snapshots.antigravity
+      assert.equal(missing.staleReason, 'not-installed')
+
+      resolution = { ...cli, version: '1.5.20', error: null }
+      svc.noteSettingsOpen(false)
+      svc.noteSettingsOpen(true)
+      assert.equal(lookups, 3)
+      const installed = (await svc.refresh('antigravity')).snapshots.antigravity
+      assert.equal(installed.installed, true)
+      assert.equal(installed.staleReason, 'awaiting-session')
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
 test('a delayed installation miss cannot override a new launch or live quota', async () => {
   await withTempDir(async (dir) => {
     let finishLaunchCheck!: (resolution: AgentCliResolution | null) => void

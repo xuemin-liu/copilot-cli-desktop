@@ -510,7 +510,7 @@ export class CliQuotaService {
     this.startPollingTimer()
     this.scheduleExpiryTimer()
     this.emitState()
-    void this.refreshInstalledIfRelevant(this.windowVisible)
+    void this.refreshInstalledIfRelevant({ includeRpc: this.windowVisible })
   }
 
   noteWindowVisibility(visible: boolean): void {
@@ -526,7 +526,7 @@ export class CliQuotaService {
   noteSettingsOpen(open: boolean): void {
     this.settingsVisible = open
     if (open && this.enabled && !this.closed) {
-      void this.refreshInstalledIfRelevant()
+      void this.refreshInstalledIfRelevant({ settingsJustOpened: true })
     }
   }
 
@@ -838,7 +838,7 @@ export class CliQuotaService {
     this.snapshots.codex = { ...seed, provisional: true }
   }
 
-  private async refreshInstalledIfRelevant(includeRpc = true): Promise<void> {
+  private async refreshInstalledIfRelevant({ includeRpc = true, settingsJustOpened = false } = {}): Promise<void> {
     if (this.closed || !this.enabled) return
     const tasks: Array<Promise<unknown>> = []
     if (includeRpc && (this.deps.hasOpenRegularTab('copilot') || this.settingsVisible)) {
@@ -849,7 +849,7 @@ export class CliQuotaService {
     }
     for (const cli of ['claude', 'antigravity'] as const) {
       if (this.deps.hasOpenRegularTab(cli) || this.settingsVisible) {
-        tasks.push(this.refresh(cli, { manual: false }))
+        tasks.push(this.refreshOne(cli, false, settingsJustOpened))
       }
     }
     await Promise.allSettled(tasks)
@@ -860,7 +860,7 @@ export class CliQuotaService {
     const installVersion = this.statusLineInstallVersions[cli]
     const resolution = await this.deps.getOtherCliResolution(cli, false).catch(() => undefined)
     if (resolution === undefined || this.closed || !this.enabled || gen !== this.generation) return
-    if (installVersion !== this.statusLineInstallVersions[cli]) return
+    if (resolution?.probeFailed || installVersion !== this.statusLineInstallVersions[cli]) return
     const installed = resolution?.version != null
     const running = this.deps.getRunningStatusLineTabs?.().some((tab) => tab.cli === cli)
       ?? this.deps.hasUnbridgedRunningTab?.(cli)
@@ -875,7 +875,7 @@ export class CliQuotaService {
     return this.snapshot()
   }
 
-  private refreshOne(cli: SessionCli, manual: boolean): Promise<void> {
+  private refreshOne(cli: SessionCli, manual: boolean, skipAutoCooldown = false): Promise<void> {
     const existing = this.inFlight.get(cli)
     if (existing) return existing
 
@@ -886,7 +886,7 @@ export class CliQuotaService {
       this.lastManualRefreshAt.set(cli, nowMs)
     } else {
       const last = this.lastAutoRefreshAt.get(cli) ?? 0
-      if (nowMs - last < AUTO_COOLDOWN_MS) return Promise.resolve()
+      if (!skipAutoCooldown && nowMs - last < AUTO_COOLDOWN_MS) return Promise.resolve()
       this.lastAutoRefreshAt.set(cli, nowMs)
     }
 

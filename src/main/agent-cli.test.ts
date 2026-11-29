@@ -311,7 +311,25 @@ test('resolveAgentCli checks the Antigravity installer bin folder on POSIX', asy
 test('a missing Antigravity CLI points to the official download', async () => {
   const found = await resolveAgentCli('antigravity', { platform: 'linux', findExecutable: async () => null })
   assert.equal(found.version, null)
+  assert.equal(found.probeFailed, undefined)
   assert.match(found.error ?? '', /Antigravity CLI was not found.*https:\/\/antigravity\.google\/download/)
+})
+
+test('a failed version probe for a located Antigravity CLI is distinguishable from a missing executable', async () => {
+  const executable = 'C:\\Tools\\Antigravity\\agy.exe'
+  const found = await resolveAgentCli('antigravity', {
+    platform: 'win32',
+    env: {},
+    execFile: async (file, args) => {
+      if (file.toLowerCase().endsWith('where.exe')) return { stdout: executable, stderr: '' }
+      assert.equal(file, executable)
+      assert.deepEqual(args, ['--version'])
+      throw new Error('Version probe timed out')
+    },
+  })
+  assert.equal(found.version, null)
+  assert.equal(found.probeFailed, true)
+  assert.match(found.error ?? '', /Version probe timed out/)
 })
 
 test('claudeSessionStored finds a session only once Claude Code has written it', async () => {
