@@ -10,7 +10,7 @@ import { sessionCliLabel, type OtherCli, type SessionCli } from '../../main/sess
 import { CLI_QUOTA_WARN_PERCENT, applyTabQuotaDiagnostic, evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
 import { formatActivityLabel, formatElapsed } from '../../main/activity-label.js'
 import { SessionQuotaDetails } from './SessionQuotaDetails.js'
-import { RemoveIcon } from './Icons.js'
+import { RemoveIcon, WorkspaceChevronIcon } from './Icons.js'
 import { workflowAttention } from '../../main/workflow-attention.js'
 import { NeedsYou } from './NeedsYou.js'
 import { WorkflowTasks } from './WorkflowTasks.js'
@@ -194,7 +194,17 @@ export function Sidebar({
   const dismissActions = useCallback(() => setOpenActionsTabId(null), [])
   const [groupMode, setGroupMode] = useState<'workspace' | 'list'>(() => readSidebarPreference('sidebar-group-mode') === 'list' ? 'list' : 'workspace')
   const [orderMode, setOrderMode] = useState<'manual' | 'last-updated'>(() => readSidebarPreference('sidebar-order-mode') === 'last-updated' ? 'last-updated' : 'manual')
+  const [collapsedWorkspaceIds, setCollapsedWorkspaceIds] = useState<ReadonlySet<string>>(() => new Set())
+  const workspaceSessionsId = useId()
   const normalizedQuery = query.trim().toLowerCase()
+  useEffect(() => {
+    setCollapsedWorkspaceIds((current) => {
+      if (current.size === 0) return current
+      const workspacesWithTabs = new Set(tabs.map((tab) => tab.workspaceProfileId))
+      const remaining = new Set(profiles.map((profile) => profile.id).filter((id) => current.has(id) && workspacesWithTabs.has(id)))
+      return remaining.size === current.size ? current : remaining
+    })
+  }, [profiles, tabs])
   // The View menu owns these choices now; keep it checked and apply what it picks.
   useEffect(() => {
     void window.copilotDesktop.reportSidebarView({ group: groupMode, order: orderMode }).catch(() => {})
@@ -363,15 +373,15 @@ export function Sidebar({
       aria-label={`Remove ${profile.name}`} title={title}
       onClick={() => { closeProjects(); onRemoveProfile(profile) }}><RemoveIcon /></button>
   }
-  const workspaceRow = (profile: WorkspaceProfile): JSX.Element => (
-    <div key={profile.id} className="workspace-heading">
+  const workspaceRow = (profile: WorkspaceProfile, grouped: boolean, disclosure?: JSX.Element): JSX.Element => (
+    <div key={profile.id} className={`workspace-heading${grouped ? ' workspace-heading-grouped' : ''}`}>
+      {disclosure}
       <button type="button" className="workspace-row"
         aria-label={profile.general ? `${profile.name}, general workspace` : profile.name}
         title={`${profile.name}${profile.general ? ' (general workspace)' : ''} — ${profile.path}`}
         aria-current={profile.id === activeProfileId ? 'true' : undefined}
         onClick={() => onActivateProfile(profile.id)}>
-        {/* An icon, not a label: the row is narrow, and a name's end ("PC performance 2") is what tells two apart. */}
-        <span className={profile.general ? 'folder-icon folder-icon-general' : 'folder-icon'} aria-hidden="true">{profile.general ? '◇' : '▱'}</span>
+        {(!grouped || profile.general) && <span className={profile.general ? 'folder-icon folder-icon-general' : 'folder-icon'} aria-hidden="true">{profile.general ? '◇' : '▱'}</span>}
         <span className="workspace-name">{profile.name}</span>
       </button>
       <button type="button" className="icon-button workspace-new-session"
@@ -709,7 +719,7 @@ export function Sidebar({
       <div className="workspace-list">
         {!collapsed && groupMode === 'list' && (
           <nav aria-label="Workspaces">
-            {profiles.map(workspaceRow)}
+            {profiles.map((profile) => workspaceRow(profile, false))}
           </nav>
         )}
         {collapsed && (
@@ -755,11 +765,31 @@ export function Sidebar({
             : allProfileTabs
           const profileTabs = orderTabs(filteredProfileTabs)
           if (normalizedQuery && !profileMatches && profileTabs.length === 0 && standaloneReviewers.length === 0) return null
+          const hasSessions = profileTabs.length > 0 || standaloneReviewers.length > 0
+          const sessionsId = `${workspaceSessionsId}-${profile.id}`
+          const expanded = Boolean(normalizedQuery) || !collapsedWorkspaceIds.has(profile.id)
+          const toggleLabel = `${expanded ? 'Collapse' : 'Expand'} sessions in ${profile.name}`
+          const disclosure = hasSessions ? (normalizedQuery
+            ? <span className="workspace-disclosure" aria-hidden="true"><WorkspaceChevronIcon expanded /></span>
+            : <button type="button" className="icon-button workspace-disclosure"
+                aria-label={toggleLabel} title={toggleLabel} aria-expanded={expanded} aria-controls={sessionsId}
+                onClick={() => {
+                  if (expanded && tabs.some((tab) => tab.id === openActionsTabId && tab.workspaceProfileId === profile.id)) {
+                    dismissActions()
+                  }
+                  setCollapsedWorkspaceIds((current) => {
+                    const next = new Set(current)
+                    if (!next.delete(profile.id)) next.add(profile.id)
+                    return next
+                  })
+                }}>
+                <WorkspaceChevronIcon expanded={expanded} />
+              </button>) : undefined
           return (
             <section key={profile.id} className="workspace-group">
-              {workspaceRow(profile)}
-              {(profileTabs.length > 0 || standaloneReviewers.length > 0) && (
-                <div className="workspace-sessions" aria-label={`${profile.name} sessions`}>
+              {workspaceRow(profile, true, disclosure)}
+              {hasSessions && (
+                <div id={sessionsId} className="workspace-sessions" role="group" aria-label={`${profile.name} sessions`} hidden={!expanded}>
                   {profileTabs.map((tab) => renderSessionWithReviewers(tab))}
                   {standaloneReviewers.length > 0 && renderReviewerDisclosure(standaloneReviewers, `standalone-${profile.id}`)}
                 </div>

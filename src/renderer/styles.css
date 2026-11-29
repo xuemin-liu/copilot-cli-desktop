@@ -354,6 +354,11 @@ button:disabled {
 .sidebar-collapsed .sidebar-session-actions { flex-direction: column; align-items: center; }
 .workspace-row[aria-current="true"] { background: #2b2e35; }
 .workspace-heading { display: grid; grid-template-columns: minmax(0, 1fr) 28px 28px; align-items: center; }
+.workspace-heading-grouped { grid-template-columns: 24px minmax(0, 1fr) 28px 28px; }
+.workspace-heading-grouped .workspace-row { grid-column: 2; gap: 5px; padding-left: 2px; }
+.workspace-heading-grouped .folder-icon-general { flex: none; font-size: 16px; }
+.workspace-disclosure { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 28px; color: #9ca4b3; }
+.workspace-disclosure:focus-visible { outline: 2px solid #60a5fa; outline-offset: -2px; }
 .workspace-new-session { width: 28px; height: 28px; font-size: 18px; }
 /* Shown on hover or focus so the list stays quiet; the disabled state still explains itself in its title. */
 .workspace-remove { width: 28px; height: 28px; opacity: 0; }
@@ -468,6 +473,8 @@ button:disabled {
   gap: 2px;
   padding: 3px 0 3px 20px;
 }
+
+.workspace-sessions[hidden] { display: none; }
 
 .sidebar-session {
   min-height: 34px;
