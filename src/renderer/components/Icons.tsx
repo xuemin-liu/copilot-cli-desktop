@@ -10,6 +10,10 @@ export function SessionArrowIcon({ direction }: { direction: 'back' | 'forward' 
   return <Icon><path d={direction === 'back' ? 'M13 8H3m4-4L3 8l4 4' : 'M3 8h10M9 4l4 4-4 4'} /></Icon>
 }
 
+export function WorkspaceChevronIcon({ expanded }: { expanded: boolean }): JSX.Element {
+  return <Icon><path d={expanded ? 'M4 6l4 4 4-4' : 'M6 4l4 4-4 4'} /></Icon>
+}
+
 /** Two speech bubbles, one answering the other: fork the conversation into a side chat. (Not a branching line, which is the Git panel's.) */
 export function SideChatIcon(): JSX.Element {
   return <Icon>

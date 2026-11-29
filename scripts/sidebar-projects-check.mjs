@@ -19,7 +19,7 @@ if (!process.versions.electron) {
     import { Sidebar } from './src/renderer/components/Sidebar';
     import './src/renderer/styles.css';
     const profiles = Array.from({length: 25}, (_, index) => ({
-      id: 'project-' + index, name: 'Project ' + index, path: 'D:/projects/project-' + index,
+      id: 'project-' + index, name: 'Project ' + index, path: 'D:/projects/project-' + index, general: index === 0,
       permissionPreset: 'default', defaultResumeMode: 'new', launch: {}, tabs: []
     }));
     const noop = () => {};
@@ -52,19 +52,22 @@ if (!process.versions.electron) {
       const [collapsed, setCollapsed] = useState(true);
       const [attentionTabs, setAttentionTabs] = useState([]);
       window.setAttentionTabs = setAttentionTabs;
+      const [activeTabId, setActiveTabId] = useState(null);
+      window.setActiveTabId = setActiveTabId;
       const [tasks,setTasks]=useState([]);window.setTasks=setTasks;
       const [defaults,setDefaults]=useState([]);window.setDefaults=setDefaults;
       window.setCollapsed = setCollapsed;
       return <>
-        <Sidebar profiles={profiles} tabs={attentionTabs} workflowTasks={tasks} workflowFollowupDefaults={defaults} activeProfileId="project-1" activeTabId={null}
+        <Sidebar profiles={profiles} tabs={attentionTabs} workflowTasks={tasks} workflowFollowupDefaults={defaults} activeProfileId="project-1" activeTabId={activeTabId}
           installedCliVersion={null} canOpenTab collapsed={collapsed}
           onProjectsOpenChange={recordOpen} onToggleCollapsed={() => setCollapsed(value => !value)}
           onSelectWorkspace={() => window.fixture.calls.push('add')}
           onActivateProfile={id => window.fixture.calls.push('activate:' + id)}
           onRemoveProfile={profile => window.fixture.calls.push('remove:' + profile.id)}
           onCreateTab={id => window.fixture.calls.push('create:' + id)}
-          onActivateTab={id => window.fixture.calls.push('tab:' + id)} onPopOutTab={noop} onRenameTab={noop} onCloseTab={noop}
-          onRestartTab={noop} onUnloadTab={noop} onOpenHistory={() => window.fixture.calls.push('history')}
+          onActivateTab={id => window.fixture.calls.push('tab:' + id)} onPopOutTab={noop} onRenameTab={noop}
+          onCloseTab={id => window.fixture.calls.push('close:' + id)} onRestartTab={id => window.fixture.calls.push('restart:' + id)}
+          onUnloadTab={id => window.fixture.calls.push('unload:' + id)} onOpenHistory={() => window.fixture.calls.push('history')}
           onCreateTabWithAttachments={() => window.fixture.calls.push('attachments')} onResumePicker={() => window.fixture.calls.push('resume')}
           onFanOut={() => window.fixture.calls.push('fan-out')} onConnectRemote={() => window.fixture.calls.push('remote')} onOpenSettings={noop} />
         <button id="outside" style={{position:'fixed',left:500,top:20}}>Outside</button>
@@ -107,7 +110,7 @@ if (!process.versions.electron) {
       const until = async (code, label) => {
         const end = Date.now() + 10000
         while (Date.now() < end) { const value = await ui(code); if (value) return value; await delay(25) }
-        const state = await ui('({focus:document.activeElement.outerHTML.slice(0,300),hasFocus:document.hasFocus(),open:!!document.querySelector(".sidebar-projects-popover"),fixture:window.fixture})')
+        const state = await window.webContents.executeJavaScript('({focus:document.activeElement.outerHTML.slice(0,300),hasFocus:document.hasFocus(),open:!!document.querySelector(".sidebar-projects-popover"),fixture:JSON.parse(JSON.stringify(window.fixture))})')
         throw new Error(`Timed out: ${label}: ${JSON.stringify(state)}`)
       }
       const assertStable = async (code, label) => {
@@ -133,6 +136,7 @@ if (!process.versions.electron) {
       const key = (keyCode, modifiers = []) => {
         window.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
         if (keyCode === 'Tab') window.webContents.sendInputEvent({ type: 'char', keyCode: '\t', modifiers })
+        if (keyCode === 'Enter') window.webContents.sendInputEvent({ type: 'char', keyCode: '\r', modifiers })
         window.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers })
       }
       const open = async () => {
@@ -316,6 +320,108 @@ if (!process.versions.electron) {
       checks.push('Collapsed More menu opens beside the strip and hides the session pane while open')
 
       await until(`JSON.stringify(window.fixture.views.at(-1)) === '{"group":"workspace","order":"manual"}'`, 'initial view reported to the menu')
+      const workspaceTab = (id, title, workspaceProfileId, tempReviewer) => ({
+        id, title, workspaceProfileId, tempReviewer, status: 'running', lastSessionId: null, lastActivityAt: 1,
+      })
+      const reviewer = (hostTabId) => ({ seatId: 'seat', groupId: 'group', hostTabId, cli: 'codex', repository: '', prLabel: '', prNumber: null, prUrl: null })
+      const workspaceTabs = [
+        workspaceTab('sidebar-general', 'General session', 'project-0'),
+        workspaceTab('sidebar-host', 'Sidebar host', 'project-1'),
+        workspaceTab('sidebar-sibling', 'Other session', 'project-1'),
+        workspaceTab('sidebar-reviewer', 'Hosted reviewer', 'project-1', reviewer('sidebar-host')),
+        workspaceTab('sidebar-standalone', 'Standalone reviewer', 'project-2', reviewer(null)),
+      ]
+      await ui(`window.setAttentionTabs(${JSON.stringify(workspaceTabs)}); window.setActiveTabId('sidebar-host')`)
+      const hostToggle = '.workspace-group:has([aria-label="Project 1"]) button.workspace-disclosure'
+      const standaloneToggle = '.workspace-group:has([aria-label="Project 2"]) button.workspace-disclosure'
+      const hostSessions = 'document.querySelector(\'[aria-label="Project 1 sessions"]\')'
+      const standaloneSessions = 'document.querySelector(\'[aria-label="Project 2 sessions"]\')'
+      const hostControl = `document.querySelector(${JSON.stringify(hostToggle)})`
+      const standaloneControl = `document.querySelector(${JSON.stringify(standaloneToggle)})`
+      await until(`${hostControl}?.getAttribute('aria-expanded') === 'true' && ${standaloneControl}?.getAttribute('aria-expanded') === 'true'`, 'session and reviewer-only groups start expanded')
+      const sessionGroupId = await ui(`${hostControl}.getAttribute('aria-controls')`)
+      assert.equal(await ui(`document.getElementById(${JSON.stringify(sessionGroupId)}) === ${hostSessions}`), true)
+      assert.equal(await ui(`!document.querySelector('.workspace-group:has([aria-label="Project 3"]) .workspace-disclosure')`), true, 'empty workspaces have no disclosure')
+      const callsBeforeCollapse = await ui('window.fixture.calls.length')
+      const expandedIcon = await ui(`${hostControl}.querySelector('path').getAttribute('d')`)
+      await click('[aria-label="Actions for Sidebar host"]')
+      await until(`document.querySelector('[aria-label="Actions for Sidebar host"]').getAttribute('aria-expanded') === 'true'`, 'host actions are open')
+      await click('[aria-label="Project 1 sessions"] .sidebar-temp-reviewers summary')
+      await until(`!${hostSessions}.querySelector('details').open`, 'hosted reviewers are closed by the user')
+      await click(hostToggle)
+      await until(`${hostControl}.getAttribute('aria-expanded') === 'false' && ${hostSessions}.hidden`, 'pointer collapses only the host group')
+      assert.equal(await ui(`${hostControl}.getAttribute('aria-controls') === ${JSON.stringify(sessionGroupId)}
+        && getComputedStyle(${hostSessions}).display === 'none' && ${hostSessions}.getBoundingClientRect().height === 0
+        && ${hostSessions}.querySelector('.sidebar-session[aria-current="true"]') !== null
+        && ${standaloneControl}.getAttribute('aria-expanded') === 'true'
+        && document.querySelector('[aria-label="Remove Project 1"]').disabled`), true)
+      assert.notEqual(await ui(`${hostControl}.querySelector('path').getAttribute('d')`), expandedIcon)
+      await ui(`document.querySelector('[aria-label="New session in Project 1"]').focus()`)
+      key('Tab')
+      await until(`document.activeElement === ${standaloneControl}`, 'Tab skips the collapsed sessions and their actions')
+      key('Space')
+      await until(`${standaloneSessions}.hidden && document.activeElement === ${standaloneControl}`, 'Space collapses a reviewer-only group and keeps focus')
+      await ui(`${hostControl}.focus()`)
+      key('Enter')
+      await until(`!${hostSessions}.hidden && document.activeElement === ${hostControl}`, 'Enter expands the host group and keeps focus')
+      assert.equal(await ui(`!${hostSessions}.querySelector('details').open
+        && document.querySelector('[aria-label="Actions for Sidebar host"]').getAttribute('aria-expanded') === 'false'`), true,
+      'reopening preserves the nested disclosure and dismisses session actions')
+      key('Space')
+      await until(`${hostSessions}.hidden`, 'Space collapses the host group again')
+      assert.equal(await ui('window.fixture.calls.length'), callsBeforeCollapse, 'disclosure never activates, closes, restarts or unloads a session')
+      await click('.workspace-row[aria-label="Project 1"]')
+      await until(`window.fixture.calls.at(-1) === 'activate:project-1' && ${hostSessions}.hidden`, 'workspace selection is independent of collapse')
+      await click('[aria-label="New session in Project 1"]')
+      await until(`window.fixture.calls.at(-1) === 'create:project-1' && ${hostSessions}.hidden`, 'New session remains available while collapsed')
+      checks.push('Workspace disclosure toggles regular and reviewer-only groups independently and preserves session selection and reviewer state')
+
+      const searchButton = 'button[aria-label="Search workspaces and sessions"]'
+      await click(searchButton)
+      await until(`document.activeElement.matches('.sidebar-search')`, 'workspace search input has focus')
+      await window.webContents.insertText(' ')
+      await until(`document.activeElement.value === ' ' && ${hostControl}.getAttribute('aria-expanded') === 'false'`, 'whitespace search leaves collapse available')
+      await window.webContents.insertText('Sidebar host')
+      await until(`!${hostSessions}.hidden && !${hostControl} && !${standaloneSessions}.hidden`, 'session-title search temporarily reveals matching rows and standalone reviewers')
+      assert.equal(await ui(`${hostSessions}.querySelectorAll('.sidebar-session').length === 2
+        && ${hostSessions}.parentElement.querySelector('span.workspace-disclosure[aria-hidden="true"]') !== null`), true,
+      'only the matching session and its hosted reviewer are present, with an inert chevron')
+      await ui(`document.querySelector('.sidebar-search').select()`)
+      await window.webContents.insertText('Project 1')
+      await until(`${hostSessions}.querySelectorAll('.sidebar-session').length === 3`, 'workspace-name search reveals all its sessions')
+      await ui(`document.querySelector('.sidebar-search').select()`)
+      await window.webContents.insertText('Project 3')
+      await until(`!!document.querySelector('.workspace-row[aria-label="Project 3"]') && !${hostSessions}`, 'workspace search shows a matching empty heading')
+      assert.equal(await ui(`!document.querySelector('.workspace-group:has([aria-label="Project 3"]) .workspace-disclosure')`), true)
+      await click(searchButton)
+      await until(`${hostSessions}?.hidden && ${standaloneSessions}?.hidden
+        && !document.querySelector('[aria-label="Project 0 sessions"]').hidden`, 'closing search restores only the saved collapsed groups')
+      assert.equal(await ui(`(() => {
+        const sidebar = document.querySelector('.sidebar');
+        sidebar.style.width = '224px';
+        const heading = document.querySelector('.workspace-group:has(.folder-icon-general) .workspace-heading');
+        const fits = [...heading.children].every((button, index, buttons) =>
+          button.getBoundingClientRect().right <= (buttons[index + 1]?.getBoundingClientRect().left ?? heading.getBoundingClientRect().right) + 0.5);
+        sidebar.style.width = '';
+        return fits;
+      })()`), true, 'General retains its marker and heading controls fit at 224px')
+      checks.push('Workspace search temporarily reveals groups and the narrow General heading retains its marker')
+
+      await ui('window.setCollapsed(true)')
+      await until(`!document.querySelector('.workspace-disclosure')
+        && !!document.querySelector('.sidebar-compact-sessions [aria-label*="Sidebar host"]')`, 'compact navigation has its original session list')
+      await ui(`window.setCollapsed(false); window.fixture.requestView({ group: 'list' })`)
+      await until(`!!document.querySelector('.workspace-sessions-flat [aria-label*="Sidebar host"]')
+        && !document.querySelector('.workspace-disclosure')`, 'flat sessions ignore group collapse')
+      await ui(`window.fixture.requestView({ group: 'workspace' })`)
+      await until(`${hostSessions}?.hidden && ${standaloneSessions}?.hidden`, 'grouped view remembers both collapsed groups')
+      await ui(`window.setAttentionTabs(${JSON.stringify(workspaceTabs.filter((tab) => tab.workspaceProfileId !== 'project-1'))})`)
+      await until(`!${hostSessions} && !${hostControl}`, 'closing the last session removes the disclosure')
+      await ui(`window.setAttentionTabs(${JSON.stringify([workspaceTab('sidebar-new', 'New session', 'project-1')])})`)
+      await until(`${hostSessions} && !${hostSessions}.hidden && ${hostControl}.getAttribute('aria-expanded') === 'true'`, 'a new session in the emptied workspace starts visible')
+      await ui('window.setAttentionTabs([]); window.setActiveTabId(null)')
+      checks.push('Compact and flat modes keep their sessions visible and empty workspaces reset the collapse choice')
+
       await ui(`window.fixture.requestView({ group: 'list' })`)
       await until(`!!document.querySelector('.workspace-sessions-flat') && localStorage.getItem('sidebar-group-mode') === 'list' && JSON.stringify(window.fixture.views.at(-1)) === '{"group":"list","order":"manual"}'`, 'menu groups sessions in one list')
       await ui(`window.fixture.requestView({ order: 'last-updated' })`)
@@ -411,7 +517,7 @@ if (!process.versions.electron) {
       console.error(error)
       console.error('Last renderer command:', lastCommand)
       if (window && !window.isDestroyed()) {
-        const diagnostic = await window.webContents.executeJavaScript('({fixture:window.fixture, focus:document.activeElement.outerHTML.slice(0,300), hasFocus:document.hasFocus(), open:!!document.querySelector(".sidebar-projects-popover")})').catch(() => null)
+        const diagnostic = await window.webContents.executeJavaScript('({fixture:JSON.parse(JSON.stringify(window.fixture)), focus:document.activeElement.outerHTML.slice(0,300), hasFocus:document.hasFocus(), open:!!document.querySelector(".sidebar-projects-popover")})').catch(() => null)
         await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: false, electron: process.versions.electron, error: String(error), lastCommand, diagnostic }, null, 2))
         console.error(JSON.stringify(diagnostic))
       }
