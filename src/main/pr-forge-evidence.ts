@@ -353,8 +353,8 @@ function parseNextPageFromHeaders(
     while ((match = linkPattern.exec(linkHeader)) !== null) {
       const target = match[1]!.trim()
       const params = match[2]!
-      const relMatch = /;\s*rel=(?:"([^"]+)"|([^\s;]+))/i.exec(params)
-      const relTokens = (relMatch?.[1] ?? relMatch?.[2] ?? '').toLowerCase().split(/\s+/)
+      const relMatch = /;\s*rel=(?:"([^"]+)"|'([^']+)'|([^\s;]+))/i.exec(params)
+      const relTokens = (relMatch?.[1] ?? relMatch?.[2] ?? relMatch?.[3] ?? '').toLowerCase().split(/\s+/)
       if (relTokens.includes('next')) {
         const parsedNext = new URL(target, `${httpOrigin}/`)
         if (parsedNext.origin.toLowerCase() !== httpOrigin.toLowerCase()) {

@@ -6846,6 +6846,13 @@ async function advanceGroupTempReviewers(
                 }), { encoding: 'utf8', mode: 0o600 }).then(() => true, () => false)
                 if (!briefWritten) return owned() ? 'relaunch' : 'stale'
                 if (!owned() || seat.area !== area || !seat.tabId) return owned() ? 'relaunch' : 'stale'
+                if (group.deliveryTarget) {
+                  const tabId = seat.tabId
+                  const loaded = await loadForgeEvidenceForGroup(group).catch(() => ({ supported: false as const }))
+                  if (!owned()) return 'stale'
+                  if (seat.area !== area || seat.tabId !== tabId || managedTabs.get(tabId)?.session !== managed.session) return 'relaunch'
+                  requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
+                }
                 startTempSeatRoundTimer(group, seat)
                 const sent = sendSessionTask(
                   seat.tabId,

@@ -1897,7 +1897,7 @@ test('Gitee uses v5 with paginated PR evidence and verified explicit approvals',
       })
     } else if (path.pathname === `${pullPath}/comments` && path.searchParams.get('per_page') === '50') {
       if (path.searchParams.get('page') === '1') {
-        response.setHeader('link', `<${pullPath}/comments?per_page=50&page=2>; rel="next"`)
+        response.setHeader('link', `<${pullPath}/comments?per_page=50&page=2>; rel='next', <${pullPath}/comments?per_page=50&page=2>; rel='last'`)
         json([{ id: 11, body: 'Line note', user: actor, path: proposal.file, original_commit_id: HEAD_1, in_reply_to_id: 9 }])
       } else {
         json(posted ? [{ id: 12, body: posted, user: actor }] : [])
