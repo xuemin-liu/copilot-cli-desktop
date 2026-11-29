@@ -478,3 +478,17 @@ test('an empty Enter under stale hints drops nothing, so a repeat of a caret-edi
   draft.promptRecorded(join)
   assert.equal(draft.afterCommand, false)
 })
+
+test('an Enter after an Up taken as a dialog\'s counts as sent once the hints are gone, so its record cannot prove a repeat (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const draft = new PromptDraft()
+  draft.note('/other', 1000); draft.note('\r', 1001)
+  draft.note('\x1b[A', 1002, true)
+  // The footer was drawn again before Enter: the Up may have recalled the join.
+  draft.note('\r', 1003, false)
+  draft.note(join, 1004); draft.note('\r', 1005)
+  draft.promptRecorded(join)
+  assert.equal(draft.afterCommand, true, 'that record may be the recalled join\'s')
+  draft.promptRecorded(join)
+  assert.equal(draft.afterCommand, false)
+})

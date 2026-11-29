@@ -127,8 +127,9 @@ export class PromptDraft {
     // Alt+Enter (`ESC CR`) adds a line to the draft rather than sending it.
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
       const prefix = text.slice(0, -1)
-      // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
-      const sentNothing = this.content === 'empty' && !prefix
+      // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing. An Up or Down
+      // taken as a dialog's may have recalled a prompt instead, so after one the box is not known to be empty.
+      const sentNothing = this.content === 'empty' && !prefix && !this.recallUnderHints
       this.content = 'empty'
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.

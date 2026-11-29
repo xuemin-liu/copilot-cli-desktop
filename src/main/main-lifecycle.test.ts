@@ -1382,6 +1382,29 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
   }))
 }
 
+test('a join recalled with Up under stale hints and sent after the footer is drawn again cannot prove a repeat of it (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  await r.type('/other', '\r')
+  r.staleHints()
+  await r.type('\x1b[A')
+  // The footer is drawn again with the recalled join in the box: the hints are gone when Enter sends it.
+  r.terminal.emitData(`\x1b[?2004h> ${prompt}\r\n <- open sidebar | / commands\r\n`)
+  await r.type('\r')
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+  await pause(1600)
+  const written = r.terminal.written.length
+  await r.closeOther()
+  await harness.pumpMeetingDelivery()
+  assert.equal(harness.meetingBlockReason(r.tabId), 'It may have a menu or dialog open. Close it with Esc, and the message goes in.')
+  assert.deepEqual(r.terminal.written.slice(written), [], 'the record may be the recalled join\'s, so nothing is typed')
+}))
+
 test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no other conversation in its CLI (#352)', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.defaultResumeMode = 'new'
