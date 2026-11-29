@@ -308,10 +308,13 @@ export class CliQuotaService {
   async start(): Promise<void> {
     if (this.closed) return
     if (this.enabled) {
-      const startVersions = { ...this.snapshotVersions }
+      const startGen = this.generation
       await this.bridge.start()
-      await this.loadPersistedCache(startVersions)
-      await this.seedCodexFromRollout(startVersions.codex)
+      if (this.closed || !this.enabled || this.generation !== startGen) return
+      await this.loadPersistedCache()
+      if (this.closed || !this.enabled || this.generation !== startGen) return
+      await this.seedCodexFromRollout()
+      if (this.closed || !this.enabled || this.generation !== startGen) return
       this.scheduleExpiryTimer()
       this.emitState()
       if (!this.deps.skipStartupDeferredRefresh) {
@@ -490,11 +493,14 @@ export class CliQuotaService {
       this.emitState()
       return
     }
+    const enableGen = this.generation
     await this.bridge.start()
+    if (this.closed || !this.enabled || this.generation !== enableGen) return
     if (!this.cacheLoaded) {
-      const startVersions = { ...this.snapshotVersions }
-      await this.loadPersistedCache(startVersions)
-      await this.seedCodexFromRollout(startVersions.codex)
+      await this.loadPersistedCache()
+      if (this.closed || !this.enabled || this.generation !== enableGen) return
+      await this.seedCodexFromRollout()
+      if (this.closed || !this.enabled || this.generation !== enableGen) return
     }
     this.startPollingTimer()
     this.scheduleExpiryTimer()
@@ -742,7 +748,7 @@ export class CliQuotaService {
     })
   }
 
-  private async loadPersistedCache(startVersions: Record<SessionCli, number>): Promise<void> {
+  private async loadPersistedCache(): Promise<void> {
     try {
       const raw = await readFile(this.cachePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<PersistedQuotaFile>
@@ -754,8 +760,9 @@ export class CliQuotaService {
         const entry = parsed.entries[cli]
         if (!entry || typeof entry.contextHash !== 'string' || !entry.snapshot || entry.snapshot.cli !== cli) continue
         const existing = this.snapshots[cli]
-        // Never overwrite a newer refresh/telemetry/unsupported/error result that completed while startup loaded cache.
-        if (this.snapshotVersions[cli] !== startVersions[cli] || existing.source !== 'none' || existing.updatedAt !== null || existing.windows.length > 0) continue
+        // Never restore cached data for any CLI that already had an authoritative write (refresh, telemetry,
+        // unsupported/error result, or explicit invalidation) in this process.
+        if (this.snapshotVersions[cli] > 0 || existing.source !== 'none' || existing.updatedAt !== null || existing.windows.length > 0) continue
         const expectedHash = cli === 'copilot'
           ? (copEnv ? this.computeCopilotContextHash(copEnv.env, copEnv.providerType, copEnv.offline) : null)
           : this.computeContextHashForOtherCli(cli, env)
@@ -799,7 +806,7 @@ export class CliQuotaService {
       .catch((error) => { this.diagnostic(`Could not persist CLI quotas: ${String(error)}`) })
   }
 
-  private async seedCodexFromRollout(startCodexVersion: number): Promise<void> {
+  private async seedCodexFromRollout(): Promise<void> {
     const env = this.baseEnv()
     const root = codexSessionsRoot(env)
     const contextHash = this.computeContextHashForOtherCli('codex', env)
@@ -807,7 +814,7 @@ export class CliQuotaService {
       ? this.deps.readCodexRolloutSeed(root)
       : readLatestCodexRolloutSeed(root)).catch(() => null)
     if (!seed || this.closed || !this.enabled) return
-    if (this.snapshotVersions.codex !== startCodexVersion) return
+    if (this.snapshotVersions.codex > 0) return
     const existing = this.snapshots.codex
     if (existing.source === 'rpc' && !existing.provisional) return
     if (existing.updatedAt && seed.updatedAt && Date.parse(seed.updatedAt) <= Date.parse(existing.updatedAt)) return

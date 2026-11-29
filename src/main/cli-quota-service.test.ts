@@ -841,7 +841,9 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
     }))
 
     let envCalls = 0
-    let releaseCacheEnv!: () => void
+    let markCacheEnvEntered!: () => void
+    const cacheEnvEntered = new Promise<void>((resolve) => { markCacheEnvEntered = resolve })
+    let releaseCacheEnv: () => void = () => {}
     const svc = new CliQuotaService({
       userDataDir: dir,
       initialEnabled: true,
@@ -851,6 +853,7 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       getCopilotEnv: async () => {
         envCalls++
         if (envCalls === 1) {
+          markCacheEnvEntered()
           await new Promise<void>((resolve) => { releaseCacheEnv = resolve })
         }
         return { env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }
@@ -868,13 +871,13 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
 
     const startPromise = svc.start()
     try {
-      await new Promise((r) => setTimeout(r, 40))
+      await cacheEnvEntered
       const liveState = await svc.refresh('copilot', { manual: true })
       assert.equal(liveState.snapshots.copilot.source, 'rpc')
       assert.equal(liveState.snapshots.copilot.windows[0]?.usedPercent, 98)
       assert.equal(evaluateCliQuotaSeverity(liveState.snapshots.copilot).severity, 'critical')
 
-      releaseCacheEnv()
+      releaseCacheEnv?.()
       await startPromise
       const afterStart = svc.snapshot()
       assert.equal(afterStart.snapshots.copilot.source, 'rpc')
@@ -883,6 +886,8 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       assert.equal(evaluateCliQuotaSeverity(afterStart.snapshots.copilot).severity, 'critical')
       assert.equal(afterStart.snapshots.claude.windows[0]?.usedPercent, 60)
     } finally {
+      releaseCacheEnv?.()
+      await startPromise.catch(() => {})
       await svc.stop()
     }
 
@@ -936,7 +941,9 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
     }))
 
     let envCalls = 0
-    let releaseCacheEnv!: () => void
+    let markCacheEnvEntered!: () => void
+    const cacheEnvEntered = new Promise<void>((resolve) => { markCacheEnvEntered = resolve })
+    let releaseCacheEnv: () => void = () => {}
     const svc = new CliQuotaService({
       userDataDir: dir,
       initialEnabled: true,
@@ -945,6 +952,7 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       getCopilotEnv: async () => {
         envCalls++
         if (envCalls === 1) {
+          markCacheEnvEntered()
           await new Promise<void>((resolve) => { releaseCacheEnv = resolve })
         }
         return { env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }
@@ -971,7 +979,7 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
 
     const startPromise = svc.start()
     try {
-      await new Promise((r) => setTimeout(r, 40))
+      await cacheEnvEntered
       const liveState = await svc.refresh('copilot', { manual: true })
       assert.equal(liveState.snapshots.copilot.staleReason, 'unsupported')
       assert.equal(liveState.snapshots.copilot.windows.length, 0)
@@ -981,7 +989,7 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       assert.equal(codexState.snapshots.codex.staleReason, 'unsupported')
       assert.equal(codexState.snapshots.codex.windows.length, 0)
 
-      releaseCacheEnv()
+      releaseCacheEnv?.()
       await startPromise
       const afterStart = svc.snapshot()
       assert.equal(afterStart.snapshots.copilot.staleReason, 'unsupported')
@@ -991,7 +999,135 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       assert.equal(afterStart.snapshots.codex.windows.length, 0)
       assert.match(afterStart.snapshots.codex.error ?? '', /Update Codex CLI/i)
     } finally {
+      releaseCacheEnv?.()
+      await startPromise.catch(() => {})
       await svc.stop()
+    }
+  })
+
+  // First-enable cases: (a) -32601 refresh while bridge.start() is pending, and (b) invalidateCopilotContext() while disabled.
+  await withTempDir(async (dir) => {
+    const copHome = join(dir, 'cop')
+    const claudeHome = join(dir, 'claude-home')
+    const { quotaContextHash } = await import('./cli-quota-parse.js')
+    const copContextHash = quotaContextHash('copilot', { copilotHome: copHome, providerType: 'github', offline: '0' })
+    const claudeContextHash = quotaContextHash('claude', { claudeConfigDir: claudeHome })
+    const future = new Date(Date.now() + 3_600_000).toISOString()
+    const seedCache = async (): Promise<void> => {
+      await writeFile(join(dir, 'cli-quotas.json'), JSON.stringify({
+        version: 1,
+        entries: {
+          copilot: {
+            contextHash: copContextHash,
+            snapshot: {
+              cli: 'copilot', installed: true, planLabel: 'GitHub Copilot', source: 'rpc', provisional: false,
+              updatedAt: new Date(Date.now() - 60_000).toISOString(), staleReason: null, error: null,
+              windows: [{ id: 'chat', label: 'Chat', usedPercent: 5, remainingPercent: 95, resetsAt: future }],
+            },
+          },
+          claude: {
+            contextHash: claudeContextHash,
+            snapshot: {
+              cli: 'claude', installed: true, planLabel: 'Claude Max', source: 'statusline', provisional: false,
+              updatedAt: new Date(Date.now() - 60_000).toISOString(), staleReason: null, error: null,
+              windows: [{ id: 'five_hour', label: '5h', usedPercent: 60, remainingPercent: 40, resetsAt: future }],
+            },
+          },
+        },
+      }))
+    }
+
+    // (a) Started disabled; during setEnabled(true) while bridge.start() is pending, a -32601 refresh lands.
+    await seedCache()
+    let markBridgeEntered!: () => void
+    const bridgeEntered = new Promise<void>((resolve) => { markBridgeEntered = resolve })
+    let releaseBridge: () => void = () => {}
+    const svcA = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: false,
+      skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.100', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      fetchCopilotQuota: async () => { throw new CopilotRpcError('Method not found', -32601) },
+      createBridge: (onTelemetry) => {
+        const b = new CliStatuslineBridge(dir, onTelemetry, { findNode: async () => process.execPath })
+        const origStart = b.start.bind(b)
+        b.start = async () => {
+          markBridgeEntered()
+          await new Promise<void>((resolve) => { releaseBridge = resolve })
+          await origStart()
+        }
+        return b
+      },
+    })
+    await svcA.start()
+    const enablePromise = svcA.setEnabled(true)
+    try {
+      await bridgeEntered
+      const live = await svcA.refresh('copilot', { manual: true })
+      assert.equal(live.snapshots.copilot.staleReason, 'unsupported')
+      releaseBridge?.()
+      await enablePromise
+      const after = svcA.snapshot()
+      assert.equal(after.snapshots.copilot.staleReason, 'unsupported')
+      assert.equal(after.snapshots.copilot.windows.length, 0)
+      assert.equal(after.snapshots.claude.windows[0]?.usedPercent, 60)
+    } finally {
+      releaseBridge?.()
+      await enablePromise.catch(() => {})
+      await svcA.stop()
+    }
+
+    // (b) Started disabled; invalidateCopilotContext() runs while disabled; first enable drops stale Copilot cache while keeping Claude's.
+    await seedCache()
+    const svcB = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: false,
+      skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svcB.start()
+    try {
+      await svcB.invalidateCopilotContext()
+      await svcB.setEnabled(true)
+      const afterEnable = svcB.snapshot()
+      assert.equal(afterEnable.snapshots.copilot.windows.length, 0)
+      assert.equal(afterEnable.snapshots.claude.windows[0]?.usedPercent, 60)
+    } finally {
+      await svcB.stop()
+    }
+
+    // Reopening confirms Copilot removal was persisted while Claude's 60% remained on disk.
+    const svcC = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svcC.start()
+    try {
+      const reopened = svcC.snapshot()
+      assert.equal(reopened.snapshots.copilot.windows.length, 0)
+      assert.equal(reopened.snapshots.claude.windows[0]?.usedPercent, 60)
+    } finally {
+      await svcC.stop()
     }
   })
 })
