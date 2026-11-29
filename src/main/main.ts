@@ -7724,7 +7724,6 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         || (cli === 'claude' && await claudeSessionStored(sessionId))
         || (cli === 'antigravity' && await antigravitySessionStored(sessionId))
       )
-      const dimensions = managed?.session.dimensions ?? terminalSizes.get(tabId)
       let quotaSpawn: PreparedStatusLineSpawn | null = null
       let quotaSkipReason: StatusLineBridgeSkipReason | null = null
       if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
@@ -7747,6 +7746,10 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
           }
         }
       }
+      // Capture the latest reported pane size right before constructing the replacement:
+      // the old session was already removed from managedTabs before the session-store and
+      // quota-setup awaits above, so resizes arriving during setup update terminalSizes only.
+      const dimensions = terminalSizes.get(tabId) ?? managed?.session.dimensions
       let replacement: PtySession
       try {
         replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions, quotaSpawn?.envAdditions)
