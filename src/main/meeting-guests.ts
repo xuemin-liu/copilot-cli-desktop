@@ -143,6 +143,10 @@ export class GuestMailbox {
   private readonly spent = new Set<string>()
   /** How many background commands each seat has started: one registering is the agent doing what it was asked. */
   private readonly watchStarts = new Map<string, number>()
+  /** Host seats whose start is running, which may wait on the person for as long as they take: never swept meanwhile. */
+  private readonly starting = new Set<string>()
+  /** What a running start waits on, in words for the agent. Memory only, never saved with the seats. */
+  private readonly startStages = new Map<string, string>()
 
   /**
    * `format` words a hub message for a seat as `next` hands it out, for the channel the seat uses then. Messages are kept as
@@ -186,6 +190,23 @@ export class GuestMailbox {
     seat.meetingId = meetingId
     seat.joined = true
     this.changed()
+  }
+
+  /** A host seat's start began (`true`) or ended. */
+  startRunning(seatId: string, running: boolean): void {
+    if (running) this.starting.add(seatId)
+    else { this.starting.delete(seatId); this.startStages.delete(seatId) }
+  }
+
+  /** What the seat's running start waits on now, or null. */
+  startStage(seatId: string): string | null {
+    return this.startStages.get(seatId) ?? null
+  }
+
+  /** Records what the seat's start waits on; null when that wait is over. */
+  setStartStage(seatId: string, stage: string | null): void {
+    if (stage === null) this.startStages.delete(seatId)
+    else this.startStages.set(seatId, stage)
   }
 
   /** The message `next` handed out and nothing has answered yet, ignoring superseded items `take` would replace. */
@@ -507,7 +528,7 @@ export class GuestMailbox {
     const now = this.timers.now()
     const removed: GuestSeat[] = []
     for (const seat of this.seats.values()) {
-      if (seat.closed === null && !seat.joined && now - seat.createdAt > GUEST_UNUSED_SEAT_MS) this.close(seat.id, 'The invitation expired. Ask the person for a new one.')
+      if (seat.closed === null && !seat.joined && !this.starting.has(seat.id) && now - seat.createdAt > GUEST_UNUSED_SEAT_MS) this.close(seat.id, 'The invitation expired. Ask the person for a new one.')
       if (seat.closedAt !== null && now - seat.closedAt > GUEST_CLOSED_SEAT_MS) removed.push(seat)
     }
     for (const seat of removed) { this.seats.delete(seat.id); this.waiters.get(seat.id)?.cancel(); this.woken.delete(seat.id); this.spent.delete(seat.id); this.watchStarts.delete(seat.id) }
@@ -779,19 +800,28 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if (seat.folder === null) return { ok: false, message: 'This meeting has no project folder, so no changes can be attached. Describe them in your post, or start the meeting with your project folder.' }
   // A folder is the person's to share. One an agent named is read only after the person says so, in the desktop.
   if (!seat.granted) {
-    if (!(await deps.approveChanges?.(seat) ?? false)) {
+    mailbox.setStartStage(seat.id, `the person's answer to the desktop's question about attaching the uncommitted changes of ${seat.folder}`)
+    let allowed: boolean
+    try { allowed = await deps.approveChanges?.(seat) ?? false } finally { mailbox.setStartStage(seat.id, null) }
+    if (!allowed) {
       return { ok: false, message: `The person has not allowed attaching the uncommitted changes of ${seat.folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` }
     }
     mailbox.grant(seat)
   }
+  mailbox.setStartStage(seat.id, `the desktop to read the uncommitted changes of ${seat.folder}`)
   try { return await deps.changes(seat) } catch (error) { return { ok: false, message: error instanceof Error ? error.message : String(error) } }
+  finally { mailbox.setStartStage(seat.id, null) }
 }
 
 async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat, fields: Record<string, unknown>, via: GuestChannel): Promise<GuestResponse> {
   const text = postText(fields)
   if (typeof text !== 'string') return text
-  const changes = await hostChanges(mailbox, deps, seat, fields)
+  mailbox.startRunning(seat.id, true)
+  let changes: string | null | GuestResponse
+  try { changes = await hostChanges(mailbox, deps, seat, fields) } finally { mailbox.startRunning(seat.id, false) }
   if (changes !== null && typeof changes !== 'string') return changes
+  // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.
+  if (seat.closed !== null) return { ok: false, message: mailbox.closing(seat) }
   const started = deps.start(seat, typeof fields.topic === 'string' ? fields.topic : '', text, changes)
   if ('error' in started) return { ok: false, message: started.error }
   mailbox.started(seat, started.meetingId)
