@@ -530,3 +530,17 @@ test('once an unanswered approval is gone, a command typed in the empty box is f
     assert.equal(draft.afterCommand, false, `after ${end}, the join's own record proves it`)
   }
 })
+
+test('moving through an approval leaves the prompt box as it was (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  for (const end of ['Esc', 'idle']) {
+    const draft = new PromptDraft()
+    draft.suppressContext()
+    draft.note('\x1b[B', 1000); draft.note('\x1b[A', 1001)
+    assert.equal(draft.empty, true, 'the keys moved the approval, not through the history')
+    if (end === 'Esc') draft.note('\x1b', 1002); else draft.approvalEnded()
+    draft.note(join, 1003); draft.note('\r', 1004)
+    draft.promptRecorded(join)
+    assert.equal(draft.afterCommand, false, `after ${end}, the join's own record proves it`)
+  }
+})

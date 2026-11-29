@@ -178,6 +178,8 @@ export class PromptDraft {
       return
     }
     if (RECALL_KEYS.test(text)) {
+      // They move an approval's selection while it waits, and leave the prompt box as it was.
+      if (this.answeringApproval) return
       // In a dialog these move its selection, and clearing the box would close it.
       if (this.commandSubmitted && dialogShown) {
         this.recallUnderHints = true

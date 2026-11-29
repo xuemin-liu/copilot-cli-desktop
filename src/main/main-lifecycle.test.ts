@@ -1387,15 +1387,17 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
   }))
 }
 
-for (const ended of ['dismissed with Esc', 'ended by an aborted turn']) test(`after an unanswered approval ${ended}, a slash-command join clears its own dialog flag (#352)`, async () => fixture(async (harness, directory) => {
+for (const ended of ['dismissed with Esc', 'ended by an aborted turn']) for (const moved of [false, true]) test(`after an unanswered approval ${moved ? 'moved through with Down and ' : ''}${ended}, a slash-command join clears its own dialog flag (#352)`, async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`
   if (ended === 'dismissed with Esc') {
     r.terminal.emitData('Allow this command?')
+    if (moved) await r.type('\x1b[B')
     await r.type('\x1b')
   } else {
     await r.inOriginal([['user.message', { content: 'fix tests', interactionId: 'fix' }], ['assistant.turn_start', { turnId: 'fix' }]])
     r.terminal.emitData('Allow this command?')
+    if (moved) await r.type('\x1b[B')
     await r.inOriginal([['abort', {}]])
   }
   r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
