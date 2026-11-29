@@ -1382,15 +1382,22 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
   }))
 }
 
-test('a join recalled with Up under stale hints and sent after the footer is drawn again cannot prove a repeat of it (#352)', async () => fixture(async (harness, directory) => {
+for (const redraw of ['the footer', 'only the prompt line', 'an approval dismissed with Esc']) test(`a join sent after ${redraw === 'an approval dismissed with Esc' ? redraw : `a recall with Up under stale hints and a redraw of ${redraw}`} cannot prove a repeat of it (#352)`, async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`
-  await r.type('/other', '\r')
-  r.staleHints()
-  await r.type('\x1b[A')
-  // The footer is drawn again with the recalled join in the box: the hints are gone when Enter sends it.
-  r.terminal.emitData(`\x1b[?2004h> ${prompt}\r\n <- open sidebar | / commands\r\n`)
-  await r.type('\r')
+  if (redraw === 'an approval dismissed with Esc') {
+    r.terminal.emitData('Allow this command?')
+    await r.type('\x1b')
+    r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await r.type(prompt, '\r')
+  } else {
+    await r.type('/other', '\r')
+    r.staleHints()
+    await r.type('\x1b[A')
+    // The recalled join is drawn in the box: with the footer the hints are gone, with only the prompt line they stay.
+    r.terminal.emitData(redraw === 'the footer' ? `\x1b[?2004h> ${prompt}\r\n <- open sidebar | / commands\r\n` : `\x1b[2K\r> ${prompt}`)
+    await r.type('\r')
+  }
   await r.type(prompt, '\r')
   await r.record(prompt, 'join')
   const joined = await r.helper('join')

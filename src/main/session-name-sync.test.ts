@@ -492,3 +492,29 @@ test('an Enter after an Up taken as a dialog\'s counts as sent once the hints ar
   draft.promptRecorded(join)
   assert.equal(draft.afterCommand, false)
 })
+
+test('an Up under hints keeps its Enter counted even while the hints stay, and Esc ends an approval\'s answer (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const stayed = new PromptDraft()
+  stayed.note('/other', 1000); stayed.note('\r', 1001)
+  stayed.note('\x1b[A', 1002, true); stayed.note('\r', 1003, true)
+  stayed.note(join, 1004); stayed.note('\r', 1005)
+  stayed.promptRecorded(join)
+  assert.equal(stayed.afterCommand, true, 'the Up may have recalled the join, which that Enter sent')
+
+  const down = new PromptDraft()
+  down.note('/resume', 1000); down.note('\r', 1001)
+  down.note('\x1b[A', 1002, true); down.note('\x1b[B\x1b[B', 1003, true); down.note('\r', 1004, true)
+  down.note(join, 1005); down.note('\r', 1006)
+  down.promptRecorded(join)
+  assert.equal(down.afterCommand, false, 'back down to an empty box, the Enter only chose in the picker')
+
+  const dismissed = new PromptDraft()
+  dismissed.suppressContext(); dismissed.note('\x1b', 1000)
+  dismissed.note(join, 1001); dismissed.note('\r', 1002)
+  dismissed.note(join, 1003); dismissed.note('\r', 1004)
+  dismissed.promptRecorded(join)
+  assert.equal(dismissed.afterCommand, true, 'Esc dismissed the approval, so the first join was sent and owns that record')
+  dismissed.promptRecorded(join)
+  assert.equal(dismissed.afterCommand, false)
+})

@@ -102,6 +102,9 @@ export class PromptDraft {
   private typedSinceEnter = false
   /** Up or Down went in while the flag was set and a dialog's hints were shown, so it was taken as the dialog's. */
   private recallUnderHints = false
+  /** How far those keys would have moved back through the prompt history (Ups less Downs, never below none): any Up may have
+   * put an earlier prompt in the box, but Down alone recalls nothing from an empty one. */
+  private recallDepth = 0
   /** The session asked for an approval: the next Enter answers it. */
   private answeringApproval = false
 
@@ -127,9 +130,10 @@ export class PromptDraft {
     // Alt+Enter (`ESC CR`) adds a line to the draft rather than sending it.
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
       const prefix = text.slice(0, -1)
-      // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing. An Up or Down
-      // taken as a dialog's may have recalled a prompt instead, so after one the box is not known to be empty.
-      const sentNothing = this.content === 'empty' && !prefix && !this.recallUnderHints
+      // An Up taken as a dialog's may have recalled a prompt instead, whatever the hints say now: its Enter may send it.
+      const mayHaveRecalled = this.recallUnderHints && this.recallDepth > 0
+      // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
+      const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
       this.content = 'empty'
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
@@ -137,10 +141,11 @@ export class PromptDraft {
       // An Enter on the session picker, or that answers an approval, chooses something there: no prompt. So does one where a
       // command's dialog shows its hints, when only keys that move through a dialog went in since the command. Anything typed
       // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
-      const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && !prefix
+      const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && !prefix && !mayHaveRecalled
       const toDialog = this.pickerShowing || inDialog || this.answeringApproval
       this.answeringApproval = false
       this.typedSinceEnter = false
+      this.recallDepth = 0
       this.commandEntry = null
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
@@ -168,13 +173,17 @@ export class PromptDraft {
     if (NO_TEXT_KEYS.test(text)) {
       // With text in the box the caret may have moved, so a later Backspace may not delete what it seems to.
       if (this.content === 'typed') this.typedChars = null
-      // Esc closes a dialog, and is what the person is told to press.
-      if (/^\x1b+$/.test(text)) this.clearCommand()
+      // Esc closes a dialog, and is what the person is told to press. It dismisses an approval too: the next Enter sends a prompt.
+      if (/^\x1b+$/.test(text)) { this.clearCommand(); this.answeringApproval = false }
       return
     }
     if (RECALL_KEYS.test(text)) {
       // In a dialog these move its selection, and clearing the box would close it.
-      if (this.commandSubmitted && dialogShown) { this.recallUnderHints = true; return }
+      if (this.commandSubmitted && dialogShown) {
+        this.recallUnderHints = true
+        for (const [, key] of text.matchAll(/\x1b[[O]([AB])/g)) this.recallDepth = key === 'A' ? this.recallDepth + 1 : Math.max(0, this.recallDepth - 1)
+        return
+      }
       if (this.commandSubmitted) { this.content = 'typed'; this.typedChars = null; return } // Which of the two is not known.
       if (this.content === 'empty') this.content = 'recalled'
       else if (this.content === 'typed') this.typedChars = null
