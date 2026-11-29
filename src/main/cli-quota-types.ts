@@ -38,7 +38,8 @@ export interface CliQuotaWindow {
 
 export interface CliQuotaSnapshot {
   cli: SessionCli
-  installed: boolean
+  /** Null until installation has been checked in this process. */
+  installed: boolean | null
   planLabel: string | null
   source: CliQuotaSource
   /**
@@ -85,14 +86,19 @@ export function applyTabQuotaDiagnostic(
   ) {
     return {
       ...snapshot,
-      staleReason: snapshot.windows.length > 0 ? null : (snapshot.installed ? 'awaiting-session' : 'not-installed'),
+      staleReason: snapshot.windows.length > 0 ? null : quotaInstallReason(snapshot.installed),
       error: null,
     }
   }
   return snapshot
 }
 
-export function emptyCliQuotaSnapshot(cli: SessionCli, installed = false): CliQuotaSnapshot {
+export function quotaInstallReason(installed: CliQuotaSnapshot['installed']): 'awaiting-session' | 'not-installed' | null {
+  if (installed === null) return null
+  return installed ? 'awaiting-session' : 'not-installed'
+}
+
+export function emptyCliQuotaSnapshot(cli: SessionCli, installed: CliQuotaSnapshot['installed'] = false): CliQuotaSnapshot {
   return {
     cli,
     installed,
@@ -100,7 +106,7 @@ export function emptyCliQuotaSnapshot(cli: SessionCli, installed = false): CliQu
     source: 'none',
     provisional: false,
     updatedAt: null,
-    staleReason: installed ? 'awaiting-session' : 'not-installed',
+    staleReason: quotaInstallReason(installed),
     error: null,
     windows: [],
   }
@@ -108,7 +114,9 @@ export function emptyCliQuotaSnapshot(cli: SessionCli, installed = false): CliQu
 
 export function emptyCliQuotasState(enabled = true): CliQuotasState {
   const snapshots = {} as Record<SessionCli, CliQuotaSnapshot>
-  for (const cli of SESSION_CLIS) snapshots[cli] = emptyCliQuotaSnapshot(cli, false)
+  for (const cli of SESSION_CLIS) {
+    snapshots[cli] = emptyCliQuotaSnapshot(cli, cli === 'claude' || cli === 'antigravity' ? null : false)
+  }
   return { enabled, refreshing: {}, snapshots, tabDiagnostics: {} }
 }
 

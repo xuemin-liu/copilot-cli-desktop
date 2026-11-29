@@ -311,7 +311,55 @@ test('resolveAgentCli checks the Antigravity installer bin folder on POSIX', asy
 test('a missing Antigravity CLI points to the official download', async () => {
   const found = await resolveAgentCli('antigravity', { platform: 'linux', findExecutable: async () => null })
   assert.equal(found.version, null)
+  assert.equal(found.probeFailed, undefined)
   assert.match(found.error ?? '', /Antigravity CLI was not found.*https:\/\/antigravity\.google\/download/)
+})
+
+test('a failed version probe for a located Antigravity CLI is distinguishable from a missing executable', async () => {
+  const executable = 'C:\\Tools\\Antigravity\\agy.exe'
+  const found = await resolveAgentCli('antigravity', {
+    platform: 'win32',
+    env: {},
+    execFile: async (file, args) => {
+      if (file.toLowerCase().endsWith('where.exe')) return { stdout: executable, stderr: '' }
+      assert.equal(file, executable)
+      assert.deepEqual(args, ['--version'])
+      throw new Error('Version probe timed out')
+    },
+  })
+  assert.equal(found.version, null)
+  assert.equal(found.probeFailed, true)
+  assert.match(found.error ?? '', /Version probe timed out/)
+})
+
+test('Antigravity on Windows distinguishes a timed-out PATH lookup from no match and can still use the installer path', async () => {
+  const localAppData = 'C:\\Users\\me\\AppData\\Local'
+  const installedExe = `${localAppData}\\agy\\bin\\agy.exe`
+  const noMatch = Object.assign(new Error('Could not find files for the given pattern'), { code: 1 })
+  const timedOut = Object.assign(new Error('where.exe timed out'), { code: null, killed: true, signal: 'SIGTERM' })
+  for (const error of [noMatch, timedOut]) {
+    const found = await resolveAgentCli('antigravity', {
+      platform: 'win32',
+      env: { LOCALAPPDATA: localAppData },
+      pathExists: () => false,
+      execFile: async () => { throw error },
+    })
+    assert.equal(found.version, null)
+    assert.equal(found.probeFailed, error === timedOut ? true : undefined)
+  }
+
+  const fallback = await resolveAgentCli('antigravity', {
+    platform: 'win32',
+    env: { LOCALAPPDATA: localAppData },
+    pathExists: (path) => path === installedExe,
+    execFile: async (file) => {
+      if (file.toLowerCase().endsWith('where.exe')) throw timedOut
+      assert.equal(file, installedExe)
+      return { stdout: 'agy version 1.5.20', stderr: '' }
+    },
+  })
+  assert.equal(fallback.version, '1.5.20')
+  assert.equal(fallback.probeFailed, undefined)
 })
 
 test('claudeSessionStored finds a session only once Claude Code has written it', async () => {

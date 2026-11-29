@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, type ExecException } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { delimiter, win32 } from 'node:path'
@@ -73,7 +73,7 @@ export async function resolveWindowsCommand(
   command: string,
   env: NodeJS.ProcessEnv,
   execFileFn: ExecFileFn,
-): Promise<{ paths: string[]; error: unknown | null }> {
+): Promise<{ paths: string[]; error: unknown | null; lookupFailed: boolean }> {
   const systemDirectory = windowsSystemDirectory(env)
   try {
     const { stdout } = await execFileFn(
@@ -88,9 +88,13 @@ export async function resolveWindowsCommand(
     return {
       paths,
       error: paths.length > 0 ? null : new Error('no absolute executable or command shim was returned'),
+      lookupFailed: false,
     }
   } catch (error) {
-    return { paths: [], error }
+    // On a normal no-match result, where.exe exits with code 1.
+    const failure: Partial<ExecException> | null = error instanceof Error ? error : null
+    const noMatch = failure?.code === 1 && !failure.killed && !failure.signal
+    return { paths: [], error, lookupFailed: !noMatch }
   }
 }
 

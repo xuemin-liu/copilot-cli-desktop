@@ -19,6 +19,7 @@ import { realPathNative } from './real-path.js'
 import { findGitForTests } from './fixtures/git-fixture.js'
 import type { MeetingCommand, MeetingResponse } from './meeting-session.js'
 import type { SessionBindingReader } from './session-binding.js'
+import type { CliQuotasState } from './cli-quota-types.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -72,6 +73,7 @@ interface Harness {
   recheckFinds(capabilities: CopilotCapabilities): { count: number }
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
+  mockDormantCliQuotaResolution(): string[]
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
   blockSpawnPlanWhen(accept: (profile: WorkspaceProfile) => boolean, work: Promise<void>): void
   /** Dormant tabs' reads of their saved session's folder wait for `work`. */
@@ -447,6 +449,22 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               invalidateCopilotContext: async () => {},
               stop: async () => {},
             };
+          },
+          mockDormantCliQuotaResolution() {
+            const lookedUp = [];
+            cliQuotaService = new CliQuotaService({
+              userDataDir: app.getPath('userData'),
+              initialEnabled: true,
+              getCopilotResolution: () => null,
+              getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+              getOtherCliResolution: async (cli) => {
+                lookedUp.push(cli);
+                return { cli, command: 'agy', prefixArgs: [], resolvedPath: 'agy', version: '1.5.20', error: null };
+              },
+              hasOpenRegularTab: (cli) => tabsState.tabs.some((tab) => tab.cli === cli),
+              onChange: broadcastCliQuotas,
+            });
+            return lookedUp;
           },
           blockSpawnPlanWhen(accept, work) { const original = buildSessionSpawnPlan; buildSessionSpawnPlan = async (...args) => { if (accept(args[0])) await work; return original(...args); }; },
           blockDormantFolderReads(work) { const original = applyDormantSessionCwd; applyDormantSessionCwd = async (...args) => { await work; return original(...args); }; },
@@ -2966,6 +2984,28 @@ test('saved tabs that are never shown never start, and closing one starts nothin
   await harness.flushConfig()
   const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => [tab.title, tab.lastSessionId === FORK]), [['Second', true], ['Shown', false]])
+}))
+
+test('restoring a background Antigravity tab checks installation while the tab stays dormant', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const backgroundPath = join(directory, 'background')
+  await mkdir(backgroundPath)
+  const background = createWorkspaceProfile(backgroundPath)
+  profile.tabs = [{ title: 'Visible Copilot session', lastSessionId: null }]
+  background.tabs = [{ title: 'Saved Antigravity session', cli: 'antigravity', lastSessionId: FORK }]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, background], activeProfileId: profile.id }, capabilities)
+  const lookedUp = harness.mockDormantCliQuotaResolution()
+
+  await harness.restoreSaved()
+  const state = await harness.request('desktop:get-state')
+  const dormant = state.tabs.find((tab) => tab.cli === 'antigravity')
+  assert.equal(dormant?.status, 'dormant')
+  assert.notEqual(state.activeTabId, dormant?.id)
+  assert.equal(harness.spawns.length, 1)
+  assert.deepEqual(lookedUp, ['antigravity'])
+  const quota = await harness.request<CliQuotasState>('desktop:cli-quotas')
+  assert.equal(quota.snapshots.antigravity.installed, true)
+  assert.equal(quota.snapshots.antigravity.staleReason, 'awaiting-session')
 }))
 
 test('a restored tab whose pane measured itself before its process existed starts at the pane\'s size, as does a resumed one', async () => fixture(async (harness, directory) => {

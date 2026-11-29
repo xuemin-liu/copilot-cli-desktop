@@ -205,6 +205,18 @@ test('Sidebar clears warning/critical highlight once resetsAt passes even while 
   }
 })
 
+test('SessionQuotaDetails distinguishes an unchecked CLI from a missing CLI', () => {
+  const unchecked = emptyCliQuotasState().snapshots.antigravity
+  const withoutTabDiagnostic = applyTabQuotaDiagnostic({ ...unchecked, staleReason: 'restart-required' }, undefined)
+  const uncheckedHtml = renderToStaticMarkup(<SessionQuotaDetails snapshot={withoutTabDiagnostic} />)
+  assert.match(uncheckedHtml, /No live limits captured yet/)
+  assert.doesNotMatch(uncheckedHtml, /not installed|Awaiting first turn/)
+
+  const missing = { ...unchecked, installed: false, staleReason: 'not-installed' as const }
+  const missingHtml = renderToStaticMarkup(<SessionQuotaDetails snapshot={missing} />)
+  assert.match(missingHtml, /Antigravity CLI is not installed/)
+})
+
 test('SessionQuotaDetails renders aria-disabled refresh button, provisional badge, counts, and empty hints', () => {
   const future = new Date(Date.now() + 3600_000).toISOString()
   const html = renderToStaticMarkup(

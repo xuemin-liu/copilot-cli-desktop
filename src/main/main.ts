@@ -8180,6 +8180,9 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
       autoTitle: false,
     }, MAX_MAX_SESSION_TABS)
     profilesWithSessionTabs.add(profile.id)
+    if (candidate.cli === 'claude' || candidate.cli === 'antigravity') {
+      cliQuotaService?.noteStatusLineTabRestored(candidate.cli)
+    }
     return id
   }
   const sessionPermissionPreset = candidate.sideChat ? 'read-only' : candidate.sessionPermissionPreset ?? profile.permissionPreset
