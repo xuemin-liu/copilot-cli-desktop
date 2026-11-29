@@ -1310,6 +1310,8 @@ test('a slash-command join that switches the tab to the resumed conversation cle
   r.terminal.emitData(' Resume a session  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
   await r.type('\x1b[B', '\r')
   r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  // Right and Enter on the empty box send nothing.
+  await r.type('\x1b[C', '\r')
   await r.type(prompt, '\r')
   await r.record(prompt, 'join')
   const joined = await r.helper('join')
@@ -1351,16 +1353,18 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
   'before the record of the accepted prompt, finished with Tab under stale hints',
   'before the record of the accepted prompt, after a caret move under stale hints',
   'before the record of the accepted prompt, in one chunk with its Enter under stale hints',
-  'the same command again before its record', 'the same command again after the first was sent with a caret edit']) {
+  'the same command again before its record', 'the same command again after the first was sent with a caret edit',
+  'the same command again after the first was sent with a caret edit and an empty Enter under stale hints']) {
   test(`a newer slash command typed ${when} keeps its dialog flag after the switch (#352)`, async () => fixture(async (harness, directory) => {
     const r = await resumedReviewer(harness, directory)
     const prompt = `/review-meeting join meeting ${r.meetingId}`
     const newer = when.startsWith('the same') ? [prompt, '\r'] : when.includes('with Tab') ? ['/mo', '\t', '\r']
       : when.includes('caret move') ? ['/model', '\x1b[D', '\x1b[C', '\r'] : when.includes('one chunk') ? ['/model\r'] : ['/model', '\r']
     // Left and back: the text is unchanged, but the desktop no longer knows it.
-    await r.type(prompt, ...(when.endsWith('caret edit') ? ['\x1b[D', '\x1b[C'] : []), '\r')
+    await r.type(prompt, ...(when.includes('caret edit') ? ['\x1b[D', '\x1b[C'] : []), '\r')
     // The accepted command's turn shows "Esc to cancel" as the newer one is typed.
     if (when.endsWith('stale hints')) r.staleHints()
+    if (when.includes('empty Enter')) await r.type('\r')
     if (!when.startsWith('after')) await r.type(...newer)
     await r.record(prompt, 'join')
     if (when.startsWith('after')) await r.type(...newer)

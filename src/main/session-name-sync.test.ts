@@ -411,7 +411,7 @@ test('a submission whose text is not known may own any record, and an Enter that
   assert.equal(empty.afterCommand, true, 'an Enter on an empty box sends nothing, and the first command still owns the record')
 })
 
-test('an Enter that answers an approval, or chooses in the dialog of a command of unknown text, owns no record (#352)', () => {
+test('an Enter that answers an approval owns no record, and a command of unknown text is never dropped on hints alone (#352)', () => {
   const approved = new PromptDraft()
   approved.note('fix tests', 1000); approved.note('\r', 1001); approved.promptRecorded('fix tests')
   approved.suppressContext(); approved.note('\r', 1002)
@@ -426,7 +426,13 @@ test('an Enter that answers an approval, or chooses in the dialog of a command o
   unknown.note('\r', 1003, true)
   unknown.note('/review-meeting plan', 1004); unknown.note('\r', 1005)
   unknown.promptRecorded('/review-meeting plan')
-  assert.equal(unknown.afterCommand, false, 'that command opened a dialog, so it gets no record')
+  assert.equal(unknown.afterCommand, true, 'the hints may be stale, and that record may be the first command\'s')
+
+  const moved = new PromptDraft()
+  moved.note('\x1b[C', 1000); moved.note('\r', 1001)
+  moved.note('/review-meeting plan', 1002); moved.note('\r', 1003)
+  moved.promptRecorded('/review-meeting plan')
+  assert.equal(moved.afterCommand, false, 'Right and Enter on an empty box sent nothing')
 })
 
 test('a command typed where stale hints show still counts as sent, so the one before it cannot prove it (#352)', () => {
@@ -459,4 +465,16 @@ test('under stale hints only an Enter after nothing but moves through a dialog i
     draft.promptRecorded(join)
     assert.equal(draft.afterCommand, true, `${label}: the join's record does not prove it`)
   }
+})
+
+test('an empty Enter under stale hints drops nothing, so a repeat of a caret-edited command keeps its flag (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const draft = new PromptDraft()
+  draft.note(join, 1000); draft.note('\x1b[D', 1001); draft.note('\x1b[C', 1002); draft.note('\r', 1003)
+  draft.note('\r', 1004, true)
+  draft.note(join, 1005); draft.note('\r', 1006)
+  draft.promptRecorded(join)
+  assert.equal(draft.afterCommand, true, 'that record is the first join\'s, which started a turn')
+  draft.promptRecorded(join)
+  assert.equal(draft.afterCommand, false)
 })

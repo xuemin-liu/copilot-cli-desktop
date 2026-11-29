@@ -126,26 +126,25 @@ export class PromptDraft {
     const last = text.at(-1)
     // Alt+Enter (`ESC CR`) adds a line to the draft rather than sending it.
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
+      const prefix = text.slice(0, -1)
+      // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
+      const sentNothing = this.content === 'empty' && !prefix
       this.content = 'empty'
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
       this.contextText = ''
-      const prefix = text.slice(0, -1)
       // An Enter on the session picker, or that answers an approval, chooses something there: no prompt. So does one where a
       // command's dialog shows its hints, when only keys that move through a dialog went in since the command. Anything typed
       // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
       const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && !prefix
       const toDialog = this.pickerShowing || inDialog || this.answeringApproval
-      // That command opened a dialog, so the session records no prompt for it: one of unknown text must not take a later record.
-      const tail = this.unrecorded.at(-1)
-      if (last === '\r' && inDialog && tail?.text === null && tail.id === this.commandEntry) this.unrecorded.pop()
       this.answeringApproval = false
       this.typedSinceEnter = false
       this.commandEntry = null
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
       if (last === '\r' && !toDialog) {
-        const submitted = before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
+        const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
         // An empty box sends nothing to record.
         if (submitted !== '') {
           const id = ++this.submissions
