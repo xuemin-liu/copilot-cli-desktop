@@ -90,9 +90,9 @@ export class PromptDraft {
   private commandSubmitted = false
   /**
    * What each submission not yet recorded by the session said, oldest first; null where that is not known. The session records
-   * prompts in the order they were sent, so a record belongs to the oldest of these with its text, and the ones before it got
-   * none (a command that opened a dialog, say). A command still waiting here behind an identical one is not proven by the first
-   * one's record.
+   * prompts in the order they were sent, so a record belongs to the oldest of these that may have its text, and the ones before
+   * it got none (a command that opened a dialog, say). A command still waiting here behind an identical one, or behind one whose
+   * text is not known, is not proven by that one's record.
    */
   private unrecorded: Array<string | null> = []
   /** Up or Down went in while the flag was set and a dialog's hints were shown, so it was taken as the dialog's. */
@@ -123,12 +123,15 @@ export class PromptDraft {
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
       this.contextText = ''
+      // An Enter on the session picker, or where a command's dialog shows its hints, chooses something there: no prompt.
+      const toDialog = this.pickerShowing || (this.commandSubmitted && dialogShown)
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
-      if (last === '\r') {
+      if (last === '\r' && !toDialog) {
         const prefix = text.slice(0, -1)
         const submitted = before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
-        this.unrecorded.push(submitted || null)
+        // An empty box sends nothing to record.
+        if (submitted !== '') this.unrecorded.push(submitted)
         // An entry dropped here may still be recorded later and then be taken for a newer one with its text; this many
         // submissions without a record is not a session in use.
         if (this.unrecorded.length > MAX_UNRECORDED) this.unrecorded.shift()
@@ -183,19 +186,18 @@ export class PromptDraft {
 
   /**
    * The session recorded a prompt with this text, the person's or the desktop's. It belongs to the oldest unrecorded submission
-   * with that text. When that is the last submission, and the command that set the flag, the command started a turn rather than
-   * opening a dialog, and the flag is cleared. A submission whose text is not known is never taken for a record's: it only
-   * keeps its place until a later one is recorded. This proves only that the command opened no dialog, not that nothing showed
-   * a dialog's hints since: an Up or Down taken as a dialog's then may have gone to the prompt box, so the box counts as
-   * holding unknown text.
+   * that may have that text: one with that text, or one whose text is not known. When that is the last submission, its text is
+   * known, and it is the command that set the flag, the command started a turn rather than opening a dialog, and the flag is
+   * cleared. This proves only that the command opened no dialog, not that nothing showed a dialog's hints since: an Up or Down
+   * taken as a dialog's then may have gone to the prompt box, so the box counts as holding unknown text.
    */
   promptRecorded(content: string): void {
     const recorded = recordedText(content)
-    const at = recorded ? this.unrecorded.indexOf(recorded) : -1
+    const at = recorded ? this.unrecorded.findIndex((submitted) => submitted === null || submitted === recorded) : -1
     if (at < 0) return
-    const last = at === this.unrecorded.length - 1
+    const proven = at === this.unrecorded.length - 1 && this.unrecorded[at] !== null
     this.unrecorded.splice(0, at + 1)
-    if (!last || !this.commandSubmitted) return
+    if (!proven || !this.commandSubmitted) return
     const recalled = this.recallUnderHints
     this.clearCommand()
     if (recalled) { this.content = 'typed'; this.typedChars = null }

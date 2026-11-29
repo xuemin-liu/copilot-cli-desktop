@@ -142,7 +142,6 @@ interface Harness {
   bindingReader(tabId: string): Pick<SessionBindingReader, 'read'>
   refreshRecords(tabId: string): Promise<void>
   queueMeetingDelivery(tabId: string, kind: 'post' | 'add-dir',text?:string): void
-  cancelMeetingDeliveries(tabId: string): void
   pumpMeetingDelivery(): Promise<void>
   /** One pass of the session-name poll, which the app runs every few seconds once ready. */
   refreshNames(): Promise<void>
@@ -757,7 +756,6 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             copilotSessionRoot(process.env), rootPid, async () => new Set(pids), () => true, { list: async () => { throw new Error("store unavailable") } }); },
           bindingReader: (tabId) => managedTabs.get(tabId).session.bindingReader,
           refreshRecords: (tabId) => managedTabs.get(tabId).session.refreshSessionRecords(),
-          cancelMeetingDeliveries: (tabId) => meetingOutbox.forget(tabId),
           queueMeetingDelivery: (tabId, kind,text='automatic meeting material') => { meetingOutbox.forget(tabId); meetingOutbox.enqueue(tabId, { meetingId: 'TEST', round: 1, kind, text }); },
           queueLegacyMeeting: tabId=>{meetingOutbox.enqueue(tabId,{meetingId:'K7QF',id:randomUUID(),recovered:true,round:1,kind:'post',text:'Legacy outstanding material'})},
           queueRejectedMeeting: tabId=>{meetingOutbox.enqueue(tabId,{meetingId:'K7QF',id:'invalid?delivery',round:1,kind:'post',text:'Invalid intake fixture'})},
@@ -1303,6 +1301,11 @@ async function resumedReviewer(harness: Harness, directory: string) {
 test('a slash-command join that switches the tab to the resumed conversation clears its dialog flag, so delivery resumes once the other conversation closes (#352)', async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`
+  // The person resumed the conversation with /resume, moving through its picker and choosing with Enter.
+  await r.type(...'/resume', '\r')
+  r.terminal.emitData(' Resume a session  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+  await r.type('\x1b[B', '\r')
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
   await r.type(prompt, '\r')
   await r.record(prompt, 'join')
   const joined = await r.helper('join')
@@ -1340,12 +1343,14 @@ test('a slash-command start that switches the tab clears its dialog flag too (#3
   assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the accepted command opened no dialog')
 }))
 
-for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt', 'the same command again before its record']) {
+for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt', 'the same command again before its record',
+  'the same command again after the first was sent with a caret edit']) {
   test(`a newer slash command typed ${when} keeps its dialog flag after the switch (#352)`, async () => fixture(async (harness, directory) => {
     const r = await resumedReviewer(harness, directory)
     const prompt = `/review-meeting join meeting ${r.meetingId}`
     const newer = when.startsWith('the same') ? prompt : '/model'
-    await r.type(prompt, '\r')
+    // Left and back: the text is unchanged, but the desktop no longer knows it.
+    await r.type(prompt, ...(when.endsWith('caret edit') ? ['\x1b[D', '\x1b[C'] : []), '\r')
     if (!when.startsWith('after')) await r.type(newer, '\r')
     await r.record(prompt, 'join')
     if (when.startsWith('after')) await r.type(newer, '\r')
@@ -1390,7 +1395,7 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
   await pause(5_200)
   const written = terminal.written.length
 
-  // The message the clear was for is withdrawn while the check reads the store: nothing is left to make room for.
+  // The person discards the handoff the clear was for while the check reads the store: nothing is left to make room for.
   const reader = h.bindingReader(tabId) as unknown as { read: (...args: unknown[]) => Promise<unknown> }
   const read = reader.read.bind(reader)
   let release!: () => void
@@ -1399,7 +1404,9 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
   reader.read = async (...args) => { reading = true; await gate; return read(...args) }
   const pumping = h.pumpMeetingDelivery()
   await waitFor(() => reading, value => value, 'the recipient check is reading the store')
-  h.cancelMeetingDeliveries(tabId)
+  const queued = (await h.request('desktop:get-state')).workflowDeliveries?.find(delivery => delivery.state === 'queued')
+  assert.ok(queued, 'the handoff is in the journal')
+  await h.request('desktop:delivery-action', queued!.id, 'discard')
   release()
   await pumping
   reader.read = read

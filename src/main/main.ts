@@ -3756,7 +3756,7 @@ async function clearRecalledPrompt(tabId: string): Promise<void> {
   const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
   const clearable = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId
     && draft?.recalled === true && session?.activity === 'idle' && !heldInput.has(tabId) && draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)
-    && meetingOutbox.next(tabId) !== null
+    && meetingOutbox.canDeliver(tabId)
   if (!session || !draft || !sessionId || !clearable()) return
   // Ctrl+C is input too: it goes only to a recipient verified just now, never to another conversation the CLI keeps running.
   const ready = await session.prepareMeetingDelivery(sessionId)

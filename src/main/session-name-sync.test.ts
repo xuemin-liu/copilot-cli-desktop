@@ -381,3 +381,32 @@ test('a record belongs to the oldest unrecorded submission with its text, so the
   skipped.promptRecorded('/model')
   assert.equal(skipped.afterCommand, true, 'a recorded submission is not matched again')
 })
+
+test('a submission whose text is not known may own any record, and an Enter that chooses in a picker sends no prompt (#352)', () => {
+  const edited = new PromptDraft()
+  edited.note('/review-meeting plan', 1000); edited.note('\x1b[D', 1001); edited.note('\x1b[C', 1002); edited.note('\r', 1003)
+  edited.note('/review-meeting plan', 1004); edited.note('\r', 1005)
+  edited.promptRecorded('/review-meeting plan')
+  assert.equal(edited.afterCommand, true, 'that record may be the first one\'s, whose text the desktop lost')
+  edited.promptRecorded('/review-meeting plan')
+  assert.equal(edited.afterCommand, false)
+
+  const resumed = new PromptDraft()
+  resumed.note('/resume', 1000); resumed.note('\r', 1001)
+  resumed.note('\x1b[B', 1002, true); resumed.note('\r', 1003, true)
+  resumed.note('/review-meeting plan', 1004); resumed.note('\r', 1005)
+  resumed.promptRecorded('/review-meeting plan')
+  assert.equal(resumed.afterCommand, false, 'the Enter that chose in /resume\'s picker owns no record')
+
+  const picker = new PromptDraft({ awaitingFirstEnter: true })
+  picker.note('\x1b[B', 1000); picker.note('\r', 1001)
+  picker.note('/review-meeting plan', 1002); picker.note('\r', 1003)
+  picker.promptRecorded('/review-meeting plan')
+  assert.equal(picker.afterCommand, false, 'nor does the one that chose on the session picker')
+
+  const empty = new PromptDraft()
+  empty.note('/review-meeting plan', 1000); empty.note('\r', 1001); empty.note('\r', 1002)
+  empty.note('/review-meeting plan', 1003); empty.note('\r', 1004)
+  empty.promptRecorded('/review-meeting plan')
+  assert.equal(empty.afterCommand, true, 'an Enter on an empty box sends nothing, and the first command still owns the record')
+})
