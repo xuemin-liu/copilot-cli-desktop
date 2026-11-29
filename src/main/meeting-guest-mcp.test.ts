@@ -1966,3 +1966,32 @@ test('a cancelled round that a vote closes under it leaves the agreed items for 
     git.settle('diff')
   }
 })
+
+test('a call whose time runs out, or that is cancelled, as the person allows its changes starts no Git for them (#355)', async () => {
+  // The helper start: consent comes in time, the call resumes at its deadline.
+  {
+    const clock = handClock()
+    const mailbox = new GuestMailbox(clock.timers)
+    const { deps } = meeting()
+    let reads = 0
+    const d: GuestDeps = { ...deps, answerMs: () => 60, approveChanges: async () => 'allowed', changes: async () => { reads++; return 'diff' } }
+    const { seat } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH, granted: false })
+    const stage = mailbox.setStartStage.bind(mailbox)
+    mailbox.setStartStage = (seatId, text) => { if (text === null && reads === 0) clock.advance(60, false); stage(seatId, text) }
+    assert.match((await handleGuestRequest(mailbox, d, seat, 'start', { topic: 'Release', text: 'Plan', changes: '1' })).message, /^Nothing was started yet: the desktop is waiting for Git/)
+    assert.equal(reads, 0, 'no read was started for a call already out of time')
+  }
+  // The MCP round: the client gives up just as the person allows it.
+  {
+    const { mailbox, deps } = meeting()
+    let reads = 0
+    const gone = new AbortController()
+    const desk = starts(mailbox, { ...deps, answerMs: () => 10_000, approveChanges: async () => 'allowed', changes: async () => { reads++; return 'diff' } }, 10_000)
+    const host = await desk.open('codex')
+    await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+    const stage = mailbox.setStartStage.bind(mailbox)
+    mailbox.setStartStage = (seatId, text) => { if (text === null) gone.abort(); stage(seatId, text) }
+    assert.match((await desk.call(host, 'meeting_round', { post: 'Plan v2', changes: true }, gone.signal)).text, /cancelled/)
+    assert.equal(reads, 0, 'no read was started for a cancelled call')
+  }
+})

@@ -1135,6 +1135,9 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   }
   // A newer round superseded this call while the person was asked: the grant stands, but no Git is read for it.
   if (call.current && !call.current()) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
+  // Out of time, or cancelled, on the way here: Git is not started for this call. A live retry starts it (or joins a read
+  // that began in time), and the grant stands for it.
+  if ((call.deadline !== null && mailbox.now() >= call.deadline) || call.signal?.aborted) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
   mailbox.setStartStage(seat.id, `the desktop to read the uncommitted changes of ${folder}`)
   let read: Awaited<ReturnType<typeof mailbox.hold<string>>>
   try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, call.key, (signal) => deps.changes(seat, signal)), call.deadline, call.signal, true) }
