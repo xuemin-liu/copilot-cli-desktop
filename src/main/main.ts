@@ -290,7 +290,7 @@ import { assertMigrationWritersStopped } from './migration-writers.js'
 import type { MigrationChoices, MigrationSelection } from './migration-types.js'
 import { CliQuotaService } from './cli-quota-service.js'
 import { emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
-import type { PreparedStatusLineSpawn } from './cli-statusline-bridge.js'
+import type { PreparedStatusLineSpawn, StatusLineBridgeSkipReason } from './cli-statusline-bridge.js'
 
 let migrationService: MigrationService | null = null
 let pendingSessionCreations = 0
@@ -341,7 +341,10 @@ function startCliQuotaCollection(packageSmokeTest: boolean): void {
     getOtherCliResolution: (cli, fresh) => otherCliResolution(cli, fresh),
     hasOpenRegularTab: (cli) => tabsState.tabs.some((tab) => !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli ?? 'copilot') === cli),
     getRunningStatusLineTabs: () => tabsState.tabs
-      .filter((tab): tab is DesktopSessionTab & { cli: 'claude' | 'antigravity' } => !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity') && managedTabs.has(tab.id))
+      .filter((tab): tab is DesktopSessionTab & { cli: 'claude' | 'antigravity' } => !tab.remote && !tab.tempReviewer && !tab.reviewer
+        && (tab.cli === 'claude' || tab.cli === 'antigravity')
+        && (tab.status === 'starting' || tab.status === 'running' || tab.status === 'approval-needed')
+        && managedTabs.has(tab.id))
       .map((tab) => ({ tabId: tab.id, cli: tab.cli })),
     onChange: broadcastCliQuotas,
     diagnostic: (message) => { void writeAppLog(`CLI Quota: ${message}`).catch(() => {}) },
@@ -2653,7 +2656,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     }
     if (usageService && !preparingUpdate) observe(usageService.collect(), 'Could not collect final session usage')
     const exitedTab = tabsState.tabs.find((candidate) => candidate.id === id)
-    if (exitedTab && !exitedTab.remote && !exitedTab.tempReviewer && !exitedTab.reviewer) {
+    if (managedTabs.get(id)?.session === session && exitedTab && !exitedTab.remote && !exitedTab.tempReviewer && !exitedTab.reviewer) {
       cliQuotaService?.noteRegularTabExited(exitedTab.cli ?? 'copilot', id)
     }
     syncTabState()
@@ -3206,6 +3209,7 @@ async function startOtherCliTab(
   let resolution: AgentCliResolution
   let configArgs: string[]
   let quotaSpawn: PreparedStatusLineSpawn | null = null
+  let quotaSkipReason: StatusLineBridgeSkipReason | null = null
   const meetingTag = newMeetingTabTag()
   try {
     resolution = await otherCliLaunchResolution(cli)
@@ -3221,7 +3225,9 @@ async function startOtherCliTab(
         trustFolders: worktreeRoot ? [cwd, profile.path] : [cwd],
         helpText: await otherCliHelp(resolution),
         existingArgs: configArgs,
+        deferDiagnostic: true,
       }).catch(() => ({ prepared: null, skipReason: null }))
+      quotaSkipReason = prep.skipReason
       if (prep.prepared) {
         quotaSpawn = prep.prepared
         configArgs = [...configArgs, ...quotaSpawn.args]
@@ -3289,7 +3295,10 @@ async function startOtherCliTab(
     })
   }
   managedTabs.set(id, { session })
-  cliQuotaService?.noteRegularTabOpened(cli)
+  cliQuotaService?.noteRegularTabOpened(
+    cli,
+    cli === 'claude' || cli === 'antigravity' ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
+  )
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
   onCreated?.(id)
@@ -3318,6 +3327,7 @@ async function startOtherCliTab(
       const wasActive = tabsState.activeTabId === id
       tabsState = closeTab(tabsState, id)
       managedTabs.delete(id)
+      cliQuotaService?.noteRegularTabExited(cli, id)
       if (wasActive) {
         desktopConfig.activeProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId
           ?? (desktopConfig.activeProfileId === profile.id ? previousProfileId : desktopConfig.activeProfileId)
@@ -7419,10 +7429,10 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
         await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
         // A stop can return before `exit` fires, and the listeners go next.
         retireAndCleanupQuotaSpawn(tabId, true)
-        if (!tab.remote && !tab.tempReviewer && !tab.reviewer) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', tabId)
         noteTurn((turns) => turns.tabClosed(tabId))
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
+        if (!tab.remote && !tab.tempReviewer && !tab.reviewer) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', tabId)
         if (managed.session.lastSessionId) tabsState = setTabSessionId(tabsState, tabId, managed.session.lastSessionId)
       }
       forgetSessionName(tabId)
@@ -7483,12 +7493,12 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
         await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
         // A stop can return before `exit` fires, and the listeners go next.
         retireAndCleanupQuotaSpawn(tabId, true)
-        if (closingBeforeStop && !closingBeforeStop.remote && !closingBeforeStop.tempReviewer && !closingBeforeStop.reviewer) {
-          cliQuotaService?.noteRegularTabExited(closingBeforeStop.cli ?? 'copilot', tabId)
-        }
         noteTurn((turns) => turns.tabClosed(tabId))
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
+        if (closingBeforeStop && !closingBeforeStop.remote && !closingBeforeStop.tempReviewer && !closingBeforeStop.reviewer) {
+          cliQuotaService?.noteRegularTabExited(closingBeforeStop.cli ?? 'copilot', tabId)
+        }
       }
       forgetSessionName(tabId)
       terminalSizes.delete(tabId)
@@ -7708,6 +7718,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       managed?.session.removeAllListeners()
       const dimensions = managed?.session.dimensions ?? terminalSizes.get(tabId)
       let quotaSpawn: PreparedStatusLineSpawn | null = null
+      let quotaSkipReason: StatusLineBridgeSkipReason | null = null
       if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
         const prep = await cliQuotaService.prepareStatusLineSpawn({
           tabId,
@@ -7716,7 +7727,9 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
           trustFolders: linked ? [cwd, savedProfile.path] : [cwd],
           helpText: await otherCliHelp(resolution),
           existingArgs: configArgs,
+          deferDiagnostic: true,
         }).catch(() => ({ prepared: null, skipReason: null }))
+        quotaSkipReason = prep.skipReason
         if (prep.prepared) {
           quotaSpawn = prep.prepared
           configArgs = [...configArgs, ...quotaSpawn.args]
@@ -7733,6 +7746,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         managedTabs.delete(tabId)
         tabsState = setTabStatus(tabsState, tabId, 'crashed')
         tabsState = setTabProcessId(tabsState, tabId, null)
+        cliQuotaService?.noteRegularTabExited(cli, tabId)
         syncTabState()
         broadcastState()
         throw error
@@ -7746,7 +7760,6 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         })
       }
       managedTabs.set(tabId, { session: replacement })
-      cliQuotaService?.noteRegularTabOpened(cli)
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId) return candidate
         const { launchWorktreePath: _gone, ...rest } = candidate
@@ -7757,6 +7770,10 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       tabsState = setTabStatus(tabsState, tabId, 'starting')
       tabsState = setTabLaunchConfig(tabsState, tabId, { cliVersion: resolution.version, sessionPermissionPreset: null, sessionPermissionMode: null, permissionWarning: null, canFork: false })
       tabsState = setTabSessionId(tabsState, tabId, replacement.lastSessionId)
+      cliQuotaService?.noteRegularTabOpened(
+        cli,
+        cli === 'claude' || cli === 'antigravity' ? { tabId, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
+      )
       syncTabState()
       broadcastState()
       refreshMenus()
@@ -7770,6 +7787,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         managedTabs.delete(tabId)
         tabsState = setTabStatus(tabsState, tabId, 'crashed')
         tabsState = setTabProcessId(tabsState, tabId, null)
+        cliQuotaService?.noteRegularTabExited(cli, tabId)
         syncTabState()
         broadcastState()
         throw error

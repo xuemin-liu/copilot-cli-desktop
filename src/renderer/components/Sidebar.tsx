@@ -229,18 +229,40 @@ export function Sidebar({
   useFlyoutDismiss(projectsOpen, projectsPopover, projectsButton, dismissProjects)
   useFlyoutDismiss(moreOpen, moreMenu, moreButton, dismissMore)
   useFlyoutDismiss(collapsed && openActionsTabId !== null, actionsPopover, activeActionsButton, dismissActions)
-  useLayoutEffect(() => {
+  const positionActionsPopover = useCallback((): void => {
     if (!collapsed || !openActionsTabId) return
     const popover = actionsPopover.current
     const button = actionsToggleButtons.current.get(openActionsTabId)
     if (!popover || !button) return
     const anchor = button.getBoundingClientRect()
     const width = Math.min(260, window.innerWidth - 24)
-    const height = popover.getBoundingClientRect().height
+    const maxHeight = Math.max(120, window.innerHeight - 16)
+    popover.style.maxHeight = `${maxHeight}px`
+    const height = Math.min(popover.getBoundingClientRect().height, maxHeight)
     popover.style.left = `${Math.max(8, Math.min(anchor.right + 12, window.innerWidth - width - 8))}px`
     popover.style.top = `${Math.max(8, Math.min(anchor.top, window.innerHeight - height - 8))}px`
-    popover.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
   }, [collapsed, openActionsTabId])
+  useLayoutEffect(() => {
+    if (!collapsed || !openActionsTabId) return
+    positionActionsPopover()
+    const popover = actionsPopover.current
+    popover?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
+    const onResize = (): void => positionActionsPopover()
+    window.addEventListener('resize', onResize)
+    let observer: ResizeObserver | null = null
+    if (popover && typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(() => positionActionsPopover())
+      observer.observe(popover)
+    }
+    return () => {
+      window.removeEventListener('resize', onResize)
+      observer?.disconnect()
+    }
+  }, [collapsed, openActionsTabId, positionActionsPopover])
+  useLayoutEffect(() => {
+    if (!collapsed || !openActionsTabId) return
+    positionActionsPopover()
+  }, [collapsed, openActionsTabId, cliQuotas, positionActionsPopover])
   const closeProjects = (): void => {
     setProjectsOpen(false)
     projectsButton.current?.focus()

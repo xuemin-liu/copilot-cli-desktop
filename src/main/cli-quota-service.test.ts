@@ -533,3 +533,104 @@ test('per-tab diagnostics preserve a blocked workspace policy message alongside 
     }
   })
 })
+
+test('no-telemetry hint stays scoped to the tab that completed a turn, rejected launches publish no diagnostic, and exited tabs never report restart-required', async () => {
+  await withTempDir(async (dir) => {
+    const agyHome = join(dir, 'gemini', 'antigravity-cli')
+    const blockedRepo = join(dir, 'repo-blocked')
+    const cleanRepo = join(dir, 'repo-clean')
+    await mkdir(agyHome, { recursive: true })
+    await mkdir(join(blockedRepo, '.gemini'), { recursive: true })
+    await mkdir(cleanRepo, { recursive: true })
+    await writeFile(join(blockedRepo, '.gemini', 'settings.json'), JSON.stringify({
+      statusLine: { type: 'command', command: 'echo BLOCKED' },
+    }))
+    const liveTabs = new Map<string, { cli: 'claude' | 'antigravity'; status: 'running' | 'completed' }>()
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => [...liveTabs.values()].some((t) => t.cli === cli),
+      getRunningStatusLineTabs: () => [...liveTabs.entries()]
+        .filter(([, t]) => t.status === 'running')
+        .map(([tabId, t]) => ({ tabId, cli: t.cli })),
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      createBridge: (onTelemetry) => new CliStatuslineBridge(dir, onTelemetry, { findNode: async () => process.execPath }),
+    })
+    await svc.start()
+    try {
+      // 1. Rejected policy-blocked launch (deferDiagnostic: true, never admitted) must publish zero diagnostics.
+      const rejected = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-rejected',
+        cli: 'antigravity',
+        cwd: blockedRepo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
+      assert.equal(rejected.prepared, null)
+      assert.equal(rejected.skipReason, 'policy-blocked')
+      assert.equal(svc.snapshot().snapshots.antigravity.staleReason, 'not-installed')
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-rejected'], undefined)
+
+      // 2. Two bridged tabs: tab-1 finishes a turn without telemetry; tab-2 must keep awaiting-session even after tab-1 exits.
+      const prep1 = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-1',
+        cli: 'antigravity',
+        cwd: cleanRepo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
+      assert.ok(prep1.prepared)
+      liveTabs.set('tab-1', { cli: 'antigravity', status: 'running' })
+      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-1', bridged: true, skipReason: null })
+
+      const prep2 = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-2',
+        cli: 'antigravity',
+        cwd: cleanRepo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
+      assert.ok(prep2.prepared)
+      liveTabs.set('tab-2', { cli: 'antigravity', status: 'running' })
+      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-2', bridged: true, skipReason: null })
+
+      svc.noteTabActivityCompleted('tab-1', 'antigravity')
+      const withBoth = svc.snapshot()
+      assert.equal(withBoth.tabDiagnostics?.['tab-1']?.staleReason, 'no-telemetry')
+      assert.equal(withBoth.tabDiagnostics?.['tab-2'], undefined)
+      assert.equal(withBoth.snapshots.antigravity.staleReason, 'awaiting-session')
+
+      // 3. tab-1 completes and exits (retained in map with status='completed'): must NOT turn into restart-required.
+      liveTabs.set('tab-1', { cli: 'antigravity', status: 'completed' })
+      svc.noteRegularTabExited('antigravity', 'tab-1')
+      const afterExit1 = svc.snapshot()
+      assert.equal(afterExit1.tabDiagnostics?.['tab-1'], undefined)
+      assert.equal(afterExit1.tabDiagnostics?.['tab-2'], undefined)
+      assert.equal(afterExit1.snapshots.antigravity.staleReason, 'awaiting-session')
+
+      // 4. tab-2 completes and exits: Usage summary must stay awaiting-session (neither restart-required nor stale policy error).
+      liveTabs.set('tab-2', { cli: 'antigravity', status: 'completed' })
+      svc.noteRegularTabExited('antigravity', 'tab-2')
+      const afterExit2 = svc.snapshot()
+      assert.equal(afterExit2.tabDiagnostics?.['tab-2'], undefined)
+      assert.equal(afterExit2.snapshots.antigravity.staleReason, 'awaiting-session')
+      assert.equal(afterExit2.snapshots.antigravity.error, null)
+
+      await prep1.prepared.cleanupFiles()
+      await prep2.prepared.cleanupFiles()
+    } finally {
+      await svc.stop()
+    }
+  })
+})
