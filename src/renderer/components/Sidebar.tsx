@@ -7,7 +7,7 @@ import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
 import { describeSessionPermission, SESSION_PERMISSION_MODE_INFO } from '../../main/permission-modes.js'
 import { isCliVersionChanged, isCopilotVersionOutdated } from '../../main/copilot-version.js'
 import { sessionCliLabel, type OtherCli, type SessionCli } from '../../main/session-cli.js'
-import { evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
+import { CLI_QUOTA_WARN_PERCENT, evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
 import { formatActivityLabel, formatElapsed } from '../../main/activity-label.js'
 import { SessionQuotaDetails } from './SessionQuotaDetails.js'
 import { RemoveIcon } from './Icons.js'
@@ -361,6 +361,27 @@ export function Sidebar({
   const [now, setNow] = useState(() => Date.now())
   const ticking = tabs.some((tab) => tab.status === 'running' && tab.activityDetail)
   useEffect(() => {
+    setNow(Date.now())
+  }, [cliQuotas])
+  useEffect(() => {
+    if (!cliQuotas?.enabled) return undefined
+    const currentMs = Date.now()
+    let earliestResetMs: number | null = null
+    for (const snap of Object.values(cliQuotas.snapshots)) {
+      if (snap.provisional) continue
+      for (const win of snap.windows) {
+        if (!win.resetsAt || win.unlimited || win.disabled || win.usedPercent === null || win.usedPercent < CLI_QUOTA_WARN_PERCENT) continue
+        const resetMs = Date.parse(win.resetsAt)
+        if (!Number.isFinite(resetMs) || resetMs <= currentMs) continue
+        if (earliestResetMs === null || resetMs < earliestResetMs) earliestResetMs = resetMs
+      }
+    }
+    if (earliestResetMs === null) return undefined
+    const delayMs = Math.min(2_147_483_647, Math.max(50, earliestResetMs - currentMs + 50))
+    const timer = setTimeout(() => setNow(Date.now()), delayMs)
+    return () => clearTimeout(timer)
+  }, [cliQuotas, now])
+  useEffect(() => {
     if (!ticking && openActionsTabId === null) return undefined
     setNow(Date.now())
     const timer = setInterval(() => setNow(Date.now()), ticking ? 1_000 : 30_000)
@@ -402,8 +423,9 @@ export function Sidebar({
     const quotaEligible = Boolean(cliQuotas?.enabled && !tab.remote && !tab.tempReviewer && !tab.reviewer)
     const tabCli: SessionCli = tab.cli ?? 'copilot'
     const quotaSnapshot = quotaEligible ? cliQuotas?.snapshots[tabCli] : undefined
+    const quotaNow = Math.max(now, Date.now())
     const quotaAlert = quotaEligible && tab.status !== 'crashed'
-      ? evaluateCliQuotaSeverity(quotaSnapshot, now)
+      ? evaluateCliQuotaSeverity(quotaSnapshot, quotaNow)
       : { severity: 'normal' as const, window: null }
     const quotaColorClass = quotaAlert.severity === 'critical'
       ? ' sidebar-session-quota-critical'
@@ -411,7 +433,7 @@ export function Sidebar({
         ? ' sidebar-session-quota-warn'
         : ''
     const quotaAlertSummary = quotaAlert.severity !== 'normal' && quotaAlert.window && quotaAlert.window.usedPercent !== null
-      ? `${quotaAlert.window.label} limit ${Math.round(quotaAlert.window.usedPercent)}% used${formatQuotaReset(quotaAlert.window.resetsAt, now) ? `, resets ${formatQuotaReset(quotaAlert.window.resetsAt, now)}` : ''}`
+      ? `${quotaAlert.window.label} limit ${Math.round(quotaAlert.window.usedPercent)}% used${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow) ? `, resets ${formatQuotaReset(quotaAlert.window.resetsAt, quotaNow)}` : ''}`
       : null
     const label = `${compactIndex !== undefined ? `${compactIndex + 1}: ` : ''}${tab.title}${cliLabel && cliLabel !== tab.title ? ` (${cliLabel})` : ''}${worktreeLabel ? ` (worktree ${worktreeLabel})` : ''}${fanOutLabel ? ` [${fanOutLabel}]` : ''}${meetingLabel ? ` [${meetingLabel}]` : ''} — ${statusLabel}${elapsed ? ` · ${elapsed}` : ''}${versionLabel ? ` — ${versionLabel}` : ''}${quotaAlertSummary ? ` — ${quotaAlertSummary}` : ''}${workspaceName ? ` — ${workspaceName}` : ''}`
     const busy = tab.status === 'starting' || tab.status === 'stopping'

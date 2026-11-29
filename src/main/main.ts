@@ -3198,45 +3198,86 @@ async function startOtherCliTab(
   const label = sessionCliLabel(cli)
   // Snapshot the workspace's settings for this CLI now, so a later profile edit never changes how this tab relaunches.
   const otherCliConfig = profile.otherCli?.[cli]
+  const cwd = worktreeRoot ?? profile.path
+  const id = `tab-${nextTabSequence++}`
   pendingSessionCreations++
   let resolution: AgentCliResolution
   let configArgs: string[]
+  let quotaSpawn: PreparedStatusLineSpawn | null = null
   const meetingTag = newMeetingTabTag()
   try {
     resolution = await otherCliLaunchResolution(cli)
     if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
     configArgs = await otherCliLaunchArgs(cli, resolution, otherCliConfig)
     // Before the checks below: they must hold after this wait too, or two launches could both pass the tab limit.
-    configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, worktreeRoot ?? profile.path)]
+    configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
+    if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+      const prep = await cliQuotaService.prepareStatusLineSpawn({
+        tabId: id,
+        cli,
+        cwd,
+        trustFolders: worktreeRoot ? [cwd, profile.path] : [cwd],
+        helpText: await otherCliHelp(resolution),
+        existingArgs: configArgs,
+      }).catch(() => ({ prepared: null, skipReason: null }))
+      if (prep.prepared) {
+        quotaSpawn = prep.prepared
+        configArgs = [...configArgs, ...quotaSpawn.args]
+      }
+    }
   } catch (error) {
+    if (quotaSpawn) {
+      quotaSpawn.retireToken()
+      void quotaSpawn.cleanupFiles().catch(() => {})
+    }
     if (error instanceof OtherCliSettingsError) throw new Error(`${error.message} Change this workspace's ${label} settings in Settings, then try again.`)
     throw error
   } finally { pendingSessionCreations-- }
-  // Recheck after the lookup: another creation or a shutdown may have completed during the await.
-  if (shuttingDown()) throw new Error('The app is shutting down or updating')
-  if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
-  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
-  assertWorkspaceListed(profile)
-
-  const id = `tab-${nextTabSequence++}`
-  const cwd = worktreeRoot ?? profile.path
-  meetingTabTags.set(meetingTag, id)
-  let quotaSpawn: PreparedStatusLineSpawn | null = null
-  if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
-    const prep = await cliQuotaService.prepareStatusLineSpawn({
-      tabId: id,
-      cli,
-      cwd,
-      helpText: await otherCliHelp(resolution),
-      existingArgs: configArgs,
-    }).catch(() => ({ prepared: null, skipReason: null }))
-    if (prep.prepared) {
-      quotaSpawn = prep.prepared
-      configArgs = [...configArgs, ...quotaSpawn.args]
+  // Recheck synchronously after ALL awaits: another creation or a shutdown may have completed during setup.
+  try {
+    if (shuttingDown()) throw new Error('The app is shutting down or updating')
+    if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
+    assertWorkspaceListed(profile)
+  } catch (error) {
+    if (quotaSpawn) {
+      quotaSpawn.retireToken()
+      void quotaSpawn.cleanupFiles().catch(() => {})
     }
+    throw error
   }
+
   // Claude Code takes the id of a new session. The other CLIs pick their own ids.
-  const session = createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, undefined, quotaSpawn?.envAdditions)
+  let session: PtySession
+  try {
+    session = createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, undefined, quotaSpawn?.envAdditions)
+    tabsState = createTab(tabsState, {
+      id,
+      title: titleOverride?.trim().slice(0, 120) || label,
+      cli,
+      ...(otherCliConfig && Object.keys(otherCliConfig).length > 0 ? { otherCliConfig } : {}),
+      browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)),
+      workspaceProfileId: profile.id,
+      sessionPermissionPreset: null,
+      sessionPermissionMode: null,
+      permissionWarning: null,
+      remote: false,
+      cliVersion: resolution.version,
+      lastSessionId: session.lastSessionId,
+      privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
+      canFork: false,
+      launchWorktree: false,
+      ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
+      autoTitle: false,
+    }, desktopConfig.maxSessionTabs)
+  } catch (error) {
+    if (quotaSpawn) {
+      quotaSpawn.retireToken()
+      void quotaSpawn.cleanupFiles().catch(() => {})
+    }
+    throw error
+  }
+  meetingTabTags.set(meetingTag, id)
   if (quotaSpawn) {
     activeQuotaSpawns.set(id, quotaSpawn)
     const ownedSpawn = quotaSpawn
@@ -3250,25 +3291,6 @@ async function startOtherCliTab(
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
   onCreated?.(id)
-  tabsState = createTab(tabsState, {
-    id,
-    title: titleOverride?.trim().slice(0, 120) || label,
-    cli,
-    ...(otherCliConfig && Object.keys(otherCliConfig).length > 0 ? { otherCliConfig } : {}),
-    browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)),
-    workspaceProfileId: profile.id,
-    sessionPermissionPreset: null,
-    sessionPermissionMode: null,
-    permissionWarning: null,
-    remote: false,
-    cliVersion: resolution.version,
-    lastSessionId: session.lastSessionId,
-    privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
-    canFork: false,
-    launchWorktree: false,
-    ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
-    autoTitle: false,
-  }, desktopConfig.maxSessionTabs)
   desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
@@ -3290,6 +3312,7 @@ async function startOtherCliTab(
     await projectToolService?.stopBridge(id)
     if (managedTabs.get(id)?.session === session) {
       session.removeAllListeners()
+      retireAndCleanupQuotaSpawn(id, true)
       const wasActive = tabsState.activeTabId === id
       tabsState = closeTab(tabsState, id)
       managedTabs.delete(id)
@@ -7688,6 +7711,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
           tabId,
           cli,
           cwd,
+          trustFolders: linked ? [cwd, savedProfile.path] : [cwd],
           helpText: await otherCliHelp(resolution),
           existingArgs: configArgs,
         }).catch(() => ({ prepared: null, skipReason: null }))
@@ -7700,7 +7724,10 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       try {
         replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions, quotaSpawn?.envAdditions)
       } catch (error) {
-        if (quotaSpawn) void quotaSpawn.cleanupFiles().catch(() => {})
+        if (quotaSpawn) {
+          quotaSpawn.retireToken()
+          void quotaSpawn.cleanupFiles().catch(() => {})
+        }
         managedTabs.delete(tabId)
         tabsState = setTabStatus(tabsState, tabId, 'crashed')
         tabsState = setTabProcessId(tabsState, tabId, null)
@@ -7736,6 +7763,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       try {
         await replacement.start()
       } catch (error) {
+        replacement.removeAllListeners()
+        retireAndCleanupQuotaSpawn(tabId, true)
         managedTabs.delete(tabId)
         tabsState = setTabStatus(tabsState, tabId, 'crashed')
         tabsState = setTabProcessId(tabsState, tabId, null)

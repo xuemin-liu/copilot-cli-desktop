@@ -265,8 +265,10 @@ export class CliQuotaService {
   private settingsVisible = false
   private readonly snapshots: Record<SessionCli, CliQuotaSnapshot>
   private readonly contextHashes: Partial<Record<SessionCli, string>> = {}
+  private readonly contextGenerations: Record<SessionCli, number> = { copilot: 0, claude: 0, codex: 0, antigravity: 0 }
   private readonly refreshing: Partial<Record<SessionCli, boolean>> = {}
   private readonly inFlight = new Map<SessionCli, Promise<void>>()
+  private readonly activeAbortByCli = new Map<SessionCli, AbortController>()
   private readonly abortControllers = new Set<AbortController>()
   private readonly lastAutoRefreshAt = new Map<SessionCli, number>()
   private readonly lastManualRefreshAt = new Map<SessionCli, number>()
@@ -334,7 +336,7 @@ export class CliQuotaService {
       if (hasTimedWindow && !copy.staleReason) copy.staleReason = 'window-reset'
     }
     if ((copy.cli === 'claude' || copy.cli === 'antigravity') && copy.source !== 'statusline' && copy.windows.length === 0) {
-      if (this.deps.hasUnbridgedRunningTab?.(copy.cli)) {
+      if ((copy.staleReason === null || copy.staleReason === 'awaiting-session') && this.deps.hasUnbridgedRunningTab?.(copy.cli)) {
         copy.staleReason = 'restart-required'
       }
     }
@@ -475,9 +477,18 @@ export class CliQuotaService {
 
   async invalidateCopilotContext(): Promise<void> {
     if (this.closed) return
+    this.contextGenerations.copilot++
+    const active = this.activeAbortByCli.get('copilot')
+    if (active) {
+      active.abort()
+      this.activeAbortByCli.delete('copilot')
+    }
+    this.inFlight.delete('copilot')
+    this.refreshing.copilot = false
     delete this.contextHashes.copilot
     this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', this.deps.getCopilotResolution()?.version !== null)
     this.lastAutoRefreshAt.delete('copilot')
+    this.lastManualRefreshAt.delete('copilot')
     this.emitState()
     this.queuePersist()
     if (this.enabled && (this.deps.hasOpenRegularTab('copilot') || this.settingsVisible)) {
@@ -489,6 +500,7 @@ export class CliQuotaService {
     tabId: string
     cli: StatusLineCli
     cwd: string
+    trustFolders?: readonly string[]
     env?: NodeJS.ProcessEnv
     helpText: string | null
     existingArgs: readonly string[]
@@ -500,6 +512,7 @@ export class CliQuotaService {
       tabId: options.tabId,
       cli: options.cli,
       cwd: options.cwd,
+      ...(options.trustFolders ? { trustFolders: options.trustFolders } : {}),
       contextKey,
       env,
       helpText: options.helpText,
@@ -677,17 +690,21 @@ export class CliQuotaService {
       this.lastAutoRefreshAt.set(cli, nowMs)
     }
 
-    const work = (async () => {
+    let work: Promise<void> | undefined
+    work = (async () => {
       const gen = this.generation
+      const ctxGen = this.contextGenerations[cli]
       this.refreshing[cli] = true
       this.emitState()
       try {
-        if (cli === 'copilot') await this.refreshCopilot(gen)
-        else if (cli === 'codex') await this.refreshCodex(gen)
+        if (cli === 'copilot') await this.refreshCopilot(gen, ctxGen)
+        else if (cli === 'codex') await this.refreshCodex(gen, ctxGen)
         else await this.syncInstallState(cli)
       } finally {
-        this.refreshing[cli] = false
-        this.inFlight.delete(cli)
+        if (this.inFlight.get(cli) === work) {
+          this.refreshing[cli] = false
+          this.inFlight.delete(cli)
+        }
         if (!this.closed) {
           this.scheduleExpiryTimer()
           this.emitState()
@@ -698,14 +715,15 @@ export class CliQuotaService {
     return work
   }
 
-  private async refreshCopilot(gen: number): Promise<void> {
+  private async refreshCopilot(gen: number, ctxGen: number): Promise<void> {
+    const isStale = (): boolean => this.closed || !this.enabled || gen !== this.generation || ctxGen !== this.contextGenerations.copilot
     const resolution = this.deps.getCopilotResolution()
     if (!resolution || resolution.version === null) {
-      if (gen === this.generation) this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', false)
+      if (!isStale()) this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', false)
       return
     }
     const { env, providerType, offline } = await this.deps.getCopilotEnv()
-    if (this.closed || !this.enabled || gen !== this.generation) return
+    if (isStale()) return
     const contextHash = this.computeCopilotContextHash(env, providerType, offline)
     if (this.contextHashes.copilot && this.contextHashes.copilot !== contextHash) {
       this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', true)
@@ -721,15 +739,16 @@ export class CliQuotaService {
     }
     const controller = new AbortController()
     this.abortControllers.add(controller)
+    this.activeAbortByCli.set('copilot', controller)
     try {
       const raw = await (this.deps.fetchCopilotQuota
         ? this.deps.fetchCopilotQuota(resolution, env, controller.signal)
         : defaultFetchCopilotQuota(resolution, env, controller.signal))
-      if (this.closed || !this.enabled || gen !== this.generation) return
+      if (isStale()) return
       this.snapshots.copilot = parseCopilotQuotaResult(raw, new Date(this.now()).toISOString())
       this.queuePersist()
     } catch (error) {
-      if (this.closed || !this.enabled || gen !== this.generation) return
+      if (isStale()) return
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
       const staleReason: CliQuotaStaleReason = unsupported ? 'unsupported' : 'error'
       this.snapshots.copilot = {
@@ -742,12 +761,14 @@ export class CliQuotaService {
       this.queuePersist()
     } finally {
       this.abortControllers.delete(controller)
+      if (this.activeAbortByCli.get('copilot') === controller) this.activeAbortByCli.delete('copilot')
     }
   }
 
-  private async refreshCodex(gen: number): Promise<void> {
+  private async refreshCodex(gen: number, ctxGen: number): Promise<void> {
+    const isStale = (): boolean => this.closed || !this.enabled || gen !== this.generation || ctxGen !== this.contextGenerations.codex
     const resolution = await this.deps.getOtherCliResolution('codex', false).catch(() => null)
-    if (this.closed || !this.enabled || gen !== this.generation) return
+    if (isStale()) return
     if (!resolution || resolution.version === null) {
       this.snapshots.codex = emptyCliQuotaSnapshot('codex', false)
       return
@@ -760,15 +781,16 @@ export class CliQuotaService {
     this.contextHashes.codex = contextHash
     const controller = new AbortController()
     this.abortControllers.add(controller)
+    this.activeAbortByCli.set('codex', controller)
     try {
       const raw = await (this.deps.fetchCodexRateLimits
         ? this.deps.fetchCodexRateLimits(resolution, env, controller.signal)
         : defaultFetchCodexRateLimits(resolution, env, controller.signal))
-      if (this.closed || !this.enabled || gen !== this.generation) return
+      if (isStale()) return
       this.snapshots.codex = parseCodexRateLimitsResult(raw, new Date(this.now()).toISOString())
       this.queuePersist()
     } catch (error) {
-      if (this.closed || !this.enabled || gen !== this.generation) return
+      if (isStale()) return
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
       this.snapshots.codex = {
         ...emptyCliQuotaSnapshot('codex', true),
@@ -780,6 +802,7 @@ export class CliQuotaService {
       this.queuePersist()
     } finally {
       this.abortControllers.delete(controller)
+      if (this.activeAbortByCli.get('codex') === controller) this.activeAbortByCli.delete('codex')
     }
   }
 

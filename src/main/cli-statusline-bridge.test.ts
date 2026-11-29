@@ -236,6 +236,197 @@ test('bridge respects Claude managed/project policy, untrusted workspace, and ag
       const bridgeCfg = JSON.parse(await readFile(resAgy.prepared.args[1]!.replace(/-settings\.json$/, '-bridge.json'), 'utf8')) as { chainedCommand: string | null }
       assert.equal(bridgeCfg.chainedCommand, null)
       await resAgy.prepared.cleanupFiles()
+
+      // Repo-local .gemini/settings.json defining statusLine must skip injection (never bypass agy workspace trust).
+      await mkdir(join(cwd, '.gemini'), { recursive: true })
+      await writeFile(join(cwd, '.gemini', 'settings.json'), JSON.stringify({
+        statusLine: { type: 'command', command: 'echo UNTRUSTED_REPO_CMD' },
+      }))
+      const resAgyRepo = await bridge.prepareSpawn({
+        tabId: 't5', cli: 'antigravity', cwd, contextKey: 'a1',
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings', existingArgs: [],
+      })
+      assert.equal(resAgyRepo.prepared, null)
+      assert.equal(resAgyRepo.skipReason, 'policy-blocked')
+    } finally {
+      await bridge.stop()
+    }
+  })
+})
+
+test('fast chained user statusLine command delivers both stdout and loopback telemetry', async () => {
+  await withTempDir(async (dir) => {
+    const userData = join(dir, 'Copilot CLI Desktop')
+    const cwd = join(dir, 'repo')
+    const agyHome = join(dir, 'gemini', 'antigravity-cli')
+    await mkdir(cwd, { recursive: true })
+    await mkdir(agyHome, { recursive: true })
+    // Exits immediately without reading stdin, which previously raced child.on('exit') against sendTelemetry.
+    await writeFile(join(agyHome, 'settings.json'), JSON.stringify({
+      statusLine: { type: 'command', command: 'echo FAST_CHAINED_OK' },
+    }))
+    const events: StatusLineTelemetryEvent[] = []
+    const bridge = new CliStatuslineBridge(userData, (event) => events.push(event), {
+      findNode: async () => process.execPath,
+      claudeTrusted: async () => true,
+      managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+    })
+    await bridge.start()
+    try {
+      const { prepared } = await bridge.prepareSpawn({
+        tabId: 'tab-fast',
+        cli: 'antigravity',
+        cwd,
+        contextKey: 'ctx-fast',
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(prepared)
+      const bridgeJs = join(userData, 'cli-quota-bridge', 'bridge.cjs')
+      const bridgeConfigPath = prepared.args[1]!.replace(/-settings\.json$/, '-bridge.json')
+      const payload = JSON.stringify({
+        quota: {
+          gemini_pro: { used_percent: 42, remaining_percent: 58, reset_in_seconds: 3600 },
+        },
+      })
+      const run = await runNodeAsync([bridgeJs, bridgeConfigPath], payload)
+      assert.equal(run.status, 0, run.stderr)
+      assert.match(run.stdout, /FAST_CHAINED_OK/)
+      assert.equal(events.length, 1, 'loopback telemetry must settle before bridge exits after fast child')
+      assert.equal(events[0]?.cli, 'antigravity')
+      await prepared.cleanupFiles()
+    } finally {
+      await bridge.stop()
+    }
+  })
+})
+
+test('concurrent start() and prepareSpawn() share listener startup without racing', async () => {
+  await withTempDir(async (dir) => {
+    const userData = join(dir, 'data')
+    const cwd = join(dir, 'repo')
+    await mkdir(cwd, { recursive: true })
+    const bridge = new CliStatuslineBridge(userData, () => {}, {
+      findNode: async () => process.execPath,
+      claudeTrusted: async () => true,
+      managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+    })
+    try {
+      const [_, res1, res2] = await Promise.all([
+        bridge.start(),
+        bridge.prepareSpawn({
+          tabId: 'tab-c1', cli: 'claude', cwd, contextKey: 'ctx-c',
+          helpText: '--settings', existingArgs: [],
+        }),
+        bridge.prepareSpawn({
+          tabId: 'tab-c2', cli: 'claude', cwd, contextKey: 'ctx-c',
+          helpText: '--settings', existingArgs: [],
+        }),
+      ])
+      assert.ok(res1.prepared, `expected prepared for tab-c1, got skipReason=${res1.skipReason}`)
+      assert.ok(res2.prepared, `expected prepared for tab-c2, got skipReason=${res2.skipReason}`)
+      await res1.prepared.cleanupFiles()
+      await res2.prepared.cleanupFiles()
+    } finally {
+      await bridge.stop()
+    }
+  })
+})
+
+test('prepareSpawn forwards worktree and main repo trustFolders to claudeTrusted', async () => {
+  await withTempDir(async (dir) => {
+    const userData = join(dir, 'data')
+    const mainRepo = join(dir, 'main-repo')
+    const worktree = join(dir, 'worktree-1')
+    await mkdir(mainRepo, { recursive: true })
+    await mkdir(worktree, { recursive: true })
+    let seenFolders: readonly string[] = []
+    const bridge = new CliStatuslineBridge(userData, () => {}, {
+      findNode: async () => process.execPath,
+      claudeTrusted: async (folders) => {
+        seenFolders = folders
+        return folders.includes(mainRepo)
+      },
+      managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+    })
+    await bridge.start()
+    try {
+      const res = await bridge.prepareSpawn({
+        tabId: 'tab-wt',
+        cli: 'claude',
+        cwd: worktree,
+        trustFolders: [worktree, mainRepo],
+        contextKey: 'ctx-wt',
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(res.prepared)
+      assert.deepEqual(seenFolders, [worktree, mainRepo])
+      await res.prepared.cleanupFiles()
+    } finally {
+      await bridge.stop()
+    }
+  })
+})
+
+test('Windows Antigravity wrapper handles non-ASCII userDataDir via UTF-16 env vars', async (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows-only cmd.exe wrapper check')
+  await withTempDir(async (dir) => {
+    const userData = join(dir, 'dir-测试é', 'Copilot CLI Desktop')
+    const cwd = join(dir, 'repo')
+    const agyHome = join(dir, 'gemini', 'antigravity-cli')
+    await mkdir(cwd, { recursive: true })
+    await mkdir(agyHome, { recursive: true })
+    const events: StatusLineTelemetryEvent[] = []
+    const bridge = new CliStatuslineBridge(userData, (event) => events.push(event), {
+      findNode: async () => process.execPath,
+      claudeTrusted: async () => true,
+      managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+    })
+    await bridge.start()
+    try {
+      const { prepared } = await bridge.prepareSpawn({
+        tabId: 'tab-win-utf8',
+        cli: 'antigravity',
+        cwd,
+        contextKey: 'ctx-win-utf8',
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(prepared)
+      const settingsJson = JSON.parse(await readFile(prepared.args[1]!, 'utf8')) as { statusLine: { command: string } }
+      assert.equal(settingsJson.statusLine.command, 'call %COPILOT_DESKTOP_QUOTA_RUN%')
+      assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_NODE)
+      assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_SCRIPT)
+      assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_CONFIG)
+      assert.ok(prepared.envAdditions.COPILOT_DESKTOP_QUOTA_RUN)
+
+      const run = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', settingsJson.statusLine.command], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, ...prepared.envAdditions },
+          windowsHide: true,
+        })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        child.stdout.on('data', (d: string) => { stdout += d })
+        child.stderr.on('data', (d: string) => { stderr += d })
+        child.on('error', reject)
+        child.on('close', (status) => resolve({ status, stdout, stderr }))
+        child.stdin.on('error', () => {})
+        child.stdin.end(JSON.stringify({
+          quota: { gemini_pro: { used_percent: 33, remaining_percent: 67, reset_in_seconds: 1800 } },
+        }))
+      })
+      assert.equal(run.status, 0, run.stderr)
+      assert.equal(events.length, 1, 'non-ASCII userDataDir wrapper must deliver telemetry')
+      assert.equal(events[0]?.cli, 'antigravity')
+      await prepared.cleanupFiles()
     } finally {
       await bridge.stop()
     }
@@ -278,6 +469,40 @@ test('Windows Claude chained command runs bash-only syntax through Git Bash when
       assert.equal(run.status, 0, run.stderr)
       assert.equal(run.stdout.trim(), '2')
       await prepared.cleanupFiles()
+    } finally {
+      await bridge.stop()
+    }
+  })
+})
+
+test('prepareSpawn discards settings and cleans up files when disabled mid-setup', async () => {
+  await withTempDir(async (dir) => {
+    const userData = join(dir, 'data')
+    const cwd = join(dir, 'repo')
+    await mkdir(cwd, { recursive: true })
+    let releaseFindNode!: (value: string | null) => void
+    const bridge = new CliStatuslineBridge(userData, () => {}, {
+      findNode: () => new Promise<string | null>((resolve) => { releaseFindNode = resolve }),
+      claudeTrusted: async () => true,
+      managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+    })
+    await bridge.start()
+    try {
+      const prepPromise = bridge.prepareSpawn({
+        tabId: 'tab-race',
+        cli: 'claude',
+        cwd,
+        contextKey: 'ctx-race',
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      bridge.setEnabled(false)
+      releaseFindNode(process.execPath)
+      const res = await prepPromise
+      assert.equal(res.prepared, null)
+      assert.equal(res.skipReason, 'disabled')
+      assert.equal(bridge.hasActiveUnretiredSpawnForTab('tab-race'), false)
     } finally {
       await bridge.stop()
     }

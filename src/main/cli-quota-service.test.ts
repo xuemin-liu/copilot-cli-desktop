@@ -192,3 +192,81 @@ test('CliQuotaService decays expired windows automatically while idle and marks 
     }
   })
 })
+
+test('invalidateCopilotContext aborts and discards an in-flight Copilot request from the previous provider context', async () => {
+  await withTempDir(async (dir) => {
+    let providerType = 'github'
+    let releaseFirst!: () => void
+    let firstAborted = false
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: join(dir, 'cop') }, providerType, offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => cli === 'copilot',
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      fetchCopilotQuota: async (_res, _env, signal) => {
+        signal.addEventListener('abort', () => { firstAborted = true }, { once: true })
+        await new Promise<void>((resolve) => { releaseFirst = resolve })
+        return {
+          quotaSnapshots: {
+            chat: { entitlementRequests: 200, usedRequests: 196, remainingPercentage: 2, hasQuota: true, resetDate: '2026-12-01T00:00:00.000Z' },
+          },
+        }
+      },
+    })
+    await svc.start()
+    try {
+      const pending = svc.refresh('copilot', { manual: true })
+      await new Promise((r) => setTimeout(r, 20))
+      providerType = 'openai'
+      await svc.invalidateCopilotContext()
+      releaseFirst()
+      await pending
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(firstAborted, true)
+      const finalSnap = svc.snapshot().snapshots.copilot
+      assert.equal(finalSnap.staleReason, 'unsupported')
+      assert.equal(finalSnap.windows.length, 0)
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
+test('decorateSnapshotForRead preserves unsupported staleReason even when an unbridged tab is running', async () => {
+  await withTempDir(async (dir) => {
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async (cli) => ({ cli, command: cli, prefixArgs: [], resolvedPath: cli, version: '1.0.0', error: null }),
+      hasOpenRegularTab: (cli) => cli === 'claude',
+      hasUnbridgedRunningTab: (cli) => cli === 'claude',
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svc.start()
+    try {
+      const prep = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-claude-1',
+        cli: 'claude',
+        cwd: dir,
+        helpText: 'Usage: claude [options]\n  (no settings flag)',
+        existingArgs: [],
+      })
+      assert.equal(prep.prepared, null)
+      assert.equal(prep.skipReason, 'unsupported-flag')
+      const snap = svc.snapshot().snapshots.claude
+      assert.equal(snap.staleReason, 'unsupported')
+      assert.match(snap.error ?? '', /supporting --settings/i)
+    } finally {
+      await svc.stop()
+    }
+  })
+})

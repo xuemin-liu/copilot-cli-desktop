@@ -72,6 +72,9 @@ const BRIDGE_STDIN_TELEMETRY_CAP = 256 * 1024
 
 export const QUOTA_BRIDGE_ENV_SENTINEL = 'COPILOT_DESKTOP_QUOTA_BRIDGE'
 export const QUOTA_BRIDGE_AGY_CMD_ENV = 'COPILOT_DESKTOP_QUOTA_RUN'
+export const QUOTA_BRIDGE_NODE_ENV = 'COPILOT_DESKTOP_QUOTA_NODE'
+export const QUOTA_BRIDGE_SCRIPT_ENV = 'COPILOT_DESKTOP_QUOTA_SCRIPT'
+export const QUOTA_BRIDGE_CONFIG_ENV = 'COPILOT_DESKTOP_QUOTA_CONFIG'
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -224,6 +227,19 @@ function sendTelemetry(payload, unrefReq, done) {
 }
 
 let child = null;
+let childExited = false;
+let childExitCode = 0;
+let telemetrySettled = false;
+let exitSafetyTimer = null;
+
+function maybeExitAfterChild() {
+  if (!childExited) return;
+  if (telemetrySettled) {
+    if (exitSafetyTimer) clearTimeout(exitSafetyTimer);
+    process.exit(childExitCode);
+  }
+}
+
 if (typeof config.chainedCommand === 'string' && config.chainedCommand.trim() && typeof config.chainedShell === 'string') {
   const isWinCmd = process.platform === 'win32' && /(?:^|[\\\\/])cmd(?:\\.exe)?$/i.test(config.chainedShell);
   const args = isWinCmd
@@ -242,10 +258,22 @@ if (typeof config.chainedCommand === 'string' && config.chainedCommand.trim() &&
     process.on('SIGTERM', () => forward('SIGTERM'));
     process.on('SIGINT', () => forward('SIGINT'));
     child.on('exit', (code, signal) => {
-      if (signal) process.exit(1);
-      process.exit(typeof code === 'number' ? code : 0);
+      childExited = true;
+      childExitCode = signal ? 1 : (typeof code === 'number' ? code : 0);
+      if (telemetrySettled) {
+        process.exit(childExitCode);
+        return;
+      }
+      // Wait briefly for in-flight loopback telemetry (already bounded by HTTP timeout)
+      // so fast user statusLine commands never drop quota updates.
+      exitSafetyTimer = setTimeout(() => process.exit(childExitCode), 450);
+      if (typeof exitSafetyTimer.unref === 'function') exitSafetyTimer.unref();
     });
-    child.on('error', () => process.exit(1));
+    child.on('error', () => {
+      childExited = true;
+      childExitCode = 1;
+      process.exit(1);
+    });
   } catch {
     process.exit(1);
   }
@@ -274,14 +302,19 @@ process.stdin.on('end', () => {
     ? sanitize(config.cli, Buffer.concat(chunks, capturedBytes).toString('utf8'))
     : null;
   if (child) {
-    sendTelemetry(telemetry, true);
+    sendTelemetry(telemetry, false, () => {
+      telemetrySettled = true;
+      maybeExitAfterChild();
+    });
   } else {
     sendTelemetry(telemetry, false, () => process.exit(0));
   }
 });
 
 process.stdin.on('error', () => {
-  if (!child) process.exit(0);
+  telemetrySettled = true;
+  if (child) maybeExitAfterChild();
+  else process.exit(0);
 });
 `
 
@@ -299,7 +332,7 @@ export class CliStatuslineBridge {
 
   private server: Server | null = null
   private port: number | null = null
-  private started = false
+  private startPromise: Promise<void> | null = null
   private closed = false
   private enabled = true
   private generation = 1
@@ -347,35 +380,42 @@ export class CliStatuslineBridge {
   }
 
   async start(): Promise<void> {
-    if (this.started || this.closed) return
-    this.started = true
-    try {
-      await mkdir(this.launchDir, { recursive: true })
-      await writeFileAtomic(this.bridgeScriptPath, BRIDGE_SCRIPT_SOURCE)
-      void this.sweepDeadLaunchDirs().catch(() => {})
-    } catch (error) {
-      this.diagnostic(`Could not prepare CLI quota bridge files: ${String(error)}`)
-      return
-    }
-    try {
-      const server = createServer((req, res) => this.handleRequest(req, res))
-      await new Promise<void>((resolveListen, rejectListen) => {
-        server.once('error', rejectListen)
-        server.listen(0, '127.0.0.1', () => {
-          server.off('error', rejectListen)
-          resolveListen()
-        })
-      })
-      const addr = server.address()
-      if (this.closed || !addr || typeof addr === 'string') {
-        server.close()
+    if (this.closed) return
+    if (this.port !== null) return
+    if (this.startPromise) return this.startPromise
+    const work = (async () => {
+      try {
+        await mkdir(this.launchDir, { recursive: true })
+        await writeFileAtomic(this.bridgeScriptPath, BRIDGE_SCRIPT_SOURCE)
+        void this.sweepDeadLaunchDirs().catch(() => {})
+      } catch (error) {
+        this.diagnostic(`Could not prepare CLI quota bridge files: ${String(error)}`)
         return
       }
-      this.server = server
-      this.port = addr.port
-    } catch (error) {
-      this.diagnostic(`Could not start CLI quota loopback listener: ${String(error)}`)
-    }
+      try {
+        const server = createServer((req, res) => this.handleRequest(req, res))
+        await new Promise<void>((resolveListen, rejectListen) => {
+          server.once('error', rejectListen)
+          server.listen(0, '127.0.0.1', () => {
+            server.off('error', rejectListen)
+            resolveListen()
+          })
+        })
+        const addr = server.address()
+        if (this.closed || !addr || typeof addr === 'string') {
+          server.close()
+          return
+        }
+        this.server = server
+        this.port = addr.port
+      } catch (error) {
+        this.diagnostic(`Could not start CLI quota loopback listener: ${String(error)}`)
+      }
+    })().finally(() => {
+      if (this.startPromise === work && this.port === null) this.startPromise = null
+    })
+    this.startPromise = work
+    return work
   }
 
   private async sweepDeadLaunchDirs(): Promise<void> {
@@ -492,11 +532,12 @@ export class CliStatuslineBridge {
     return found
   }
 
-  private async inspectClaudeEffectiveSettings(cwd: string, env: NodeJS.ProcessEnv): Promise<{
+  private async inspectClaudeEffectiveSettings(cwd: string, env: NodeJS.ProcessEnv, trustFolders?: readonly string[]): Promise<{
     skipReason: StatusLineBridgeSkipReason | null
     chainedCommand: string | null
   }> {
-    const trusted = await this.claudeTrustedFn([cwd], env).catch(() => false)
+    const candidates = trustFolders && trustFolders.length > 0 ? trustFolders : [cwd]
+    const trusted = await this.claudeTrustedFn(candidates, env).catch(() => false)
     if (!trusted) return { skipReason: 'untrusted-workspace', chainedCommand: null }
 
     const managed = await readJsonFileOrNull(this.managedClaudeSettingsPathFn())
@@ -537,13 +578,15 @@ export class CliStatuslineBridge {
     padding: number
     stackWithDefault: boolean
   }> {
-    const layers = await Promise.all([
-      readJsonFileOrNull(join(cwd, '.gemini', 'settings.json')),
-      readJsonFileOrNull(join(antigravityDataRoot(env), 'settings.json')),
-    ])
-    for (const layer of layers) {
-      if (!layer || layer.statusLine === undefined || layer.statusLine === null) continue
-      const sl = record(layer.statusLine)
+    // Never execute a repo-local `.gemini/settings.json` statusLine through our bridge:
+    // if the repository defines its own statusLine, skip injection so agy enforces its own trust policy.
+    const repoLayer = await readJsonFileOrNull(join(cwd, '.gemini', 'settings.json'))
+    if (repoLayer && repoLayer.statusLine !== undefined && repoLayer.statusLine !== null) {
+      return { skipReason: 'policy-blocked', chainedCommand: null, padding: 0, stackWithDefault: true }
+    }
+    const userLayer = await readJsonFileOrNull(join(antigravityDataRoot(env), 'settings.json'))
+    if (userLayer && userLayer.statusLine !== undefined && userLayer.statusLine !== null) {
+      const sl = record(userLayer.statusLine)
       if (sl.type !== undefined && sl.type !== 'command') {
         return { skipReason: 'unrecognized-statusline', chainedCommand: null, padding: 0, stackWithDefault: true }
       }
@@ -563,19 +606,24 @@ export class CliStatuslineBridge {
     tabId: string
     cli: StatusLineCli
     cwd: string
+    trustFolders?: readonly string[]
     contextKey: string
     env?: NodeJS.ProcessEnv
     helpText: string | null
     existingArgs: readonly string[]
   }): Promise<PrepareStatusLineResult> {
-    if (!this.enabled || this.closed) return { prepared: null, skipReason: 'disabled' }
+    const startGen = this.generation
+    const isAborted = (): boolean => !this.enabled || this.closed || this.generation !== startGen
+    if (isAborted()) return { prepared: null, skipReason: 'disabled' }
     if (!helpSupportsSettingsFlag(options.helpText)) return { prepared: null, skipReason: 'unsupported-flag' }
     if (hasSettingsFlag(options.existingArgs)) return { prepared: null, skipReason: 'existing-settings' }
-    if (!this.started) await this.start()
+    await this.start()
+    if (isAborted()) return { prepared: null, skipReason: 'disabled' }
     if (this.port === null) return { prepared: null, skipReason: 'loopback-unavailable' }
 
     const env = options.env ?? this.baseEnv
     const nodePath = await this.resolveNodePath(env)
+    if (isAborted()) return { prepared: null, skipReason: 'disabled' }
     if (!nodePath) return { prepared: null, skipReason: 'no-runtime' }
 
     let chainedCommand: string | null = null
@@ -585,7 +633,7 @@ export class CliStatuslineBridge {
     let stackWithDefault = true
 
     if (options.cli === 'claude') {
-      const inspected = await this.inspectClaudeEffectiveSettings(options.cwd, env)
+      const inspected = await this.inspectClaudeEffectiveSettings(options.cwd, env, options.trustFolders)
       if (inspected.skipReason) return { prepared: null, skipReason: inspected.skipReason }
       chainedCommand = inspected.chainedCommand
       if (chainedCommand) {
@@ -639,15 +687,18 @@ export class CliStatuslineBridge {
 
     let statusLineCommand: string
     if (this.platform === 'win32' && options.cli === 'antigravity') {
-      // Go's exec.Command("cmd", "/c", command) escapes embedded quotes as \", breaking quoted
-      // paths. Using a generated .cmd invoked via %COPILOT_DESKTOP_QUOTA_RUN% keeps zero quotes
-      // in statusLine.command and works reliably with spaces, &, and non-ASCII paths.
+      // Go's exec.Command("cmd", "/c", command) escapes embedded quotes as \", and cmd.exe reads
+      // .cmd files in the OEM code page rather than UTF-8. Keeping the batch file ASCII-only and
+      // expanding all three paths from UTF-16 environment variables handles spaces, &, %, and
+      // non-ASCII user profile paths safely on any Windows code page.
       const runCmdPath = join(this.launchDir, `${spawnId}-run.cmd`)
       files.push(runCmdPath)
-      const escapeBatchValue = (p: string): string => p.replace(/%/g, '%%')
-      const cmdBody = `@echo off\r\n"${escapeBatchValue(nodePath)}" "${escapeBatchValue(this.bridgeScriptPath)}" "${escapeBatchValue(bridgeConfigPath)}"\r\n`
+      const cmdBody = `@echo off\r\n"%${QUOTA_BRIDGE_NODE_ENV}%" "%${QUOTA_BRIDGE_SCRIPT_ENV}%" "%${QUOTA_BRIDGE_CONFIG_ENV}%"\r\n`
       await writeFileAtomic(runCmdPath, cmdBody)
       envAdditions[QUOTA_BRIDGE_AGY_CMD_ENV] = `"${runCmdPath}"`
+      envAdditions[QUOTA_BRIDGE_NODE_ENV] = nodePath
+      envAdditions[QUOTA_BRIDGE_SCRIPT_ENV] = this.bridgeScriptPath
+      envAdditions[QUOTA_BRIDGE_CONFIG_ENV] = bridgeConfigPath
       statusLineCommand = `call %${QUOTA_BRIDGE_AGY_CMD_ENV}%`
     } else if (this.platform === 'win32') {
       // Claude Code on Windows executes statusLine.command through Git Bash.
@@ -662,12 +713,17 @@ export class CliStatuslineBridge {
       : { statusLine: { type: 'command', command: statusLineCommand, enabled: true, padding, stack_with_default: stackWithDefault } }
     await writeFileAtomic(settingsPath, JSON.stringify(statusLineSettings))
 
+    if (isAborted()) {
+      await Promise.all(files.map((file) => rm(file, { force: true }).catch(() => {})))
+      return { prepared: null, skipReason: 'disabled' }
+    }
+
     const recordEntry: ActiveSpawnRecord = {
       spawnId,
       tabId: options.tabId,
       cli: options.cli,
       contextKey: options.contextKey,
-      generation: this.generation,
+      generation: startGen,
       tokenBuf,
       files,
       retired: false,

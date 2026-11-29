@@ -136,6 +136,75 @@ test('Sidebar applies amber/red title classes when 5h or weekly limits are close
   assert.match(html, /sidebar-session-title">Copilot Reviewer/)
 })
 
+test('Sidebar clears warning/critical highlight once resetsAt passes even while idle with actions menu closed', () => {
+  const realDateNow = Date.now
+  let fakeNow = Date.parse('2026-11-29T10:00:00.000Z')
+  Date.now = () => fakeNow
+  try {
+    const resetsAt = new Date(fakeNow + 60_000).toISOString()
+    const quotas: CliQuotasState = emptyCliQuotasState(true)
+    quotas.snapshots.claude = {
+      cli: 'claude',
+      installed: true,
+      planLabel: 'Claude Max',
+      source: 'statusline',
+      provisional: false,
+      updatedAt: new Date(fakeNow).toISOString(),
+      staleReason: null,
+      error: null,
+      windows: [{ id: 'five_hour', label: '5h', usedPercent: 96, remainingPercent: 4, windowMinutes: 300, resetsAt }],
+    }
+    const tabs = [makeTab('tab-claude', 'Claude Idle', { cli: 'claude', activity: 'idle', activityDetail: null })]
+    const renderSidebar = (q: CliQuotasState): string => renderToStaticMarkup(
+      <Sidebar
+        profiles={[PROFILE]}
+        tabs={tabs}
+        installedCliVersion="1.0.117"
+        activeProfileId={PROFILE.id}
+        activeTabId="tab-claude"
+        cliQuotas={q}
+        canOpenTab
+        collapsed={false}
+        onToggleCollapsed={NOOP}
+        onSelectWorkspace={NOOP}
+        onActivateProfile={NOOP}
+        onRemoveProfile={NOOP}
+        onActivateTab={NOOP}
+        onPopOutTab={NOOP}
+        onRenameTab={NOOP}
+        onCloseTab={NOOP}
+        onRestartTab={NOOP}
+        onUnloadTab={NOOP}
+        onCreateTab={NOOP}
+        onCreateTabWithAttachments={NOOP}
+        onFanOut={NOOP}
+        onResumePicker={NOOP}
+        onOpenHistory={NOOP}
+        onConnectRemote={NOOP}
+        onOpenSettings={NOOP}
+      />,
+    )
+
+    const beforeHtml = renderSidebar(quotas)
+    assert.match(beforeHtml, /sidebar-session-title sidebar-session-quota-critical">Claude Idle/)
+
+    // Advance past resetsAt with no activityDetail ticking and actions menu closed.
+    fakeNow += 120_000
+    const decayedQuotas: CliQuotasState = {
+      ...quotas,
+      snapshots: {
+        ...quotas.snapshots,
+        claude: { ...quotas.snapshots.claude, staleReason: 'window-reset' },
+      },
+    }
+    const afterHtml = renderSidebar(decayedQuotas)
+    assert.match(afterHtml, /sidebar-session-title">Claude Idle/)
+    assert.doesNotMatch(afterHtml, /sidebar-session-quota-critical/)
+  } finally {
+    Date.now = realDateNow
+  }
+})
+
 test('SessionQuotaDetails renders aria-disabled refresh button, provisional badge, counts, and empty hints', () => {
   const future = new Date(Date.now() + 3600_000).toISOString()
   const html = renderToStaticMarkup(
