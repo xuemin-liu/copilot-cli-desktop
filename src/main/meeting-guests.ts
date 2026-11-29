@@ -1034,7 +1034,8 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (command === 'round') {
         const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `round:${postKey(text)}`, current: () => ticket === null || mailbox.newestTicket(seat.id, ticket) })
         // A newer call (whose post may have stopped this one's read) answers for the round: this one only says so.
-        if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
+        // Closed meanwhile (a vote, Remove): the close's notice, once, as on any call of a closed seat.
+        if (got.kind === 'closed' || seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
         if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
         if (got.kind === 'refused') return got.response
         const later = (waitingFor: string): GuestResponse => {
@@ -1089,7 +1090,9 @@ function postText(fields: Record<string, unknown>): string | GuestResponse {
 }
 
 /** What reading the host's changes came to: the changes (null when it did not ask), a refusal, or what it still waits on. */
-type ChangesOutcome = { kind: 'ready'; changes: string | null } | { kind: 'refused'; response: GuestResponse } | { kind: 'later'; waitingFor: string }
+/** `closed`: the seat closed meanwhile. The caller answers with `mailbox.closing`, once, so a close's one-time notice (the
+ * agreed items of a vote) reaches the agent. */
+type ChangesOutcome = { kind: 'ready'; changes: string | null } | { kind: 'refused'; response: GuestResponse } | { kind: 'later'; waitingFor: string } | { kind: 'closed' }
 
 /** How a call that reads changes is bounded: its channel, its deadline (null: none), its signal and its operation's key. */
 interface ChangesCall {
@@ -1122,7 +1125,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
     let answer: Awaited<ReturnType<typeof mailbox.hold<'allowed' | 'denied' | 'dropped'>>>
     try { answer = await mailbox.hold(seat.id, asked.answer, call.deadline, call.signal, true) } finally { asked.leave(); mailbox.setStartStage(seat.id, null) }
     // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.
-    if (seat.closed !== null) return { kind: 'refused', response: { ok: false, message: mailbox.closing(seat) } }
+    if (seat.closed !== null) return { kind: 'closed' }
     if (!answer.done) return { kind: 'later', waitingFor: stage }
     if (!('value' in answer) || answer.value !== 'allowed') {
       return { kind: 'refused', response: { ok: false, message: `The person has not allowed attaching the uncommitted changes of ${folder}. Send your post without changes and describe them in it, or ask the person to allow it in Copilot CLI Desktop and try again.` } }
@@ -1134,7 +1137,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   let read: Awaited<ReturnType<typeof mailbox.hold<string>>>
   try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, call.key, (signal) => deps.changes(seat, signal)), call.deadline, call.signal, true) }
   finally { mailbox.setStartStage(seat.id, null) }
-  if (seat.closed !== null) return { kind: 'refused', response: { ok: false, message: mailbox.closing(seat) } }
+  if (seat.closed !== null) return { kind: 'closed' }
   if (!read.done) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
   if ('error' in read) return { kind: 'refused', response: { ok: false, message: read.error instanceof Error ? read.error.message : String(read.error) } }
   return { kind: 'ready', changes: read.value }
@@ -1154,6 +1157,7 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     const topic = typeof fields.topic === 'string' ? fields.topic : ''
     const deadline = via === 'helper' ? mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via)) : null
     const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `start:${postKey(JSON.stringify([topic, text]))}` })
+    if (got.kind === 'closed') return { ok: false, message: mailbox.closing(seat) }
     if (got.kind === 'refused') return got.response
     if (got.kind === 'later') return { ok: false, message: `Nothing was started yet: the desktop is waiting for ${got.waitingFor}. Run start again now with the same post: it picks up where this one stopped.` }
     // The person may have taken long over the question, and the seat may have been closed (Remove, its meeting) meanwhile.
