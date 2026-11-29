@@ -1841,3 +1841,44 @@ test('an unbound answer of a waiting invitation start does not move the tab of t
   assert.equal(own.desktopTag, tabB, 'the meeting stays with the tab that recovered it')
   git.settle('diff')
 })
+
+test('a waiting invitation start that is cancelled or superseded leaves the tab and thread of the session\'s meeting alone (#355)', async () => {
+  const { mailbox, deps } = meeting(['M2NB', 'K7QF'])
+  const git = held<string>()
+  const d: GuestDeps = { ...deps, changes: () => git.promise }
+  const sessions = new GuestMcpSessions(undefined, 10_000)
+  let id = 1
+  const open = async (tag: string): Promise<string> => (await handleMcpMessage(sessions, mailbox, d, undefined, { jsonrpc: '2.0', id: id++, method: 'initialize', params: { clientInfo: { name: 'codex-mcp-client' } } }, undefined, tag)).sessionId!
+  const call = async (session: string, name: string, args: Record<string, unknown>, thread: string, signal?: AbortSignal): Promise<string> => {
+    const answer = await handleMcpMessage(sessions, mailbox, d, session, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name, arguments: args, _meta: { threadId: thread } } }, signal)
+    return (answer.body as { result: { content: Array<{ text: string }> } }).result.content[0]!.text
+  }
+  const tabA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', tabB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', tabC = 'cccccccccccccccccccccccccccccccc'
+  const threadA = '11111111-1111-4111-8111-111111111111', threadB = '22222222-2222-4222-8222-222222222222', threadC = '33333333-3333-4333-8333-333333333333'
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  void call(await open(tabC), 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true }, threadC)
+  await soon()
+  const first = await open(tabA)
+  const key = keyOf(await call(first, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH }, threadA))
+  const own = mailbox.seatsOf('M2NB').find((seat) => seat.kind === 'host')!
+  await call(await open(tabB), 'meeting_join', { invitation: key }, threadB)
+  assert.deepEqual([own.desktopTag, own.codexThread], [tabB, threadB])
+
+  const gone = new AbortController()
+  const cancelled = call(first, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true }, threadA, gone.signal)
+  await soon()
+  gone.abort()
+  await cancelled
+  assert.deepEqual([own.desktopTag, own.codexThread], [tabB, threadB], 'a cancelled wait writes nothing')
+
+  const superseded = call(first, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true }, threadA)
+  await soon()
+  assert.match(await call(first, 'meeting_join', { meeting: 'Z9ZZ' }, threadA), /There is no open meeting Z9ZZ/)
+  // That call of the session's own is about its seat and writes its tab and thread, as every call does. Tab B takes the
+  // meeting back with its next call; what follows is only the waiting call's doing.
+  mailbox.setDesktopTag(own, tabB)
+  mailbox.setCodexThread(own, threadB)
+  git.settle('diff')
+  assert.match(await superseded, /was not bound to the meeting of this invitation/)
+  assert.deepEqual([own.desktopTag, own.codexThread], [tabB, threadB], 'a superseded wait writes nothing either')
+})
