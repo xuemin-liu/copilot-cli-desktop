@@ -1034,6 +1034,8 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (command === 'round') {
         const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `round:${postKey(text)}`, current: () => ticket === null || mailbox.newestTicket(seat.id, ticket) })
         // A newer call (whose post may have stopped this one's read) answers for the round: this one only says so.
+        // A cancelled call's answer reaches nobody: it must not take a close's one-time notice from the next live call.
+        if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
         // Closed meanwhile (a vote, Remove): the close's notice, once, as on any call of a closed seat.
         if (got.kind === 'closed' || seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
         if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
@@ -1047,9 +1049,9 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         if (got.changes !== null && mailbox.now() >= deadline) return later(`Git to read the uncommitted changes of ${seat.folder}`)
         changes = got.changes
       }
+      if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
       if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
       if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
-      if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
       const answer = deps.post(seat, command, text, changes)
       if (!answer.ok) return { ok: false, message: outsideHostWords(answer.message, via) }
       // Posted: any round still under way from before is superseded now.
@@ -1157,6 +1159,7 @@ async function hostStart(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSeat
     const topic = typeof fields.topic === 'string' ? fields.topic : ''
     const deadline = via === 'helper' ? mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via)) : null
     const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `start:${postKey(JSON.stringify([topic, text]))}` })
+    if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was started.' }
     if (got.kind === 'closed') return { ok: false, message: mailbox.closing(seat) }
     if (got.kind === 'refused') return got.response
     if (got.kind === 'later') return { ok: false, message: `Nothing was started yet: the desktop is waiting for ${got.waitingFor}. Run start again now with the same post: it picks up where this one stopped.` }

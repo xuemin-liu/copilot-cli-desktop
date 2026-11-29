@@ -1936,3 +1936,33 @@ test('a round waiting on its question when a vote closes the meeting still gets 
   assert.ok(answers.some((text) => /^\[meeting K7QF · closed · from the desktop\]/.test(text)), answers.join('\n---\n'))
   allow.settle('denied')
 })
+
+test('a cancelled round that a vote closes under it leaves the agreed items for the host\'s live call (#355)', async () => {
+  for (const waitsOn of ['question', 'git'] as const) {
+    const { mailbox, deps } = meeting()
+    const allow = held<'allowed' | 'denied'>()
+    const git = held<string>()
+    const d: GuestDeps = { ...deps, answerMs: () => 10_000, approveChanges: () => (waitsOn === 'question' ? allow.promise : Promise.resolve('allowed' as const)), changes: () => git.promise }
+    const desk = starts(mailbox, d, 10_000)
+    const host = await desk.open('codex')
+    await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+    const reviewer = await desk.open('claude-code')
+    await desk.call(reviewer, 'meeting_join', { meeting: 'K7QF' })
+    await desk.call(reviewer, 'meeting_next', { wait_seconds: 5 })
+    await desk.call(reviewer, 'meeting_reply', { text: 'Fine.' })
+    await desk.call(host, 'meeting_next', { wait_seconds: 5 })
+    const gone = new AbortController()
+    const round = desk.call(host, 'meeting_round', { post: 'Plan v2', changes: true }, gone.signal)
+    await soon()
+    await desk.call(host, 'meeting_propose_close', { items: 'Lock on logout.' })
+    await desk.call(reviewer, 'meeting_next', { wait_seconds: 5 })
+    // The client gives up on the round in the same moment the last vote closes the meeting.
+    const close = mailbox.close.bind(mailbox)
+    mailbox.close = (seatId, message) => { gone.abort(); close(seatId, message) }
+    await desk.call(reviewer, 'meeting_reply', { text: 'AGREE' })
+    assert.match((await round).text, /cancelled/, waitsOn)
+    assert.match((await desk.call(host, 'meeting_next', { wait_seconds: 1 })).text, /^\[meeting K7QF · closed · from the desktop\]/, waitsOn)
+    allow.settle('denied')
+    git.settle('diff')
+  }
+})
