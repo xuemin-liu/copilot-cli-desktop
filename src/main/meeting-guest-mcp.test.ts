@@ -1757,3 +1757,45 @@ test('a helper start reuses a read only for the same topic and post, however the
   assert.match((await handleGuestRequest(mailbox, d, seat, 'start', { topic: 'Release\nNotes', text: 'Plan', changes: '1' })).message, /^Nothing was started yet/)
   assert.equal(reads.length, 2, 'another topic and post read again')
 })
+
+test('a round superseded while its folder lookup ran opens no window for it (#355)', async () => {
+  const { mailbox, deps } = meeting()
+  const lookup = held<void>()
+  let windows = 0
+  const posts: string[] = []
+  const d: GuestDeps = {
+    ...deps,
+    answerMs: () => 5_000,
+    approveChanges: async (_seat, wanted) => { await lookup.promise; if (wanted && !wanted()) return 'busy'; windows++; return 'denied' },
+    post: (_seat, _kind, text) => { posts.push(text); return { ok: true, message: 'Round 2 is out. Their replies arrive as your next message; end your turn now.' } },
+  }
+  const desk = starts(mailbox, d, 10_000)
+  const host = await desk.open('codex')
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+  const older = desk.call(host, 'meeting_round', { post: 'Plan v2', changes: true })
+  await soon()
+  assert.equal((await desk.call(host, 'meeting_round', { post: 'Plan v3' })).isError, false)
+  lookup.settle()
+  assert.match((await older).text, /^Superseded by your newer call/)
+  assert.equal(windows, 0, 'no window, so no "no" that would mute the next request for the folder')
+  assert.deepEqual(posts, ['Plan v3'])
+})
+
+test('a waiting start whose meeting closes during the tab lookup does not answer that it rejoined (#355)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const git = held<string>()
+  const desk = starts(mailbox, { ...deps, changes: () => git.promise }, 40)
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  await desk.call(await desk.open('claude-code'), 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  const slow = starts(mailbox, deps, 10_000)
+  const other = await slow.open('antigravity')
+  const lookup = held<string | null>()
+  const waiting = slow.call(other, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true }, undefined, () => lookup.promise)
+  await soon()
+  git.settle('diff')
+  await soon(20)
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  hub.end(seat.id)
+  lookup.settle('0123456789abcdef0123456789abcdef')
+  assert.doesNotMatch((await waiting).text, /Rejoined|is open/)
+})

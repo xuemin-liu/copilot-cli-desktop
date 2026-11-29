@@ -51,8 +51,8 @@ const BUSY_RETRY_MS = 2_000
 /** A question to the person about one seat, and the calls waiting on its answer. */
 interface SharedQuestion {
   answer: Promise<'allowed' | 'denied' | 'dropped'>
-  /** The calls waiting on it, by their deadline (null: none). */
-  callers: Set<{ deadline: number | null }>
+  /** The calls waiting on it, by their deadline (null: none), and whether each is still the call that will act. */
+  callers: Set<{ deadline: number | null; current?: (() => boolean) | undefined }>
   stop(): void
 }
 
@@ -295,9 +295,9 @@ export class GuestMailbox {
    * on the person's screen it asks again every few seconds, but only while a call waits;
    * after that it is dropped unasked. Call `leave` when the call stops waiting.
    */
-  question(seat: GuestSeat, kind: 'attach' | 'read', ask: (wanted: () => boolean) => Promise<GrantOutcome>, deadline: number | null): { answer: Promise<'allowed' | 'denied' | 'dropped'>; leave(): void } {
+  question(seat: GuestSeat, kind: 'attach' | 'read', ask: (wanted: () => boolean) => Promise<GrantOutcome>, deadline: number | null, current?: () => boolean): { answer: Promise<'allowed' | 'denied' | 'dropped'>; leave(): void } {
     const key = `${seat.id}:${kind}`
-    const caller = { deadline }
+    const caller = { deadline, current }
     let entry = this.questions.get(key)
     if (entry) entry.callers.add(caller)
     else {
@@ -309,7 +309,7 @@ export class GuestMailbox {
       const open = (): boolean => seat.closed === null || (kind === 'read' && seat.closed === CLOSED)
       // Only a call that can still use the answer counts: one past its deadline has gone, though its cleanup may not have run.
       // A stopped question (its seat closed, the desktop going away) is not wanted either, whatever its callers' deadlines.
-      const wanted = (): boolean => !stopped && open() && [...created.callers].some((waiting) => waiting.deadline === null || waiting.deadline > this.timers.now())
+      const wanted = (): boolean => !stopped && open() && [...created.callers].some((waiting) => (waiting.deadline === null || waiting.deadline > this.timers.now()) && waiting.current?.() !== false)
       // The first caller counts before the first question is put: it is asked whether anyone still waits, just before the window opens.
       created.callers.add(caller)
       created.answer = (async (): Promise<'allowed' | 'denied' | 'dropped'> => {
@@ -1106,7 +1106,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if (!seat.granted) {
     const stage = `the person's answer to the desktop's question about attaching the uncommitted changes of ${folder}`
     mailbox.setStartStage(seat.id, stage)
-    const asked = mailbox.question(seat, 'attach', (wanted) => deps.approveChanges?.(seat, wanted) ?? Promise.resolve('denied' as const), call.deadline)
+    const asked = mailbox.question(seat, 'attach', (wanted) => deps.approveChanges?.(seat, wanted) ?? Promise.resolve('denied' as const), call.deadline, call.current)
     let answer: Awaited<ReturnType<typeof mailbox.hold<'allowed' | 'denied' | 'dropped'>>>
     try { answer = await mailbox.hold(seat.id, asked.answer, call.deadline, call.signal) } finally { asked.leave(); mailbox.setStartStage(seat.id, null) }
     // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.

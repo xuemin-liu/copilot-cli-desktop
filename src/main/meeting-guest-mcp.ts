@@ -768,6 +768,8 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
         session.seatKey = null
         forgetOtherStart(session)
         mailbox.seen(seat, 'mcp')
+        // Checked again after the tab lookup, like any start answer: the meeting may close, or the session move, meanwhile.
+        call.startSeat = seat.id
         return toolText(joinedText(seat))
       }
       const outcome = startOutcome(mailbox, seat, 'mcp', 'call meeting_start with this invitation again now', 'call meeting_start with this invitation again now')
