@@ -157,9 +157,12 @@ export class PromptDraft {
           this.unrecorded.push({ id, text: submitted })
           if (this.commandSubmitted) this.commandEntry = id
         }
-        // An entry dropped here may still be recorded later and then be taken for a newer one with its text; this many
-        // submissions without a record is not a session in use.
-        if (this.unrecorded.length > MAX_UNRECORDED) this.unrecorded.shift()
+        // A dropped entry may still be recorded later: the oldest one left then stands for any text, so that record cannot be
+        // taken for a newer submission's.
+        if (this.unrecorded.length > MAX_UNRECORDED) {
+          this.unrecorded.shift()
+          this.unrecorded[0] = { id: 0, text: null }
+        }
       }
       this.recallUnderHints = false
     } else {

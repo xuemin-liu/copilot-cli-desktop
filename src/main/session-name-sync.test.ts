@@ -544,3 +544,15 @@ test('moving through an approval leaves the prompt box as it was (#352)', () => 
     assert.equal(draft.afterCommand, false, `after ${end}, the join's own record proves it`)
   }
 })
+
+test('past the cap of unrecorded submissions, a late record of a dropped one cannot prove a newer one (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  for (const between of [30, 31, 40]) {
+    const draft = new PromptDraft()
+    draft.note(join, 1000); draft.note('\r', 1001)
+    for (let index = 0; index < between; index++) { draft.note('/add-dir .', 1002); draft.note('\r', 1003) }
+    draft.note(join, 1004); draft.note('\r', 1005)
+    draft.promptRecorded(join)
+    assert.equal(draft.afterCommand, true, `${between} submissions between: that record may be the first join's`)
+  }
+})

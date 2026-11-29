@@ -1359,11 +1359,13 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
   'before the record of the accepted prompt, after a caret move under stale hints',
   'before the record of the accepted prompt, in one chunk with its Enter under stale hints',
   'the same command again before its record', 'the same command again after the first was sent with a caret edit',
-  'the same command again after the first was sent with a caret edit and an empty Enter under stale hints']) {
+  'the same command again after the first was sent with a caret edit and an empty Enter under stale hints',
+  'the same command again after 31 commands that got no record']) {
   test(`a newer slash command typed ${when} keeps its dialog flag after the switch (#352)`, async () => fixture(async (harness, directory) => {
     const r = await resumedReviewer(harness, directory)
     const prompt = `/review-meeting join meeting ${r.meetingId}`
-    const newer = when.startsWith('the same') ? [prompt, '\r'] : when.includes('with Tab') ? ['/mo', '\t', '\r']
+    const newer = when.includes('31 commands') ? [...Array.from({ length: 31 }, () => ['/add-dir .', '\r']).flat(), prompt, '\r']
+      : when.startsWith('the same') ? [prompt, '\r'] : when.includes('with Tab') ? ['/mo', '\t', '\r']
       : when.includes('caret move') ? ['/model', '\x1b[D', '\x1b[C', '\r'] : when.includes('one chunk') ? ['/model\r'] : ['/model', '\r']
     // Left and back: the text is unchanged, but the desktop no longer knows it.
     await r.type(prompt, ...(when.includes('caret edit') ? ['\x1b[D', '\x1b[C'] : []), '\r')
