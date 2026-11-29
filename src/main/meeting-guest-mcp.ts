@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { isJsonType, readBody } from './form-body.js'
 import { MEETING_ID_PATTERN } from './meeting.js'
@@ -7,7 +7,7 @@ import {
   cleanGuestName, GUEST_MATERIAL, GUEST_MCP_SERVER_NAME, GUEST_MCP_WAIT_SECONDS, GUEST_STAY_IN_TURN, guestWakeKey, handleGuestRequest, MAX_GUEST_NAME_CHARS, startOutcome,
   type GuestCommand, type GuestDeps, type GuestMailbox, type GuestSeat,
 } from './meeting-guests.js'
-import { CODEX_THREAD_PATTERN, GUEST_WAKE_PATH, guestWakeCommand, guestWakeRequest, guestWatchText, isClaudeCodeClient, isCodexClient } from './meeting-guest-wake.js'
+import { CODEX_THREAD_PATTERN, GUEST_WAKE_PATH, guestStartWakeRequest, guestWakeCommand, guestWakeRequest, guestWatchText, isClaudeCodeClient, isCodexClient } from './meeting-guest-wake.js'
 
 /**
  * The meeting tools over MCP (docs/meeting-guests-plan.md, phase 2). An agent that speaks MCP adds this endpoint once and
@@ -217,6 +217,13 @@ interface PendingStart {
   post: unknown
   /** Started with the person's invitation, which is its own key: no seat key to promise. */
   byInvitation: boolean
+  wake: StartWake | null
+}
+
+interface StartWake {
+  key: string
+  asks: number
+  watch: ((text: string | null) => void) | null
 }
 
 /** What one tool call did with a start's answer, for the answer's last checks in `handleMcpMessage`. */
@@ -224,6 +231,8 @@ interface CallContext {
   claim: symbol
   /** The start answer this call took, to mark delivered once it is sent. */
   receipt: PendingStart | null
+  /** The still-starting answer is about this start, even if it settles before the response is built. */
+  pendingWake: PendingStart | null
   /** The answer is a start's (its meeting is open): the wake-up and tab hooks treat the call as `meeting_start`. */
   startAnswer: boolean
   /** The seat a start answer without a receipt is about (an early open text, or a retry's), to check before it is sent. */
@@ -241,7 +250,11 @@ const MAX_WAKE_ASKS = 3
 const WAKE_ASKING_TOOLS: ReadonlySet<string> = new Set(['meeting_join', 'meeting_start', 'meeting_next', 'meeting_reply', 'meeting_round', 'meeting_propose_close'])
 
 /** What the HTTP layer sends back: a JSON-RPC answer, or only a status. */
-export interface McpAnswer { status: number; body?: unknown; sessionId?: string }
+export interface McpAnswer { status: number; body?: unknown; sessionId?: string; finishWrite?: (sent: boolean) => void }
+
+const START_WAKE_ENDED = 'This meeting_start wake-up is no longer active. If you are still waiting for the result, call meeting_status.'
+const START_WAKE_DELIVERED = 'Your meeting_start answer was sent in a tool response. This wake-up is finished.'
+const START_ANSWER_IN_OTHER_CALL = 'Your meeting_start answer is in your other call. If that call was interrupted, call meeting_status again.'
 
 /** MCP sessions, each tied to at most one seat by `meeting_join`. Bounded: the oldest unused one goes first. */
 export class GuestMcpSessions {
@@ -254,15 +267,16 @@ export class GuestMcpSessions {
 
   constructor(private readonly now: () => number = () => Date.now(), readonly startAnswerMs = START_ANSWER_MS) {}
 
-  /** The server is going away: every call waiting on a start answers now. */
+  /** The server is going away: release the in-memory starts and their waits. */
   release(): void {
+    for (const session of this.sessions.values()) replaceStart(session, null)
     for (const end of [...this.startWaits]) end()
   }
 
   open(client: string | null = null, desktopTag: string | null = null): string {
     if (this.sessions.size >= MAX_MCP_SESSIONS) {
       const oldest = [...this.sessions].sort((a, b) => a[1].usedAt - b[1].usedAt)[0]![0]
-      this.sessions.delete(oldest)
+      this.end(oldest)
     }
     const id = randomUUID()
     this.sessions.set(id, { seatId: null, usedAt: this.now(), client, starting: false, prStarting: false, wakeAsks: 0, wakeSeat: null, watchesSeen: 0, seatKey: null, prHostKey: null, desktopTag, start: null, joins: 0 })
@@ -288,7 +302,19 @@ export class GuestMcpSessions {
   }
 
   end(id: string | undefined): boolean {
-    return id ? this.sessions.delete(id) : false
+    const session = id ? this.sessions.get(id) : undefined
+    if (!id || !session) return false
+    replaceStart(session, null)
+    return this.sessions.delete(id)
+  }
+
+  /** A start wake key can only look up the owning session's current start. */
+  startForWake(key: string): { session: Session; pending: PendingStart } | null {
+    for (const session of this.sessions.values()) {
+      const pending = session.start
+      if (pending?.wake?.key === key) return { session, pending }
+    }
+    return null
   }
 }
 
@@ -300,6 +326,7 @@ const toolText = (text: string, isError = false): unknown => ({ content: [{ type
 export async function handleMcpMessage(
   sessions: GuestMcpSessions, mailbox: GuestMailbox, deps: GuestDeps, sessionId: string | undefined, message: unknown,
   signal?: AbortSignal, desktopTag: string | null = null, antigravityTabTag?: () => Promise<string | null>,
+  waitForWrite = false,
 ): Promise<McpAnswer> {
   if (!isRecord(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
     // A response or something else that is not a request: nothing to answer.
@@ -328,7 +355,7 @@ export async function handleMcpMessage(
     case 'tools/call': {
       const name = typeof params.name === 'string' ? params.name : ''
       const args = isRecord(params.arguments) ? params.arguments : {}
-      const call: CallContext = { claim: Symbol('call'), receipt: null, startAnswer: false, startSeat: null, noWake: false }
+      const call: CallContext = { claim: Symbol('call'), receipt: null, pendingWake: null, startAnswer: false, startSeat: null, noWake: false }
       const result = await callTool(sessions, session, mailbox, deps, name, args, signal, call)
       // A start's answer, however it came (a late start's answer through meeting_status, say), is answered as a start's.
       const effective = call.receipt !== null || call.startAnswer ? 'meeting_start' : name
@@ -350,25 +377,39 @@ export async function handleMcpMessage(
         if (tag !== null && session.seatId === seat.id && seat.closed === null) mailbox.setDesktopTag(seat, tag)
       }
       // Nobody reads this answer: no start answer counts as given, and no wake-up ask is spent on it.
+      const receipt = call.receipt
       if (signal?.aborted) {
-        if (call.receipt) call.receipt.claimedBy = null
+        if (receipt) finishStartReply(session, mailbox, receipt, call.claim, false)
         return { status: 200, body: { jsonrpc: '2.0', id, result } }
       }
-      const receipt = call.receipt
-      if (receipt) receipt.claimedBy = null
       // The tab lookup awaited: a start's meeting (its final answer, its early open text, or a retry's) may have closed,
       // or the session moved on, since the answer was made.
       const startSeatId = receipt?.seatId ?? call.startSeat
       if (startSeatId !== null && !(isRecord(result) && result.isError === true)) {
         const own = mailbox.seat(startSeatId)
         if (!own || own.closed !== null || session.seatId !== own.id) {
-          if (receipt && session.start === receipt) session.start = null
+          if (receipt) {
+            if (session.start === receipt) replaceStart(session, null, closedStartWake(mailbox, receipt))
+            finishStartReply(session, mailbox, receipt, call.claim, false)
+          }
           const gone = toolText(own && own.closed !== null ? mailbox.closing(own) : 'The meeting your meeting_start opened is no longer this session\'s.')
           return { status: 200, body: { jsonrpc: '2.0', id, result: gone } }
         }
       }
-      if (receipt) receipt.delivered = true
-      return { status: 200, body: { jsonrpc: '2.0', id, result: call.noWake ? result : withWakeRequest(sessions, session, mailbox, seat, effective, result) } }
+      let countWakeAsk: (() => void) | undefined
+      const countOnWrite = (count: () => void): void => { countWakeAsk = count }
+      const decorated = call.noWake ? result
+        : call.pendingWake ? withStartWakeRequest(sessions, session, call.pendingWake, result, countOnWrite)
+          : withWakeRequest(sessions, session, mailbox, seat, effective, result, !!receipt?.wake, countOnWrite)
+      const answer = { status: 200, body: { jsonrpc: '2.0', id, result: decorated } }
+      if (!receipt && !countWakeAsk) return answer
+      const finishWrite = (sent: boolean): void => {
+        if (receipt && !finishStartReply(session, mailbox, receipt, call.claim, sent)) return
+        if (sent) countWakeAsk?.()
+      }
+      if (waitForWrite) return { ...answer, finishWrite }
+      finishWrite(true)
+      return answer
     }
     default: return { status: 200, body: rpcError(id, -32601, `Method not found: ${method}`) }
   }
@@ -378,7 +419,7 @@ export async function handleMcpMessage(
  * Claude Code wakes when a background command of its own exits, so it keeps one running; a call whose answer leads to waiting
  * asks for it while none runs. It goes in a block of its own: a message's text below the desktop's header is material to review.
  */
-function withWakeRequest(sessions: GuestMcpSessions, session: Session, mailbox: GuestMailbox, seat: GuestSeat | null, tool: string, result: unknown): unknown {
+function withWakeRequest(sessions: GuestMcpSessions, session: Session, mailbox: GuestMailbox, seat: GuestSeat | null, tool: string, result: unknown, afterStart: boolean, countAsk: (count: () => void) => void): unknown {
   if (!seat || !sessions.wakeUrl || !isClaudeCodeClient(session.client) || !WAKE_ASKING_TOOLS.has(tool)) return result
   if (seat.closed !== null || seat.meetingId === '' || !isRecord(result) || result.isError || !Array.isArray(result.content)) return result
   // A command it started since the last answer did what was asked, even one a wake-up already ended: the asks start over.
@@ -387,9 +428,20 @@ function withWakeRequest(sessions: GuestMcpSessions, session: Session, mailbox: 
   if (seat.id !== session.wakeSeat || started !== session.watchesSeen) { session.wakeSeat = seat.id; session.watchesSeen = started; session.wakeAsks = 0 }
   if (mailbox.watching(seat.id)) { session.wakeAsks = 0; return result }
   if (session.wakeAsks >= MAX_WAKE_ASKS) return result
-  session.wakeAsks++
+  countAsk(() => {
+    if (session.wakeSeat === seat.id && session.watchesSeen === started) session.wakeAsks++
+  })
   // After a wake-up ended its command the request says so: "once" alone reads as done to an agent that started one before.
-  return { ...result, content: [...result.content, { type: 'text', text: guestWakeRequest(guestWakeCommand(sessions.wakeUrl(guestWakeKey(seat))), mailbox.watcherSpent(seat.id)) }] }
+  return { ...result, content: [...result.content, { type: 'text', text: guestWakeRequest(guestWakeCommand(sessions.wakeUrl(guestWakeKey(seat))), mailbox.watcherSpent(seat.id), afterStart) }] }
+}
+
+function withStartWakeRequest(sessions: GuestMcpSessions, session: Session, pending: PendingStart, result: unknown, countAsk: (count: () => void) => void): unknown {
+  if (session.start !== pending || pending.delivered || !sessions.wakeUrl || !isClaudeCodeClient(session.client)
+    || !isRecord(result) || result.isError || !Array.isArray(result.content)) return result
+  const wake = pending.wake ??= { key: `start-${randomBytes(16).toString('hex')}`, asks: 0, watch: null }
+  if (wake.watch || wake.asks >= MAX_WAKE_ASKS) return result
+  countAsk(() => { if (session.start === pending && !wake.watch) wake.asks++ })
+  return { ...result, content: [...result.content, { type: 'text', text: guestStartWakeRequest(guestWakeCommand(sessions.wakeUrl(wake.key))) }] }
 }
 
 /** The name a seat gets: the one the agent passed, else its client's ("claude-code" becomes "Claude Code"). */
@@ -510,13 +562,13 @@ async function startedReviewers(session: Session, deps: GuestDeps, seat: GuestSe
  * Starts `run` in the background, with its session reserved from before its first wait until it has its answer. The
  * start goes on when the call that asked for it gets no answer in time, or its client goes away.
  */
-function beginStart(session: Session, args: Record<string, unknown>, byInvitation: boolean, run: (pending: PendingStart) => Promise<unknown>): PendingStart {
+function beginStart(session: Session, mailbox: GuestMailbox, args: Record<string, unknown>, byInvitation: boolean, run: (pending: PendingStart) => Promise<unknown>): PendingStart {
   let finish!: () => void
   const pending: PendingStart = {
     done: new Promise<void>((resolveDone) => { finish = resolveDone }), settled: false, answer: null, delivered: false, claimedBy: null,
-    stage: null, seatId: null, ownSeatKey: null, openText: null, topic: args.topic, post: args.post, byInvitation,
+    stage: null, seatId: null, ownSeatKey: null, openText: null, topic: args.topic, post: args.post, byInvitation, wake: null,
   }
-  session.start = pending
+  replaceStart(session, pending)
   session.starting = true
   void (async () => {
     try { pending.answer = await run(pending) }
@@ -525,6 +577,7 @@ function beginStart(session: Session, args: Record<string, unknown>, byInvitatio
     pending.stage = null
     if (session.start === pending) session.starting = false
     finish()
+    checkStartWakeSoon(session, mailbox, pending)
   })()
   return pending
 }
@@ -561,22 +614,92 @@ function startSeatClosed(mailbox: GuestMailbox, pending: PendingStart): boolean 
   return seat !== null && seat.closed !== null
 }
 
+function replaceStart(session: Session, pending: PendingStart | null, text: string | null = null): void {
+  session.start?.wake?.watch?.(text ?? START_WAKE_ENDED)
+  session.start = pending
+  session.starting = false
+}
+
+/** A refusal belongs to the start even if its seat never opened, or the ad-hoc start closed it. */
+function startAnswerStillHolds(session: Session, mailbox: GuestMailbox, pending: PendingStart): boolean {
+  if (isRecord(pending.answer) && pending.answer.isError === true) return true
+  const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
+  return seat !== null && seat.closed === null && session.seatId === seat.id
+}
+
+function closedStartWake(mailbox: GuestMailbox, pending: PendingStart): string | null {
+  const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
+  return seat && seat.closed !== null && (pending.openText !== null || pending.byInvitation)
+    ? guestWatchText(seat, 'closed', false)
+    : null
+}
+
+/** Preserve the claim until the response is written. A lost response leaves the result available. */
+function finishStartReply(session: Session, mailbox: GuestMailbox, pending: PendingStart, claim: symbol, sent: boolean): boolean {
+  if (pending.claimedBy !== claim) return false
+  pending.claimedBy = null
+  if (sent) {
+    pending.delivered = true
+    pending.wake?.watch?.(START_WAKE_DELIVERED)
+  } else {
+    checkStartWakeSoon(session, mailbox, pending)
+  }
+  return true
+}
+
+/** A start's done promise wakes waiting calls first, including their await of untilSettled. */
+function checkStartWakeSoon(session: Session, mailbox: GuestMailbox, pending: PendingStart): void {
+  if (pending.wake?.watch) setImmediate(() => checkStartWake(session, mailbox, pending))
+}
+
+function checkStartWake(session: Session, mailbox: GuestMailbox, pending: PendingStart): void {
+  const end = pending.wake?.watch
+  if (session.start !== pending || !end || pending.claimedBy !== null) return
+  if (pending.delivered) {
+    end(START_WAKE_DELIVERED)
+  } else if (pending.settled && startAnswerStillHolds(session, mailbox, pending)) {
+    end('Your meeting_start has finished. Call meeting_status for the result.')
+  } else {
+    const closed = closedStartWake(mailbox, pending)
+    if (closed || pending.settled) end(closed ?? START_WAKE_ENDED)
+  }
+}
+
+function watchStart(session: Session, mailbox: GuestMailbox, pending: PendingStart, wake: StartWake, signal: AbortSignal): Promise<string | null> {
+  if (signal.aborted) return Promise.resolve(null)
+  wake.watch?.('A newer wake-up for this meeting start took over from this one.')
+  wake.asks = 0
+  return new Promise((resolveWatch) => {
+    const end = (text: string | null): void => {
+      if (wake.watch !== end) return
+      wake.watch = null
+      clearInterval(check)
+      signal.removeEventListener('abort', abort)
+      resolveWatch(text)
+    }
+    const abort = (): void => end(null)
+    // A meeting can close while hidden reviewers are still being prepared and no MCP call is waiting.
+    const check = setInterval(() => checkStartWake(session, mailbox, pending), 200)
+    check.unref?.()
+    wake.watch = end
+    signal.addEventListener('abort', abort, { once: true })
+    checkStartWakeSoon(session, mailbox, pending)
+  })
+}
+
 /**
  * The start's answer, for this call to send, when nobody has it yet and it still holds: a refusal always does; an open
  * meeting only while the session is still in it. A stale one is dropped. Null when there is nothing to hand over.
  */
 function claimStart(session: Session, mailbox: GuestMailbox, pending: PendingStart, call: CallContext): unknown | null {
-  if (!pending.settled || pending.delivered || pending.claimedBy !== null) return null
-  const answer = pending.answer
-  const refused = isRecord(answer) && answer.isError === true
-  const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
-  if (!refused && (!seat || seat.closed !== null || session.seatId !== seat.id)) {
-    if (session.start === pending) session.start = null
+  if (session.start !== pending || !pending.settled || pending.delivered || pending.claimedBy !== null) return null
+  if (!startAnswerStillHolds(session, mailbox, pending)) {
+    replaceStart(session, null, closedStartWake(mailbox, pending))
     return null
   }
   pending.claimedBy = call.claim
   call.receipt = pending
-  return answer
+  return pending.answer
 }
 
 /** The start's meeting is open already (its hidden reviewers are still being prepared). */
@@ -598,6 +721,7 @@ function pendingStartText(mailbox: GuestMailbox, pending: PendingStart): string 
 function pendingStartAnswer(mailbox: GuestMailbox, pending: PendingStart, call: CallContext): unknown {
   // About a closed seat: the session may be in another meeting by now, whose wake-up this answer must not carry.
   if (startSeatClosed(mailbox, pending)) call.noWake = true
+  else call.pendingWake = pending
   // An open meeting's id is a start's answer even before the start is over: the wake-up and tab hooks follow it.
   if (startOpened(mailbox, pending)) { call.startAnswer = true; call.startSeat = pending.seatId }
   return toolText(pendingStartText(mailbox, pending))
@@ -611,7 +735,10 @@ async function answerStart(sessions: GuestMcpSessions, session: Session, mailbox
   const claimed = claimStart(session, mailbox, pending, call)
   if (claimed !== null) return claimed
   // Another call of this session took the answer meanwhile.
-  if (pending.delivered || pending.claimedBy !== null) return toolText('Your meeting_start was answered in your other call: read that answer.')
+  if (pending.delivered || pending.claimedBy !== null) {
+    call.noWake = true
+    return toolText(START_ANSWER_IN_OTHER_CALL)
+  }
   if (pending.settled) {
     // The meeting it opened closed before its answer could be given.
     call.noWake = true
@@ -644,13 +771,12 @@ function detachClosedStart(session: Session, mailbox: GuestMailbox): void {
   if (!pending || pending.settled || pending.openText === null) return
   const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
   if (seat && seat.closed === null && session.seatId === seat.id) return
-  session.start = null
-  session.starting = false
+  replaceStart(session, null, closedStartWake(mailbox, pending))
 }
 
 /** A settled start that no longer belongs to the session's seat goes: its answer is about another meeting. */
 function forgetOtherStart(session: Session): void {
-  if (session.start?.settled && session.start.seatId !== session.seatId) session.start = null
+  if (session.start?.settled && session.start.seatId !== session.seatId) replaceStart(session, null)
 }
 
 async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: GuestMailbox, deps: GuestDeps, name: string, args: Record<string, unknown>, signal: AbortSignal | undefined, call: CallContext): Promise<unknown> {
@@ -738,6 +864,7 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     if (pending && name === 'meeting_start' && sameStart) {
       const kept = claimStart(session, mailbox, pending, call) ?? startedAgain(session, mailbox, pending, args, call)
       if (kept !== null) return kept
+      if (pending.claimedBy !== null) { call.noWake = true; return toolText(START_ANSWER_IN_OTHER_CALL) }
     }
     const invitation = typeof args.invitation === 'string' ? args.invitation.trim() : ''
     if (!invitation) {
@@ -748,7 +875,7 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
       }
       const occupied = busy(mailbox, deps, session)
       if (occupied) return toolText(occupied, true)
-      const started = beginStart(session, args, false, (current) => startOpen(session, mailbox, deps, args, current))
+      const started = beginStart(session, mailbox, args, false, (current) => startOpen(session, mailbox, deps, args, current))
       return answerStart(sessions, session, mailbox, started, call, signal)
     }
     // Seats are not restored yet, so a seat key would look unknown and the agent would take a second seat by id.
@@ -792,7 +919,7 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     // invitation: that binds the new session to its open meeting, and is no error.
     if (seat.kind === 'host' && seat.meetingId !== '') return toolText(joinedText(seat))
     if (name === 'meeting_start') {
-      const started = beginStart(session, args, true, async (current) => {
+      const started = beginStart(session, mailbox, args, true, async (current) => {
         current.seatId = seat.id
         // No signal: the start goes on when its client gives up. A refusal leaves the invitation bound, to try again.
         const answer = await handleGuestRequest(mailbox, deps, seat, 'start', { topic: args.topic, text: args.post, changes: args.changes }, undefined, 'mcp')
@@ -831,7 +958,7 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     if (remaining !== undefined) {
       const own = pending.seatId ? mailbox.seat(pending.seatId) : null
       if (own && own.closed !== null) {
-        if (session.start === pending) session.start = null
+        if (session.start === pending) replaceStart(session, null, closedStartWake(mailbox, pending))
         call.noWake = true
         return toolText(mailbox.closing(own))
       }
@@ -839,6 +966,10 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
         call.noWake = true
         return toolText('The meeting your meeting_start opened is no longer this session\'s.')
       }
+    }
+    if (pending.claimedBy !== null) {
+      call.noWake = true
+      if (remaining === undefined || remaining >= 1) return toolText(START_ANSWER_IN_OTHER_CALL)
     }
     if (remaining !== undefined && remaining < 1) return toolText(`Nothing yet. Call meeting_next again; ${GUEST_STAY_IN_TURN}.`)
   } else if (pending && session.starting && !startOpened(mailbox, pending)) {
@@ -858,7 +989,7 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     : {}
   const answer = await handleGuestRequest(mailbox, deps, seat, command, fields, signal, 'mcp')
   // The meeting a start opened is over for this session: its answer, delivered or not, says nothing true any more.
-  if ((command === 'end' || command === 'leave') && session.start?.settled) session.start = null
+  if ((command === 'end' || command === 'leave') && session.start?.settled) replaceStart(session, null, closedStartWake(mailbox, session.start))
   detachClosedStart(session, mailbox)
   return toolText(answer.message, !answer.ok)
 }
@@ -928,10 +1059,29 @@ export class GuestMcpServer {
   }
 
   private async answer(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const send = (status: number, body?: unknown, headers: Record<string, string> = {}): void => {
-      if (response.headersSent || response.destroyed) return
-      response.writeHead(status, { 'cache-control': 'no-store', ...(body === undefined ? {} : { 'content-type': 'application/json; charset=utf-8' }), ...headers })
-      response.end(body === undefined ? undefined : JSON.stringify(body))
+    const send = (status: number, body?: unknown, headers: Record<string, string> = {}, finishWrite?: McpAnswer['finishWrite']): void => {
+      if (response.headersSent || response.destroyed) { finishWrite?.(false); return }
+      const finished = (): void => settle(true)
+      const lost = (): void => settle(false)
+      const settle = (sent: boolean): void => {
+        response.off('finish', finished)
+        response.off('close', lost)
+        response.off('error', lost)
+        finishWrite?.(sent)
+      }
+      try {
+        const payload = body === undefined ? undefined : JSON.stringify(body)
+        if (finishWrite) {
+          response.once('finish', finished)
+          response.once('close', lost)
+          response.once('error', lost)
+        }
+        response.writeHead(status, { 'cache-control': 'no-store', ...(body === undefined ? {} : { 'content-type': 'application/json; charset=utf-8' }), ...headers })
+        response.end(payload)
+      } catch (error) {
+        settle(false)
+        throw error
+      }
     }
     const host = request.headers.host
     if (request.headers.origin || (host !== `127.0.0.1:${this.port}` && host !== `localhost:${this.port}`)) { send(403, rpcError(null, -32000, 'Forbidden')); return }
@@ -957,8 +1107,8 @@ export class GuestMcpServer {
       const lookup = identifyTab && request.socket.remoteAddress === '127.0.0.1' && clientPort !== undefined
         ? () => identifyTab(clientPort, this.port)
         : undefined
-      const answer = await handleMcpMessage(this.sessions, this.mailbox, this.deps, sessionId, message, gone.signal, desktopTag, lookup)
-      send(answer.status, answer.body, answer.sessionId ? { 'mcp-session-id': answer.sessionId } : {})
+      const answer = await handleMcpMessage(this.sessions, this.mailbox, this.deps, sessionId, message, gone.signal, desktopTag, lookup, true)
+      send(answer.status, answer.body, answer.sessionId ? { 'mcp-session-id': answer.sessionId } : {}, answer.finishWrite)
     } catch {
       send(500, rpcError(null, -32603, 'The desktop could not handle the request'))
     } finally {
@@ -979,9 +1129,19 @@ export class GuestMcpServer {
     if (request.method !== 'POST') { response.writeHead(405, { allow: 'POST' }); response.end(); return }
     // Seats are not restored yet: every key would look unknown. curl retries a 503, and prints its body, so it gets none.
     if (!this.deps.ready()) { response.writeHead(503, { 'cache-control': 'no-store', 'retry-after': '5' }); response.end(); return }
+    const gone = new AbortController()
+    if (key.startsWith('start-')) {
+      const start = this.sessions.startForWake(key)
+      const wake = start?.pending.wake
+      if (!start || !wake) { text(404, START_WAKE_ENDED); return }
+      response.once('close', () => { if (!response.writableFinished) gone.abort() })
+      const end = await watchStart(start.session, this.mailbox, start.pending, wake, gone.signal)
+      if (end === null) response.destroy()
+      else text(200, end)
+      return
+    }
     const seat = this.mailbox.seatOfWakeKey(key)
     if (!seat) { text(404, 'This wake-up belongs to no meeting seat any more; there is nothing to wait for.'); return }
-    const gone = new AbortController()
     response.once('close', () => { if (!response.writableFinished) gone.abort(); this.changed() })
     const watching = this.mailbox.watch(seat.id, gone.signal)
     this.changed()
