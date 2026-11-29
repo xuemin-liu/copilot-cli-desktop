@@ -152,13 +152,30 @@ const chunks = [];
 let capturedBytes = 0;
 let truncated = false;
 
+function hasApiResponse(obj) {
+  if (obj.cost && typeof obj.cost === 'object' && typeof obj.cost.total_api_duration_ms === 'number' && obj.cost.total_api_duration_ms > 0) {
+    return true;
+  }
+  const cw = obj.context_window;
+  if (cw && typeof cw === 'object' && cw.current_usage && typeof cw.current_usage === 'object') {
+    for (const v of Object.values(cw.current_usage)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) return true;
+    }
+  }
+  if (obj.session && typeof obj.session === 'object' && typeof obj.session.turns === 'number' && obj.session.turns > 0) {
+    return true;
+  }
+  return false;
+}
+
 function sanitize(cli, raw) {
   let obj;
   try { obj = JSON.parse(raw); } catch { return null; }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const emptyResult = hasApiResponse(obj) ? { apiResponded: true } : {};
   if (cli === 'claude') {
     const limits = obj.rate_limits;
-    if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return {};
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return emptyResult;
     const out = {};
     for (const [k, v] of Object.entries(limits)) {
       if (!v || typeof v !== 'object') continue;
@@ -172,11 +189,11 @@ function sanitize(cli, raw) {
         resets_at: typeof reset === 'string' || (typeof reset === 'number' && Number.isFinite(reset)) ? reset : null,
       };
     }
-    return Object.keys(out).length > 0 ? { rate_limits: out } : {};
+    return Object.keys(out).length > 0 ? { rate_limits: out } : emptyResult;
   }
   if (cli === 'antigravity') {
     const quota = obj.quota;
-    if (!quota || typeof quota !== 'object' || Array.isArray(quota)) return {};
+    if (!quota || typeof quota !== 'object' || Array.isArray(quota)) return emptyResult;
     const out = {};
     for (const [k, v] of Object.entries(quota)) {
       if (!v || typeof v !== 'object') continue;
@@ -188,7 +205,7 @@ function sanitize(cli, raw) {
       if (v.disabled === true) entry.disabled = true;
       if (Object.keys(entry).length > 0) out[k] = entry;
     }
-    return Object.keys(out).length > 0 ? { quota: out } : {};
+    return Object.keys(out).length > 0 ? { quota: out } : emptyResult;
   }
   return null;
 }

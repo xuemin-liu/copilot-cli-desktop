@@ -403,7 +403,11 @@ test('off/on shows restart-required for tabs after a no-telemetry turn and along
       readCodexRolloutSeed: async () => null,
       createBridge: (onTelemetry) => {
         emitTelemetry = onTelemetry
-        return new CliStatuslineBridge(dir, onTelemetry, { findNode: async () => process.execPath })
+        return new CliStatuslineBridge(dir, onTelemetry, {
+          findNode: async () => process.execPath,
+          claudeTrusted: async () => true,
+          managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+        })
       },
     })
     await svc.start()
@@ -657,7 +661,11 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       readCodexRolloutSeed: async () => null,
       createBridge: (onTelemetry) => {
         emitTelemetry = onTelemetry
-        return new CliStatuslineBridge(dir, onTelemetry, { findNode: async () => process.execPath })
+        return new CliStatuslineBridge(dir, onTelemetry, {
+          findNode: async () => process.execPath,
+          claudeTrusted: async () => true,
+          managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+        })
       },
     })
     await svc.start()
@@ -680,8 +688,25 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       await new Promise((r) => setTimeout(r, 80))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
 
-      // Submitting a prompt followed by output that settles marks no-telemetry.
-      svc.noteTabPromptSubmitted('tab-pty', 'antigravity')
+      // Bracketed multiline paste, Alt+Enter, Shift+Enter, bare LF, empty Enter, and slash commands must NOT arm no-telemetry.
+      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[200~line one\r\nline two\x1b[201~')
+      svc.noteTabOutput('tab-pty', 'antigravity')
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
+
+      svc.noteTabInput('tab-pty', 'antigravity', '\x1b\rline three\x1b[13;2u\n')
+      svc.noteTabOutput('tab-pty', 'antigravity')
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
+
+      // Clear draft with Ctrl+C, then try empty Enter and a slash command (/help).
+      svc.noteTabInput('tab-pty', 'antigravity', '\x03\r/help\r')
+      svc.noteTabOutput('tab-pty', 'antigravity')
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
+
+      // Submitting an actual non-slash prompt followed by output that settles marks no-telemetry.
+      svc.noteTabInput('tab-pty', 'antigravity', 'hello world\r')
       svc.noteTabOutput('tab-pty', 'antigravity')
       await new Promise((r) => setTimeout(r, 90))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty']?.staleReason, 'no-telemetry')
@@ -689,31 +714,46 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       svc.noteRegularTabExited('antigravity', 'tab-pty')
       await prep1.prepared.cleanupFiles()
 
-      // 2. Bridge invoked on a turn with empty sanitized JSON (no quota fields) immediately marks no-telemetry.
+      // 2. Startup status-line callback ({}) before any turn stays awaiting-session; post-API turn ({ apiResponded: true }) marks no-telemetry.
       const prep2 = await svc.prepareStatusLineSpawn({
         tabId: 'tab-empty-hook',
-        cli: 'antigravity',
+        cli: 'claude',
         cwd: repo,
-        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        env: { ...process.env, CLAUDE_CONFIG_DIR: join(dir, 'claude-home') },
         helpText: '--settings',
         existingArgs: [],
         deferDiagnostic: true,
       })
       assert.ok(prep2.prepared)
-      liveTabs.set('tab-empty-hook', 'antigravity')
-      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-empty-hook', bridged: true, skipReason: null })
+      liveTabs.set('tab-empty-hook', 'claude')
+      svc.noteRegularTabOpened('claude', { tabId: 'tab-empty-hook', bridged: true, skipReason: null })
+      // Startup callback with no rate_limits and no apiResponded must NOT trigger no-telemetry.
       emitTelemetry({
         spawnId: prep2.prepared.spawnId,
         tabId: 'tab-empty-hook',
-        cli: 'antigravity',
+        cli: 'claude',
         contextKey: 'ctx',
         generation: svc.bridge.currentGeneration(),
         observedAt: new Date().toISOString(),
         payload: {},
       })
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-empty-hook'], undefined)
+      assert.equal(svc.snapshot().snapshots.claude.staleReason, 'awaiting-session')
+
+      // Actual API response without rate_limits (e.g. API-key auth) reports apiResponded: true -> marks no-telemetry.
+      emitTelemetry({
+        spawnId: prep2.prepared.spawnId,
+        tabId: 'tab-empty-hook',
+        cli: 'claude',
+        contextKey: 'ctx',
+        generation: svc.bridge.currentGeneration(),
+        observedAt: new Date().toISOString(),
+        payload: { apiResponded: true },
+      })
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-empty-hook']?.staleReason, 'no-telemetry')
+      assert.equal(svc.snapshot().snapshots.claude.staleReason, 'no-telemetry')
       liveTabs.delete('tab-empty-hook')
-      svc.noteRegularTabExited('antigravity', 'tab-empty-hook')
+      svc.noteRegularTabExited('claude', 'tab-empty-hook')
       await prep2.prepared.cleanupFiles()
 
       // 3. Policy-blocked tab restarts with tracking OFF after policy removal; re-enabling shows restart-required, NOT old policy warning.

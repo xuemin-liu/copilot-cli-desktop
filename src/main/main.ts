@@ -9695,8 +9695,8 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   }
   promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
   managedTabs.get(tabId)?.session.write(data)
-  if (tab && !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity') && /[\r\n]/.test(data)) {
-    cliQuotaService?.noteTabPromptSubmitted(tabId, tab.cli)
+  if (tab && !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity')) {
+    cliQuotaService?.noteTabInput(tabId, tab.cli, data)
   }
   return { gitCursorContextAttached: false }
 })

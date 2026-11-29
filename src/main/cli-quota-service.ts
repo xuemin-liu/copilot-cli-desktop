@@ -43,6 +43,9 @@ const ROLLOUT_CHUNK_BYTES = 64 * 1024
 const ROLLOUT_MAX_TAIL_BYTES = 512 * 1024
 const DEFAULT_TURN_QUIET_MS = 2_500
 const ROLLOUT_PATTERN = /^rollout-.*\.jsonl$/i
+const NON_TEXT_TERMINAL_INPUT = /\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[\??\d+;\d+R|\x1b\[[?>]?[\d;]*c|\x1b\[\??[\d;]*\$y|\x1b\[\??\d+n/g
+const CSI_SEQ_PREFIX = /^\x1b\[[0-9;?]*[ -/]*[@-~]/
+const SS3_SEQ_PREFIX = /^\x1bO[@-~]/
 const MAX_RPC_STDOUT_BYTES = 4 * 1024 * 1024
 
 interface PersistedQuotaEntry {
@@ -285,6 +288,7 @@ export class CliQuotaService {
   private readonly seenTelemetryTabs = new Set<string>()
   private readonly noTelemetryTabs = new Map<string, StatusLineCli>()
   private readonly pendingTurnTabs = new Map<string, { cli: StatusLineCli; sawOutput: boolean; timer: NodeJS.Timeout | null }>()
+  private readonly tabInputState = new Map<string, { inBracketedPaste: boolean; draft: string }>()
   private readonly tabSkipDiagnostics = new Map<string, { cli: StatusLineCli; message: string }>()
   private pollTimer: NodeJS.Timeout | null = null
   private startupTimer: NodeJS.Timeout | null = null
@@ -486,6 +490,7 @@ export class CliQuotaService {
       this.lastManualRefreshAt.clear()
       this.noTelemetryTabs.clear()
       this.clearAllPendingTurns()
+      this.tabInputState.clear()
       for (const cli of SESSION_CLIS) this.refreshing[cli] = false
       this.emitState()
       return
@@ -550,6 +555,7 @@ export class CliQuotaService {
       this.seenTelemetryTabs.delete(tabId)
       this.noTelemetryTabs.delete(tabId)
       this.clearPendingTurn(tabId)
+      this.tabInputState.delete(tabId)
       this.tabSkipDiagnostics.delete(tabId)
     }
     if (cli === 'claude' || cli === 'antigravity') {
@@ -568,6 +574,108 @@ export class CliQuotaService {
     if (!this.enabled || this.closed) return
     if (cli === 'copilot' || cli === 'codex') {
       void this.refresh(cli, { manual: false })
+    }
+  }
+
+  /**
+   * Parses raw terminal input written to a Claude Code or Antigravity tab and arms turn-completion
+   * tracking only on an actual submitted non-slash prompt (ignoring bracketed pastes, Alt/Shift+Enter,
+   * draft line breaks, non-text terminal reports, empty Enters, and slash commands).
+   */
+  noteTabInput(tabId: string, cli: StatusLineCli, data: string): void {
+    if (!this.enabled || this.closed) return
+    if (this.seenTelemetryTabs.has(tabId) || this.noTelemetryTabs.has(tabId)) return
+    if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
+    const text = data.replace(NON_TEXT_TERMINAL_INPUT, '')
+    if (!text) return
+    let state = this.tabInputState.get(tabId)
+    if (!state) {
+      state = { inBracketedPaste: false, draft: '' }
+      this.tabInputState.set(tabId, state)
+    }
+    const appendDraft = (ch: string): void => {
+      if (state.draft.length < 256) state.draft += ch
+    }
+    const submitDraft = (): void => {
+      const trimmed = state.draft.trimStart()
+      state.draft = ''
+      if (trimmed.length > 0 && !trimmed.startsWith('/')) {
+        this.noteTabPromptSubmitted(tabId, cli)
+      }
+    }
+    for (let i = 0; i < text.length;) {
+      if (text.startsWith('\x1b[200~', i)) {
+        state.inBracketedPaste = true
+        i += 6
+        continue
+      }
+      if (text.startsWith('\x1b[201~', i)) {
+        state.inBracketedPaste = false
+        i += 6
+        continue
+      }
+      if (state.inBracketedPaste) {
+        const ch = text[i]!
+        if (ch === '\r' || ch === '\n') appendDraft('\n')
+        else if (ch.charCodeAt(0) >= 0x20) appendDraft(ch)
+        i++
+        continue
+      }
+      const ch = text[i]!
+      if (ch === '\x1b') {
+        const next = text[i + 1]
+        if (next === '\r' || next === '\n') {
+          // Alt+Enter inserts a newline in the draft without submitting.
+          appendDraft('\n')
+          i += 2
+          continue
+        }
+        const rest = text.slice(i)
+        const csi = CSI_SEQ_PREFIX.exec(rest)
+        if (csi) {
+          // Plain Kitty Enter (`\x1b[13u` / `\x1b[13;1u`) submits; modified Enter (Shift/Alt/Ctrl) does not.
+          if (csi[0] === '\x1b[13u' || csi[0] === '\x1b[13;1u') submitDraft()
+          i += csi[0].length
+          continue
+        }
+        const ss3 = SS3_SEQ_PREFIX.exec(rest)
+        if (ss3) {
+          i += ss3[0].length
+          continue
+        }
+        i++
+        continue
+      }
+      if (ch === '\r') {
+        submitDraft()
+        i++
+        continue
+      }
+      if (ch === '\n') {
+        // Bare LF (Ctrl+J) inserts a draft line break rather than submitting.
+        appendDraft('\n')
+        i++
+        continue
+      }
+      if (ch === '\x03' || ch === '\x04') {
+        state.draft = ''
+        this.clearPendingTurn(tabId)
+        i++
+        continue
+      }
+      if (ch === '\x15') {
+        const lastNl = state.draft.lastIndexOf('\n')
+        state.draft = lastNl >= 0 ? state.draft.slice(0, lastNl + 1) : ''
+        i++
+        continue
+      }
+      if (ch === '\x7f' || ch === '\b') {
+        state.draft = state.draft.slice(0, -1)
+        i++
+        continue
+      }
+      if (ch.charCodeAt(0) >= 0x20) appendDraft(ch)
+      i++
     }
   }
 
@@ -741,13 +849,17 @@ export class CliQuotaService {
       ? parseClaudeStatusLineQuota(event.payload, event.observedAt)
       : parseAntigravityStatusLineQuota(event.payload, event.observedAt)
     if (!parsed) {
-      // Status-line hook ran on a turn, but the CLI reported no quota fields (e.g., API-key auth).
-      if (!this.seenTelemetryTabs.has(event.tabId)) {
+      // Only treat an empty status-line payload as missing telemetry when there is evidence of an actual turn
+      // (either the CLI reported API response metadata or the user submitted a prompt in this tab).
+      // Startup/resume/mode-toggle callbacks before the first API response omit quota fields and stay awaiting-session.
+      const apiResponded = event.payload.apiResponded === true
+      if ((apiResponded || this.pendingTurnTabs.has(event.tabId)) && !this.seenTelemetryTabs.has(event.tabId)) {
         this.noteTabActivityCompleted(event.tabId, event.cli)
       }
       return
     }
     this.clearPendingTurn(event.tabId)
+    this.tabInputState.delete(event.tabId)
     this.seenTelemetryTabs.add(event.tabId)
     this.noTelemetryTabs.delete(event.tabId)
     const current = this.snapshots[event.cli]
@@ -1015,6 +1127,7 @@ export class CliQuotaService {
       this.expiryTimer = null
     }
     this.clearAllPendingTurns()
+    this.tabInputState.clear()
     this.abortInFlight()
     await Promise.allSettled([this.bridge.stop(), this.persistQueue])
   }

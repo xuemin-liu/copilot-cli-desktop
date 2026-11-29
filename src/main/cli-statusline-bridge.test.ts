@@ -509,6 +509,61 @@ test('prepareSpawn discards settings and cleans up files when disabled mid-setup
   })
 })
 
+test('bridge distinguishes startup payloads from post-API payloads without rate_limits while stripping all PII', async () => {
+  await withTempDir(async (dir) => {
+    const userData = join(dir, 'data')
+    const cwd = join(dir, 'repo')
+    const claudeHome = join(dir, 'claude-home')
+    await mkdir(cwd, { recursive: true })
+    await mkdir(claudeHome, { recursive: true })
+    const events: StatusLineTelemetryEvent[] = []
+    const bridge = new CliStatuslineBridge(userData, (event) => events.push(event), {
+      findNode: async () => process.execPath,
+      claudeTrusted: async () => true,
+      managedClaudeSettingsPath: () => join(dir, 'no-managed.json'),
+    })
+    await bridge.start()
+    try {
+      const { prepared } = await bridge.prepareSpawn({
+        tabId: 'tab-startup',
+        cli: 'claude',
+        cwd,
+        contextKey: 'ctx-startup',
+        env: { ...process.env, CLAUDE_CONFIG_DIR: claudeHome },
+        helpText: '--settings',
+        existingArgs: [],
+      })
+      assert.ok(prepared)
+      const bridgeJs = join(userData, 'cli-quota-bridge', 'bridge.cjs')
+      const bridgeConfigPath = prepared.args[1]!.replace(/-settings\.json$/, '-bridge.json')
+
+      // Startup callback before any API call: posts {} (no apiResponded flag, no prompt/cwd leak).
+      const startupRun = await runNodeAsync([bridgeJs, bridgeConfigPath], JSON.stringify({
+        cwd: '/secret/path',
+        model: { id: 'claude-opus-4-6' },
+        cost: { total_api_duration_ms: 0 },
+      }))
+      assert.equal(startupRun.status, 0, startupRun.stderr)
+      assert.equal(events.length, 1)
+      assert.deepEqual(events[0]?.payload, {})
+
+      // Post-API callback without rate_limits (e.g. API-key auth): posts { apiResponded: true } only.
+      const apiRun = await runNodeAsync([bridgeJs, bridgeConfigPath], JSON.stringify({
+        cwd: '/secret/path',
+        transcript_path: '/secret/transcript.jsonl',
+        cost: { total_api_duration_ms: 420 },
+      }))
+      assert.equal(apiRun.status, 0, apiRun.stderr)
+      assert.equal(events.length, 2)
+      assert.deepEqual(events[1]?.payload, { apiResponded: true })
+
+      await prepared.cleanupFiles()
+    } finally {
+      await bridge.stop()
+    }
+  })
+})
+
 test('reviewer CLI launch args never include the quota statusLine bridge', () => {
   const args = buildOtherCliReviewerCliArgs('claude', {
     configArgs: ['--dangerously-skip-permissions'],
