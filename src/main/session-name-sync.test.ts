@@ -353,3 +353,31 @@ test('keys sent with their Enter in one chunk leave the next prompt tracked (#35
   for (const key of 'second') left.note(key, 1001)
   assert.equal(left.canAttachContext, false, 'a caret key still leaves the prompt untracked')
 })
+
+test('a record belongs to the oldest unrecorded submission with its text, so the same command sent again keeps its flag (#352)', () => {
+  const twice = new PromptDraft()
+  twice.note('/review-meeting plan', 1000); twice.note('\r', 1001)
+  twice.note('/review-meeting plan', 1002); twice.note('\r', 1003)
+  twice.promptRecorded('/review-meeting plan')
+  assert.equal(twice.afterCommand, true, 'that record is the first one\'s: the second may have opened a dialog')
+  twice.promptRecorded('/review-meeting plan')
+  assert.equal(twice.afterCommand, false, 'its own record proves the second')
+
+  const between = new PromptDraft()
+  for (const text of ['/a', 'hello', '/a']) { between.note(text, 1000); between.note('\r', 1001) }
+  between.promptRecorded('/a')
+  assert.equal(between.afterCommand, true)
+  between.promptRecorded('hello')
+  assert.equal(between.afterCommand, true, 'the last /a is still not recorded')
+  between.promptRecorded('/a')
+  assert.equal(between.afterCommand, false)
+
+  const skipped = new PromptDraft()
+  skipped.note('/model', 1000); skipped.note('\r', 1001); skipped.note('\r', 1002) // Enter chose in its picker.
+  skipped.note('/review-meeting plan', 1003); skipped.note('\r', 1004)
+  skipped.promptRecorded('/review-meeting plan')
+  assert.equal(skipped.afterCommand, false, 'a command that got no record does not hold back the ones after it')
+  skipped.note('/review-meeting plan', 1005); skipped.note('\r', 1006)
+  skipped.promptRecorded('/model')
+  assert.equal(skipped.afterCommand, true, 'a recorded submission is not matched again')
+})

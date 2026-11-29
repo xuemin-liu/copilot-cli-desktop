@@ -68,6 +68,10 @@ const NON_TEXT_INPUT = /\x1b\[<\d+;\d+;\d+[Mm]|\x1b\[[IO]|\x1b\][^\x07\x1b]*(?:\
 const NO_TEXT_KEYS = /^(?:\x1b(?:\[(?:1;\d+)?[CDHF]|O[CDHF]|\[[1456789](?:;\d+)?~)|\x1b)+$/
 // Up and Down: these recall an earlier prompt into the box.
 const RECALL_KEYS = /^(?:\x1b(?:\[[AB]|O[AB]))+$/
+/** Submissions kept while the session has not recorded them. */
+const MAX_UNRECORDED = 32
+/** A prompt's text as typed and as the session records it, compared whole: line endings and surrounding space aside. */
+const recordedText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
 
 /**
  * What the prompt box holds, as far as the keys pressed can tell. The desktop types into the session only while it is empty,
@@ -85,11 +89,12 @@ export class PromptDraft {
   private pickerShowing: boolean
   private commandSubmitted = false
   /**
-   * The text of the command that set `commandSubmitted`, or null when it is not known. Only the Enter that sets the flag sets
-   * this, and every clear of the flag clears it: while the flag is set, this is that same submission's text or null, never an
-   * earlier or later one's.
+   * What each submission not yet recorded by the session said, oldest first; null where that is not known. The session records
+   * prompts in the order they were sent, so a record belongs to the oldest of these with its text, and the ones before it got
+   * none (a command that opened a dialog, say). A command still waiting here behind an identical one is not proven by the first
+   * one's record.
    */
-  private submittedCommand: string | null = null
+  private unrecorded: Array<string | null> = []
   /** Up or Down went in while the flag was set and a dialog's hints were shown, so it was taken as the dialog's. */
   private recallUnderHints = false
 
@@ -120,8 +125,14 @@ export class PromptDraft {
       this.contextText = ''
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
-      const prefix = text.slice(0, -1)
-      this.submittedCommand = this.commandSubmitted && before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? before + prefix : null
+      if (last === '\r') {
+        const prefix = text.slice(0, -1)
+        const submitted = before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
+        this.unrecorded.push(submitted || null)
+        // An entry dropped here may still be recorded later and then be taken for a newer one with its text; this many
+        // submissions without a record is not a session in use.
+        if (this.unrecorded.length > MAX_UNRECORDED) this.unrecorded.shift()
+      }
       this.recallUnderHints = false
     } else this.noteContent(text, dialogShown)
     if (last === '\r') this.pickerShowing = false
@@ -171,16 +182,20 @@ export class PromptDraft {
   commandOpensNoDialog(): void { this.clearCommand() }
 
   /**
-   * The session recorded `content` as a prompt of the person's. When that is the text of the command that set the flag, the
-   * command started a turn rather than opening a dialog, and the flag is cleared. Any other text, or a command whose text is not
-   * known, leaves it set. This proves only that the command opened no dialog, not that nothing showed a dialog's hints since:
-   * an Up or Down taken as a dialog's then may have gone to the prompt box, so the box counts as holding unknown text.
+   * The session recorded a prompt with this text, the person's or the desktop's. It belongs to the oldest unrecorded submission
+   * with that text. When that is the last submission, and the command that set the flag, the command started a turn rather than
+   * opening a dialog, and the flag is cleared. A submission whose text is not known is never taken for a record's: it only
+   * keeps its place until a later one is recorded. This proves only that the command opened no dialog, not that nothing showed
+   * a dialog's hints since: an Up or Down taken as a dialog's then may have gone to the prompt box, so the box counts as
+   * holding unknown text.
    */
-  promptRecorded(content: string | null): void {
-    const normal = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
-    if (!this.commandSubmitted || this.submittedCommand === null || content === null) return
-    const submitted = normal(this.submittedCommand)
-    if (!submitted || submitted !== normal(content)) return
+  promptRecorded(content: string): void {
+    const recorded = recordedText(content)
+    const at = recorded ? this.unrecorded.indexOf(recorded) : -1
+    if (at < 0) return
+    const last = at === this.unrecorded.length - 1
+    this.unrecorded.splice(0, at + 1)
+    if (!last || !this.commandSubmitted) return
     const recalled = this.recallUnderHints
     this.clearCommand()
     if (recalled) { this.content = 'typed'; this.typedChars = null }
@@ -188,7 +203,6 @@ export class PromptDraft {
 
   private clearCommand(): void {
     this.commandSubmitted = false
-    this.submittedCommand = null
     this.recallUnderHints = false
   }
 

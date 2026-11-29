@@ -2560,8 +2560,6 @@ function wireSessionEvents(id: string, session: PtySession): void {
       meetingOutbox.forget(id)
       onMeetingCopilotSeatSwitched(id)
     }
-    // A binding committed after a helper call: the person's prompt read while it was pending did not clear the command flag.
-    promptDrafts.get(id)?.promptRecorded(meetingReaders.get(id)?.activePersonPrompt ?? null)
     tabsState = setTabSessionId(tabsState, id, sessionId)
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
     if (!tab?.remote && !tab?.cli) usageService?.associate(sessionId, tab?.sideChat === true)
@@ -3758,6 +3756,7 @@ async function clearRecalledPrompt(tabId: string): Promise<void> {
   const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
   const clearable = (): boolean => managedTabs.get(tabId)?.session === session && tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId === sessionId
     && draft?.recalled === true && session?.activity === 'idle' && !heldInput.has(tabId) && draft.quiet(Date.now(), RECALLED_PROMPT_QUIET_MS)
+    && meetingOutbox.next(tabId) !== null
   if (!session || !draft || !sessionId || !clearable()) return
   // Ctrl+C is input too: it goes only to a recipient verified just now, never to another conversation the CLI keeps running.
   const ready = await session.prepareMeetingDelivery(sessionId)
@@ -7170,6 +7169,9 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
   const reader = meetingReader(tabId)
   const prompt = reader.consume(line, live)
   const usage = reader.takeUsageChange()
+  // Every prompt the CLI records is one the terminal sent, whatever conversation the tab is bound to; it may prove the last
+  // command started a turn. This holds while a switch waits for a helper call too, and whether that call is accepted or not.
+  if (prompt) promptDrafts.get(tabId)?.promptRecorded(prompt.content)
   if (managedTabs.get(tabId)?.session.sessionBindingPending) return
   if (usage) meetingHub.usage(tabId, usage)
   // A live user.message proves the submitted prompt started a conversation turn rather than opening a slash-command dialog.

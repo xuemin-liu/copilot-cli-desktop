@@ -142,6 +142,7 @@ interface Harness {
   bindingReader(tabId: string): Pick<SessionBindingReader, 'read'>
   refreshRecords(tabId: string): Promise<void>
   queueMeetingDelivery(tabId: string, kind: 'post' | 'add-dir',text?:string): void
+  cancelMeetingDeliveries(tabId: string): void
   pumpMeetingDelivery(): Promise<void>
   /** One pass of the session-name poll, which the app runs every few seconds once ready. */
   refreshNames(): Promise<void>
@@ -756,6 +757,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             copilotSessionRoot(process.env), rootPid, async () => new Set(pids), () => true, { list: async () => { throw new Error("store unavailable") } }); },
           bindingReader: (tabId) => managedTabs.get(tabId).session.bindingReader,
           refreshRecords: (tabId) => managedTabs.get(tabId).session.refreshSessionRecords(),
+          cancelMeetingDeliveries: (tabId) => meetingOutbox.forget(tabId),
           queueMeetingDelivery: (tabId, kind,text='automatic meeting material') => { meetingOutbox.forget(tabId); meetingOutbox.enqueue(tabId, { meetingId: 'TEST', round: 1, kind, text }); },
           queueLegacyMeeting: tabId=>{meetingOutbox.enqueue(tabId,{meetingId:'K7QF',id:randomUUID(),recovered:true,round:1,kind:'post',text:'Legacy outstanding material'})},
           queueRejectedMeeting: tabId=>{meetingOutbox.enqueue(tabId,{meetingId:'K7QF',id:'invalid?delivery',round:1,kind:'post',text:'Invalid intake fixture'})},
@@ -1338,14 +1340,15 @@ test('a slash-command start that switches the tab clears its dialog flag too (#3
   assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the accepted command opened no dialog')
 }))
 
-for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt']) {
+for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt', 'the same command again before its record']) {
   test(`a newer slash command typed ${when} keeps its dialog flag after the switch (#352)`, async () => fixture(async (harness, directory) => {
     const r = await resumedReviewer(harness, directory)
     const prompt = `/review-meeting join meeting ${r.meetingId}`
+    const newer = when.startsWith('the same') ? prompt : '/model'
     await r.type(prompt, '\r')
-    if (when.startsWith('before')) await r.type('/model', '\r')
+    if (!when.startsWith('after')) await r.type(newer, '\r')
     await r.record(prompt, 'join')
-    if (when.startsWith('after')) await r.type('/model', '\r')
+    if (when.startsWith('after')) await r.type(newer, '\r')
     const joined = await r.helper('join')
     assert.equal(joined.ok, true, joined.message)
     await r.finishTurn('join')
@@ -1385,8 +1388,25 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
   await h.request('desktop:write-tab', tabId, '\x1b[A')
   h.queueMeetingDelivery(tabId, 'post')
   await pause(5_200)
-  // The same CLI resumes the other conversation in its existing folder: only a fresh read of the store sees it.
   const written = terminal.written.length
+
+  // The message the clear was for is withdrawn while the check reads the store: nothing is left to make room for.
+  const reader = h.bindingReader(tabId) as unknown as { read: (...args: unknown[]) => Promise<unknown> }
+  const read = reader.read.bind(reader)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let reading = false
+  reader.read = async (...args) => { reading = true; await gate; return read(...args) }
+  const pumping = h.pumpMeetingDelivery()
+  await waitFor(() => reading, value => value, 'the recipient check is reading the store')
+  h.cancelMeetingDeliveries(tabId)
+  release()
+  await pumping
+  reader.read = read
+  assert.deepEqual(terminal.written.slice(written), [], 'no Ctrl+C for a message that is no longer waiting')
+  h.queueMeetingDelivery(tabId, 'post')
+
+  // The same CLI resumes the other conversation in its existing folder: only a fresh read of the store sees it.
   await writeFile(lockPath(FORK), '')
   await appendFile(sessionPath(FORK), line('session.resume', { resumeTime: new Date().toISOString() }))
   await h.pumpMeetingDelivery()
@@ -1398,6 +1418,20 @@ test('a recalled prompt is cleared with Ctrl+C only after a fresh check finds no
     await h.pumpMeetingDelivery()
     return terminal.written.slice(written)
   }, input => input[0] === '\x03' && input.some(text => text.includes('automatic meeting material')), 'alone again, the recalled prompt is cleared and the material typed')
+}))
+
+test('a slash-command join refused while the tab switches clears its dialog flag too, once the switch commits by itself (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = '/review-meeting join meeting ZZZZ'
+  await r.type(prompt, '\r')
+  await r.record(prompt, 'join')
+  assert.equal((await r.helper('join')).ok, false, 'there is no such meeting')
+  await r.finishTurn('join')
+  r.staleHints()
+  await pause(1600)
+  await r.closeOther()
+  assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.lastSessionId, FORK, 'alone, the resumed conversation is the tab\'s')
+  assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the command started a turn, so no dialog holds back composed tasks')
 }))
 
 test('an overlapping stale control cannot close the meeting accepted by another retained session', async () => fixture(async (harness, directory) => {
