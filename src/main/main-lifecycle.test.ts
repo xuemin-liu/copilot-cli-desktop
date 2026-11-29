@@ -138,6 +138,7 @@ interface Harness {
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
   configureBindingWithoutInventory(tabId: string, rootPid: number, ownedPids: number[]): void
+  meetingBlockReason(tabId: string): string | null
   bindingReader(tabId: string): Pick<SessionBindingReader, 'read'>
   refreshRecords(tabId: string): Promise<void>
   queueMeetingDelivery(tabId: string, kind: 'post' | 'add-dir',text?:string): void
@@ -750,6 +751,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             ...(sessionId === undefined ? {} : { sessionId }) }),
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(envOverride ?? process.env), rootPid, async () => new Set(pids), () => true); },
+          meetingBlockReason: (tabId) => meetingBlockReason(tabId),
           configureBindingWithoutInventory: (tabId, rootPid, pids) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(process.env), rootPid, async () => new Set(pids), () => true, { list: async () => { throw new Error("store unavailable") } }); },
           bindingReader: (tabId) => managedTabs.get(tabId).session.bindingReader,
@@ -1146,6 +1148,7 @@ test('a host whose CLI retains another conversation gets the round digest once t
   hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
   await pause(1600)
   await h.pumpMeetingDelivery()
+  assert.match(h.meetingBlockReason(hostId) ?? '', /^Keep the conversation in this meeting open, and close the other running conversations/, 'the meeting bar says which conversation to keep')
 
   const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
   const reviewerId = reviewer.activeTabId!
@@ -1209,10 +1212,35 @@ test('a conversation whose session store could not be listed is not told to clos
   await writeFile(join(folder, 'inuse.7700.lock'), '')
   h.configureBindingWithoutInventory(hostId, 7700, [7700])
   await h.refreshRecords(hostId)
+  const unidentified = await h.meetingCommand(hostId, 'start')
+  assert.equal(unidentified.ok, false)
+  assert.match(unidentified.message, /Update Copilot CLI, or ask again in a moment/, 'a helper without a session id is still told to update')
+  assert.doesNotMatch(unidentified.message, /sidebar|several retained/, 'no other conversation is known to exist')
   const started = await h.meetingCommand(hostId, 'start', hostSessionId)
   assert.equal(started.ok, true, started.message)
   assert.match(started.message, /tell them this: "Automatic meeting messages are paused until the desktop verifies this conversation\."/)
   assert.doesNotMatch(started.message, /sidebar/, 'no other conversation is known to exist')
+  await appendFile(join(folder, 'events.jsonl'), line('assistant.turn_start', { turnId: 'host-1' })
+    + line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: 'Meeting open.' })
+    + line('assistant.turn_end', { turnId: 'host-1' }))
+  await h.refreshRecords(hostId)
+  const verifying = 'The desktop is still verifying this conversation.'
+  assert.equal(h.meetingBlockReason(hostId), verifying)
+
+  // A retry is in flight: the reader has cleared its last failure and not read the store yet. The reason must not change
+  // in that window, because it comes from the last completed read, not from the reader's live state.
+  const reader = h.bindingReader(hostId) as unknown as { read: (...args: unknown[]) => Promise<unknown>; failure: string | null }
+  const read = reader.read.bind(reader)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  reader.read = async (...args) => { reader.failure = null; await gate; return read(...args) }
+  const retry = h.refreshRecords(hostId)
+  await pause(50)
+  assert.equal(h.meetingBlockReason(hostId), verifying, 'a pending re-read does not turn the reason into retention')
+  release()
+  await retry
+  reader.read = read
+  assert.equal(h.meetingBlockReason(hostId), verifying)
 }))
 
 test('an overlapping stale control cannot close the meeting accepted by another retained session', async () => fixture(async (harness, directory) => {

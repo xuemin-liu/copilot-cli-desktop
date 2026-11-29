@@ -216,7 +216,9 @@ test('the periodic binding sweep makes a retained-session tab ready again once t
     await settle()
     assert.equal(session.sessionBindingReady, false, 'nothing re-reads the binding before the sweep')
     context.mock.timers.tick(1_000)
-    for (let attempt = 0; attempt < 20 && !session.sessionBindingReady; attempt++) await settle()
+    // The sweep's reads are real file I/O (only timers are mocked, not Date): wait on the wall clock, not a turn count.
+    const deadline = Date.now() + 10_000
+    while (!session.sessionBindingReady && Date.now() < deadline) await settle()
     assert.equal(session.sessionBindingReady, true, 'the sweep sees the other conversation closed, without a helper call')
     assert.equal((await session.prepareMeetingDelivery(a))(), true, 'the fresh pre-delivery check agrees')
   } finally { await session.stop(); context.mock.timers.reset(); await rm(home, { recursive: true, force: true }) }

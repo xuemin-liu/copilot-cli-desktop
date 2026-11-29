@@ -3705,13 +3705,13 @@ const MEETING_VERIFYING_SESSION = 'The desktop is still verifying this conversat
 
 /**
  * Why meeting messages cannot be typed into this tab's conversation now: several conversations retained by its CLI (the
- * person closes the others), or one not verified yet (the desktop retries). Null when they can be typed.
+ * person closes the others), or one not verified yet (the desktop retries). Null when they can be typed. The reason comes
+ * from the same read as the readiness, so a read still in flight cannot change it.
  */
 function meetingRecipientPause(session: PtySession): 'retained' | 'verifying' | null {
   if (session.sessionBindingReady) return null
   const binding = session.bindingDiagnostic
-  return binding.kind === 'bound' && !binding.deliveryReady && session.bindingOwnershipDiagnostic?.failure !== 'session-inventory-unavailable'
-    ? 'retained' : 'verifying'
+  return binding.kind === 'bound' && binding.retained === true ? 'retained' : 'verifying'
 }
 
 /** What a host or reviewer agent tells the person when the conversation it is in cannot be sent meeting messages yet. */
@@ -7049,7 +7049,9 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         const session = callerSession
         if (!session || currentTab.cli || session.status !== 'running') return { ok: false, message: 'This Copilot session is not running. Resume it from the desktop.' }
         if (request.sessionId === undefined && !session.sessionBindingReady) {
-          return { ok: false, message: 'The helper could not identify this Copilot conversation. Close the other running conversations in the Copilot CLI sidebar, then ask to join again.' }
+          return { ok: false, message: meetingRecipientPause(session) === 'retained'
+            ? 'The helper could not identify this Copilot conversation. Close the other running conversations in the Copilot CLI sidebar, then ask to join again.'
+            : 'The helper could not identify this Copilot conversation, and the desktop has not verified it yet. Update Copilot CLI, or ask to join again in a moment.' }
         }
         const reader = meetingReader(tabId)
         const prompt = reader.activePersonPrompt
@@ -7071,7 +7073,9 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         const session = callerSession
         if (!session || managedTabs.get(tabId)?.session !== session || session.status !== 'running') return { ok: false, message: 'This session is not running. Resume it from the desktop.' }
         if (request.sessionId === undefined && !session.sessionBindingReady) {
-          return { ok: false, message: 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.' }
+          return { ok: false, message: meetingRecipientPause(session) === 'retained'
+            ? 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.'
+            : 'The helper did not identify its session, and the desktop has not verified this conversation yet. Update Copilot CLI, or ask again in a moment.' }
         }
         // Only the person starts a meeting: the prompt this session is answering must be theirs, not a meeting message.
         const reader = meetingReader(tabId)
