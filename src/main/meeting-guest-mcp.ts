@@ -228,6 +228,8 @@ interface CallContext {
   startAnswer: boolean
   /** The seat a start answer without a receipt is about (an early open text, or a retry's), to check before it is sent. */
   startSeat: string | null
+  /** The answer is about a start's seat that is closed or no longer the session's: no wake-up for the session's seat now. */
+  noWake: boolean
 }
 
 /** The `tab` query of the address the desktop gives an agent it runs in one of its own tabs: which tab its seat shows on. */
@@ -326,7 +328,7 @@ export async function handleMcpMessage(
     case 'tools/call': {
       const name = typeof params.name === 'string' ? params.name : ''
       const args = isRecord(params.arguments) ? params.arguments : {}
-      const call: CallContext = { claim: Symbol('call'), receipt: null, startAnswer: false, startSeat: null }
+      const call: CallContext = { claim: Symbol('call'), receipt: null, startAnswer: false, startSeat: null, noWake: false }
       const result = await callTool(sessions, session, mailbox, deps, name, args, signal, call)
       // A start's answer, however it came (a late start's answer through meeting_status, say), is answered as a start's.
       const effective = call.receipt !== null || call.startAnswer ? 'meeting_start' : name
@@ -363,7 +365,7 @@ export async function handleMcpMessage(
         }
       }
       if (receipt) receipt.delivered = true
-      return { status: 200, body: { jsonrpc: '2.0', id, result: withWakeRequest(sessions, session, mailbox, seat, effective, result) } }
+      return { status: 200, body: { jsonrpc: '2.0', id, result: call.noWake ? result : withWakeRequest(sessions, session, mailbox, seat, effective, result) } }
     }
     default: return { status: 200, body: rpcError(id, -32601, `Method not found: ${method}`) }
   }
@@ -591,6 +593,8 @@ function pendingStartText(mailbox: GuestMailbox, pending: PendingStart): string 
 }
 
 function pendingStartAnswer(mailbox: GuestMailbox, pending: PendingStart, call: CallContext): unknown {
+  // About a closed seat: the session may be in another meeting by now, whose wake-up this answer must not carry.
+  if (startSeatClosed(mailbox, pending)) call.noWake = true
   // An open meeting's id is a start's answer even before the start is over: the wake-up and tab hooks follow it.
   if (startOpened(mailbox, pending)) { call.startAnswer = true; call.startSeat = pending.seatId }
   return toolText(pendingStartText(mailbox, pending))
@@ -607,6 +611,7 @@ async function answerStart(sessions: GuestMcpSessions, session: Session, mailbox
   if (pending.delivered || pending.claimedBy !== null) return toolText('Your meeting_start was answered in your other call: read that answer.')
   if (pending.settled) {
     // The meeting it opened closed before its answer could be given.
+    call.noWake = true
     const seat = pending.seatId ? mailbox.seat(pending.seatId) : null
     return toolText(seat && seat.closed !== null ? mailbox.closing(seat) : 'The meeting your meeting_start opened is no longer this session\'s.')
   }
@@ -796,9 +801,13 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
       const own = pending.seatId ? mailbox.seat(pending.seatId) : null
       if (own && own.closed !== null) {
         if (session.start === pending) session.start = null
+        call.noWake = true
         return toolText(mailbox.closing(own))
       }
-      if (pending.seatId !== null && session.seatId !== pending.seatId) return toolText('The meeting your meeting_start opened is no longer this session\'s.')
+      if (pending.seatId !== null && session.seatId !== pending.seatId) {
+        call.noWake = true
+        return toolText('The meeting your meeting_start opened is no longer this session\'s.')
+      }
     }
     if (remaining !== undefined && remaining < 1) return toolText(`Nothing yet. Call meeting_next again; ${GUEST_STAY_IN_TURN}.`)
   } else if (pending && session.starting && !startOpened(mailbox, pending)) {

@@ -18,7 +18,7 @@ const REPLY_SENT = `Reply sent. Call meeting_next for the next message; ${STAY}.
 const JOIN_FIRST = 'Call meeting_join first, with the meeting id or invitation the person gave you, or meeting_start to host a meeting. After a restart, pass the seat key you were given as the invitation.'
 
 /** A hub with a host, guests wired to it as main wires them, and an MCP client talking to `handleMcpMessage`. */
-function meeting(): {
+function meeting(ids: string[] = []): {
   hub: MeetingHub; mailbox: GuestMailbox; deps: GuestDeps; sessions: GuestMcpSessions; files: Map<string, string>; toHost: string[]
   rpc(sessionId: string | undefined, method: string, params?: unknown, id?: number | null): Promise<McpAnswer>
   tool(sessionId: string, name: string, args?: Record<string, unknown>): Promise<{ text: string; isError: boolean }>
@@ -37,7 +37,7 @@ function meeting(): {
     changed: () => mailbox.closeEnded((id) => hub.isOpen(id)),
     notify: () => {},
     sessionIdOf: (tabId) => tabId,
-  }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), realTimers, () => 'K7QF')
+  }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), realTimers, () => ids.shift() ?? 'K7QF')
   const deps: GuestDeps = {
     ready: () => true,
     isOpen: (id) => hub.isOpen(id),
@@ -1302,4 +1302,22 @@ test('a meeting_next waiting on reviewer preparation that ends just after its me
   const polled = await polling
   assert.doesNotMatch(polled.text, /^Nothing yet|still starting|is open/, polled.text)
   assert.equal(polled.text, mailbox.seat(seat.id)!.closed)
+})
+
+test('a poll about a closed meeting does not carry the wake-up of the meeting the session opened since (#314)', async () => {
+  const { hub, mailbox, deps } = meeting(['K7QF', 'M2NB'])
+  const prepared = held<string>()
+  let reviewerStarts = 0
+  const desk = starts(mailbox, { ...deps, startReviewers: () => { reviewerStarts++; return reviewerStarts === 1 ? prepared.promise : Promise.resolve('') } }, 40, true)
+  const host = await desk.open('claude-code')
+  assert.match((await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true })).text, /^Meeting K7QF is open\./)
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 20 })
+  await soon(20)
+  const first = mailbox.seatsOf('K7QF').find((seat) => seat.kind === 'host')!
+  hub.end(first.id)
+  const second = await desk.call(host, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })
+  assert.match(second.text, /^Meeting M2NB is open\./)
+  const polled = await polling
+  assert.equal(polled.text, mailbox.seat(first.id)!.closed, 'only the closed meeting\'s text, with no wake-up for M2NB')
+  prepared.settle('')
 })
