@@ -1995,3 +1995,43 @@ test('a call whose time runs out, or that is cancelled, as the person allows its
     assert.equal(reads, 0, 'no read was started for a cancelled call')
   }
 })
+
+test('a cancelled call opens no consent window, for its changes or for the meeting\'s (#355)', async () => {
+  // A host's round, cancelled while the desktop looks up its folder, before the window opens.
+  {
+    const { mailbox, deps } = meeting()
+    const lookup = held<void>()
+    let windows = 0
+    const d: GuestDeps = { ...deps, answerMs: () => 10_000, approveChanges: async (_seat, wanted) => { await lookup.promise; if (wanted && !wanted()) return 'busy'; windows++; return 'denied' } }
+    const desk = starts(mailbox, d, 10_000)
+    const host = await desk.open('codex')
+    await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+    const gone = new AbortController()
+    const round = desk.call(host, 'meeting_round', { post: 'Plan v2', changes: true }, gone.signal)
+    await soon()
+    gone.abort()
+    lookup.settle()
+    assert.match((await round).text, /cancelled/)
+    await soon()
+    assert.equal(windows, 0, 'no window, so no "no" that would mute the next request for the folder')
+  }
+  // A reviewer's look at the changes, cancelled as the material comes in.
+  {
+    const { hub, mailbox, deps } = meeting()
+    let windows = 0
+    const gone = new AbortController()
+    const d: GuestDeps = {
+      ...deps,
+      answerMs: () => 10_000,
+      material: (id, name, round) => { const got = deps.material(id, name, round); void got.then(() => gone.abort()); return got },
+      approveMaterial: async (_seat, wanted) => { if (wanted && !wanted()) return 'busy'; windows++; return 'denied' },
+    }
+    const desk = starts(mailbox, d)
+    hub.start({ tabId: 'tab-host', title: 'fix login race', folder: ATTACH }, { topic: 'login', post: 'Plan v1', changes: 'diff --git a/login b/login\n+retry = 3\n' })
+    const reviewer = await desk.open('codex')
+    await desk.call(reviewer, 'meeting_join', { meeting: 'K7QF' })
+    assert.match((await desk.call(reviewer, 'meeting_show', { name: 'changes', round: 1 }, gone.signal)).text, /cancelled/)
+    await soon()
+    assert.equal(windows, 0, 'no window for a call that has gone')
+  }
+})
