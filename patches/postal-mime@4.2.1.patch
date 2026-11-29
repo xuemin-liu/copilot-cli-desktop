@@ -1,5 +1,5 @@
 diff --git a/dist/cjs/postal-mime.js b/dist/cjs/postal-mime.js
-index 18cbc21c7ef664ac8183248b289e7de5dca13d72..41a28a807a82b8cea0c400be143968c3fe8c2c8c 100644
+index 18cbc21c7ef664ac8183248b289e7de5dca13d72..45f3bcf3cc72fd0863a7665c1915dd4117ac7534 100644
 --- a/dist/cjs/postal-mime.js
 +++ b/dist/cjs/postal-mime.js
 @@ -48,8 +48,6 @@ function renderEntry(textEntry, textType, convert) {
@@ -11,51 +11,24 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..41a28a807a82b8cea0c400be143968c3
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -180,27 +178,23 @@ class PostalMime {
-     // back out: a part has to keep the line endings it was sent with, see PassThroughDecoder.
-     /** @internal */
-     readLine() {
--        let startPos = this.readPos;
--        let endPos = this.readPos;
--        while (this.readPos < this.av.length) {
--            const c = this.av[this.readPos++];
--            if (c !== 0x0d && c !== 0x0a) {
--                endPos = this.readPos;
--            }
--            if (c === 0x0a) {
--                return {
--                    bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
--                    lineBreak: this.av.subarray(endPos, this.readPos),
--                    done: this.readPos >= this.av.length
--                };
--            }
--        }
+@@ -195,12 +193,11 @@ class PostalMime {
+                 };
+             }
+         }
 -        // A message that ends without a line break still gets one after its last line, the
 -        // decoders write it out unless a boundary ended the part
-+        const startPos = this.readPos;
-+        const lf = this.av.indexOf(0x0a, startPos);
-+        if (lf === -1) {
-+            this.readPos = this.av.length;
-+            return {
-+                bytes: this.av.subarray(startPos),
-+                lineBreak: this.av.subarray(this.readPos),
-+                done: true
-+            };
-+        }
-+        // A multipart boundary owns only the actual line ending before it.
-+        const breakStart = lf > startPos && this.av[lf - 1] === 0x0d ? lf - 1 : lf;
-+        this.readPos = lf + 1;
++        // Preserve all remaining payload bytes at EOF without adding a line ending.
          return {
 -            bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
 -            lineBreak: LINE_FEED,
 -            done: this.readPos >= this.av.length
-+            bytes: this.av.subarray(startPos, breakStart),
-+            lineBreak: this.av.subarray(breakStart, this.readPos),
-+            done: this.readPos === this.av.length
++            bytes: this.av.subarray(startPos),
++            lineBreak: this.av.subarray(this.readPos),
++            done: true
          };
      }
      // Records a text part or a nested message under the node that selects it
-@@ -323,15 +317,8 @@ class PostalMime {
+@@ -323,15 +320,8 @@ class PostalMime {
                  if (node.contentType.parsed.params.method) {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
@@ -74,7 +47,7 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..41a28a807a82b8cea0c400be143968c3
              }
              // Regular attachments
 diff --git a/dist/esm/postal-mime.js b/dist/esm/postal-mime.js
-index 3bf437a165fa4050bf371a2970b4222c313143a9..587a13fff929e3dcce6d50afc6d7a3eacd107f15 100644
+index 3bf437a165fa4050bf371a2970b4222c313143a9..cd71e505cbcc166978ddc545353d1b499ca3805f 100644
 --- a/dist/esm/postal-mime.js
 +++ b/dist/esm/postal-mime.js
 @@ -41,8 +41,6 @@ function renderEntry(textEntry, textType, convert) {
@@ -86,51 +59,24 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..587a13fff929e3dcce6d50afc6d7a3ea
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -173,27 +171,23 @@ export default class PostalMime {
-     // back out: a part has to keep the line endings it was sent with, see PassThroughDecoder.
-     /** @internal */
-     readLine() {
--        let startPos = this.readPos;
--        let endPos = this.readPos;
--        while (this.readPos < this.av.length) {
--            const c = this.av[this.readPos++];
--            if (c !== 0x0d && c !== 0x0a) {
--                endPos = this.readPos;
--            }
--            if (c === 0x0a) {
--                return {
--                    bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
--                    lineBreak: this.av.subarray(endPos, this.readPos),
--                    done: this.readPos >= this.av.length
--                };
--            }
--        }
+@@ -188,12 +186,11 @@ export default class PostalMime {
+                 };
+             }
+         }
 -        // A message that ends without a line break still gets one after its last line, the
 -        // decoders write it out unless a boundary ended the part
-+        const startPos = this.readPos;
-+        const lf = this.av.indexOf(0x0a, startPos);
-+        if (lf === -1) {
-+            this.readPos = this.av.length;
-+            return {
-+                bytes: this.av.subarray(startPos),
-+                lineBreak: this.av.subarray(this.readPos),
-+                done: true
-+            };
-+        }
-+        // A multipart boundary owns only the actual line ending before it.
-+        const breakStart = lf > startPos && this.av[lf - 1] === 0x0d ? lf - 1 : lf;
-+        this.readPos = lf + 1;
++        // Preserve all remaining payload bytes at EOF without adding a line ending.
          return {
 -            bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
 -            lineBreak: LINE_FEED,
 -            done: this.readPos >= this.av.length
-+            bytes: this.av.subarray(startPos, breakStart),
-+            lineBreak: this.av.subarray(breakStart, this.readPos),
-+            done: this.readPos === this.av.length
++            bytes: this.av.subarray(startPos),
++            lineBreak: this.av.subarray(this.readPos),
++            done: true
          };
      }
      // Records a text part or a nested message under the node that selects it
-@@ -316,15 +310,8 @@ export default class PostalMime {
+@@ -316,15 +313,8 @@ export default class PostalMime {
                  if (node.contentType.parsed.params.method) {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
@@ -149,7 +95,7 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..587a13fff929e3dcce6d50afc6d7a3ea
              }
              // Regular attachments
 diff --git a/src/postal-mime.ts b/src/postal-mime.ts
-index 69e275de0c73e05e5707ecbf7f0d517108be6193..3a888190ede13156b8d393970a0cde4301a3b13b 100644
+index 69e275de0c73e05e5707ecbf7f0d517108be6193..2f19b1d5bdc75b7699477616b45c1701e418a0ca 100644
 --- a/src/postal-mime.ts
 +++ b/src/postal-mime.ts
 @@ -75,9 +75,6 @@ function renderEntry(textEntry: TextEntryItem, textType: TextType, convert: bool
@@ -162,55 +108,39 @@ index 69e275de0c73e05e5707ecbf7f0d517108be6193..3a888190ede13156b8d393970a0cde43
  const MAX_NESTING_DEPTH = 256;
  const MAX_HEADERS_SIZE = 2 * 1024 * 1024;
  // The depth limit does not bound the size of the tree. An empty part costs six bytes of
-@@ -288,31 +285,23 @@ export default class PostalMime {
-     // back out: a part has to keep the line endings it was sent with, see PassThroughDecoder.
-     /** @internal */
+@@ -290,14 +287,11 @@ export default class PostalMime {
      readLine(): { bytes: Uint8Array<ArrayBuffer>; lineBreak: Uint8Array<ArrayBuffer>; done: boolean } {
--        let startPos = this.readPos;
--        let endPos = this.readPos;
+         let startPos = this.readPos;
+         let endPos = this.readPos;
 -
--        while (this.readPos < this.av.length) {
--            const c = this.av[this.readPos++];
+         while (this.readPos < this.av.length) {
+             const c = this.av[this.readPos++];
 -
--            if (c !== 0x0d && c !== 0x0a) {
--                endPos = this.readPos;
--            }
+             if (c !== 0x0d && c !== 0x0a) {
+                 endPos = this.readPos;
+             }
 -
--            if (c === 0x0a) {
--                return {
--                    bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
--                    lineBreak: this.av.subarray(endPos, this.readPos),
--                    done: this.readPos >= this.av.length
--                };
--            }
--        }
--
+             if (c === 0x0a) {
+                 return {
+                     bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
+@@ -307,12 +301,11 @@ export default class PostalMime {
+             }
+         }
+ 
 -        // A message that ends without a line break still gets one after its last line, the
 -        // decoders write it out unless a boundary ended the part
-+        const startPos = this.readPos;
-+        const lf = this.av.indexOf(0x0a, startPos);
-+        if (lf === -1) {
-+            this.readPos = this.av.length;
-+            return {
-+                bytes: this.av.subarray(startPos),
-+                lineBreak: this.av.subarray(this.readPos),
-+                done: true
-+            };
-+        }
-+        // A multipart boundary owns only the actual line ending before it.
-+        const breakStart = lf > startPos && this.av[lf - 1] === 0x0d ? lf - 1 : lf;
-+        this.readPos = lf + 1;
++        // Preserve all remaining payload bytes at EOF without adding a line ending.
          return {
 -            bytes: new Uint8Array(this.buf, startPos, endPos - startPos),
 -            lineBreak: LINE_FEED,
 -            done: this.readPos >= this.av.length
-+            bytes: this.av.subarray(startPos, breakStart),
-+            lineBreak: this.av.subarray(breakStart, this.readPos),
-+            done: this.readPos === this.av.length
++            bytes: this.av.subarray(startPos),
++            lineBreak: this.av.subarray(this.readPos),
++            done: true
          };
      }
  
-@@ -455,15 +444,8 @@ export default class PostalMime {
+@@ -455,15 +448,8 @@ export default class PostalMime {
                      attachment.method = node.contentType.parsed.params.method.toString().toUpperCase().trim();
                  }
  

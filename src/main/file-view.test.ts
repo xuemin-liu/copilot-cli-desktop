@@ -202,16 +202,17 @@ test('calendar attachments keep their exact transfer-decoded bytes and sizes', a
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
-test('attachment bytes preserve actual line endings at EOF and before MIME boundaries', async () => {
+test('attachments preserve real EOF bytes and parse messages with doubled carriage returns', async () => {
   const { base, root } = await fixture()
   try {
     const path = join(root, 'endings.eml')
     const part = (mime: string, encoding: string) =>
       `Content-Type: ${mime}; charset=utf-8\r\nContent-Disposition: attachment; filename=notes.txt\r\nContent-Transfer-Encoding: ${encoding}\r\n\r\n`
-    const verify = async (source: string, expected: string): Promise<void> => {
+    const verify = async (source: string, expected: string, plain?: string): Promise<void> => {
       await writeFile(path, source)
       const file = await readFileView(root, 'endings.eml')
       assert.ok(file.status === 'ok' && file.kind === 'eml' && file.email)
+      if (plain !== undefined) assert.equal(file.email.plain.trim(), plain)
       const payload = Buffer.from(expected)
       assert.deepEqual(file.email.attachments, [{ name: 'notes.txt', size: payload.byteLength, openable: true }])
       const attachment = await readEmailAttachment(root, 'endings.eml', file.digest, 0)
@@ -227,7 +228,13 @@ test('attachment bytes preserve actual line endings at EOF and before MIME bound
         await verify(`Subject: Attachment\r\n${part(mime, encoding)}${raw}${ending}`, decoded + ending)
       }
     }
-    await verify(`Subject: Multipart\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n${part('text/plain', 'binary')}notes\r\r\n--b--`, 'notes\r')
+    await verify(`Subject: Attachment\r\n${part('text/plain', 'binary')}notes\r`, 'notes\r')
+    const multipart = [
+      'Subject: Multipart', 'Content-Type: multipart/mixed; boundary=b', '', '--b', 'Content-Type: text/plain', '',
+      'Body text', '--b', `${part('text/plain', '7bit')}notes`, '--b--', '',
+    ].join('\r\n')
+    await verify(multipart, 'notes', 'Body text')
+    await verify(multipart.replaceAll('\r\n', '\r\r\n'), 'notes', 'Body text')
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
