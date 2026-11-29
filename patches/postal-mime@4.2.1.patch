@@ -1,12 +1,12 @@
 diff --git a/dist/cjs/mime-node.js b/dist/cjs/mime-node.js
-index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..d4a82cf92afc5ad0192f89e8fa95a75b90228c44 100644
+index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..b7eb952a492539381ce2bc3c29fac350fa21f4d4 100644
 --- a/dist/cjs/mime-node.js
 +++ b/dist/cjs/mime-node.js
 @@ -59,6 +59,7 @@ const CONTENT_HEADERS = new Set([
  class MimeNode {
      constructor(options) {
          this.options = options;
-+        this.extraLineBreakCRs = 0;
++        this.lineBreakWidth = 2;
          this.postalMime = options.postalMime;
          // Counted across the whole message like the header size, nested message/rfc822
          // parts included, so that neither a multipart nor a forward can carry the budget
@@ -14,8 +14,8 @@ index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..d4a82cf92afc5ad0192f89e8fa95a75b
          switch (this.state) {
              case 'header': {
                  if (!line.length) {
-+                    // A doubled-CR header separator identifies the line ending used by this part.
-+                    this.extraLineBreakCRs = lineBreak.at(-1) === 0x0a ? Math.max(0, lineBreak.length - 2) : 0;
++                    // The header separator identifies the line ending used by this part.
++                    this.lineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
                      this.endHeaders();
                      return false;
                  }
@@ -23,8 +23,8 @@ index 74155be3ee2b09e9d0440d9adfef7e0a35c2bc66..d4a82cf92afc5ad0192f89e8fa95a75b
                  // becomes body, and the only time the decoder is released is finalize,
                  // which moves the state on to finished, so the guard only narrows the type
                  if (this.contentDecoder) {
-+                    // Preserve literal CRs before a standard multipart separator in unencoded data.
-+                    const payloadCRs = lineBreak.length - 2 - this.extraLineBreakCRs;
++                    // Keep CR bytes beyond the part line ending in the unencoded payload.
++                    const payloadCRs = lineBreak.length - this.lineBreakWidth;
 +                    if (payloadCRs > 0 && lineBreak.at(-1) === 0x0a && this.contentDecoder instanceof pass_through_decoder_js_1.default) {
 +                        line = new Uint8Array(line.buffer, line.byteOffset, line.byteLength + payloadCRs);
 +                        lineBreak = lineBreak.subarray(payloadCRs);
@@ -81,14 +81,14 @@ index 18cbc21c7ef664ac8183248b289e7de5dca13d72..ff98d6566806fef0d7ddc954cd03c634
              }
              // Regular attachments
 diff --git a/dist/esm/mime-node.js b/dist/esm/mime-node.js
-index 59c5fd195d6e58276e6957816d0653a8f7866ace..5b6895657cee74eae90ebcdb460d35ad3b950ab4 100644
+index 59c5fd195d6e58276e6957816d0653a8f7866ace..c76fb013715c0938b719465a4fd2607a74df8bf2 100644
 --- a/dist/esm/mime-node.js
 +++ b/dist/esm/mime-node.js
 @@ -54,6 +54,7 @@ const CONTENT_HEADERS = new Set([
  export default class MimeNode {
      constructor(options) {
          this.options = options;
-+        this.extraLineBreakCRs = 0;
++        this.lineBreakWidth = 2;
          this.postalMime = options.postalMime;
          // Counted across the whole message like the header size, nested message/rfc822
          // parts included, so that neither a multipart nor a forward can carry the budget
@@ -96,8 +96,8 @@ index 59c5fd195d6e58276e6957816d0653a8f7866ace..5b6895657cee74eae90ebcdb460d35ad
          switch (this.state) {
              case 'header': {
                  if (!line.length) {
-+                    // A doubled-CR header separator identifies the line ending used by this part.
-+                    this.extraLineBreakCRs = lineBreak.at(-1) === 0x0a ? Math.max(0, lineBreak.length - 2) : 0;
++                    // The header separator identifies the line ending used by this part.
++                    this.lineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
                      this.endHeaders();
                      return false;
                  }
@@ -105,8 +105,8 @@ index 59c5fd195d6e58276e6957816d0653a8f7866ace..5b6895657cee74eae90ebcdb460d35ad
                  // becomes body, and the only time the decoder is released is finalize,
                  // which moves the state on to finished, so the guard only narrows the type
                  if (this.contentDecoder) {
-+                    // Preserve literal CRs before a standard multipart separator in unencoded data.
-+                    const payloadCRs = lineBreak.length - 2 - this.extraLineBreakCRs;
++                    // Keep CR bytes beyond the part line ending in the unencoded payload.
++                    const payloadCRs = lineBreak.length - this.lineBreakWidth;
 +                    if (payloadCRs > 0 && lineBreak.at(-1) === 0x0a && this.contentDecoder instanceof PassThroughDecoder) {
 +                        line = new Uint8Array(line.buffer, line.byteOffset, line.byteLength + payloadCRs);
 +                        lineBreak = lineBreak.subarray(payloadCRs);
@@ -163,21 +163,21 @@ index 3bf437a165fa4050bf371a2970b4222c313143a9..07052f7a2bdda1b32af0858560928afc
              }
              // Regular attachments
 diff --git a/src/mime-node.ts b/src/mime-node.ts
-index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..f5dd0c6ab97f6a8159ec23494a344d82c3849d88 100644
+index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..6806a7f9921483ed5e01856b7a3a1a40e2734f97 100644
 --- a/src/mime-node.ts
 +++ b/src/mime-node.ts
 @@ -92,12 +92,14 @@ export default class MimeNode {
      contentDescription?: string | undefined;
      headers: Header[];
      rawHeaderLines: HeaderLine[];
-+    extraLineBreakCRs: number;
++    lineBreakWidth: number;
      contentDecoder: ContentDecoder | null;
      /** decoded body, set by finalize() */
      content: ArrayBuffer | null;
  
      constructor(options: MimeNodeOptions) {
          this.options = options;
-+        this.extraLineBreakCRs = 0;
++        this.lineBreakWidth = 2;
  
          this.postalMime = options.postalMime;
  
@@ -185,8 +185,8 @@ index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..f5dd0c6ab97f6a8159ec23494a344d82
          switch (this.state) {
              case 'header': {
                  if (!line.length) {
-+                    // A doubled-CR header separator identifies the line ending used by this part.
-+                    this.extraLineBreakCRs = lineBreak.at(-1) === 0x0a ? Math.max(0, lineBreak.length - 2) : 0;
++                    // The header separator identifies the line ending used by this part.
++                    this.lineBreakWidth = lineBreak.at(-1) === 0x0a ? lineBreak.length : 2;
                      this.endHeaders();
                      return false;
                  }
@@ -194,8 +194,8 @@ index 7dbef641024bb90a2fcb05581a9e0c66a862f4f8..f5dd0c6ab97f6a8159ec23494a344d82
                  // becomes body, and the only time the decoder is released is finalize,
                  // which moves the state on to finished, so the guard only narrows the type
                  if (this.contentDecoder) {
-+                    // Preserve literal CRs before a standard multipart separator in unencoded data.
-+                    const payloadCRs = lineBreak.length - 2 - this.extraLineBreakCRs;
++                    // Keep CR bytes beyond the part line ending in the unencoded payload.
++                    const payloadCRs = lineBreak.length - this.lineBreakWidth;
 +                    if (payloadCRs > 0 && lineBreak.at(-1) === 0x0a && this.contentDecoder instanceof PassThroughDecoder) {
 +                        line = new Uint8Array(line.buffer, line.byteOffset, line.byteLength + payloadCRs);
 +                        lineBreak = lineBreak.subarray(payloadCRs);

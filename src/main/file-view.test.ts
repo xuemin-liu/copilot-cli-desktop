@@ -236,9 +236,10 @@ test('attachments preserve real EOF bytes and parse messages with doubled carria
     for (const ending of ['', '\r', '\r\n']) {
       await verify(multipart('7bit', 'notes').trimEnd() + ending, 'notes', 'Body text')
     }
-    await verify(multipart('7bit', 'notes').replaceAll('\r\n', '\r\r\n'), 'notes', 'Body text')
-    await verify(multipart('binary', 'notes\r'), 'notes\r', 'Body text')
-    await verify(multipart('binary', 'notes\r').replaceAll('\r\n', '\r\r\n'), 'notes\r', 'Body text')
+    for (const newline of ['\n', '\r\n', '\r\r\n']) {
+      await verify(multipart('7bit', 'notes').replaceAll('\r\n', newline), 'notes', 'Body text')
+      await verify(multipart('binary', 'notes\r').replaceAll('\r\n', newline), 'notes\r', 'Body text')
+    }
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
