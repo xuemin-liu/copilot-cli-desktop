@@ -1618,3 +1618,74 @@ test('a round superseded by a newer post says so, even while it still waited on 
   assert.deepEqual(h.posts.map((post) => post.text), ['Plan v3'])
   allow.settle('denied')
 })
+
+test('a round whose time runs out between its read and its post posts nothing, and keeps the read for the retry (#355)', async () => {
+  const clock = handClock()
+  const mailbox = new GuestMailbox(clock.timers)
+  const { deps } = meeting()
+  const posts: string[] = []
+  let reads = 0
+  const git = held<string>()
+  const d: GuestDeps = {
+    ...deps, isOpen: () => true, answerMs: () => 100,
+    changes: () => { reads++; return git.promise },
+    post: (_seat, _kind, text) => { posts.push(text); return { ok: true, message: 'Round 2 is out.' } },
+  }
+  const { seat } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  mailbox.started(seat, 'K7QF')
+  const posting = handleGuestRequest(mailbox, d, seat, 'round', { text: 'Plan v2', changes: '1' })
+  clock.advance(99, false)
+  git.settle('diff\n')
+  await Promise.resolve()
+  clock.advance(2, false)
+  const answer = await posting
+  assert.equal(answer.ok, false)
+  assert.match(answer.message, /^Nothing was posted yet/)
+  assert.deepEqual(posts, [])
+  assert.equal((await handleGuestRequest(mailbox, d, seat, 'round', { text: 'Plan v2', changes: '1' })).ok, true)
+  assert.deepEqual(posts, ['Plan v2'])
+  assert.equal(reads, 1, 'the retry used the kept read')
+})
+
+test('a busy question is not put again for a call past its deadline, even before that call has cleaned up (#355)', async () => {
+  const clock = handClock()
+  const mailbox = new GuestMailbox(clock.timers)
+  const { seat } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  let asked = 0
+  const question = mailbox.question(seat, 'attach', async () => { asked++; return 'busy' }, clock.timers.now() + 4_000)
+  await soon()
+  clock.advance(4_100)
+  assert.equal(await question.answer, 'dropped')
+  assert.equal(asked, 1)
+})
+
+test('a superseded round reads no Git after the person allows it, so a retry reads afresh (#355)', async () => {
+  const allow = held<'allowed' | 'denied'>()
+  let reads = 0
+  const h = await openHost({ approve: () => allow.promise, answerMs: 300, changes: async () => { reads++; return `diff ${reads}\n` } })
+  const older = h.desk.call(h.host, 'meeting_round', { post: 'Plan v2', changes: true })
+  await soon()
+  assert.equal((await h.desk.call(h.host, 'meeting_round', { post: 'Plan v3' })).isError, false)
+  allow.settle('allowed')
+  assert.match((await older).text, /^Superseded by your newer call/)
+  assert.equal(reads, 0, 'no Git for a call that will not post')
+  assert.equal((await h.desk.call(h.host, 'meeting_round', { post: 'Plan v2', changes: true })).isError, false)
+  assert.deepEqual(h.posts.at(-1), { kind: 'round', text: 'Plan v2', changes: 'diff 1\n' })
+})
+
+test('a waiting invitation start binds nothing once the session joined anything meanwhile, even its own seat again (#355)', async () => {
+  const { mailbox, deps } = meeting(['M2NB', 'K7QF'])
+  const git = held<string>()
+  const desk = starts(mailbox, { ...deps, changes: () => git.promise }, 40)
+  const { token } = mailbox.invite('', 'Claude Code', null, { kind: 'host', folder: ATTACH })
+  await desk.call(await desk.open('claude-code'), 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  const slow = starts(mailbox, deps, 10_000)
+  const other = await slow.open('codex')
+  const own = keyOf((await slow.call(other, 'meeting_start', { topic: 'cache', post: 'Plan C', folder: ATTACH })).text)
+  const pending = slow.call(other, 'meeting_start', { invitation: token, topic: 'login race', post: 'Plan v1', changes: true })
+  await soon()
+  assert.match((await slow.call(other, 'meeting_join', { invitation: own })).text, /^Rejoined meeting M2NB as host/)
+  git.settle('diff')
+  assert.deepEqual(await pending, { text: 'This session started or joined another meeting while this call waited, so it was not bound to the meeting of this invitation.', isError: true })
+  assert.equal((await slow.call(other, 'meeting_status')).text, 'status of M2NB')
+})

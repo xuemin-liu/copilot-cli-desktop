@@ -185,7 +185,7 @@ const TOOL_COMMANDS: Record<string, GuestCommand> = {
  * `meeting_start` of this session is waiting (on the folder check or Git), so no other join or start may slip past the
  * one-meeting check meanwhile.
  */
-interface Session { seatId: string | null; usedAt: number; client: string | null; starting: boolean; prStarting: boolean; wakeAsks: number; wakeSeat: string | null; watchesSeen: number; seatKey: string | null; prHostKey: string | null; desktopTag: string | null; start: PendingStart | null }
+interface Session { seatId: string | null; usedAt: number; client: string | null; starting: boolean; prStarting: boolean; wakeAsks: number; wakeSeat: string | null; watchesSeen: number; seatKey: string | null; prHostKey: string | null; desktopTag: string | null; start: PendingStart | null; joins: number }
 
 /**
  * Clients cut a tool call off at about a minute (Copilot CLI's default is 30 s), and a start can wait on the person for as
@@ -265,7 +265,7 @@ export class GuestMcpSessions {
       this.sessions.delete(oldest)
     }
     const id = randomUUID()
-    this.sessions.set(id, { seatId: null, usedAt: this.now(), client, starting: false, prStarting: false, wakeAsks: 0, wakeSeat: null, watchesSeen: 0, seatKey: null, prHostKey: null, desktopTag, start: null })
+    this.sessions.set(id, { seatId: null, usedAt: this.now(), client, starting: false, prStarting: false, wakeAsks: 0, wakeSeat: null, watchesSeen: 0, seatKey: null, prHostKey: null, desktopTag, start: null, joins: 0 })
     return id
   }
 
@@ -717,6 +717,8 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
   }
   if (name.startsWith('meeting_')) detachClosedStart(session, mailbox)
   if (name === 'meeting_join' || name === 'meeting_start') {
+    // Counts every call that may bind the session to a seat: a call that waited binds only if none came since.
+    const joins = ++session.joins
     const pending = session.start
     // An invitation names its own start: only a start made with that same invitation is its retry, or hears about it.
     const named = typeof args.invitation === 'string' && args.invitation.trim() ? mailbox.seatOf(args.invitation.trim()) : null
@@ -755,11 +757,10 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     // Another call (another session, or the helper) is starting this invitation's meeting. This one waits for it without
     // taking the seat, then follows how it went: it binds only to a meeting that opened.
     if (name === 'meeting_start' && seat.kind === 'host' && seat.meetingId === '' && seat.closed === null && mailbox.startRunning(seat.id)) {
-      const before = { seatId: session.seatId, start: session.start }
       await mailbox.startDone(seat.id, sessions.startAnswerMs, signal)
       if (signal?.aborted) return toolText('The call was cancelled.', true)
-      // The session took another seat while this call waited (another start or join): it stays there.
-      if (session.seatId !== before.seatId || session.start !== before.start) {
+      // Another start or join of this session came while this call waited, whatever it bound: the session stays as it is.
+      if (session.joins !== joins) {
         return toolText('This session started or joined another meeting while this call waited, so it was not bound to the meeting of this invitation.', true)
       }
       if (seat.closed === null && seat.meetingId !== '') {
