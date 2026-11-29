@@ -441,7 +441,20 @@ export class CliQuotaService {
   }
 
   noteRegularTabOpened(cli: SessionCli): void {
-    if (!this.enabled || this.closed) return
+    if (this.closed) return
+    if (cli === 'claude' || cli === 'antigravity') {
+      const current = this.snapshots[cli]
+      if (!current.installed || current.staleReason === 'not-installed') {
+        this.snapshots[cli] = {
+          ...current,
+          installed: true,
+          staleReason: current.staleReason === 'not-installed' ? 'awaiting-session' : current.staleReason,
+        }
+        this.emitState()
+      }
+      return
+    }
+    if (!this.enabled) return
     if (cli === 'copilot' || cli === 'codex') {
       const snap = this.snapshots[cli]
       const stale = snap.source !== 'rpc' || snap.provisional || !snap.updatedAt
@@ -521,7 +534,18 @@ export class CliQuotaService {
       helpText: options.helpText,
       existingArgs: options.existingArgs,
     })
-    if (!result.prepared && result.skipReason && result.skipReason !== 'disabled') {
+    if (result.prepared) {
+      const current = this.snapshots[options.cli]
+      if (current.windows.length === 0 && (!current.installed || current.staleReason === 'not-installed' || current.staleReason === 'unsupported')) {
+        this.snapshots[options.cli] = {
+          ...current,
+          installed: true,
+          staleReason: 'awaiting-session',
+          error: null,
+        }
+        this.emitState()
+      }
+    } else if (result.skipReason && result.skipReason !== 'disabled') {
       const current = this.snapshots[options.cli]
       if (current.windows.length === 0) {
         this.snapshots[options.cli] = {

@@ -340,7 +340,7 @@ function startCliQuotaCollection(packageSmokeTest: boolean): void {
     },
     getOtherCliResolution: (cli, fresh) => otherCliResolution(cli, fresh),
     hasOpenRegularTab: (cli) => tabsState.tabs.some((tab) => !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli ?? 'copilot') === cli),
-    hasUnbridgedRunningTab: (cli) => tabsState.tabs.some((tab) => !tab.remote && !tab.tempReviewer && !tab.reviewer && tab.cli === cli && managedTabs.has(tab.id) && !activeQuotaSpawns.has(tab.id)),
+    hasUnbridgedRunningTab: (cli) => tabsState.tabs.some((tab) => !tab.remote && !tab.tempReviewer && !tab.reviewer && tab.cli === cli && managedTabs.has(tab.id) && !(cliQuotaService?.bridge.hasActiveUnretiredSpawnForTab(tab.id) ?? false)),
     onChange: broadcastCliQuotas,
     diagnostic: (message) => { void writeAppLog(`CLI Quota: ${message}`).catch(() => {}) },
     skipStartupDeferredRefresh: packageSmokeTest,

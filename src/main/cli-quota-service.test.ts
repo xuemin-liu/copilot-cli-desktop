@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { CliQuotaService, readLatestCodexRolloutSeed } from './cli-quota-service.js'
 import { evaluateCliQuotaSeverity, type CliQuotasState } from './cli-quota-types.js'
+import { CliStatuslineBridge } from './cli-statusline-bridge.js'
 import { CopilotRpcError } from './copilot-rpc.js'
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -316,6 +317,65 @@ test('re-enabling live quota tracking while a cancelled RPC is still settling st
       const snap = svc.snapshot().snapshots.copilot
       assert.equal(snap.source, 'rpc')
       assert.equal(snap.windows[0]?.usedPercent, 20)
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
+test('successful Antigravity launch marks installed/awaiting-session, and off/on with an open tab reports restart-required', async () => {
+  await withTempDir(async (dir) => {
+    const agyHome = join(dir, 'gemini', 'antigravity-cli')
+    const cwd = join(dir, 'repo')
+    await mkdir(agyHome, { recursive: true })
+    await mkdir(cwd, { recursive: true })
+    const openTabs = new Map<string, 'claude' | 'antigravity'>()
+    let svc!: CliQuotaService
+    svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => [...openTabs.values()].some((c) => c === cli),
+      // Mirrors main.ts: check bridge.hasActiveUnretiredSpawnForTab rather than cleanup map membership.
+      hasUnbridgedRunningTab: (cli) => [...openTabs.entries()].some(([tabId, c]) => c === cli && !svc.bridge.hasActiveUnretiredSpawnForTab(tabId)),
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      createBridge: (onTelemetry) => new CliStatuslineBridge(dir, onTelemetry, {
+        findNode: async () => process.execPath,
+      }),
+    })
+    await svc.start()
+    try {
+      const prep = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-agy-1',
+        cli: 'antigravity',
+        cwd,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: 'Usage: agy [options]\n  --settings <path>',
+        existingArgs: [],
+      })
+      assert.ok(prep.prepared)
+      openTabs.set('tab-agy-1', 'antigravity')
+      svc.noteRegularTabOpened('antigravity')
+
+      // Fresh successful launch must report installed + awaiting-session (never not-installed).
+      const initial = svc.snapshot().snapshots.antigravity
+      assert.equal(initial.installed, true)
+      assert.equal(initial.staleReason, 'awaiting-session')
+
+      // Off -> On retires the existing tab's bridge token while the tab stays open.
+      await svc.setEnabled(false)
+      await svc.setEnabled(true)
+      svc.noteTabActivityCompleted('tab-agy-1', 'antigravity')
+
+      const afterToggle = svc.snapshot().snapshots.antigravity
+      assert.equal(afterToggle.installed, true)
+      assert.equal(afterToggle.staleReason, 'restart-required')
+
+      await prep.prepared.cleanupFiles()
     } finally {
       await svc.stop()
     }
