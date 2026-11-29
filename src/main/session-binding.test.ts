@@ -127,6 +127,43 @@ test('failed and unanchored process discovery backs off without preventing a new
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('closing a retained conversation makes delivery ready again, also from the cached inventory the periodic sweep uses (#351)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'session-binding-recovered-'))
+  let now = 1_000_000
+  const reader = new SessionBindingReader(root, 10, async () => new Set([10, 11]), () => true, { now: () => now })
+  try {
+    for (const id of [A, B]) {
+      await mkdir(join(root, id))
+      await writeFile(join(root, id, 'events.jsonl'), line('session.start', { sessionId: id, startTime: new Date().toISOString() }))
+      await writeFile(join(root, id, 'inuse.11.lock'), '')
+    }
+    assert.deepEqual(await reader.read(B, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false })
+    assert.deepEqual(await reader.read(B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false })
+    const modified = (await stat(root)).mtimeMs
+    await rm(join(root, A, 'inuse.11.lock'))
+    assert.equal((await stat(root)).mtimeMs, modified, 'closing a conversation leaves the store directory unchanged')
+    now += 10_000
+    assert.deepEqual(await reader.read(B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: true }, 'the cached inventory is rechecked lock by lock')
+    assert.deepEqual(await reader.read(B, undefined, true), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: true })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('closing the conversation in the meeting instead moves the binding to the one left (#351)', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'session-binding-host-closed-'))
+  const reader = new SessionBindingReader(root, 10, async () => new Set([10, 11]), () => true)
+  try {
+    for (const id of [A, B]) {
+      await mkdir(join(root, id))
+      await writeFile(join(root, id, 'events.jsonl'), line('session.start', { sessionId: id, startTime: new Date().toISOString() }))
+      await writeFile(join(root, id, 'inuse.11.lock'), '')
+    }
+    assert.deepEqual(await reader.read(B, B), { kind: 'bound', sessionId: B, ownerPid: 11, deliveryReady: false })
+    await rm(join(root, B, 'inuse.11.lock'))
+    // The tab follows A, and its meeting seat goes with B: the recovery step says to keep the conversation in the meeting.
+    assert.deepEqual(await reader.read(B), { kind: 'bound', sessionId: A, ownerPid: 11, deliveryReady: true })
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('an unavailable inventory keeps a verified known session observable with automatic delivery paused', async () => {
   const root = await mkdtemp(join(tmpdir(), 'session-binding-skipped-'))
   const reader = new SessionBindingReader(root, 10, async () => new Set([10, 11]), () => true, {

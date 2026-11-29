@@ -188,6 +188,40 @@ test('automatic delivery rechecks retained sessions without a helper hint and in
   } finally { await session.stop(); await rm(home, { recursive: true, force: true }) }
 })
 
+test('the periodic binding sweep makes a retained-session tab ready again once the other conversation closes (#351)', async context => {
+  const { mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const home = await mkdtemp(join(tmpdir(), 'pty-retained-recovery-'))
+  const root = join(home, 'session-state')
+  const a = '11111111-1111-4111-8111-111111111111', b = '22222222-2222-4222-8222-222222222222'
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const pty = new FakePty(); pty.pid = 0
+  const session = new PtySession({ file: 'copilot', args: [], cwd: home, env: { COPILOT_HOME: home }, spawnPty: fakeSpawnPty(pty),
+    sessionId: a, monitorSessionPermissions: true,
+    sessionBindingReader: new SessionBindingReader(root, 10, async () => new Set([10, 11]), () => true) })
+  const settle = async (): Promise<void> => { for (let turn = 0; turn < 50; turn++) await new Promise(resolve => setImmediate(resolve)) }
+  try {
+    for (const id of [a, b]) {
+      await mkdir(join(root, id), { recursive: true })
+      await writeFile(join(root, id, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString() } }) + '\n')
+      await writeFile(join(root, id, 'inuse.11.lock'), '')
+    }
+    await session.start()
+    await session.refreshSessionRecords(a)
+    assert.equal(session.sessionBindingReady, false, 'two retained conversations pause automatic delivery')
+    assert.equal((await session.prepareMeetingDelivery(a))(), false)
+    await rm(join(root, b, 'inuse.11.lock'))
+    context.mock.timers.tick(29_000)
+    await settle()
+    assert.equal(session.sessionBindingReady, false, 'nothing re-reads the binding before the sweep')
+    context.mock.timers.tick(1_000)
+    for (let attempt = 0; attempt < 20 && !session.sessionBindingReady; attempt++) await settle()
+    assert.equal(session.sessionBindingReady, true, 'the sweep sees the other conversation closed, without a helper call')
+    assert.equal((await session.prepareMeetingDelivery(a))(), true, 'the fresh pre-delivery check agrees')
+  } finally { await session.stop(); context.mock.timers.reset(); await rm(home, { recursive: true, force: true }) }
+})
+
 test('initial no-lock delivery requires a deterministic untouched launch and fresh unambiguous process/store evidence', async () => {
   const { mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises')
   const { tmpdir } = await import('node:os')

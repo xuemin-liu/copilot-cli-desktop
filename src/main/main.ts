@@ -3698,7 +3698,28 @@ const MEETING_BEHIND_TURN_NOTICE_MS = 5 * 60_000
 const LOST_DELIVERY_REASON = 'A message to it may not have arrived. Choose Send again or Discard in Handoffs.'
 /** A recalled prompt is left alone this long, in case the person is still looking through their history. */
 const RECALLED_PROMPT_QUIET_MS = 5_000
-const MEETING_RETAINED_SESSIONS = 'Close the other running conversations in the Copilot CLI sidebar to receive meeting messages in this conversation.'
+// Closing the conversation in the meeting moves this tab to the one left, which leaves the meeting: say which to keep.
+const MEETING_RETAINED_SESSIONS = 'Keep the conversation in this meeting open, and close the other running conversations in the Copilot CLI sidebar: closing the one in this meeting leaves the meeting.'
+/** The store could not be listed, so the other conversations are not known to exist: nothing for the person to close. */
+const MEETING_VERIFYING_SESSION = 'The desktop is still verifying this conversation.'
+
+/**
+ * Why meeting messages cannot be typed into this tab's conversation now: several conversations retained by its CLI (the
+ * person closes the others), or one not verified yet (the desktop retries). Null when they can be typed.
+ */
+function meetingRecipientPause(session: PtySession): 'retained' | 'verifying' | null {
+  if (session.sessionBindingReady) return null
+  const binding = session.bindingDiagnostic
+  return binding.kind === 'bound' && !binding.deliveryReady && session.bindingOwnershipDiagnostic?.failure !== 'session-inventory-unavailable'
+    ? 'retained' : 'verifying'
+}
+
+/** What a host or reviewer agent tells the person when the conversation it is in cannot be sent meeting messages yet. */
+function meetingPauseForPerson(pause: 'retained' | 'verifying'): string {
+  return pause === 'retained'
+    ? `Automatic meeting messages are paused. ${MEETING_RETAINED_SESSIONS}`
+    : `Automatic meeting messages are paused until the desktop verifies this conversation.`
+}
 
 /**
  * Why a session cannot take a meeting's message now, in words for the person. Every refusal on the way to typing ends up as
@@ -3717,7 +3738,7 @@ function meetingBlockReason(tabId: string): string | null {
   if (draft.typed) return 'Its prompt box may hold text. Send it, or clear it with Ctrl+C, and the message goes in.'
   if (session.activity !== 'idle' && session.activity !== null) return 'It is still working on another turn.'
   const binding = session.bindingDiagnostic
-  if (binding.kind === 'bound' && !binding.deliveryReady) return MEETING_RETAINED_SESSIONS
+  if (binding.kind === 'bound' && !binding.deliveryReady) return meetingRecipientPause(session) === 'retained' ? MEETING_RETAINED_SESSIONS : MEETING_VERIFYING_SESSION
   if (session.sessionBindingPending) return 'Its session is changing.'
   if (workflowDestinationBlocked(tab.lastSessionId)) return tab.lastSessionId ? 'An earlier message to it may not have arrived. Choose Send again or Discard in Handoffs.' : 'Its session has not started yet. Send it a first prompt.'
   if (!session.bracketedPaste) return 'Its prompt is not ready for a message yet.'
@@ -7043,13 +7064,14 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         }
         session.commitSessionBinding()
         joinMeetingFromPrompt(tabId, join, reader.usage)
-        return { ok: true, message: `Joined meeting ${join.id} as a reviewer.${session.sessionBindingReady ? '' : ` ${MEETING_RETAINED_SESSIONS}`}` }
+        const pause = meetingRecipientPause(session)
+        return { ok: true, message: `Joined meeting ${join.id} as a reviewer.${pause ? ` Tell the person this, then end your turn: "${meetingPauseForPerson(pause)}"` : ''}` }
       }
       case 'start': {
         const session = callerSession
         if (!session || managedTabs.get(tabId)?.session !== session || session.status !== 'running') return { ok: false, message: 'This session is not running. Resume it from the desktop.' }
         if (request.sessionId === undefined && !session.sessionBindingReady) {
-          return { ok: false, message: 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI or close the other sessions in this tab, then ask again.' }
+          return { ok: false, message: 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.' }
         }
         // Only the person starts a meeting: the prompt this session is answering must be theirs, not a meeting message.
         const reader = meetingReader(tabId)
@@ -7064,13 +7086,17 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         session.commitSessionBinding()
         const meeting = meetingHub.start(meetingParty(tabId), { topic: request.topic, post: request.text, changes: request.changes }, meetingReader(tabId).usage)
         linkTaskContext(tabId,{meetingId:meeting.id})
-        const paused = session.sessionBindingReady ? '' : ' Automatic meeting messages are paused: close the other retained CLI sessions in this tab to receive them safely.'
+        const pause = meetingRecipientPause(session)
+        // No reply can arrive until the person acts (or the desktop verifies), and only the agent's answer reaches them now.
+        const nextStep = (tell: string): string => pause
+          ? `${tell}, and tell them this: "${meetingPauseForPerson(pause)}" Then end your turn; the replies arrive as your next message once messages can be sent to this conversation.`
+          : `${tell}, then end your turn; the replies arrive as your next message.`
         if (request.reviewers === true) {
           // Called at once, before anything is awaited: the first round is held from the moment the meeting exists.
           const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hasChanges: request.changes !== null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
-          return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} Tell the person the meeting id, then end your turn; the replies arrive as your next message.${paused}` }
+          return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
         }
-        return { ok: true, message: `Meeting ${meeting.id} is open. Tell the person to say "join meeting ${meeting.id}" in each session that should review it, then end your turn; the replies arrive as your next message.${paused}` }
+        return { ok: true, message: `Meeting ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should review it`)}` }
       }
       case 'round':
       case 'propose-close': {

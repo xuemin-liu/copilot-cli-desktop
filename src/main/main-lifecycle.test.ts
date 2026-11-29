@@ -136,6 +136,8 @@ interface Harness {
   followupReadyFor(tabId:string):boolean
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string): Promise<MeetingResponse>
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
+  /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
+  configureBindingWithoutInventory(tabId: string, rootPid: number, ownedPids: number[]): void
   bindingReader(tabId: string): Pick<SessionBindingReader, 'read'>
   refreshRecords(tabId: string): Promise<void>
   queueMeetingDelivery(tabId: string, kind: 'post' | 'add-dir',text?:string): void
@@ -748,6 +750,8 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             ...(sessionId === undefined ? {} : { sessionId }) }),
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(envOverride ?? process.env), rootPid, async () => new Set(pids), () => true); },
+          configureBindingWithoutInventory: (tabId, rootPid, pids) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
+            copilotSessionRoot(process.env), rootPid, async () => new Set(pids), () => true, { list: async () => { throw new Error("store unavailable") } }); },
           bindingReader: (tabId) => managedTabs.get(tabId).session.bindingReader,
           refreshRecords: (tabId) => managedTabs.get(tabId).session.refreshSessionRecords(),
           queueMeetingDelivery: (tabId, kind,text='automatic meeting material') => { meetingOutbox.forget(tabId); meetingOutbox.enqueue(tabId, { meetingId: 'TEST', round: 1, kind, text }); },
@@ -1017,6 +1021,7 @@ test('meeting start safely follows A to B to A within the same tab and PTY, incl
     const started = await harness.meetingCommand(tab.id, 'start', b)
     assert.equal(started.ok, true, started.message)
     assert.match(started.message, /Automatic meeting messages are paused/, 'retained sessions cannot receive misdirected terminal input')
+    assert.match(started.message, /tell them this: "Automatic meeting messages are paused\. Keep the conversation in this meeting open, and close the other running conversations in the Copilot CLI sidebar/, 'the agent relays which conversation to keep')
     assert.equal((await harness.meetingCommand(tab.id, 'end', a)).ok, false, 'stale background controls cannot close B\'s meeting')
     await harness.meetingCommand(tab.id, 'end', b)
   }
@@ -1081,7 +1086,7 @@ test('a live join after /resume registers the resumed conversation and delivers 
   await appendFile(sessionPath(FORK), line('user.message', { content: prompt, interactionId: 'join' }))
   const joined = await joinResumedConversation()
   assert.equal(joined.ok, true, joined.message)
-  assert.match(joined.message, /Close the other running conversations/)
+  assert.match(joined.message, /Tell the person this, then end your turn: "Automatic meeting messages are paused\. Keep the conversation in this meeting open, and close the other running conversations in the Copilot CLI sidebar: closing the one in this meeting leaves the meeting\."/)
   const joinedState = await harness.request('desktop:get-state')
   assert.equal(joinedState.tabs.find(tab => tab.id === tabId)?.lastSessionId, FORK)
   assert.deepEqual(joinedState.meetings![0]!.participants.map(({ tabId, role }) => ({ tabId, role })), [{ tabId, role: 'correctness reviewer' }])
@@ -1105,6 +1110,109 @@ test('a live join after /resume registers the resumed conversation and delivers 
   }, written => written.some(text => text.includes('Review this proposal from the host')), 'meeting material reaches the resumed conversation')
   assert.equal(harness.spawns.length, 2, 'the host and reviewer still use their original PTY processes')
   assert.equal(terminal.stopped, false)
+}))
+
+test('a host whose CLI retains another conversation gets the round digest once that conversation is closed (#351)', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
+  const lockPath = (id: string, pid: number) => join(dirname(sessionPath(id)), `inuse.${pid}.lock`)
+  const writeSession = async (id: string, events = ''): Promise<void> => {
+    await mkdir(dirname(sessionPath(id)), { recursive: true })
+    await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime: new Date().toISOString() }) + events)
+  }
+
+  const host = await h.createMain()
+  const hostId = host.activeTabId!
+  const hostSessionId = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
+  const hostSpawn = h.spawns[0]!
+  await writeSession(hostSessionId, line('user.message', { content: 'Start a review meeting', interactionId: 'host-start' }))
+  await writeFile(lockPath(hostSessionId, 7700), '')
+  // The conversation the person left with /resume: the same CLI keeps it running in its sidebar.
+  await writeSession(FORK)
+  await writeFile(lockPath(FORK, 7700), '')
+  h.configureBinding(hostId, 7700, [7700])
+  await h.refreshRecords(hostId)
+  const started = await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')
+  assert.equal(started.ok, true, started.message)
+  assert.match(started.message, /Keep the conversation in this meeting open/)
+  const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
+  await appendFile(sessionPath(hostSessionId),
+    line('assistant.turn_start', { turnId: 'host-1' }) +
+    line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
+    line('assistant.turn_end', { turnId: 'host-1' }))
+  await h.refreshRecords(hostId)
+  hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await pause(1600)
+  await h.pumpMeetingDelivery()
+
+  const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
+  const reviewerId = reviewer.activeTabId!
+  const reviewerSessionId = reviewer.tabs.find(tab => tab.id === reviewerId)!.lastSessionId!
+  const reviewerSpawn = h.spawns[1]!
+  await writeSession(reviewerSessionId, line('user.message', { content: `join meeting ${meetingId}`, interactionId: 'rev-join' }))
+  await writeFile(lockPath(reviewerSessionId, 7701), '')
+  h.configureBinding(reviewerId, 7701, [7701])
+  await h.refreshRecords(reviewerId)
+  assert.equal((await h.meetingCommand(reviewerId, 'join', reviewerSessionId)).ok, true)
+  await appendFile(sessionPath(reviewerSessionId),
+    line('assistant.turn_start', { turnId: 'rev-join-1' }) +
+    line('assistant.message', { interactionId: 'rev-join', phase: 'final_answer', content: 'Joined.' }) +
+    line('assistant.turn_end', { turnId: 'rev-join-1' }))
+  await h.refreshRecords(reviewerId)
+  reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await pause(1600)
+  await waitFor(async () => {
+    await h.pumpMeetingDelivery()
+    return reviewerSpawn.written
+  }, written => written.some(chunk => chunk.includes('Initial plan')), 'the reviewer, alone in its CLI, gets round 1')
+  await appendFile(sessionPath(reviewerSessionId),
+    line('user.message', { content: `[meeting ${meetingId} · round 1 · from the desktop]\nReview`, interactionId: 'rev-r1' }) +
+    line('assistant.turn_start', { turnId: 'rev-r1' }) +
+    line('assistant.message', { interactionId: 'rev-r1', phase: 'final_answer', content: 'Four agreed findings.' }) +
+    line('assistant.turn_end', { turnId: 'rev-r1' }))
+  await h.refreshRecords(reviewerId)
+  assert.equal((await h.request('desktop:get-state')).meetings![0]!.stage, 'host')
+
+  await h.pumpMeetingDelivery()
+  await pause(2300)
+  await h.pumpMeetingDelivery()
+  assert.ok(!hostSpawn.written.some(chunk => chunk.includes('Four agreed findings.')), 'nothing is typed while the CLI holds two conversations')
+  await waitFor(() => readFile(join(directory, 'meetings', meetingId, 'transcript.md'), 'utf8').catch(() => ''),
+    transcript => transcript.includes('Four agreed findings.'), 'the reply is recorded while delivery waits')
+
+  // The person closes the other conversation in the sidebar. The refresh is explicit here; the PTY's own 30 s timer is
+  // covered in pty-session.test.ts.
+  await rm(lockPath(FORK, 7700))
+  await h.refreshRecords(hostId)
+  hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await pause(1600)
+  await waitFor(async () => {
+    await h.pumpMeetingDelivery()
+    return (await h.request('desktop:get-state')).workflowDeliveries?.find(d => d.scope === `meeting/${meetingId}` && d.sessionId === hostSessionId && d.state !== 'cancelled')?.state
+  }, state => state === 'submitted', 'the queued digest is typed and submitted')
+  assert.equal(hostSpawn.written.filter(chunk => chunk.includes('Four agreed findings.')).length, 1, 'the digest is typed once')
+  assert.equal(h.spawns.length, 2, 'the host keeps its PTY')
+}))
+
+test('a conversation whose session store could not be listed is not told to close other conversations (#351)', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const host = await h.createMain()
+  const hostId = host.activeTabId!
+  const hostSessionId = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
+  const folder = join(directory, 'session-state', hostSessionId)
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'events.jsonl'), line('session.start', { sessionId: hostSessionId, startTime: new Date().toISOString() })
+    + line('user.message', { content: 'Start a review meeting', interactionId: 'host-start' }))
+  await writeFile(join(folder, 'inuse.7700.lock'), '')
+  h.configureBindingWithoutInventory(hostId, 7700, [7700])
+  await h.refreshRecords(hostId)
+  const started = await h.meetingCommand(hostId, 'start', hostSessionId)
+  assert.equal(started.ok, true, started.message)
+  assert.match(started.message, /tell them this: "Automatic meeting messages are paused until the desktop verifies this conversation\."/)
+  assert.doesNotMatch(started.message, /sidebar/, 'no other conversation is known to exist')
 }))
 
 test('an overlapping stale control cannot close the meeting accepted by another retained session', async () => fixture(async (harness, directory) => {
