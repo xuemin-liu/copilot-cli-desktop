@@ -144,7 +144,9 @@ export class PromptDraft {
       // command's dialog shows its hints, when only keys that move through a dialog went in since the command. Anything typed
       // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
       const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && sentNothing
-      const toDialog = this.pickerShowing || inDialog || this.answeringApproval
+      // The approval is read from the screen's text, which ordinary output can match: typed text may have gone to the prompt.
+      const answersApproval = this.answeringApproval && !this.typedSinceEnter && !prefix
+      const toDialog = this.pickerShowing || inDialog || answersApproval
       this.answeringApproval = false
       this.typedSinceEnter = false
       this.recallDepth = 0

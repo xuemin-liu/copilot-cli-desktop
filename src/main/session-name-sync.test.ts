@@ -591,3 +591,20 @@ test('an Up taken as a recall before hints appear keeps its Enter counted once t
   draft.promptRecorded(join)
   assert.equal(draft.afterCommand, true, 'that record may be the recalled join\'s')
 })
+
+test('only a bare Enter answers an approval read from the screen: a command typed there counts as sent (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const falsePositive = new PromptDraft()
+  falsePositive.suppressContext()
+  falsePositive.note(join, 1000); falsePositive.note('\r', 1001)
+  falsePositive.note(join, 1002); falsePositive.note('\r', 1003)
+  falsePositive.promptRecorded(join)
+  assert.equal(falsePositive.afterCommand, true, 'the badge may have been ordinary output, and the first join sent')
+
+  const answered = new PromptDraft()
+  answered.suppressContext()
+  answered.note('\x1b[B', 1000); answered.note('\r', 1001)
+  answered.note(join, 1002); answered.note('\r', 1003)
+  answered.promptRecorded(join)
+  assert.equal(answered.afterCommand, false, 'Down and Enter answered the approval, and the join owns its record')
+})
