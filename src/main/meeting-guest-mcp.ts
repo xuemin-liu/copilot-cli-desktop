@@ -226,6 +226,8 @@ interface CallContext {
   receipt: PendingStart | null
   /** The answer is a start's (its meeting is open): the wake-up and tab hooks treat the call as `meeting_start`. */
   startAnswer: boolean
+  /** The seat a start answer without a receipt is about (an early open text, or a retry's), to check before it is sent. */
+  startSeat: string | null
 }
 
 /** The `tab` query of the address the desktop gives an agent it runs in one of its own tabs: which tab its seat shows on. */
@@ -324,7 +326,7 @@ export async function handleMcpMessage(
     case 'tools/call': {
       const name = typeof params.name === 'string' ? params.name : ''
       const args = isRecord(params.arguments) ? params.arguments : {}
-      const call: CallContext = { claim: Symbol('call'), receipt: null, startAnswer: false }
+      const call: CallContext = { claim: Symbol('call'), receipt: null, startAnswer: false, startSeat: null }
       const result = await callTool(sessions, session, mailbox, deps, name, args, signal, call)
       // A start's answer, however it came (a late start's answer through meeting_status, say), is answered as a start's.
       const effective = call.receipt !== null || call.startAnswer ? 'meeting_start' : name
@@ -347,21 +349,21 @@ export async function handleMcpMessage(
         if (call.receipt) call.receipt.claimedBy = null
         return { status: 200, body: { jsonrpc: '2.0', id, result } }
       }
-      let answer = result
-      if (call.receipt) {
-        const receipt = call.receipt
-        receipt.claimedBy = null
-        // The tab lookup awaited: the meeting may have closed, or the session moved on, since the answer was taken.
-        const opened = !(isRecord(result) && result.isError === true)
-        const own = receipt.seatId ? mailbox.seat(receipt.seatId) : null
-        if (opened && (!own || own.closed !== null || session.seatId !== own.id)) {
-          if (session.start === receipt) session.start = null
-          answer = toolText(own && own.closed !== null ? mailbox.closing(own) : 'The meeting your meeting_start opened is no longer this session\'s.')
-          return { status: 200, body: { jsonrpc: '2.0', id, result: answer } }
+      const receipt = call.receipt
+      if (receipt) receipt.claimedBy = null
+      // The tab lookup awaited: a start's meeting (its final answer, its early open text, or a retry's) may have closed,
+      // or the session moved on, since the answer was made.
+      const startSeatId = receipt?.seatId ?? call.startSeat
+      if (startSeatId !== null && !(isRecord(result) && result.isError === true)) {
+        const own = mailbox.seat(startSeatId)
+        if (!own || own.closed !== null || session.seatId !== own.id) {
+          if (receipt && session.start === receipt) session.start = null
+          const gone = toolText(own && own.closed !== null ? mailbox.closing(own) : 'The meeting your meeting_start opened is no longer this session\'s.')
+          return { status: 200, body: { jsonrpc: '2.0', id, result: gone } }
         }
-        receipt.delivered = true
       }
-      return { status: 200, body: { jsonrpc: '2.0', id, result: withWakeRequest(sessions, session, mailbox, seat, effective, answer) } }
+      if (receipt) receipt.delivered = true
+      return { status: 200, body: { jsonrpc: '2.0', id, result: withWakeRequest(sessions, session, mailbox, seat, effective, result) } }
     }
     default: return { status: 200, body: rpcError(id, -32601, `Method not found: ${method}`) }
   }
@@ -575,7 +577,7 @@ function pendingStartText(mailbox: GuestMailbox, pending: PendingStart): string 
 
 function pendingStartAnswer(mailbox: GuestMailbox, pending: PendingStart, call: CallContext): unknown {
   // An open meeting's id is a start's answer even before the start is over: the wake-up and tab hooks follow it.
-  if (startOpened(mailbox, pending)) call.startAnswer = true
+  if (startOpened(mailbox, pending)) { call.startAnswer = true; call.startSeat = pending.seatId }
   return toolText(pendingStartText(mailbox, pending))
 }
 
@@ -606,6 +608,7 @@ function startedAgain(session: Session, mailbox: GuestMailbox, pending: PendingS
   if (!pending.delivered || pending.ownSeatKey === null || !startOpened(mailbox, pending) || session.seatId !== pending.seatId) return null
   if (args.topic !== pending.topic || args.post !== pending.post) return null
   call.startAnswer = true
+  call.startSeat = pending.seatId
   return toolText(`${pending.openText} Your earlier meeting_start opened it with this post; send a changed post with meeting_round.`)
 }
 
@@ -698,7 +701,12 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
     // One start at a time: another start or a join waits, and hears what this one waits on.
     if (pending && session.starting) return pendingStartAnswer(mailbox, pending, call)
     // A start whose answer the agent never got: its retry, however it is worded, gets that answer.
-    if (pending && name === 'meeting_start') {
+    // An invitation names its own start: only a start made with that same invitation is its retry.
+    const named = typeof args.invitation === 'string' && args.invitation.trim() ? mailbox.seatOf(args.invitation.trim()) : null
+    const sameStart = typeof args.invitation === 'string' && args.invitation.trim()
+      ? pending !== null && pending.byInvitation && named !== null && named.id === pending.seatId
+      : true
+    if (pending && name === 'meeting_start' && sameStart) {
       const kept = claimStart(session, mailbox, pending, call) ?? startedAgain(session, mailbox, pending, args, call)
       if (kept !== null) return kept
     }
@@ -744,17 +752,24 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
   const command = TOOL_COMMANDS[name]
   if (!command) return toolText(`Unknown tool: ${name}`, true)
   const pending = session.start
+  /** What is left of a meeting_next's wait after it waited on a start, in whole seconds; undefined when it did not. */
+  let remaining: number | undefined
   if (pending && !pending.delivered && (command === 'next' || command === 'status')) {
     // A start this session made: its answer comes first. meeting_next waits for it, as it waits for a message.
     if (command === 'next' && !pending.settled) {
       const asked = args.wait_seconds === undefined ? GUEST_MCP_WAIT_SECONDS : args.wait_seconds
       if (typeof asked !== 'number' || !Number.isFinite(asked) || asked < 1) return toolText(`The wait takes 1 to ${GUEST_MCP_WAIT_SECONDS} seconds.`, true)
-      await untilSettled(sessions, pending, Math.min(asked, GUEST_MCP_WAIT_SECONDS) * 1000, signal)
+      const budget = Math.min(asked, GUEST_MCP_WAIT_SECONDS) * 1000
+      const began = Date.now()
+      await untilSettled(sessions, pending, budget, signal)
       if (signal?.aborted) return toolText(`Nothing yet. Call meeting_next again; ${GUEST_STAY_IN_TURN}.`)
+      // One wait per call: a message wait after this one gets only what is left, so the call still answers in time.
+      remaining = Math.floor((budget - (Date.now() - began)) / 1000)
     }
     const claimed = claimStart(session, mailbox, pending, call)
     if (claimed !== null) return claimed
     if (!pending.settled) return pendingStartAnswer(mailbox, pending, call)
+    if (remaining !== undefined && remaining < 1) return toolText(`Nothing yet. Call meeting_next again; ${GUEST_STAY_IN_TURN}.`)
   } else if (pending && session.starting && !startOpened(mailbox, pending)) {
     // Nothing a meeting tool does can happen before the meeting exists; say so rather than act on a seat without one.
     return toolText(`${name} did not run: ${pendingStartText(mailbox, pending)}`, true)
@@ -762,7 +777,8 @@ async function callTool(sessions: GuestMcpSessions, session: Session, mailbox: G
   const seat = session.seatId ? mailbox.seat(session.seatId) : null
   if (!seat) return toolText('Call meeting_join first, with the meeting id or invitation the person gave you, or meeting_start to host a meeting. After a restart, pass the seat key you were given as the invitation.', true)
   // Clients cut a tool call off at about a minute, so a longer wait would only fail. A value that is not a number stays, to be refused.
-  const wait = typeof args.wait_seconds === 'number' ? Math.min(args.wait_seconds, GUEST_MCP_WAIT_SECONDS) : args.wait_seconds
+  const wait = remaining !== undefined ? remaining
+    : typeof args.wait_seconds === 'number' ? Math.min(args.wait_seconds, GUEST_MCP_WAIT_SECONDS) : args.wait_seconds
   const fields: Record<string, unknown> = command === 'next' ? { wait }
     : command === 'reply' ? { text: args.text }
     : command === 'show' ? { name: args.name, round: args.round, offset: args.offset }

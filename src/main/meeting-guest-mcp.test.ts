@@ -1210,3 +1210,47 @@ test('a seat closed while the person is asked is granted nothing, and its change
   assert.equal(seat.granted, false)
   assert.equal(hub.views().length, 0)
 })
+
+test('an early open-meeting answer is checked again after the tab lookup: a meeting closed meanwhile is not reported open (#314)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const prepared = held<string>()
+  const desk = starts(mailbox, { ...deps, startReviewers: () => prepared.promise })
+  const host = await desk.open('antigravity')
+  const lookup = held<string | null>()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, reviewers: true }, undefined, () => lookup.promise)
+  await soon(80)
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  hub.end(seat.id)
+  lookup.settle('0123456789abcdef0123456789abcdef')
+  assert.doesNotMatch((await starting).text, /is open/)
+  prepared.settle('')
+})
+
+test('an unknown invitation does not take the unread answer of the session\'s earlier start (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise })
+  const host = await desk.open()
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  allow.settle(true)
+  await soon(20)
+  assert.deepEqual(await desk.call(host, 'meeting_start', { invitation: 'f'.repeat(64), topic: 'login race', post: 'Plan v1' }), { text: 'This invitation is not known to the desktop. Ask the person for a new one.', isError: true })
+  assert.match((await desk.call(host, 'meeting_status')).text, /^Meeting K7QF is open\./, 'the earlier start\'s answer is still there to give')
+})
+
+test('a meeting_next whose start answer another call took keeps to its own wait (#314)', async () => {
+  const { mailbox, deps } = meeting()
+  const allow = held<boolean>()
+  const desk = starts(mailbox, { ...deps, approveChanges: () => allow.promise }, 10_000)
+  const host = await desk.open()
+  const starting = desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH, changes: true })
+  await soon()
+  const began = Date.now()
+  const polling = desk.call(host, 'meeting_next', { wait_seconds: 1 })
+  setTimeout(() => allow.settle(true), 650)
+  const [started, polled] = [await starting, await polling]
+  const took = Date.now() - began
+  assert.match(started.text, /^Meeting K7QF is open\./, 'the start call took the answer')
+  assert.match(polled.text, /^Nothing yet\./)
+  assert.ok(took < 1_400, `meeting_next answered after ${took} ms, past its 1 s wait`)
+})
