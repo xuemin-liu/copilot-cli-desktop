@@ -247,8 +247,15 @@ test('attachments preserve real EOF bytes and parse messages with doubled carria
     await verify(crlfBoundaries.trimEnd(), 'notes', 'Body text')
     const lfBoundaries = multipart('binary', 'notes\r').replaceAll('\r\n', '\n').replace(lfHeaders, attachmentHeaders)
     await verify(lfBoundaries, 'notes\r', 'Body text')
-    const lfClosingBoundary = multipart('binary', 'notes\r').replace('notes\r\r\n--b--\r\n', 'notes\r\n--b--\n')
-    await verify(lfClosingBoundary, 'notes\r', 'Body text')
+    const lfSecondOpening = multipart('binary', 'notes').replace(`\r\n--b\r\n${attachmentHeaders}`, `\r\n--b\n${attachmentHeaders}`)
+    await verify(lfSecondOpening, 'notes', 'Body text')
+    for (const payload of ['notes', 'notes\r']) {
+      const throughClosing = multipart('binary', payload).trimEnd()
+      await verify(throughClosing, payload, 'Body text')
+      for (const suffix of ['\n', '\r\n', '\r\r\n']) {
+        await verify(`${throughClosing}${suffix}Ignored epilogue`, payload, 'Body text')
+      }
+    }
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
