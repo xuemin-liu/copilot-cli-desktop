@@ -18,7 +18,7 @@ function addressText(address: Address): string {
 }
 
 function attachmentBytes(attachment: Attachment): Uint8Array {
-  // PostalMime returns ArrayBuffer with its default attachment encoding.
+  // The pinned PostalMime patch keeps the exact bytes in the default ArrayBuffer encoding.
   return typeof attachment.content === 'string' ? new Uint8Array() : new Uint8Array(attachment.content)
 }
 

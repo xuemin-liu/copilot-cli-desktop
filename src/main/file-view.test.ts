@@ -202,6 +202,35 @@ test('calendar attachments keep their exact transfer-decoded bytes and sizes', a
   } finally { await rm(base, { recursive: true, force: true }) }
 })
 
+test('attachment bytes preserve actual line endings at EOF and before MIME boundaries', async () => {
+  const { base, root } = await fixture()
+  try {
+    const path = join(root, 'endings.eml')
+    const part = (mime: string, encoding: string) =>
+      `Content-Type: ${mime}; charset=utf-8\r\nContent-Disposition: attachment; filename=notes.txt\r\nContent-Transfer-Encoding: ${encoding}\r\n\r\n`
+    const verify = async (source: string, expected: string): Promise<void> => {
+      await writeFile(path, source)
+      const file = await readFileView(root, 'endings.eml')
+      assert.ok(file.status === 'ok' && file.kind === 'eml' && file.email)
+      const payload = Buffer.from(expected)
+      assert.deepEqual(file.email.attachments, [{ name: 'notes.txt', size: payload.byteLength, openable: true }])
+      const attachment = await readEmailAttachment(root, 'endings.eml', file.digest, 0)
+      assert.ok(attachment)
+      assert.deepEqual(Buffer.from(attachment.bytes), payload)
+    }
+    for (const [mime, encoding, raw, decoded] of [
+      ['text/plain', '7bit', 'notes', 'notes'],
+      ['text/calendar', '8bit', 'SUMMARY:Café', 'SUMMARY:Café'],
+      ['text/plain', 'quoted-printable', 'notes=21', 'notes!'],
+    ] as const) {
+      for (const ending of ['', '\r\n']) {
+        await verify(`Subject: Attachment\r\n${part(mime, encoding)}${raw}${ending}`, decoded + ending)
+      }
+    }
+    await verify(`Subject: Multipart\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n${part('text/plain', 'binary')}notes\r\r\n--b--`, 'notes\r')
+  } finally { await rm(base, { recursive: true, force: true }) }
+})
+
 test('an email read refused by the bounded queue can be retried without changing the file', async () => {
   const { base, root } = await fixture()
   try {
