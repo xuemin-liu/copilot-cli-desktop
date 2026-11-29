@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget } from './deliver-pr.js'
+import { deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget } from './deliver-pr.js'
 import type { ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
 
 test('delivery classifies explicit live requests and a valid new branch target', () => {
@@ -35,4 +35,13 @@ test('native delivery continuation requires authoritative evidence of the exact 
   assert.equal(matches({ ...snapshot, pull: { ...pull, headRef: 'feat/unrelated' } }), false)
   assert.equal(matches({ ...snapshot, pull: { ...pull, baseRef: 'release' } }), false, 'retargeted branch at the same base SHA')
   assert.equal(matches({ ...snapshot, pull: { ...pull, baseRepo: 'owner/another-repo' } }), false)
+})
+
+test('delivery compares the web origin of a custom-port SSH remote and rejects a different repository', () => {
+  const target = { repository: 'owner/repo', head: 'feat/deliver', base: 'main' }
+  const origin = 'ssh://git@git.example:2222/owner/repo.git'
+  assert.equal(deliveryPullUrlMatches(origin, 'https://git.example/owner/repo/pulls/84', 84, target), true)
+  assert.equal(deliveryPullUrlMatches(origin, 'https://git.example:2222/owner/repo/pulls/84', 84, target), false)
+  assert.equal(deliveryPullUrlMatches(origin, 'https://git.example/owner/other/pulls/84', 84, target), false)
+  assert.equal(deliveryPullUrlMatches(origin, 'https://other.example/owner/repo/pulls/84', 84, target), false)
 })

@@ -13,6 +13,7 @@ import {
   ghConfigMayKnowHost,
   ghEnterpriseChildEnv,
   hashSeatReceiptToken,
+  isVerifiedGitea,
   isItemExplicitApproval,
   resolveTrustedForgeEndpoint,
   resolveVerifiedForgeKind,
@@ -1948,6 +1949,31 @@ test('Gitee uses v5 with paginated PR evidence and verified explicit approvals',
   } finally {
     await closeServer(server)
     rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('delivery verifies a stock Gitea OpenAPI identity without federation enabled', async () => {
+  let title = 'Gitea API'
+  const paths: string[] = []
+  const server = createServer((request, response) => {
+    paths.push(request.url ?? '')
+    if (request.url === '/swagger.v1.json') {
+      response.end(JSON.stringify({ info: { title, version: '1.24.0' } }))
+    } else {
+      response.statusCode = 501
+      response.end()
+    }
+  })
+  const port = await listenServer(server)
+  const host = `127.0.0.1:${port}`
+  const endpoint = { forge: 'gitea' as const, httpOrigin: `http://${host}`, host, hostname: '127.0.0.1', protocol: 'http' as const, repoPath: 'owner/project', prNumber: 42 }
+  try {
+    assert.equal(await isVerifiedGitea(endpoint, process.cwd(), null), true)
+    title = 'Forgejo API'
+    assert.equal(await isVerifiedGitea(endpoint, process.cwd(), null), false)
+    assert.deepEqual(paths, ['/swagger.v1.json', '/swagger.v1.json'])
+  } finally {
+    await closeServer(server)
   }
 })
 

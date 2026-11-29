@@ -206,7 +206,7 @@ import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './se
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen } from './session-task.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
-import { deliveryGrantMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
+import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
@@ -4452,6 +4452,18 @@ async function loadForgeEvidenceForGroup(
   return { supported: true, snapshot }
 }
 
+function requireDeliveryEvidence(
+  pull: Pick<TempReviewerGroup, 'prNumber' | 'deliveryTarget'>,
+  loaded: Awaited<ReturnType<typeof loadForgeEvidenceForGroup>>,
+  head: string,
+  base: string,
+): void {
+  if (pull.deliveryTarget && (pull.prNumber === null || !loaded.supported
+    || !matchesDeliveryPull(loaded.snapshot, pull.deliveryTarget, pull.prNumber, head, base))) {
+    throw new Error('The host could not verify the open PR, its author, and the exact agreed repository, branches, and revisions.')
+  }
+}
+
 async function reconcileTempReviewerSeatEvidence(
   group: TempReviewerGroup,
   seat: TempReviewerSeat,
@@ -4478,6 +4490,7 @@ async function reconcileTempReviewerSeatEvidence(
       onBroadcast: broadcastState,
       loadEvidence: async () => {
         const loaded = await loadForgeEvidenceForGroup(group)
+        requireDeliveryEvidence(group, loaded, group.head, group.base)
         if (!loaded.supported) return { supported: false }
         const verified = verifySeatOutcomeFromSnapshot({
           snapshot: loaded.snapshot,
@@ -4764,6 +4777,10 @@ async function launchTempReviewerSeatNow(
       })
       seat.checkedOut = head
       seat.checkedOutBase = base
+    }
+    if (group.deliveryTarget) {
+      requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), head, base)
+      if (isSeatCancelled()) throw new Error('Temporary review stopped')
     }
     const prWorkflows = bundledPrWorkflows()
     const seatStateDir = join(area.helper, 'pr-state')
@@ -5191,29 +5208,20 @@ async function startTempReviewersFlow(options: {
     }
   }
   const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
+  const deliveryTarget = options.delivery?.grant.target
 
-  if (options.delivery) {
+  if (options.delivery && deliveryTarget) {
     const { grant } = options.delivery
-    if (origin !== grant.origin || prNumber === null || !prUrl) {
+    if (origin !== grant.origin || prNumber === null || !prUrl
+      || !deliveryPullUrlMatches(origin, prUrl, prNumber, deliveryTarget)) {
       return { ok: false, message: 'The PR or Git origin does not match the agreed delivery.' }
-    }
-    const expectedEndpoint = resolveTrustedForgeEndpoint({ origin, prNumber, prUrl: null })
-    const requestedEndpoint = resolveTrustedForgeEndpoint({ origin: '', prNumber, prUrl, allowHttpOrigin: explicitHttpOriginFromGitOrigin(origin) })
-    if (!expectedEndpoint || requestedEndpoint?.httpOrigin !== expectedEndpoint.httpOrigin
-      || requestedEndpoint.repoPath.toLowerCase() !== grant.target.repository) {
-      return { ok: false, message: 'Pass the pull request URL from the agreed repository on origin.' }
-    }
-    const evidence = await loadForgeEvidenceForGroup({
-      origin, prNumber, prUrl, repository, projectPath: checkoutRoot,
-    }).catch(() => null)
-    if (!evidence?.supported || !matchesDeliveryPull(evidence.snapshot, grant.target, prNumber, revisions.head, revisions.base)) {
-      return { ok: false, message: 'The host could not verify the open PR, its author and its exact agreed repository, branches and revisions.' }
     }
   }
 
   if (options.hostTabId) {
     const existingForHost = tempReviewers.activeForHost(options.hostTabId)
     if (existingForHost && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber) {
+      if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
       return { ok: true, message: tempGroupStatusPayload(existingForHost) }
     }
   }
@@ -5285,7 +5293,7 @@ async function startTempReviewersFlow(options: {
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : String(error) }
   }
-  if (ghRepo && prNumber !== null) {
+  if (!deliveryTarget && ghRepo && prNumber !== null) {
     try {
       const api = await githubCliApi(app.getPath('userData'))
       const snapshot = await readGithubPull(api, ghRepo, prNumber, { checks: false })
@@ -5327,7 +5335,7 @@ async function startTempReviewersFlow(options: {
         `Could not pre-verify ${ghRepo} ${prLabel} ownership via GitHub CLI; confirm you trust this pull request branch before starting unsandboxed reviewers.`,
       )
     }
-  } else if (prNumber !== null || prUrl) {
+  } else if (!deliveryTarget && (prNumber !== null || prUrl)) {
     // On Gitea/GitLab/GHE, sync the authoritative forge target branch tip SHA when reachable so divergent target branches match.
     const preForge = await loadForgeEvidenceForGroup({
       origin,
@@ -5364,6 +5372,15 @@ async function startTempReviewersFlow(options: {
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : 'Could not verify pull request revisions on origin.' }
   }
+  if (deliveryTarget) {
+    try {
+      const loaded = await loadForgeEvidenceForGroup({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot })
+      requireDeliveryEvidence({ prNumber, deliveryTarget }, loaded, revisions.head, revisions.base)
+      verifiedOwnPull = Boolean(ghRepo)
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'Could not verify the agreed delivery PR.' }
+    }
+  }
   if (!verifiedOwnPull && consentWarnings.length === 0) {
     consentWarnings.push(
       `Confirm that you trust ${repository} ${prLabel} before starting unsandboxed CLI reviewer sessions inside its checkout.`,
@@ -5384,7 +5401,6 @@ async function startTempReviewersFlow(options: {
       `Warning: this repository contains repo-local CLI/MCP configuration (${configInspection.presentAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
-
   // Checked again here, with nothing awaited before the group is recorded: a meeting may have taken this workspace, or
   // the last free slots, while the pull request was being read.
   const meetingNow = meetingReviewers.activeForProfile(options.profile.id)
@@ -5413,6 +5429,7 @@ async function startTempReviewersFlow(options: {
       reviewers,
       allowAll,
       origin,
+      ...(deliveryTarget ? { deliveryTarget } : {}),
     })
   } catch (error) {
     return { ok: false, message: error instanceof Error ? error.message : 'Could not create temporary reviewer group.' }
@@ -5508,7 +5525,7 @@ async function startTempReviewersCommand(
       if (!grant || !current()) {
         return { ok: false, message: 'Start reviewers from the agreed delivery turn, or ask in a new message of your own, for example "review and fix PR 42".' }
       }
-      asked = { number: null, repository: repositoryLabelFromOrigin(grant.origin, grant.target.repository) }
+      // The delivery validates the canonical forge URL itself, including SSH origins on a custom SSH port.
       delivery = { grant, current }
     }
   }
@@ -6578,7 +6595,7 @@ async function advanceGroupTempReviewers(
   let unverifiedHead = false
   try {
     const ghRepo = githubRemoteRepository(group.origin)
-    if (ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
+    if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
       try {
         const api = await githubCliApi(app.getPath('userData'))
         const snapshot = await readGithubPull(api, ghRepo, group.prNumber, { checks: false })
@@ -6604,7 +6621,7 @@ async function advanceGroupTempReviewers(
         // GitHub CLI read transiently unavailable: the origin branch check below still applies, and the person is asked.
         unverifiedHead = true
       }
-    } else if (!ghRepo && (group.prNumber !== null || group.prUrl) && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
+    } else if (!group.deliveryTarget && !ghRepo && (group.prNumber !== null || group.prUrl) && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
       const preForge = await loadForgeEvidenceForGroup(group).catch(() => null)
       if (preForge?.supported) {
         if (!preForge.snapshot.open) {
@@ -6628,6 +6645,7 @@ async function advanceGroupTempReviewers(
       }
     }
     const configInspection = await inspectReviewCommitAgentConfigs(runner, checkoutFolder, group.origin, revisions.head, revisions.base)
+    if (group.deliveryTarget) requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), revisions.head, revisions.base)
     if (!group.consentGranted || group.round !== previousRound) return { ok: false, message: 'The review round changed while preparing this revision.' }
     // A scan that could not read the round's changes cannot show that no CLI/MCP configuration changed, and
     // configuration no approved question has shown in this version (new, or changed through a moved base) asks again.
@@ -6708,6 +6726,10 @@ async function advanceGroupTempReviewers(
           group.consentGranted = true
           // Only configuration this question named counts as shown to the person.
           discloseAgentConfigs(group, configInspection.presentAgentConfigObjects, [...unaskedConfigs, ...configInspection.modifiedAgentConfigs])
+        }
+        if (requiresConsent && group.deliveryTarget) {
+          requireDeliveryEvidence(group, await loadForgeEvidenceForGroup(group), revisions.head, revisions.base)
+          if (isStaleOrEnded()) return
         }
 
         const relaunchSeatAtNewHead = async (seat: TempReviewerSeat, expectedGeneration?: string): Promise<void> => {
@@ -6883,6 +6905,7 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: 'appr
         tempReviewers.finishByHost(group.id, 'approved')
       }
       const loaded = await loadForgeEvidenceForGroup(group)
+      requireDeliveryEvidence(group, loaded, group.head, group.base)
       if (loaded.supported) {
         const snap = loaded.snapshot
         if (!snap.open) {

@@ -694,10 +694,14 @@ export async function resolveVerifiedForgeKind(options: {
 }
 
 /** The generic v1 version check also matches compatible servers such as Forgejo. */
-export async function isVerifiedGitea(endpoint: ParsedForgeEndpoint, projectCwd: string, runner: GitRunner): Promise<boolean> {
+export async function isVerifiedGitea(endpoint: ParsedForgeEndpoint, projectCwd: string, runner: GitRunner | null): Promise<boolean> {
   const auth = await readCredentialsViaGit(runner, projectCwd, endpoint)
-  const info = await safeForgeGetJson(endpoint.httpOrigin, '/api/v1/nodeinfo', auth, 6_000) as { software?: { name?: string } } | null
-  return info?.software?.name?.toLowerCase() === 'gitea'
+  const api = await safeForgeGetJson(endpoint.httpOrigin, '/swagger.v1.json', auth, 6_000)
+    .catch(() => null) as { info?: { title?: unknown } } | null
+  if (typeof api?.info?.title === 'string') return api.info.title.trim().toLowerCase() === 'gitea api'
+  const node = await safeForgeGetJson(endpoint.httpOrigin, '/api/v1/nodeinfo', auth, 6_000)
+    .catch(() => null) as { software?: { name?: unknown } } | null
+  return typeof node?.software?.name === 'string' && node.software.name.toLowerCase() === 'gitea'
 }
 
 function parseTimestampMs(raw: unknown): number | null {

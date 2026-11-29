@@ -1,5 +1,5 @@
 import type { MeetingDelivery } from './meeting.js'
-import type { ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
+import { resolveTrustedForgeEndpoint, type ForgePullEvidenceSnapshot } from './pr-forge-evidence.js'
 
 export interface DeliveryTarget {
   repository: string
@@ -73,4 +73,13 @@ export function matchesDeliveryPull(
     && pull.headRepo.toLowerCase() === target.repository && pull.baseRepo.toLowerCase() === target.repository
     && pull.headRef === target.head && pull.baseRef === target.base
     && snapshot.head === head && snapshot.base === base
+}
+
+export function deliveryPullUrlMatches(origin: string, prUrl: string, prNumber: number, target: DeliveryTarget): boolean {
+  const expected = resolveTrustedForgeEndpoint({ origin, prNumber, prUrl: null })
+  const supplied = resolveTrustedForgeEndpoint({
+    origin: '', prNumber, prUrl, ...(expected?.protocol === 'http' ? { allowHttpOrigin: expected.httpOrigin } : {}),
+  })
+  return expected !== null && supplied?.httpOrigin === expected.httpOrigin
+    && expected.repoPath.toLowerCase() === target.repository && supplied.repoPath.toLowerCase() === target.repository
 }
