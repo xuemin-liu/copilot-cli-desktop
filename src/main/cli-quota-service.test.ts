@@ -1129,5 +1129,97 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
     } finally {
       await svcC.stop()
     }
+
+    // (c) Started disabled; invalidateCopilotContext() runs while disabled and app quits BEFORE enabling -> Copilot removed on disk, Claude preserved.
+    await seedCache()
+    const svcD = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: false,
+      skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svcD.start()
+    try {
+      await svcD.invalidateCopilotContext()
+    } finally {
+      await svcD.stop()
+    }
+    const svcE = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+    })
+    await svcE.start()
+    try {
+      const reopenedAfterQuit = svcE.snapshot()
+      assert.equal(reopenedAfterQuit.snapshots.copilot.windows.length, 0)
+      assert.equal(reopenedAfterQuit.snapshots.claude.windows[0]?.usedPercent, 60)
+    } finally {
+      await svcE.stop()
+    }
+
+    // (d) Interrupted Codex rollout read on disable retries on re-enable, and earlier read cannot publish into a later enable.
+    let rolloutCalls = 0
+    let markFirstRolloutEntered!: () => void
+    const firstRolloutEntered = new Promise<void>((resolve) => { markFirstRolloutEntered = resolve })
+    let releaseFirstRollout: () => void = () => {}
+    const svcF = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getBaseEnv: () => ({ ...process.env, CLAUDE_CONFIG_DIR: claudeHome }),
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: () => false,
+      onChange: () => {},
+      readCodexRolloutSeed: async () => {
+        rolloutCalls++
+        if (rolloutCalls === 1) {
+          markFirstRolloutEntered()
+          await new Promise<void>((resolve) => { releaseFirstRollout = resolve })
+          return {
+            cli: 'codex', installed: true, planLabel: 'Plus', source: 'rollout', provisional: true,
+            updatedAt: new Date(Date.now() - 60_000).toISOString(), staleReason: null, error: null,
+            windows: [{ id: 'codex:primary', label: '5h', usedPercent: 11, remainingPercent: 89, resetsAt: future }],
+          }
+        }
+        return {
+          cli: 'codex', installed: true, planLabel: 'Plus', source: 'rollout', provisional: true,
+          updatedAt: new Date(Date.now() - 10_000).toISOString(), staleReason: null, error: null,
+          windows: [{ id: 'codex:primary', label: '5h', usedPercent: 42, remainingPercent: 58, resetsAt: future }],
+        }
+      },
+    })
+    const startF = svcF.start()
+    try {
+      await firstRolloutEntered
+      await svcF.setEnabled(false)
+      releaseFirstRollout()
+      await startF
+      assert.equal(svcF.snapshot().snapshots.codex.windows.length, 0)
+
+      await svcF.setEnabled(true)
+      assert.equal(rolloutCalls, 2)
+      assert.equal(svcF.snapshot().snapshots.codex.source, 'rollout')
+      assert.equal(svcF.snapshot().snapshots.codex.windows[0]?.usedPercent, 42)
+    } finally {
+      releaseFirstRollout()
+      await startF.catch(() => {})
+      await svcF.stop()
+    }
   })
 })

@@ -288,6 +288,7 @@ export class CliQuotaService {
   private startupTimer: NodeJS.Timeout | null = null
   private expiryTimer: NodeJS.Timeout | null = null
   private cacheLoaded = false
+  private codexRolloutLoaded = false
   private pendingPersistAfterLoad = false
   private persistQueue = Promise.resolve()
 
@@ -311,9 +312,9 @@ export class CliQuotaService {
       const startGen = this.generation
       await this.bridge.start()
       if (this.closed || !this.enabled || this.generation !== startGen) return
-      await this.loadPersistedCache()
+      await this.loadPersistedCache(startGen)
       if (this.closed || !this.enabled || this.generation !== startGen) return
-      await this.seedCodexFromRollout()
+      await this.seedCodexFromRollout(startGen)
       if (this.closed || !this.enabled || this.generation !== startGen) return
       this.scheduleExpiryTimer()
       this.emitState()
@@ -497,9 +498,11 @@ export class CliQuotaService {
     await this.bridge.start()
     if (this.closed || !this.enabled || this.generation !== enableGen) return
     if (!this.cacheLoaded) {
-      await this.loadPersistedCache()
+      await this.loadPersistedCache(enableGen)
       if (this.closed || !this.enabled || this.generation !== enableGen) return
-      await this.seedCodexFromRollout()
+    }
+    if (!this.codexRolloutLoaded) {
+      await this.seedCodexFromRollout(enableGen)
       if (this.closed || !this.enabled || this.generation !== enableGen) return
     }
     this.startPollingTimer()
@@ -613,7 +616,8 @@ export class CliQuotaService {
     this.lastAutoRefreshAt.delete('copilot')
     this.lastManualRefreshAt.delete('copilot')
     this.emitState()
-    this.queuePersist()
+    if (this.cacheLoaded) this.queuePersist()
+    else this.queueDeleteCachedCli('copilot')
     if (this.enabled && (this.deps.hasOpenRegularTab('copilot') || this.settingsVisible)) {
       void this.refresh('copilot', { manual: false })
     }
@@ -748,14 +752,16 @@ export class CliQuotaService {
     })
   }
 
-  private async loadPersistedCache(): Promise<void> {
+  private async loadPersistedCache(expectedGen: number): Promise<void> {
     try {
+      await this.persistQueue
+      if (this.closed || !this.enabled || this.generation !== expectedGen) return
       const raw = await readFile(this.cachePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<PersistedQuotaFile>
       if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') return
       const env = this.baseEnv()
       const copEnv = await this.deps.getCopilotEnv().catch(() => null)
-      if (this.closed || !this.enabled) return
+      if (this.closed || !this.enabled || this.generation !== expectedGen) return
       for (const cli of SESSION_CLIS) {
         const entry = parsed.entries[cli]
         if (!entry || typeof entry.contextHash !== 'string' || !entry.snapshot || entry.snapshot.cli !== cli) continue
@@ -777,7 +783,7 @@ export class CliQuotaService {
     } catch {
       // Missing or malformed cache is ignored cleanly; live fetches rebuild it.
     } finally {
-      if (!this.closed && this.enabled) {
+      if (!this.closed && this.enabled && this.generation === expectedGen) {
         this.cacheLoaded = true
         if (this.pendingPersistAfterLoad) {
           this.pendingPersistAfterLoad = false
@@ -785,6 +791,20 @@ export class CliQuotaService {
         }
       }
     }
+  }
+
+  private queueDeleteCachedCli(cli: SessionCli): void {
+    this.persistQueue = this.persistQueue
+      .then(async () => {
+        const raw = await readFile(this.cachePath, 'utf8').catch(() => null)
+        if (!raw) return
+        const parsed = JSON.parse(raw) as Partial<PersistedQuotaFile>
+        if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') return
+        if (!(cli in parsed.entries)) return
+        delete parsed.entries[cli]
+        await writeFileAtomic(this.cachePath, JSON.stringify({ version: 1, entries: parsed.entries }))
+      })
+      .catch((error) => { this.diagnostic(`Could not update persisted CLI quotas: ${String(error)}`) })
   }
 
   private queuePersist(): void {
@@ -806,14 +826,16 @@ export class CliQuotaService {
       .catch((error) => { this.diagnostic(`Could not persist CLI quotas: ${String(error)}`) })
   }
 
-  private async seedCodexFromRollout(): Promise<void> {
+  private async seedCodexFromRollout(expectedGen: number): Promise<void> {
     const env = this.baseEnv()
     const root = codexSessionsRoot(env)
     const contextHash = this.computeContextHashForOtherCli('codex', env)
     const seed = await (this.deps.readCodexRolloutSeed
       ? this.deps.readCodexRolloutSeed(root)
       : readLatestCodexRolloutSeed(root)).catch(() => null)
-    if (!seed || this.closed || !this.enabled) return
+    if (this.closed || !this.enabled || this.generation !== expectedGen) return
+    this.codexRolloutLoaded = true
+    if (!seed) return
     if (this.snapshotVersions.codex > 0) return
     const existing = this.snapshots.codex
     if (existing.source === 'rpc' && !existing.provisional) return
