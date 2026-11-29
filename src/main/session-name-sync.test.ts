@@ -410,3 +410,36 @@ test('a submission whose text is not known may own any record, and an Enter that
   empty.promptRecorded('/review-meeting plan')
   assert.equal(empty.afterCommand, true, 'an Enter on an empty box sends nothing, and the first command still owns the record')
 })
+
+test('an Enter that answers an approval, or chooses in the dialog of a command of unknown text, owns no record (#352)', () => {
+  const approved = new PromptDraft()
+  approved.note('fix tests', 1000); approved.note('\r', 1001); approved.promptRecorded('fix tests')
+  approved.suppressContext(); approved.note('\r', 1002)
+  approved.note('/resume', 1003); approved.note('\r', 1004)
+  approved.note('\x1b[B', 1005, true); approved.note('\r', 1006, true)
+  approved.note('/review-meeting join meeting ABCD', 1007); approved.note('\r', 1008)
+  approved.promptRecorded('/review-meeting join meeting ABCD')
+  assert.equal(approved.afterCommand, false, 'the approval\'s Enter sent no prompt')
+
+  const unknown = new PromptDraft()
+  unknown.note('/mod', 1000); unknown.note('\x1b[D', 1001); unknown.note('\r', 1002)
+  unknown.note('\r', 1003, true)
+  unknown.note('/review-meeting plan', 1004); unknown.note('\r', 1005)
+  unknown.promptRecorded('/review-meeting plan')
+  assert.equal(unknown.afterCommand, false, 'that command opened a dialog, so it gets no record')
+})
+
+test('a command typed where stale hints show still counts as sent, so the one before it cannot prove it (#352)', () => {
+  const newer = new PromptDraft()
+  newer.note('/review-meeting join meeting ABCD', 1000); newer.note('\r', 1001)
+  newer.note('/model', 1002, true); newer.note('\r', 1003, true)
+  newer.promptRecorded('/review-meeting join meeting ABCD')
+  assert.equal(newer.afterCommand, true, '/model may have opened its picker')
+
+  const resumed = new PromptDraft()
+  resumed.note('/resume', 1000); resumed.note('\r', 1001)
+  resumed.note('\x1b[B', 1002, true); resumed.note('\r', 1003, true)
+  resumed.note('/review-meeting plan', 1004, true); resumed.note('\r', 1005, true)
+  resumed.promptRecorded('/review-meeting plan')
+  assert.equal(resumed.afterCommand, false, 'typed under the picker\'s old hints, the command still owns its record')
+})

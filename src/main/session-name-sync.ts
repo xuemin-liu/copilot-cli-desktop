@@ -97,6 +97,8 @@ export class PromptDraft {
   private unrecorded: Array<string | null> = []
   /** Up or Down went in while the flag was set and a dialog's hints were shown, so it was taken as the dialog's. */
   private recallUnderHints = false
+  /** The session asked for an approval: the next Enter answers it. */
+  private answeringApproval = false
 
   /** `awaitingFirstEnter`: the session may open on a screen of its own (the resume picker), where typed text would pick
    * something; it counts as a draft until the first Enter. */
@@ -123,8 +125,14 @@ export class PromptDraft {
       this.typedChars = 0
       // Keys typed with the Enter in one chunk must not leave the next prompt untracked.
       this.contextText = ''
-      // An Enter on the session picker, or where a command's dialog shows its hints, chooses something there: no prompt.
-      const toDialog = this.pickerShowing || (this.commandSubmitted && dialogShown)
+      // An Enter on the session picker, or that answers an approval, chooses something there: no prompt. So does one where a
+      // command's dialog shows its hints, when no text is known to be in the prompt box (it moved through the dialog). Text typed
+      // there may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
+      const inDialog = this.commandSubmitted && dialogShown && (before === null || !recordedText(before))
+      const toDialog = this.pickerShowing || inDialog || this.answeringApproval
+      // That command opened a dialog, so the session records no prompt for it: one of unknown text must not take a later record.
+      if (last === '\r' && inDialog && this.unrecorded.at(-1) === null) this.unrecorded.pop()
+      this.answeringApproval = false
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
       if (last === '\r' && !toDialog) {
@@ -215,8 +223,9 @@ export class PromptDraft {
     return !this.pickerShowing && !!text && !text.startsWith('/') && !text.startsWith('!')
   }
 
-  /** Approval input can clear the CLI's badge before its Enter arrives. Keep that entire response free of context. */
-  suppressContext(): void { this.contextText = null }
+  /** Approval input can clear the CLI's badge before its Enter arrives. Keep that entire response free of context, and its
+   * Enter, which answers the approval, from counting as a prompt sent. */
+  suppressContext(): void { this.contextText = null; this.answeringApproval = true }
 
   private noteContextText(text: string): void {
     if (text === '\r' || text === '\x03') { this.contextText = ''; return }

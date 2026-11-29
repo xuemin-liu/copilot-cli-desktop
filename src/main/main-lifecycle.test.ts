@@ -1301,7 +1301,11 @@ async function resumedReviewer(harness: Harness, directory: string) {
 test('a slash-command join that switches the tab to the resumed conversation clears its dialog flag, so delivery resumes once the other conversation closes (#352)', async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`
-  // The person resumed the conversation with /resume, moving through its picker and choosing with Enter.
+  // The earlier conversation's turn asked for an approval, answered with Enter.
+  r.terminal.emitData('Allow this command?')
+  assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === r.tabId)?.status, 'approval-needed')
+  await r.type('\r')
+  // Then the person resumed the conversation with /resume, moving through its picker and choosing with Enter.
   await r.type(...'/resume', '\r')
   r.terminal.emitData(' Resume a session  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
   await r.type('\x1b[B', '\r')
@@ -1343,14 +1347,16 @@ test('a slash-command start that switches the tab clears its dialog flag too (#3
   assert.doesNotMatch(harness.meetingBlockReason(r.tabId) ?? '', /dialog|prompt box/, 'the accepted command opened no dialog')
 }))
 
-for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt', 'the same command again before its record',
-  'the same command again after the first was sent with a caret edit']) {
+for (const when of ['after the record of the accepted prompt', 'before the record of the accepted prompt', 'before the record of the accepted prompt, under stale hints',
+  'the same command again before its record', 'the same command again after the first was sent with a caret edit']) {
   test(`a newer slash command typed ${when} keeps its dialog flag after the switch (#352)`, async () => fixture(async (harness, directory) => {
     const r = await resumedReviewer(harness, directory)
     const prompt = `/review-meeting join meeting ${r.meetingId}`
     const newer = when.startsWith('the same') ? prompt : '/model'
     // Left and back: the text is unchanged, but the desktop no longer knows it.
     await r.type(prompt, ...(when.endsWith('caret edit') ? ['\x1b[D', '\x1b[C'] : []), '\r')
+    // The accepted command's turn shows "Esc to cancel" as the newer one is typed.
+    if (when.endsWith('stale hints')) r.staleHints()
     if (!when.startsWith('after')) await r.type(newer, '\r')
     await r.record(prompt, 'join')
     if (when.startsWith('after')) await r.type(newer, '\r')
