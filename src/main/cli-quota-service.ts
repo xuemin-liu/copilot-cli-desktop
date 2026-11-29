@@ -277,6 +277,7 @@ export class CliQuotaService {
   private windowVisible = true
   private settingsVisible = false
   private readonly snapshots: Record<SessionCli, CliQuotaSnapshot>
+  private readonly snapshotVersions: Record<SessionCli, number> = { copilot: 0, claude: 0, codex: 0, antigravity: 0 }
   private readonly contextHashes: Partial<Record<SessionCli, string>> = {}
   private readonly contextGenerations: Record<SessionCli, number> = { copilot: 0, claude: 0, codex: 0, antigravity: 0 }
   private readonly refreshing: Partial<Record<SessionCli, boolean>> = {}
@@ -580,9 +581,9 @@ export class CliQuotaService {
   /**
    * Parses raw terminal input written to a Claude Code or Antigravity tab and arms turn-completion
    * tracking only on an actual submitted non-slash prompt (ignoring bracketed pastes, Alt/Shift+Enter,
-   * draft line breaks, non-text terminal reports, empty Enters, and slash commands).
+   * draft line breaks, non-text terminal reports, empty Enters, slash/shell commands, and open menus).
    */
-  noteTabInput(tabId: string, cli: StatusLineCli, data: string): void {
+  noteTabInput(tabId: string, cli: StatusLineCli, data: string, dialogShown = false): void {
     if (!this.enabled || this.closed) return
     if (this.seenTelemetryTabs.has(tabId) || this.noTelemetryTabs.has(tabId)) return
     if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
@@ -593,6 +594,7 @@ export class CliQuotaService {
       state = { inBracketedPaste: false, draft: '', recalled: false, afterSlashCommand: false }
       this.tabInputState.set(tabId, state)
     }
+    const menuOpen = state.afterSlashCommand && dialogShown
     const appendDraft = (ch: string): void => {
       state.recalled = false
       state.afterSlashCommand = false
@@ -600,7 +602,7 @@ export class CliQuotaService {
     }
     const submitDraft = (): void => {
       const trimmed = state.draft.trimStart()
-      const wasRecalled = state.recalled && !state.afterSlashCommand
+      const wasRecalled = state.recalled && !(state.afterSlashCommand && dialogShown)
       state.draft = ''
       state.recalled = false
       if (trimmed.length > 0) {
@@ -648,8 +650,9 @@ export class CliQuotaService {
           // Plain Kitty Enter (`\x1b[13u` / `\x1b[13;1u`) submits; modified Enter (Shift/Alt/Ctrl) does not.
           if (seq === '\x1b[13u' || seq === '\x1b[13;1u') {
             submitDraft()
-          } else if ((seq === '\x1b[A' || seq === '\x1b[B') && state.draft.length === 0 && !state.afterSlashCommand) {
-            // Up/Down on an empty prompt recalls a prompt from command history (not while navigating a slash menu).
+          } else if ((seq === '\x1b[A' || seq === '\x1b[B') && state.draft.length === 0 && !menuOpen) {
+            // Up/Down on an empty prompt recalls a prompt from command history (only suppressed while a menu is open).
+            state.afterSlashCommand = false
             state.recalled = true
           }
           i += seq.length
@@ -658,7 +661,8 @@ export class CliQuotaService {
         const ss3 = SS3_SEQ_PREFIX.exec(rest)
         if (ss3) {
           const seq = ss3[0]
-          if ((seq === '\x1bOA' || seq === '\x1bOB') && state.draft.length === 0 && !state.afterSlashCommand) {
+          if ((seq === '\x1bOA' || seq === '\x1bOB') && state.draft.length === 0 && !menuOpen) {
+            state.afterSlashCommand = false
             state.recalled = true
           }
           i += seq.length
@@ -774,6 +778,7 @@ export class CliQuotaService {
     this.inFlight.delete('copilot')
     this.refreshing.copilot = false
     delete this.contextHashes.copilot
+    this.snapshotVersions.copilot++
     this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', this.deps.getCopilotResolution()?.version !== null)
     this.lastAutoRefreshAt.delete('copilot')
     this.lastManualRefreshAt.delete('copilot')
@@ -894,6 +899,7 @@ export class CliQuotaService {
       return
     }
     this.contextHashes[event.cli] = event.contextKey
+    this.snapshotVersions[event.cli]++
     this.snapshots[event.cli] = parsed
     this.scheduleExpiryTimer()
     this.emitState()
@@ -915,6 +921,7 @@ export class CliQuotaService {
   }
 
   private async loadPersistedCache(): Promise<void> {
+    const startVersions = { ...this.snapshotVersions }
     try {
       const raw = await readFile(this.cachePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<PersistedQuotaFile>
@@ -926,8 +933,8 @@ export class CliQuotaService {
         const entry = parsed.entries[cli]
         if (!entry || typeof entry.contextHash !== 'string' || !entry.snapshot || entry.snapshot.cli !== cli) continue
         const existing = this.snapshots[cli]
-        // Never overwrite live RPC/statusline results or newer data that arrived while startup awaited env resolution.
-        if (existing.source !== 'none' || existing.updatedAt !== null || existing.windows.length > 0) continue
+        // Never overwrite a newer refresh/telemetry/unsupported/error result that completed while startup loaded cache.
+        if (this.snapshotVersions[cli] !== startVersions[cli] || existing.source !== 'none' || existing.updatedAt !== null || existing.windows.length > 0) continue
         const expectedHash = cli === 'copilot'
           ? (copEnv ? this.computeCopilotContextHash(copEnv.env, copEnv.providerType, copEnv.offline) : null)
           : this.computeContextHashForOtherCli(cli, env)
@@ -960,6 +967,7 @@ export class CliQuotaService {
   }
 
   private async seedCodexFromRollout(): Promise<void> {
+    const startCodexVersion = this.snapshotVersions.codex
     const env = this.baseEnv()
     const root = codexSessionsRoot(env)
     const contextHash = this.computeContextHashForOtherCli('codex', env)
@@ -967,6 +975,7 @@ export class CliQuotaService {
       ? this.deps.readCodexRolloutSeed(root)
       : readLatestCodexRolloutSeed(root)).catch(() => null)
     if (!seed || this.closed || !this.enabled) return
+    if (this.snapshotVersions.codex !== startCodexVersion) return
     const existing = this.snapshots.codex
     if (existing.source === 'rpc' && !existing.provisional) return
     if (existing.updatedAt && seed.updatedAt && Date.parse(seed.updatedAt) <= Date.parse(existing.updatedAt)) return
@@ -1057,17 +1066,22 @@ export class CliQuotaService {
     const isStale = (): boolean => this.closed || !this.enabled || gen !== this.generation || ctxGen !== this.contextGenerations.copilot
     const resolution = this.deps.getCopilotResolution()
     if (!resolution || resolution.version === null) {
-      if (!isStale()) this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', false)
+      if (!isStale()) {
+        this.snapshotVersions.copilot++
+        this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', false)
+      }
       return
     }
     const { env, providerType, offline } = await this.deps.getCopilotEnv()
     if (isStale()) return
     const contextHash = this.computeCopilotContextHash(env, providerType, offline)
     if (this.contextHashes.copilot && this.contextHashes.copilot !== contextHash) {
+      this.snapshotVersions.copilot++
       this.snapshots.copilot = emptyCliQuotaSnapshot('copilot', true)
     }
     this.contextHashes.copilot = contextHash
     if (offline || (providerType && providerType !== 'github')) {
+      this.snapshotVersions.copilot++
       this.snapshots.copilot = {
         ...emptyCliQuotaSnapshot('copilot', true),
         staleReason: 'unsupported',
@@ -1083,12 +1097,14 @@ export class CliQuotaService {
         ? this.deps.fetchCopilotQuota(resolution, env, controller.signal)
         : defaultFetchCopilotQuota(resolution, env, controller.signal))
       if (isStale()) return
+      this.snapshotVersions.copilot++
       this.snapshots.copilot = parseCopilotQuotaResult(raw, new Date(this.now()).toISOString())
       this.queuePersist()
     } catch (error) {
       if (isStale()) return
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
       const staleReason: CliQuotaStaleReason = unsupported ? 'unsupported' : 'error'
+      this.snapshotVersions.copilot++
       this.snapshots.copilot = {
         ...emptyCliQuotaSnapshot('copilot', true),
         staleReason,
@@ -1108,12 +1124,14 @@ export class CliQuotaService {
     const resolution = await this.deps.getOtherCliResolution('codex', false).catch(() => null)
     if (isStale()) return
     if (!resolution || resolution.version === null) {
+      this.snapshotVersions.codex++
       this.snapshots.codex = emptyCliQuotaSnapshot('codex', false)
       return
     }
     const env = this.baseEnv()
     const contextHash = this.computeContextHashForOtherCli('codex', env)
     if (this.contextHashes.codex && this.contextHashes.codex !== contextHash) {
+      this.snapshotVersions.codex++
       this.snapshots.codex = emptyCliQuotaSnapshot('codex', true)
     }
     this.contextHashes.codex = contextHash
@@ -1125,11 +1143,13 @@ export class CliQuotaService {
         ? this.deps.fetchCodexRateLimits(resolution, env, controller.signal)
         : defaultFetchCodexRateLimits(resolution, env, controller.signal))
       if (isStale()) return
+      this.snapshotVersions.codex++
       this.snapshots.codex = parseCodexRateLimitsResult(raw, new Date(this.now()).toISOString())
       this.queuePersist()
     } catch (error) {
       if (isStale()) return
       const unsupported = error instanceof CopilotRpcError && error.code === -32601
+      this.snapshotVersions.codex++
       this.snapshots.codex = {
         ...emptyCliQuotaSnapshot('codex', true),
         staleReason: unsupported ? 'unsupported' : 'error',

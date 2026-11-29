@@ -9704,7 +9704,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
   managedTabs.get(tabId)?.session.write(data)
   if (tab && !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity')) {
-    cliQuotaService?.noteTabInput(tabId, tab.cli, data)
+    cliQuotaService?.noteTabInput(tabId, tab.cli, data, session !== undefined && dialogOnScreen(session.recentOutputText))
   }
   return { gitCursorContextAttached: false }
 })

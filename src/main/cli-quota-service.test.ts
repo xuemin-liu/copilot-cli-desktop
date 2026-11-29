@@ -699,14 +699,17 @@ test('status-line tabs detect no-telemetry via prompt/output quiet and empty bri
       await new Promise((r) => setTimeout(r, 80))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
 
-      // Clear draft with Ctrl+C, then try empty Enter, slash command + menu navigation, and Claude shell mode (`! echo`).
-      svc.noteTabInput('tab-pty', 'antigravity', '\x03\r/help\r\x1b[B\r! echo hello\r')
+      // Clear draft with Ctrl+C, then try empty Enter, open slash menu navigation (dialogShown: true), and Claude shell mode (`! echo`).
+      svc.noteTabInput('tab-pty', 'antigravity', '\x03\r/help\r')
+      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[B\r', true)
+      svc.noteTabInput('tab-pty', 'antigravity', '! echo hello\r')
       svc.noteTabOutput('tab-pty', 'antigravity')
       await new Promise((r) => setTimeout(r, 80))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
 
-      // Recalling a prompt from history (Up + Enter on empty prompt) followed by output settling marks no-telemetry.
-      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[A\r')
+      // After a non-menu slash command (`/clear` with dialogShown: false), Up + Enter still recalls history and marks no-telemetry.
+      svc.noteTabInput('tab-pty', 'antigravity', '/clear\r')
+      svc.noteTabInput('tab-pty', 'antigravity', '\x1b[A\r', false)
       svc.noteTabOutput('tab-pty', 'antigravity')
       await new Promise((r) => setTimeout(r, 90))
       assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty']?.staleReason, 'no-telemetry')
@@ -882,6 +885,71 @@ test('startup persisted cache load does not overwrite a live quota refresh that 
       assert.equal(afterStart.provisional, false)
       assert.equal(afterStart.windows[0]?.usedPercent, 98)
       assert.equal(evaluateCliQuotaSeverity(afterStart).severity, 'critical')
+    } finally {
+      await svc.stop()
+    }
+  })
+
+  // Also verify a fresh RPC -32601 (unsupported, zero windows) completing during startup is not overwritten by cached data.
+  await withTempDir(async (dir) => {
+    const copHome = join(dir, 'cop')
+    const { quotaContextHash } = await import('./cli-quota-parse.js')
+    const contextHash = quotaContextHash('copilot', { copilotHome: copHome, providerType: 'github', offline: '0' })
+    const future = new Date(Date.now() + 3_600_000).toISOString()
+    await writeFile(join(dir, 'cli-quotas.json'), JSON.stringify({
+      version: 1,
+      entries: {
+        copilot: {
+          contextHash,
+          snapshot: {
+            cli: 'copilot',
+            installed: true,
+            planLabel: 'GitHub Copilot',
+            source: 'rpc',
+            provisional: false,
+            updatedAt: new Date(Date.now() - 60_000).toISOString(),
+            staleReason: null,
+            error: null,
+            windows: [{ id: 'chat', label: 'Chat', usedPercent: 82, remainingPercent: 18, resetsAt: future }],
+          },
+        },
+      },
+    }))
+
+    let envCalls = 0
+    let releaseCacheEnv!: () => void
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.100', error: null }),
+      getCopilotEnv: async () => {
+        envCalls++
+        if (envCalls === 1) {
+          await new Promise<void>((resolve) => { releaseCacheEnv = resolve })
+        }
+        return { env: { COPILOT_HOME: copHome }, providerType: 'github', offline: false }
+      },
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => cli === 'copilot',
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      fetchCopilotQuota: async () => { throw new CopilotRpcError('Method not found', -32601) },
+    })
+
+    const startPromise = svc.start()
+    try {
+      await new Promise((r) => setTimeout(r, 40))
+      const liveState = await svc.refresh('copilot', { manual: true })
+      assert.equal(liveState.snapshots.copilot.staleReason, 'unsupported')
+      assert.equal(liveState.snapshots.copilot.windows.length, 0)
+
+      releaseCacheEnv()
+      await startPromise
+      const afterStart = svc.snapshot().snapshots.copilot
+      assert.equal(afterStart.staleReason, 'unsupported')
+      assert.equal(afterStart.windows.length, 0)
+      assert.match(afterStart.error ?? '', /Update Copilot CLI/i)
     } finally {
       await svc.stop()
     }
