@@ -34,7 +34,7 @@ export interface AgentCliResolution {
   resolvedPath: string | null
   version: string | null
   error: string | null
-  /** A candidate was found, but its launch command or version could not be verified. */
+  /** The executable lookup or verification could not be completed. */
   probeFailed?: true
   pathAdditions?: string[]
 }
@@ -122,6 +122,7 @@ export async function resolveAgentCli(cli: OtherCli, deps: AgentCliResolveDeps =
 
   if (platform === 'win32') {
     const located = await resolveWindowsCommand(bin, env, execFileFn)
+    if (located.lookupFailed) attempts.push(`PATH lookup failed: ${describe(located.error)}`)
     const candidates = [
       ...located.paths.filter((path) => cliPackage || /\.exe$/i.test(path)),
       // The native installers' default folders may be absent from the desktop's PATH.
