@@ -1389,6 +1389,26 @@ for (const when of ['after the record of the accepted prompt', 'before the recor
   }))
 }
 
+test('two late records of submissions dropped at the cap cannot prove the newest join (#352)', async () => fixture(async (harness, directory) => {
+  const r = await resumedReviewer(harness, directory)
+  const prompt = `/review-meeting join meeting ${r.meetingId}`
+  await r.type('hello', '\r', prompt, '\r')
+  await r.type(...Array.from({ length: 30 }, () => ['/add-dir .', '\r']).flat())
+  await r.type(prompt, '\r')
+  await r.record('hello', 'hello')
+  await r.record(prompt, 'join')
+  const joined = await r.helper('join')
+  assert.equal(joined.ok, true, joined.message)
+  await r.finishTurn('join')
+  r.terminal.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n Select a model  ↑/↓ to navigate · Enter to select · Esc to cancel\r\n')
+  await pause(1600)
+  const written = r.terminal.written.length
+  await r.closeOther()
+  await harness.pumpMeetingDelivery()
+  assert.equal(harness.meetingBlockReason(r.tabId), 'It may have a menu or dialog open. Close it with Esc, and the message goes in.')
+  assert.deepEqual(r.terminal.written.slice(written), [], 'both records may belong to the dropped submissions')
+}))
+
 for (const ended of ['dismissed with Esc', 'ended by an aborted turn']) for (const moved of [false, true]) test(`after an unanswered approval ${moved ? 'moved through with Down and ' : ''}${ended}, a slash-command join clears its own dialog flag (#352)`, async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`

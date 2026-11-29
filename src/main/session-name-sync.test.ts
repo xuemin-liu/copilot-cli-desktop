@@ -556,3 +556,25 @@ test('past the cap of unrecorded submissions, a late record of a dropped one can
     assert.equal(draft.afterCommand, true, `${between} submissions between: that record may be the first join's`)
   }
 })
+
+test('each submission dropped at the cap takes one late record, so two of them cannot prove the newest (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  for (const between of [30, 31, 40]) {
+    const draft = new PromptDraft()
+    draft.note(join, 1000); draft.note('\r', 1001); draft.note(join, 1002); draft.note('\r', 1003)
+    for (let index = 0; index < between; index++) { draft.note('/add-dir .', 1004); draft.note('\r', 1005) }
+    draft.note(join, 1006); draft.note('\r', 1007)
+    draft.promptRecorded(join); draft.promptRecorded(join)
+    assert.equal(draft.afterCommand, true, `${between} between: both late records are the first two joins'`)
+  }
+})
+
+test('an ordinary prompt and a join dropped at the cap both take their late records ahead of the newest join (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const draft = new PromptDraft()
+  draft.note('hello', 1000); draft.note('\r', 1001); draft.note(join, 1002); draft.note('\r', 1003)
+  for (let index = 0; index < 30; index++) { draft.note('/add-dir .', 1004); draft.note('\r', 1005) }
+  draft.note(join, 1006); draft.note('\r', 1007)
+  draft.promptRecorded('hello'); draft.promptRecorded(join)
+  assert.equal(draft.afterCommand, true, 'both records belong to submissions the cap dropped')
+})

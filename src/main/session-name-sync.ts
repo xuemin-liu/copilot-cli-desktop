@@ -96,6 +96,8 @@ export class PromptDraft {
    */
   private unrecorded: Array<{ id: number; text: string | null }> = []
   private submissions = 0
+  /** Submissions dropped from `unrecorded` at its cap: each stands for any text, ahead of every entry left. */
+  private droppedUnrecorded = 0
   /** The entry of the Enter that set `commandSubmitted`; null when that Enter added none. Only its own record proves it. */
   private commandEntry: number | null = null
   /** Something other than moving through a dialog went in since the last Enter: text, a paste, Tab, a caret key. */
@@ -157,11 +159,11 @@ export class PromptDraft {
           this.unrecorded.push({ id, text: submitted })
           if (this.commandSubmitted) this.commandEntry = id
         }
-        // A dropped entry may still be recorded later: the oldest one left then stands for any text, so that record cannot be
+        // A dropped entry may still be recorded later: each one counted here takes the next record, so that record cannot be
         // taken for a newer submission's.
         if (this.unrecorded.length > MAX_UNRECORDED) {
           this.unrecorded.shift()
-          this.unrecorded[0] = { id: 0, text: null }
+          this.droppedUnrecorded++
         }
       }
       this.recallUnderHints = false
@@ -231,6 +233,7 @@ export class PromptDraft {
    */
   promptRecorded(content: string): void {
     const recorded = recordedText(content)
+    if (recorded && this.droppedUnrecorded > 0) { this.droppedUnrecorded--; return }
     const at = recorded ? this.unrecorded.findIndex((submitted) => submitted.text === null || submitted.text === recorded) : -1
     if (at < 0) return
     const entry = this.unrecorded[at]!
