@@ -188,6 +188,8 @@ export class GuestMailbox {
   private readonly tickets = new Map<string, number>()
   /** Calls waiting on a question or a read of a seat: they end when the seat closes or the desktop goes away. */
   private readonly holds = new Map<string, Set<() => void>>()
+  /** A host's waits to attach its changes to a post (the question, the Git read): over once its meeting closes. */
+  private readonly attachHolds = new Map<string, Set<() => void>>()
 
   /**
    * `format` words a hub message for a seat as `next` hands it out, for the channel the seat uses then. Messages are kept as
@@ -268,14 +270,15 @@ export class GuestMailbox {
   /**
    * Waits for `promise` until `deadline` (a time on the mailbox clock; null for none), the call's `signal`, the seat
    * closing or the desktop going away. `done: false` when it did not settle in that time; a rejection comes as `error`.
+   * An `attach` wait (for changes to attach to a post) also ends when the meeting closes normally.
    */
-  hold<T>(seatId: string, promise: Promise<T>, deadline: number | null, signal?: AbortSignal): Promise<{ done: true; value: T } | { done: true; error: unknown } | { done: false }> {
+  hold<T>(seatId: string, promise: Promise<T>, deadline: number | null, signal?: AbortSignal, attach = false): Promise<{ done: true; value: T } | { done: true; error: unknown } | { done: false }> {
     // Already past it: not even a result at hand counts for this call.
     if (deadline !== null && this.timers.now() >= deadline) return Promise.resolve({ done: false })
     return new Promise((resolveHold) => {
       let over = false
       const ms = deadline === null ? null : Math.max(0, deadline - this.timers.now())
-      const wait = this.waitHandle(this.holds, seatId, ms, signal)
+      const wait = this.waitHandle(attach ? this.attachHolds : this.holds, seatId, ms, signal)
       void wait.ended.then(() => { if (!over) { over = true; resolveHold({ done: false }) } })
       const settle = (result: { done: true; value: T } | { done: true; error: unknown }): void => {
         if (over) return
@@ -725,10 +728,13 @@ export class GuestMailbox {
     // normally is still read by its reviewers, so a look at its changes, and the question that allows it, go on.
     this.endAll(this.startWaits, seatId)
     this.dropRead(seatId)
+    // Changes to attach to a post have no meeting to go to any more.
+    this.endAll(this.attachHolds, seatId)
+    this.questions.get(`${seatId}:attach`)?.stop()
     if (message !== CLOSED) {
       this.endAll(this.holds, seatId)
-      for (const kind of ['attach', 'read'] as const) this.questions.get(`${seatId}:${kind}`)?.stop()
-    } else this.questions.get(`${seatId}:attach`)?.stop()
+      this.questions.get(`${seatId}:read`)?.stop()
+    }
     this.changed()
   }
 
@@ -751,6 +757,7 @@ export class GuestMailbox {
     for (const waiter of [...this.waiters.values()]) waiter.cancel()
     for (const seatId of [...this.watchers.keys()]) this.endWatchers(seatId, null)
     for (const seatId of [...this.holds.keys()]) this.endAll(this.holds, seatId)
+    for (const seatId of [...this.attachHolds.keys()]) this.endAll(this.attachHolds, seatId)
     for (const seatId of [...this.startWaits.keys()]) this.endAll(this.startWaits, seatId)
     for (const question of [...this.questions.values()]) question.stop()
     for (const seatId of [...this.reads.keys()]) this.dropRead(seatId)
@@ -1018,14 +1025,17 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       const text = postText(fields)
       if (typeof text !== 'string') return text
       // Only the newest call posts, and only within its own time: a call the agent gave up on never posts after its retry.
-      const ticket = mailbox.takeTicket(seat.id)
+      // A round that waits (on the person, on Git) holds a ticket from its start. One that posts at once takes its ticket
+      // only once its post was accepted: a refused close proposal must not supersede a round still under way.
+      const waits = command === 'round' && wantsChanges(fields.changes)
+      const ticket = waits ? mailbox.takeTicket(seat.id) : null
       const deadline = mailbox.now() + (deps.answerMs?.(via) ?? guestAnswerMs(via))
       let changes: string | null = null
       if (command === 'round') {
-        const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `round:${postKey(text)}`, current: () => mailbox.newestTicket(seat.id, ticket) })
+        const got = await hostChanges(mailbox, deps, seat, fields, { via, deadline, signal, key: `round:${postKey(text)}`, current: () => ticket === null || mailbox.newestTicket(seat.id, ticket) })
         // A newer call (whose post may have stopped this one's read) answers for the round: this one only says so.
         if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
-        if (!mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
+        if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
         if (got.kind === 'refused') return got.response
         const later = (waitingFor: string): GuestResponse => {
           const again = via === 'mcp' ? 'Call meeting_round again now with the same post' : 'Run round again now with the same post'
@@ -1037,10 +1047,12 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
         changes = got.changes
       }
       if (seat.closed !== null) return { ok: true, message: mailbox.closing(seat) }
-      if (!mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
+      if (ticket !== null && !mailbox.newestTicket(seat.id, ticket)) return { ok: false, message: 'Superseded by your newer call; nothing was posted from this one.' }
       if (signal?.aborted) return { ok: false, message: 'The call was cancelled; nothing was posted.' }
       const answer = deps.post(seat, command, text, changes)
       if (!answer.ok) return { ok: false, message: outsideHostWords(answer.message, via) }
+      // Posted: any round still under way from before is superseded now.
+      if (ticket === null) mailbox.takeTicket(seat.id)
       // A read of the changes was for this post or one before it: the next round reads afresh.
       mailbox.dropRead(seat.id)
       // The replies it had are answered; that turn of the host's is over.
@@ -1108,7 +1120,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
     mailbox.setStartStage(seat.id, stage)
     const asked = mailbox.question(seat, 'attach', (wanted) => deps.approveChanges?.(seat, wanted) ?? Promise.resolve('denied' as const), call.deadline, call.current)
     let answer: Awaited<ReturnType<typeof mailbox.hold<'allowed' | 'denied' | 'dropped'>>>
-    try { answer = await mailbox.hold(seat.id, asked.answer, call.deadline, call.signal) } finally { asked.leave(); mailbox.setStartStage(seat.id, null) }
+    try { answer = await mailbox.hold(seat.id, asked.answer, call.deadline, call.signal, true) } finally { asked.leave(); mailbox.setStartStage(seat.id, null) }
     // Closed while the person was asked (Remove, its meeting): nothing is granted, and Git is not run for it.
     if (seat.closed !== null) return { kind: 'refused', response: { ok: false, message: mailbox.closing(seat) } }
     if (!answer.done) return { kind: 'later', waitingFor: stage }
@@ -1120,7 +1132,7 @@ async function hostChanges(mailbox: GuestMailbox, deps: GuestDeps, seat: GuestSe
   if (call.current && !call.current()) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }
   mailbox.setStartStage(seat.id, `the desktop to read the uncommitted changes of ${folder}`)
   let read: Awaited<ReturnType<typeof mailbox.hold<string>>>
-  try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, call.key, (signal) => deps.changes(seat, signal)), call.deadline, call.signal) }
+  try { read = await mailbox.hold(seat.id, mailbox.sharedRead(seat.id, call.key, (signal) => deps.changes(seat, signal)), call.deadline, call.signal, true) }
   finally { mailbox.setStartStage(seat.id, null) }
   if (seat.closed !== null) return { kind: 'refused', response: { ok: false, message: mailbox.closing(seat) } }
   if (!read.done) return { kind: 'later', waitingFor: `Git to read the uncommitted changes of ${folder}` }

@@ -1882,3 +1882,36 @@ test('a waiting invitation start that is cancelled or superseded leaves the tab 
   assert.match(await superseded, /was not bound to the meeting of this invitation/)
   assert.deepEqual([own.desktopTag, own.codexThread], [tabB, threadB], 'a superseded wait writes nothing either')
 })
+
+test('a close proposal the meeting refuses does not supersede a round still reading its changes (#355)', async () => {
+  const { mailbox, deps } = meeting()
+  const git = held<string>()
+  const d: GuestDeps = { ...deps, answerMs: () => 10_000, approveChanges: async () => 'allowed', changes: () => git.promise }
+  const desk = starts(mailbox, d, 10_000)
+  const host = await desk.open('codex')
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+  const round = desk.call(host, 'meeting_round', { post: 'Plan v2', changes: true })
+  await soon()
+  const proposal = await desk.call(host, 'meeting_propose_close', { items: 'Ship it' })
+  assert.match(proposal.text, /Nobody has joined yet/)
+  git.settle('diff --git a/login b/login\n+retry = 3\n')
+  assert.doesNotMatch((await round).text, /Superseded/)
+})
+
+test('a round waiting on its changes answers when its meeting closes normally, not at its deadline (#355)', async () => {
+  const { hub, mailbox, deps } = meeting()
+  const git = held<string>()
+  const d: GuestDeps = { ...deps, answerMs: () => 10_000, approveChanges: async () => 'allowed', changes: () => git.promise }
+  const desk = starts(mailbox, d, 10_000)
+  const host = await desk.open('codex')
+  await desk.call(host, 'meeting_start', { topic: 'login race', post: 'Plan v1', folder: ATTACH })
+  const round = desk.call(host, 'meeting_round', { post: 'Plan v2', changes: true })
+  await soon()
+  const seat = mailbox.seatsOf('K7QF').find((candidate) => candidate.kind === 'host')!
+  const began = Date.now()
+  hub.end(seat.id)
+  const answer = await round
+  assert.ok(Date.now() - began < 2_000, 'the round did not wait out its deadline')
+  assert.match(answer.text, /^The meeting is closed/)
+  git.settle('diff')
+})
