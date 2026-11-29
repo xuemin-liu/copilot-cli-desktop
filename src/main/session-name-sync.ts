@@ -132,8 +132,9 @@ export class PromptDraft {
     // Alt+Enter (`ESC CR`) adds a line to the draft rather than sending it.
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
       const prefix = text.slice(0, -1)
-      // An Up taken as a dialog's may have recalled a prompt instead, whatever the hints say now: its Enter may send it.
-      const mayHaveRecalled = this.recallUnderHints && this.recallDepth > 0
+      // An Up taken as a dialog's or an approval's may have recalled a prompt instead, whatever the screen says now: its Enter
+      // may send it.
+      const mayHaveRecalled = this.recallDepth > 0
       // Keys that only move the caret leave the text unknown, but not an empty box: an Enter there sends nothing.
       const sentNothing = this.content === 'empty' && !prefix && !mayHaveRecalled
       this.content = 'empty'
@@ -145,7 +146,7 @@ export class PromptDraft {
       // may have gone to the prompt instead, as hints can be stale: that counts as sent, which can only keep a flag set.
       const inDialog = this.commandSubmitted && dialogShown && !this.typedSinceEnter && sentNothing
       // The approval is read from the screen's text, which ordinary output can match: typed text may have gone to the prompt.
-      const answersApproval = this.answeringApproval && !this.typedSinceEnter && !prefix
+      const answersApproval = this.answeringApproval && !this.typedSinceEnter && !prefix && !mayHaveRecalled
       const toDialog = this.pickerShowing || inDialog || answersApproval
       this.answeringApproval = false
       this.typedSinceEnter = false
@@ -186,11 +187,12 @@ export class PromptDraft {
     }
     if (RECALL_KEYS.test(text)) {
       // They move an approval's selection while it waits, and leave the prompt box as it was.
-      if (this.answeringApproval) return
+      // The approval may be ordinary output read as one, though, so how far they would have gone back through history is kept.
+      if (this.answeringApproval) { this.countRecall(text); return }
       // In a dialog these move its selection, and clearing the box would close it.
       if (this.commandSubmitted && dialogShown) {
         this.recallUnderHints = true
-        for (const [, key] of text.matchAll(/\x1b[[O]([AB])/g)) this.recallDepth = key === 'A' ? this.recallDepth + 1 : Math.max(0, this.recallDepth - 1)
+        this.countRecall(text)
         return
       }
       if (this.commandSubmitted) { this.content = 'typed'; this.typedChars = null; return } // Which of the two is not known.
@@ -268,8 +270,12 @@ export class PromptDraft {
 
   /** With the approval gone and the box known to be empty, what is typed next is followed again. */
   private endApproval(): void {
-    if (this.answeringApproval && this.content === 'empty' && this.contextText === null) this.contextText = ''
+    if (this.answeringApproval && this.content === 'empty' && this.recallDepth === 0 && this.contextText === null) this.contextText = ''
     this.answeringApproval = false
+  }
+
+  private countRecall(text: string): void {
+    for (const [, key] of text.matchAll(/\x1b[[O]([AB])/g)) this.recallDepth = key === 'A' ? this.recallDepth + 1 : Math.max(0, this.recallDepth - 1)
   }
 
   private noteContextText(text: string): void {

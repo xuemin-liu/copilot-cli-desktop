@@ -1442,13 +1442,14 @@ for (const ended of ['dismissed with Esc', 'ended by an aborted turn', 'answered
   }, input => r.material(input), 'the join started a turn, so the material is typed')
 }))
 
-for (const redraw of ['the footer', 'only the prompt line', 'an approval dismissed with Esc', 'an approval whose turn was aborted', 'a recall with Up before stale hints appear', 'output that only looks like an approval']) test(`a join sent after ${redraw.startsWith('an approval') || redraw.startsWith('a recall') || redraw.startsWith('output') ? redraw : `a recall with Up under stale hints and a redraw of ${redraw}`} cannot prove a repeat of it (#352)`, async () => fixture(async (harness, directory) => {
+for (const redraw of ['the footer', 'only the prompt line', 'an approval dismissed with Esc', 'an approval whose turn was aborted', 'a recall with Up before stale hints appear', 'output that only looks like an approval', 'output that only looks like an approval, with the join recalled with Up']) test(`a join sent after ${redraw.startsWith('an approval') || redraw.startsWith('a recall') || redraw.startsWith('output') ? redraw : `a recall with Up under stale hints and a redraw of ${redraw}`} cannot prove a repeat of it (#352)`, async () => fixture(async (harness, directory) => {
   const r = await resumedReviewer(harness, directory)
   const prompt = `/review-meeting join meeting ${r.meetingId}`
-  if (redraw === 'output that only looks like an approval') {
-    // Ordinary output matches the approval heuristic; no approval waits, and the join goes to the prompt.
+  if (redraw.startsWith('output that only looks like an approval')) {
+    // Ordinary output matches the approval heuristic; no approval waits, and the join goes to the prompt, typed or recalled.
     r.terminal.emitData('Documentation example: Allow this command?\r\n\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
-    await r.type(prompt, '\r')
+    if (redraw.endsWith('recalled with Up')) await r.type('\x1b[A', '\r')
+    else await r.type(prompt, '\r')
   } else if (redraw === 'a recall with Up before stale hints appear') {
     await r.type('/other', '\r')
     // No hints show as Up recalls the join; the turn's "Esc to cancel" shows before Enter.

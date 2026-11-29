@@ -536,8 +536,8 @@ test('moving through an approval leaves the prompt box as it was (#352)', () => 
   for (const end of ['Esc', 'idle']) {
     const draft = new PromptDraft()
     draft.suppressContext()
-    draft.note('\x1b[B', 1000); draft.note('\x1b[A', 1001)
-    assert.equal(draft.empty, true, 'the keys moved the approval, not through the history')
+    draft.note('\x1b[A', 1000); draft.note('\x1b[B', 1001)
+    assert.equal(draft.empty, true, 'the keys moved the approval, and would have come back to an empty box in the history')
     if (end === 'Esc') draft.note('\x1b', 1002); else draft.approvalEnded()
     draft.note(join, 1003); draft.note('\r', 1004)
     draft.promptRecorded(join)
@@ -607,4 +607,25 @@ test('only a bare Enter answers an approval read from the screen: a command type
   answered.note(join, 1002); answered.note('\r', 1003)
   answered.promptRecorded(join)
   assert.equal(answered.afterCommand, false, 'Down and Enter answered the approval, and the join owns its record')
+})
+
+test('under an approval read from the screen, Up then Enter may have sent a recalled prompt (#352)', () => {
+  const join = '/review-meeting join meeting ABCD'
+  const recalled = new PromptDraft()
+  recalled.note(join, 1000); recalled.note('\r', 1001); recalled.promptRecorded(join)
+  recalled.suppressContext()
+  recalled.note('\x1b[A', 1002); recalled.note('\r', 1003)
+  recalled.note(join, 1004); recalled.note('\r', 1005)
+  recalled.promptRecorded(join)
+  assert.equal(recalled.afterCommand, true, 'that record may be the recalled join\'s')
+
+  for (const keys of [['\x1b[B'], ['\x1b[A', '\x1b[B']]) {
+    const answered = new PromptDraft()
+    answered.suppressContext()
+    for (const key of keys) answered.note(key, 1000)
+    answered.note('\r', 1001)
+    answered.note(join, 1002); answered.note('\r', 1003)
+    answered.promptRecorded(join)
+    assert.equal(answered.afterCommand, false, `${JSON.stringify(keys)} and Enter answered the approval`)
+  }
 })
