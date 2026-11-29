@@ -158,7 +158,7 @@ function sanitize(cli, raw) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
   if (cli === 'claude') {
     const limits = obj.rate_limits;
-    if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return null;
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return {};
     const out = {};
     for (const [k, v] of Object.entries(limits)) {
       if (!v || typeof v !== 'object') continue;
@@ -172,11 +172,11 @@ function sanitize(cli, raw) {
         resets_at: typeof reset === 'string' || (typeof reset === 'number' && Number.isFinite(reset)) ? reset : null,
       };
     }
-    return Object.keys(out).length > 0 ? { rate_limits: out } : null;
+    return Object.keys(out).length > 0 ? { rate_limits: out } : {};
   }
   if (cli === 'antigravity') {
     const quota = obj.quota;
-    if (!quota || typeof quota !== 'object' || Array.isArray(quota)) return null;
+    if (!quota || typeof quota !== 'object' || Array.isArray(quota)) return {};
     const out = {};
     for (const [k, v] of Object.entries(quota)) {
       if (!v || typeof v !== 'object') continue;
@@ -188,7 +188,7 @@ function sanitize(cli, raw) {
       if (v.disabled === true) entry.disabled = true;
       if (Object.keys(entry).length > 0) out[k] = entry;
     }
-    return Object.keys(out).length > 0 ? { quota: out } : null;
+    return Object.keys(out).length > 0 ? { quota: out } : {};
   }
   return null;
 }

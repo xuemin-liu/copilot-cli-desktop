@@ -41,6 +41,7 @@ const AUTO_COOLDOWN_MS = 60_000
 const MANUAL_COOLDOWN_MS = 5_000
 const ROLLOUT_CHUNK_BYTES = 64 * 1024
 const ROLLOUT_MAX_TAIL_BYTES = 512 * 1024
+const DEFAULT_TURN_QUIET_MS = 2_500
 const ROLLOUT_PATTERN = /^rollout-.*\.jsonl$/i
 const MAX_RPC_STDOUT_BYTES = 4 * 1024 * 1024
 
@@ -67,6 +68,7 @@ export interface CliQuotaServiceDeps {
   onChange: (state: CliQuotasState) => void
   diagnostic?: (message: string) => void
   now?: () => number
+  turnQuietMs?: number
   skipStartupDeferredRefresh?: boolean
   fetchCopilotQuota?: (resolution: CopilotResolution, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<unknown>
   fetchCodexRateLimits?: (resolution: AgentCliResolution, env: NodeJS.ProcessEnv, signal: AbortSignal) => Promise<unknown>
@@ -282,6 +284,7 @@ export class CliQuotaService {
   private readonly lastManualRefreshAt = new Map<SessionCli, number>()
   private readonly seenTelemetryTabs = new Set<string>()
   private readonly noTelemetryTabs = new Map<string, StatusLineCli>()
+  private readonly pendingTurnTabs = new Map<string, { cli: StatusLineCli; sawOutput: boolean; timer: NodeJS.Timeout | null }>()
   private readonly tabSkipDiagnostics = new Map<string, { cli: StatusLineCli; message: string }>()
   private pollTimer: NodeJS.Timeout | null = null
   private startupTimer: NodeJS.Timeout | null = null
@@ -482,6 +485,7 @@ export class CliQuotaService {
       this.lastAutoRefreshAt.clear()
       this.lastManualRefreshAt.clear()
       this.noTelemetryTabs.clear()
+      this.clearAllPendingTurns()
       for (const cli of SESSION_CLIS) this.refreshing[cli] = false
       this.emitState()
       return
@@ -545,6 +549,7 @@ export class CliQuotaService {
       this.bridge.retireTabTokens(tabId)
       this.seenTelemetryTabs.delete(tabId)
       this.noTelemetryTabs.delete(tabId)
+      this.clearPendingTurn(tabId)
       this.tabSkipDiagnostics.delete(tabId)
     }
     if (cli === 'claude' || cli === 'antigravity') {
@@ -566,8 +571,49 @@ export class CliQuotaService {
     }
   }
 
+  noteTabPromptSubmitted(tabId: string, cli: StatusLineCli): void {
+    if (!this.enabled || this.closed) return
+    if (this.seenTelemetryTabs.has(tabId) || this.noTelemetryTabs.has(tabId)) return
+    if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
+    const existing = this.pendingTurnTabs.get(tabId)
+    if (existing?.timer) clearTimeout(existing.timer)
+    this.pendingTurnTabs.set(tabId, { cli, sawOutput: false, timer: null })
+  }
+
+  noteTabOutput(tabId: string, cli: StatusLineCli): void {
+    if (!this.enabled || this.closed) return
+    const pending = this.pendingTurnTabs.get(tabId)
+    if (!pending || pending.cli !== cli) return
+    if (this.seenTelemetryTabs.has(tabId) || this.noTelemetryTabs.has(tabId) || !this.bridge.hasActiveUnretiredSpawnForTab(tabId)) {
+      this.clearPendingTurn(tabId)
+      return
+    }
+    pending.sawOutput = true
+    if (pending.timer) clearTimeout(pending.timer)
+    const quietMs = Math.max(10, this.deps.turnQuietMs ?? DEFAULT_TURN_QUIET_MS)
+    pending.timer = setTimeout(() => {
+      this.pendingTurnTabs.delete(tabId)
+      this.noteTabActivityCompleted(tabId, cli)
+    }, quietMs)
+    pending.timer.unref()
+  }
+
+  private clearPendingTurn(tabId: string): void {
+    const pending = this.pendingTurnTabs.get(tabId)
+    if (pending?.timer) clearTimeout(pending.timer)
+    this.pendingTurnTabs.delete(tabId)
+  }
+
+  private clearAllPendingTurns(): void {
+    for (const pending of this.pendingTurnTabs.values()) {
+      if (pending.timer) clearTimeout(pending.timer)
+    }
+    this.pendingTurnTabs.clear()
+  }
+
   noteTabActivityCompleted(tabId: string, cli: StatusLineCli): void {
     if (!this.enabled || this.closed) return
+    this.clearPendingTurn(tabId)
     if (this.seenTelemetryTabs.has(tabId)) return
     if (!this.bridge.hasActiveUnretiredSpawnForTab(tabId)) return
     this.noTelemetryTabs.set(tabId, cli)
@@ -640,9 +686,9 @@ export class CliQuotaService {
     bridged: boolean,
     skipReason: StatusLineBridgeSkipReason | null,
   ): void {
+    this.tabSkipDiagnostics.delete(tabId)
     const current = this.snapshots[cli]
     if (bridged) {
-      this.tabSkipDiagnostics.delete(tabId)
       if (!current.installed || current.staleReason === 'not-installed') {
         this.snapshots[cli] = {
           ...current,
@@ -694,9 +740,16 @@ export class CliQuotaService {
     const parsed = event.cli === 'claude'
       ? parseClaudeStatusLineQuota(event.payload, event.observedAt)
       : parseAntigravityStatusLineQuota(event.payload, event.observedAt)
+    if (!parsed) {
+      // Status-line hook ran on a turn, but the CLI reported no quota fields (e.g., API-key auth).
+      if (!this.seenTelemetryTabs.has(event.tabId)) {
+        this.noteTabActivityCompleted(event.tabId, event.cli)
+      }
+      return
+    }
+    this.clearPendingTurn(event.tabId)
     this.seenTelemetryTabs.add(event.tabId)
     this.noTelemetryTabs.delete(event.tabId)
-    if (!parsed) return
     const current = this.snapshots[event.cli]
     const sameContext = !this.contextHashes[event.cli] || this.contextHashes[event.cli] === event.contextKey
     if (sameContext && current.updatedAt && !current.provisional && Date.parse(event.observedAt) < Date.parse(current.updatedAt)) {
@@ -961,6 +1014,7 @@ export class CliQuotaService {
       clearTimeout(this.expiryTimer)
       this.expiryTimer = null
     }
+    this.clearAllPendingTurns()
     this.abortInFlight()
     await Promise.allSettled([this.bridge.stop(), this.persistQueue])
   }

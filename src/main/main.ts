@@ -2611,6 +2611,12 @@ function wireSessionEvents(id: string, session: PtySession): void {
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
     sessionOutputSequences.set(id, sequence)
     tabsState = touchTab(tabsState, id)
+    if (managedTabs.get(id)?.session === session) {
+      const logTab = tabsState.tabs.find((candidate) => candidate.id === id)
+      if (logTab && !logTab.remote && !logTab.tempReviewer && !logTab.reviewer && (logTab.cli === 'claude' || logTab.cli === 'antigravity')) {
+        cliQuotaService?.noteTabOutput(id, logTab.cli)
+      }
+    }
     scheduleActivityBroadcast()
     observe(sessionLogs.write(id, chunk), 'Could not write session log')
     const window = sessionWindows.get(id) ?? mainWindow
@@ -7707,6 +7713,12 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       cancelHeldInput(tabId)
       if (managed) await managed.session.stop()
       retireAndCleanupQuotaSpawn(tabId, true)
+      noteTurn((turns) => turns.tabClosed(tabId))
+      managed?.session.removeAllListeners()
+      managedTabs.delete(tabId)
+      if (!tab.remote && !tab.tempReviewer && !tab.reviewer) {
+        cliQuotaService?.noteRegularTabExited(cli, tabId)
+      }
       const sessionId = managed?.session.lastSessionId ?? tab.lastSessionId ?? null
       // Codex ids are only ever read from its store. Claude Code and Antigravity store a conversation with its first prompt.
       const stored = sessionId !== null && (
@@ -7714,8 +7726,6 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         || (cli === 'claude' && await claudeSessionStored(sessionId))
         || (cli === 'antigravity' && await antigravitySessionStored(sessionId))
       )
-      noteTurn((turns) => turns.tabClosed(tabId))
-      managed?.session.removeAllListeners()
       const dimensions = managed?.session.dimensions ?? terminalSizes.get(tabId)
       let quotaSpawn: PreparedStatusLineSpawn | null = null
       let quotaSkipReason: StatusLineBridgeSkipReason | null = null
@@ -9676,12 +9686,18 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
       heldInput.delete(tabId)
       session.write('\r')
       draft.note('\r')
+      if (tab && !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity')) {
+        cliQuotaService?.noteTabPromptSubmitted(tabId, tab.cli)
+      }
       for (const input of queued) { draft.note(input); session.write(input) }
     }, 300)
     return { gitCursorContextAttached: true }
   }
   promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
   managedTabs.get(tabId)?.session.write(data)
+  if (tab && !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli === 'claude' || tab.cli === 'antigravity') && /[\r\n]/.test(data)) {
+    cliQuotaService?.noteTabPromptSubmitted(tabId, tab.cli)
+  }
   return { gitCursorContextAttached: false }
 })
 ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown): void => {

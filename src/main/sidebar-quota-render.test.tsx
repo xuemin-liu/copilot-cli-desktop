@@ -291,6 +291,42 @@ test('SessionQuotaDetails renders aria-disabled refresh button, provisional badg
   assert.match(blockedMenuHtml, /policy blocks automatic quota telemetry/)
   assert.match(bridgedMenuHtml, /Awaiting first turn in Antigravity CLI/)
   assert.doesNotMatch(bridgedMenuHtml, /Restart this Antigravity CLI tab/)
+
+  // Completed/unloaded tab alongside a live sibling with restart-required or unsupported retains shared windows
+  // without displaying the live sibling's restart prompt or workspace policy error.
+  const cliWideRestartWithWindows = {
+    cli: 'antigravity' as const,
+    installed: true,
+    planLabel: null,
+    source: 'statusline' as const,
+    provisional: false,
+    updatedAt: new Date().toISOString(),
+    staleReason: 'restart-required' as const,
+    error: null,
+    windows: [{ id: 'gemini_pro', label: 'Gemini Pro', usedPercent: 64, remainingPercent: 36, resetsAt: future }],
+  }
+  const completedTabHtml = renderToStaticMarkup(
+    <SessionQuotaDetails snapshot={applyTabQuotaDiagnostic(cliWideRestartWithWindows, undefined)} />,
+  )
+  assert.match(completedTabHtml, /64%/)
+  assert.doesNotMatch(completedTabHtml, /Restart this Antigravity CLI tab/)
+
+  const cliWidePolicyEmpty = {
+    cli: 'antigravity' as const,
+    installed: true,
+    planLabel: null,
+    source: 'none' as const,
+    provisional: false,
+    updatedAt: null,
+    staleReason: 'unsupported' as const,
+    error: 'Antigravity CLI settings or hooks policy blocks automatic quota telemetry.',
+    windows: [],
+  }
+  const inactiveAlongsideBlockedHtml = renderToStaticMarkup(
+    <SessionQuotaDetails snapshot={applyTabQuotaDiagnostic(cliWidePolicyEmpty, undefined)} />,
+  )
+  assert.doesNotMatch(inactiveAlongsideBlockedHtml, /policy blocks automatic quota telemetry/)
+  assert.match(inactiveAlongsideBlockedHtml, /Awaiting first turn in Antigravity CLI/)
 })
 
 test('UsageSettings renders Live CLI quotas section, toggle, and all 4 CLIs', () => {

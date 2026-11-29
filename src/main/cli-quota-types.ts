@@ -70,12 +70,26 @@ export function applyTabQuotaDiagnostic(
   snapshot: CliQuotaSnapshot,
   diagnostic: CliQuotaTabDiagnostic | undefined,
 ): CliQuotaSnapshot {
-  if (!diagnostic) return snapshot
-  return {
-    ...snapshot,
-    staleReason: diagnostic.staleReason,
-    error: diagnostic.message ?? snapshot.error,
+  if (diagnostic) {
+    return {
+      ...snapshot,
+      staleReason: diagnostic.staleReason,
+      error: diagnostic.message ?? snapshot.error,
+    }
   }
+  // Tab-scoped status-line diagnostics come solely from `tabDiagnostics[tab.id]`.
+  // Never leak another live tab's restart/policy/no-telemetry guidance onto an inactive or healthy sibling tab.
+  if (
+    (snapshot.cli === 'claude' || snapshot.cli === 'antigravity')
+    && (snapshot.staleReason === 'restart-required' || snapshot.staleReason === 'unsupported' || snapshot.staleReason === 'no-telemetry')
+  ) {
+    return {
+      ...snapshot,
+      staleReason: snapshot.windows.length > 0 ? null : (snapshot.installed ? 'awaiting-session' : 'not-installed'),
+      error: null,
+    }
+  }
+  return snapshot
 }
 
 export function emptyCliQuotaSnapshot(cli: SessionCli, installed = false): CliQuotaSnapshot {

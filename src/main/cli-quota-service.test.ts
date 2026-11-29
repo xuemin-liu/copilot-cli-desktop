@@ -634,3 +634,130 @@ test('no-telemetry hint stays scoped to the tab that completed a turn, rejected 
     }
   })
 })
+
+test('status-line tabs detect no-telemetry via prompt/output quiet and empty bridge payloads, and restart clears old policy diagnostics', async () => {
+  await withTempDir(async (dir) => {
+    const agyHome = join(dir, 'gemini', 'antigravity-cli')
+    const repo = join(dir, 'repo')
+    await mkdir(agyHome, { recursive: true })
+    await mkdir(join(repo, '.gemini'), { recursive: true })
+    const liveTabs = new Map<string, 'claude' | 'antigravity'>()
+    let emitTelemetry!: (event: import('./cli-statusline-bridge.js').StatusLineTelemetryEvent) => void
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      turnQuietMs: 40,
+      getCopilotResolution: () => null,
+      getCopilotEnv: async () => ({ env: {}, providerType: 'github', offline: false }),
+      getOtherCliResolution: async () => null,
+      hasOpenRegularTab: (cli) => [...liveTabs.values()].some((c) => c === cli),
+      getRunningStatusLineTabs: () => [...liveTabs.entries()].map(([tabId, cli]) => ({ tabId, cli })),
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      createBridge: (onTelemetry) => {
+        emitTelemetry = onTelemetry
+        return new CliStatuslineBridge(dir, onTelemetry, { findNode: async () => process.execPath })
+      },
+    })
+    await svc.start()
+    try {
+      // 1. Prompt submitted + PTY output goes quiet without telemetry -> marks no-telemetry without activity: 'idle'.
+      const prep1 = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-pty',
+        cli: 'antigravity',
+        cwd: repo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
+      assert.ok(prep1.prepared)
+      liveTabs.set('tab-pty', 'antigravity')
+      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-pty', bridged: true, skipReason: null })
+      // Startup banner output before any prompt must NOT trigger no-telemetry.
+      svc.noteTabOutput('tab-pty', 'antigravity')
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty'], undefined)
+
+      // Submitting a prompt followed by output that settles marks no-telemetry.
+      svc.noteTabPromptSubmitted('tab-pty', 'antigravity')
+      svc.noteTabOutput('tab-pty', 'antigravity')
+      await new Promise((r) => setTimeout(r, 90))
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-pty']?.staleReason, 'no-telemetry')
+      liveTabs.delete('tab-pty')
+      svc.noteRegularTabExited('antigravity', 'tab-pty')
+      await prep1.prepared.cleanupFiles()
+
+      // 2. Bridge invoked on a turn with empty sanitized JSON (no quota fields) immediately marks no-telemetry.
+      const prep2 = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-empty-hook',
+        cli: 'antigravity',
+        cwd: repo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
+      assert.ok(prep2.prepared)
+      liveTabs.set('tab-empty-hook', 'antigravity')
+      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-empty-hook', bridged: true, skipReason: null })
+      emitTelemetry({
+        spawnId: prep2.prepared.spawnId,
+        tabId: 'tab-empty-hook',
+        cli: 'antigravity',
+        contextKey: 'ctx',
+        generation: svc.bridge.currentGeneration(),
+        observedAt: new Date().toISOString(),
+        payload: {},
+      })
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-empty-hook']?.staleReason, 'no-telemetry')
+      liveTabs.delete('tab-empty-hook')
+      svc.noteRegularTabExited('antigravity', 'tab-empty-hook')
+      await prep2.prepared.cleanupFiles()
+
+      // 3. Policy-blocked tab restarts with tracking OFF after policy removal; re-enabling shows restart-required, NOT old policy warning.
+      await writeFile(join(repo, '.gemini', 'settings.json'), JSON.stringify({
+        statusLine: { type: 'command', command: 'echo BLOCKED' },
+      }))
+      const blockedPrep = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-restart',
+        cli: 'antigravity',
+        cwd: repo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
+      assert.equal(blockedPrep.skipReason, 'policy-blocked')
+      liveTabs.set('tab-restart', 'antigravity')
+      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-restart', bridged: false, skipReason: 'policy-blocked' })
+      assert.equal(svc.snapshot().tabDiagnostics?.['tab-restart']?.staleReason, 'unsupported')
+
+      // Policy removed, tracking turned off, and tab restarts (mirroring restartSessionTab cleanup before prepareStatusLineSpawn).
+      await rm(join(repo, '.gemini', 'settings.json'), { force: true })
+      await svc.setEnabled(false)
+      liveTabs.delete('tab-restart')
+      svc.noteRegularTabExited('antigravity', 'tab-restart')
+      const disabledPrep = await svc.prepareStatusLineSpawn({
+        tabId: 'tab-restart',
+        cli: 'antigravity',
+        cwd: repo,
+        env: { ...process.env, ANTIGRAVITY_GEMINI_DIR: join(dir, 'gemini') },
+        helpText: '--settings',
+        existingArgs: [],
+        deferDiagnostic: true,
+      })
+      assert.equal(disabledPrep.skipReason, 'disabled')
+      liveTabs.set('tab-restart', 'antigravity')
+      svc.noteRegularTabOpened('antigravity', { tabId: 'tab-restart', bridged: false, skipReason: 'disabled' })
+
+      await svc.setEnabled(true)
+      const afterRestart = svc.snapshot()
+      assert.equal(afterRestart.tabDiagnostics?.['tab-restart']?.staleReason, 'restart-required')
+      assert.equal(afterRestart.tabDiagnostics?.['tab-restart']?.message, null)
+    } finally {
+      await svc.stop()
+    }
+  })
+})
