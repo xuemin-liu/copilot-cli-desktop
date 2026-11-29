@@ -463,14 +463,19 @@ test('a failed preference save restores the values it changed but not a newer ch
     reviewerEntries: config.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: config.reviewerAllowAll,
     reviewerStartPrompt: config.reviewerStartPrompt,
+    showCliUsage: config.showCliUsage,
   })
-  const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true })
+  const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })
   // Turning the tray off also moved close behavior back to asking.
   const applied = { ...before, trayEnabled: false, closeBehavior: 'ask' as const }
   assert.deepEqual(preferenceRollback(before, applied, applied), { trayEnabled: true, closeBehavior: 'tray' })
   // A newer save already changed close behavior again: leave that one alone.
   assert.deepEqual(preferenceRollback(before, applied, { ...applied, closeBehavior: 'quit' }), { trayEnabled: true })
   assert.deepEqual(preferenceRollback(before, before, before), {})
+  const appliedQuota = { ...before, showCliUsage: false }
+  assert.deepEqual(preferenceRollback(before, appliedQuota, appliedQuota), { showCliUsage: true })
+  assert.equal(normalizeDesktopConfig({ showCliUsage: false }).showCliUsage, false)
+  assert.equal(normalizeDesktopConfig({}).showCliUsage, true)
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})

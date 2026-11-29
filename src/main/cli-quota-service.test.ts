@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { CliQuotaService, readLatestCodexRolloutSeed } from './cli-quota-service.js'
+import { evaluateCliQuotaSeverity, type CliQuotasState } from './cli-quota-types.js'
+import { CopilotRpcError } from './copilot-rpc.js'
+
+async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), 'cli-quota-svc-'))
+  try { return await fn(dir) }
+  finally { await rm(dir, { recursive: true, force: true }).catch(() => {}) }
+}
+
+test('readLatestCodexRolloutSeed walks reverse dates by mtime and reads >64 KiB chunked tails', async () => {
+  await withTempDir(async (dir) => {
+    const dayDir = join(dir, '2026', '11', '28')
+    await mkdir(dayDir, { recursive: true })
+    const older = join(dayDir, 'rollout-older.jsonl')
+    const newer = join(dayDir, 'rollout-newer.jsonl')
+    const bigPadding = JSON.stringify({ type: 'response_item', payload: { text: 'a'.repeat(80 * 1024) } })
+    const tokenLine = JSON.stringify({
+      type: 'event_msg',
+      timestamp: '2026-11-29T04:00:00.000Z',
+      payload: {
+        type: 'token_count',
+        rate_limits: {
+          limit_id: 'codex',
+          primary: { used_percent: 42, window_minutes: 10080, resets_at: 1796529733 },
+          plan_type: 'prolite',
+        },
+      },
+    })
+    await writeFile(older, `${tokenLine}\n`)
+    // Put tokenLine BEFORE an 80 KiB trailing record so a 64 KiB tail would miss it,
+    // verifying our 512 KiB chunked reader drops partial leading lines and still finds it.
+    await writeFile(newer, `${tokenLine}\n${bigPadding}\n`)
+    const tOld = new Date('2026-11-29T01:00:00Z')
+    const tNew = new Date('2026-11-29T04:10:00Z')
+    await utimes(older, tOld, tOld)
+    await utimes(newer, tNew, tNew)
+
+    const seed = await readLatestCodexRolloutSeed(dir)
+    assert.ok(seed)
+    assert.equal(seed.source, 'rollout')
+    assert.equal(seed.provisional, true)
+    assert.equal(seed.windows[0]?.usedPercent, 42)
+  })
+})
+
+test('CliQuotaService handles Copilot BYOK/offline/-32601, live Codex RPC superseding provisional seed, and off/on generation guard', async () => {
+  await withTempDir(async (dir) => {
+    let nowMs = Date.parse('2026-11-29T05:00:00.000Z')
+    let providerType = 'github'
+    let offline = false
+    let copilotMode: 'ok' | 'unsupported' | 'error' = 'ok'
+    let releaseSlowCodex!: () => void
+    let slowCodexActive = false
+    const states: CliQuotasState[] = []
+
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      now: () => nowMs,
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: join(dir, 'cop') }, providerType, offline }),
+      getOtherCliResolution: async (cli) => ({ cli, command: cli, prefixArgs: [], resolvedPath: cli, version: '1.0.0', error: null }),
+      hasOpenRegularTab: () => true,
+      onChange: (next) => states.push(next),
+      readCodexRolloutSeed: async () => ({
+        cli: 'codex',
+        installed: true,
+        planLabel: 'Pro Lite',
+        source: 'rollout',
+        provisional: true,
+        updatedAt: '2026-11-29T04:00:00.000Z',
+        staleReason: null,
+        error: null,
+        windows: [{ id: 'codex:primary', label: 'Weekly', usedPercent: 90, remainingPercent: 10, windowMinutes: 10080, resetsAt: '2026-12-03T00:00:00.000Z' }],
+      }),
+      fetchCopilotQuota: async () => {
+        if (copilotMode === 'unsupported') throw new CopilotRpcError('unsupported', -32601, 'account.getQuota')
+        if (copilotMode === 'error') throw new CopilotRpcError('auth failed', -32000, 'account.getQuota')
+        return {
+          quotaSnapshots: {
+            chat: { entitlementRequests: 200, usedRequests: 170, remainingPercentage: 15, hasQuota: true, resetDate: '2026-12-01T00:00:00.000Z' },
+          },
+        }
+      },
+      fetchCodexRateLimits: async (_res, _env, signal) => {
+        if (slowCodexActive) {
+          await new Promise<void>((resolve, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+            releaseSlowCodex = resolve
+          })
+        }
+        return {
+          rateLimits: {
+            limitId: 'codex',
+            primary: { usedPercent: 85, windowDurationMins: 10080, resetsAt: Math.floor(Date.parse('2026-12-03T00:00:00.000Z') / 1000) },
+            planType: 'prolite',
+          },
+        }
+      },
+    })
+
+    await svc.start()
+    try {
+      // Provisional Codex rollout seed must NOT trigger sidebar severity coloring.
+      const seeded = svc.snapshot()
+      assert.equal(seeded.snapshots.codex.provisional, true)
+      assert.equal(evaluateCliQuotaSeverity(seeded.snapshots.codex, nowMs).severity, 'normal')
+
+      // Manual refresh verifies both Copilot and Codex live.
+      const refreshed = await svc.refresh(undefined, { manual: true })
+      assert.equal(refreshed.snapshots.copilot.windows[0]?.usedPercent, 85)
+      assert.equal(evaluateCliQuotaSeverity(refreshed.snapshots.copilot, nowMs).severity, 'warning')
+      assert.equal(refreshed.snapshots.codex.provisional, false)
+      assert.equal(refreshed.snapshots.codex.source, 'rpc')
+      assert.equal(evaluateCliQuotaSeverity(refreshed.snapshots.codex, nowMs).severity, 'warning')
+
+      // Copilot -32601 maps cleanly to unsupported.
+      nowMs += 10_000
+      copilotMode = 'unsupported'
+      const unsup = await svc.refresh('copilot', { manual: true })
+      assert.equal(unsup.snapshots.copilot.staleReason, 'unsupported')
+
+      // Copilot BYOK skips RPC cleanly.
+      nowMs += 10_000
+      providerType = 'openai'
+      const byok = await svc.refresh('copilot', { manual: true })
+      assert.equal(byok.snapshots.copilot.staleReason, 'unsupported')
+
+      // Turning off while a slow RPC is in flight aborts and never repopulates state after off/on.
+      nowMs += 10_000
+      slowCodexActive = true
+      const pendingCodex = svc.refresh('codex', { manual: true })
+      await svc.setEnabled(false)
+      await pendingCodex
+      assert.equal(svc.snapshot().enabled, false)
+      releaseSlowCodex?.()
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
+test('CliQuotaService decays expired windows automatically while idle and marks no-telemetry tabs', async () => {
+  await withTempDir(async (dir) => {
+    const startMs = Date.now()
+    let currentMs = startMs
+    const states: CliQuotasState[] = []
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      now: () => currentMs,
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: join(dir, 'cop') }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async (cli) => ({ cli, command: cli, prefixArgs: [], resolvedPath: cli, version: '1.0.0', error: null }),
+      hasOpenRegularTab: () => false,
+      onChange: (next) => states.push(next),
+      readCodexRolloutSeed: async () => null,
+      fetchCopilotQuota: async () => ({
+        quotaSnapshots: {
+          chat: {
+            entitlementRequests: 200,
+            usedRequests: 192,
+            remainingPercentage: 4,
+            hasQuota: true,
+            resetDate: new Date(startMs + 600).toISOString(),
+          },
+        },
+      }),
+    })
+    await svc.start()
+    try {
+      const before = await svc.refresh('copilot', { manual: true })
+      assert.equal(evaluateCliQuotaSeverity(before.snapshots.copilot, currentMs).severity, 'critical')
+
+      // Advance clock past resetDate and wait briefly for the scheduled idle expiry timer to fire.
+      currentMs = startMs + 1_200
+      await new Promise((r) => setTimeout(r, 1_000))
+      const after = svc.snapshot()
+      assert.equal(after.snapshots.copilot.staleReason, 'window-reset')
+      assert.equal(evaluateCliQuotaSeverity(after.snapshots.copilot, currentMs).severity, 'normal')
+      assert.ok(states.some((s) => s.snapshots.copilot.staleReason === 'window-reset'))
+    } finally {
+      await svc.stop()
+    }
+  })
+})

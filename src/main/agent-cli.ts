@@ -226,7 +226,7 @@ export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; s
   return ['--conversation', session.id]
 }
 
-function claudeConfigRoot(env: NodeJS.ProcessEnv): string {
+export function claudeConfigRoot(env: NodeJS.ProcessEnv = process.env): string {
   return env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
 }
 

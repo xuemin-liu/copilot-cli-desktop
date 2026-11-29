@@ -20,6 +20,7 @@ import { errorMessage } from './errors.js'
 import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
 import { MAX_SESSION_TITLE_CHARS, worktreeNamePrefix } from '../main/session-name.js'
 import { OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
+import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
 
@@ -58,6 +59,16 @@ export function App(): JSX.Element {
   const [loading, setLoading] = useState(true)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem('sidebar-collapsed') === 'true')
   const [sidebarProjectsOpen, setSidebarProjectsOpen] = useState(false)
+  const [cliQuotas, setCliQuotas] = useState<CliQuotasState>(() => emptyCliQuotasState(true))
+  useEffect(() => {
+    let active = true
+    void window.copilotDesktop.getCliQuotas?.().then((next) => { if (active && next) setCliQuotas(next) }).catch(() => {})
+    const off = window.copilotDesktop.onCliQuotasChanged?.((next) => { if (active && next) setCliQuotas(next) })
+    return () => { active = false; off?.() }
+  }, [])
+  const handleRefreshCliQuota = useCallback((cli: SessionCli): void => {
+    void window.copilotDesktop.refreshCliQuotas?.(cli).then((next) => { if (next) setCliQuotas(next) }).catch(() => {})
+  }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
   const [history, setHistory] = useState<{ entries: SessionHistoryEntry[] | null; loadError: string | null; pendingSessionId: string | null; openError: string | null } | null>(null)
   const [tools, setTools] = useState<ToolsState>({ projects: [], connections: [] })
@@ -495,6 +506,8 @@ export function App(): JSX.Element {
         activeProfileId={state.activeProfileId}
         activeTabId={state.activeTabId}
         peekTabId={activePeekTabId}
+        cliQuotas={cliQuotas}
+        onRefreshCliQuota={handleRefreshCliQuota}
         canOpenTab={canOpenTab}
         collapsed={sidebarCollapsed}
         sessionNavigation={<nav className="session-navigation" aria-label="Session navigation">

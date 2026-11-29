@@ -288,15 +288,67 @@ import { MigrationService } from './migration-service.js'
 import { recoverMigrationReport } from './migration-import.js'
 import { assertMigrationWritersStopped } from './migration-writers.js'
 import type { MigrationChoices, MigrationSelection } from './migration-types.js'
+import { CliQuotaService } from './cli-quota-service.js'
+import { emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
+import type { PreparedStatusLineSpawn } from './cli-statusline-bridge.js'
 
 let migrationService: MigrationService | null = null
 let pendingSessionCreations = 0
 
 let usageService: UsageService | null = null
+let cliQuotaService: CliQuotaService | null = null
+const activeQuotaSpawns = new Map<string, PreparedStatusLineSpawn>()
 let usageQuitCleanupComplete = false
 let preparingUpdate = false
 let updatePreparationFailed = false
 let updateQuitTimer: NodeJS.Timeout | undefined
+
+function broadcastCliQuotas(quotas: CliQuotasState): void {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.getURL() === shellUrl()) {
+    mainWindow.webContents.send('desktop:cli-quotas-changed', quotas)
+  }
+  if (settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.webContents.getURL() === settingsUrl()) {
+    settingsWindow.webContents.send('desktop-settings:cli-quotas-changed', quotas)
+  }
+}
+
+function retireAndCleanupQuotaSpawn(tabId: string, cleanupNow = false): void {
+  const spawn = activeQuotaSpawns.get(tabId)
+  if (spawn) {
+    spawn.retireToken()
+    activeQuotaSpawns.delete(tabId)
+    if (cleanupNow) void spawn.cleanupFiles().catch(() => {})
+  }
+  cliQuotaService?.bridge.retireTabTokens(tabId)
+}
+
+function startCliQuotaCollection(packageSmokeTest: boolean): void {
+  if (cliQuotaService || quittingAllSessions) return
+  cliQuotaService = new CliQuotaService({
+    userDataDir: app.getPath('userData'),
+    initialEnabled: desktopConfig.showCliUsage,
+    getCopilotResolution: () => state.resolution,
+    getCopilotEnv: async () => {
+      const vault = credentialStore ? await credentialStore.resolveEnvironment() : {}
+      const inherited: NodeJS.ProcessEnv = { ...process.env, ...vault }
+      const env: NodeJS.ProcessEnv = { ...inherited, ...providerEnvironment(desktopConfig.provider, inherited) }
+      return {
+        env,
+        providerType: env.COPILOT_PROVIDER_TYPE || '',
+        offline: desktopConfig.provider.offline || env.COPILOT_OFFLINE === 'true',
+      }
+    },
+    getOtherCliResolution: (cli, fresh) => otherCliResolution(cli, fresh),
+    hasOpenRegularTab: (cli) => tabsState.tabs.some((tab) => !tab.remote && !tab.tempReviewer && !tab.reviewer && (tab.cli ?? 'copilot') === cli),
+    hasUnbridgedRunningTab: (cli) => tabsState.tabs.some((tab) => !tab.remote && !tab.tempReviewer && !tab.reviewer && tab.cli === cli && managedTabs.has(tab.id) && !activeQuotaSpawns.has(tab.id)),
+    onChange: broadcastCliQuotas,
+    diagnostic: (message) => { void writeAppLog(`CLI Quota: ${message}`).catch(() => {}) },
+    skipStartupDeferredRefresh: packageSmokeTest,
+  })
+  void cliQuotaService.start().catch((error) => {
+    void writeAppLog(`CLI Quota startup failed: ${String(error)}`).catch(() => {})
+  })
+}
 
 function recoverUpdateAttempt(): void {
   if (quittingAllSessions) return
@@ -305,6 +357,7 @@ function recoverUpdateAttempt(): void {
   installInProgress = false
   explicitQuitRequested = false
   usageService?.resumeCollection()
+  if (desktopConfig.showCliUsage) void cliQuotaService?.setEnabled(true).catch(() => {})
   updateController?.installationDidNotQuit()
   refreshMenus()
 }
@@ -2453,6 +2506,10 @@ async function refreshWorktreeBranches(): Promise<void> {
  * id but is backed by a brand-new `PtySession` instance. */
 function wireSessionEvents(id: string, session: PtySession): void {
   meetingReader(id).reset('process-attached')
+  const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
+  if (wiredTab && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
+    cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
+  }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
     meetingReader(id).reset(reason)
@@ -2464,11 +2521,18 @@ function wireSessionEvents(id: string, session: PtySession): void {
     syncTabState()
     broadcastState()
     // A session doing something probably changed files; the Git panel (if open) refreshes shortly.
-    const profileId = tabsState.tabs.find((tab) => tab.id === id)?.workspaceProfileId
+    const activeTab = tabsState.tabs.find((tab) => tab.id === id)
+    const profileId = activeTab?.workspaceProfileId
     if (profileId) gitService?.requestRefresh(profileId)
-    if (session.activity === 'idle') observe(refreshSessionNames(), 'Could not read session names')
-    if (session.activity === 'idle') onMeetingIdle(id)
-    if (session.activity === 'idle') noteTurn((turns) => turns.idle(id))
+    if (session.activity === 'idle') {
+      observe(refreshSessionNames(), 'Could not read session names')
+      onMeetingIdle(id)
+      noteTurn((turns) => turns.idle(id))
+      if (activeTab && !activeTab.remote && !activeTab.tempReviewer && !activeTab.reviewer
+        && (activeTab.cli === 'claude' || activeTab.cli === 'antigravity')) {
+        cliQuotaService?.noteTabActivityCompleted(id, activeTab.cli)
+      }
+    }
     if (session.activity === 'idle') {
       const idleSeat = tempReviewers.seatByTabId(id)
       if (idleSeat && idleSeat.group.stage !== 'ended' && idleSeat.seat.lifecycle === 'running' && !tempSeatLaunchCancelled(idleSeat.seat)) {
@@ -2586,6 +2650,10 @@ function wireSessionEvents(id: string, session: PtySession): void {
       if (!tab?.remote && !tab?.cli) usageService?.associate(session.lastSessionId, tab?.sideChat === true)
     }
     if (usageService && !preparingUpdate) observe(usageService.collect(), 'Could not collect final session usage')
+    const exitedTab = tabsState.tabs.find((candidate) => candidate.id === id)
+    if (exitedTab && !exitedTab.remote && !exitedTab.tempReviewer && !exitedTab.reviewer) {
+      cliQuotaService?.noteRegularTabExited(exitedTab.cli ?? 'copilot', id)
+    }
     syncTabState()
     persistProfileTabs()
     broadcastState()
@@ -3083,10 +3151,11 @@ function setOtherCliBlocked(tabId: string, fields: IncompatibleField[] | null): 
  * whether the CLI can resume it.
  */
 function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cwd: string, sessionId: string | null, stored: boolean,
-  configArgs: string[], dimensions?: { cols: number; rows: number }): PtySession {
+  configArgs: string[], dimensions?: { cols: number; rows: number }, extraEnv?: Record<string, string>): PtySession {
   const prWorkflows = bundledPrWorkflows()
   const env: NodeJS.ProcessEnv = {
     ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
+    ...(extraEnv ?? {}),
     COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools,
     COPILOT_DESKTOP_PR_STATE: prWorkflows.state,
   }
@@ -3152,9 +3221,32 @@ async function startOtherCliTab(
   const id = `tab-${nextTabSequence++}`
   const cwd = worktreeRoot ?? profile.path
   meetingTabTags.set(meetingTag, id)
+  let quotaSpawn: PreparedStatusLineSpawn | null = null
+  if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+    const prep = await cliQuotaService.prepareStatusLineSpawn({
+      tabId: id,
+      cli,
+      cwd,
+      helpText: await otherCliHelp(resolution),
+      existingArgs: configArgs,
+    }).catch(() => ({ prepared: null, skipReason: null }))
+    if (prep.prepared) {
+      quotaSpawn = prep.prepared
+      configArgs = [...configArgs, ...quotaSpawn.args]
+    }
+  }
   // Claude Code takes the id of a new session. The other CLIs pick their own ids.
-  const session = createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs)
+  const session = createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, undefined, quotaSpawn?.envAdditions)
+  if (quotaSpawn) {
+    activeQuotaSpawns.set(id, quotaSpawn)
+    const ownedSpawn = quotaSpawn
+    session.once('exit', () => {
+      if (activeQuotaSpawns.get(id) === ownedSpawn) activeQuotaSpawns.delete(id)
+      void ownedSpawn.cleanupFiles().catch(() => {})
+    })
+  }
   managedTabs.set(id, { session })
+  cliQuotaService?.noteRegularTabOpened(cli)
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
   onCreated?.(id)
@@ -7301,6 +7393,8 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
         await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
         await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
         // A stop can return before `exit` fires, and the listeners go next.
+        retireAndCleanupQuotaSpawn(tabId, true)
+        if (!tab.remote && !tab.tempReviewer && !tab.reviewer) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', tabId)
         noteTurn((turns) => turns.tabClosed(tabId))
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
@@ -7363,6 +7457,10 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
         await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before closing: ${String(error)}`))
         await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
         // A stop can return before `exit` fires, and the listeners go next.
+        retireAndCleanupQuotaSpawn(tabId, true)
+        if (closingBeforeStop && !closingBeforeStop.remote && !closingBeforeStop.tempReviewer && !closingBeforeStop.reviewer) {
+          cliQuotaService?.noteRegularTabExited(closingBeforeStop.cli ?? 'copilot', tabId)
+        }
         noteTurn((turns) => turns.tabClosed(tabId))
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
@@ -7573,6 +7671,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       stopRequested = true
       cancelHeldInput(tabId)
       if (managed) await managed.session.stop()
+      retireAndCleanupQuotaSpawn(tabId, true)
       const sessionId = managed?.session.lastSessionId ?? tab.lastSessionId ?? null
       // Codex ids are only ever read from its store. Claude Code and Antigravity store a conversation with its first prompt.
       const stored = sessionId !== null && (
@@ -7583,10 +7682,25 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       noteTurn((turns) => turns.tabClosed(tabId))
       managed?.session.removeAllListeners()
       const dimensions = managed?.session.dimensions ?? terminalSizes.get(tabId)
+      let quotaSpawn: PreparedStatusLineSpawn | null = null
+      if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+        const prep = await cliQuotaService.prepareStatusLineSpawn({
+          tabId,
+          cli,
+          cwd,
+          helpText: await otherCliHelp(resolution),
+          existingArgs: configArgs,
+        }).catch(() => ({ prepared: null, skipReason: null }))
+        if (prep.prepared) {
+          quotaSpawn = prep.prepared
+          configArgs = [...configArgs, ...quotaSpawn.args]
+        }
+      }
       let replacement: PtySession
       try {
-        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions)
+        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions, quotaSpawn?.envAdditions)
       } catch (error) {
+        if (quotaSpawn) void quotaSpawn.cleanupFiles().catch(() => {})
         managedTabs.delete(tabId)
         tabsState = setTabStatus(tabsState, tabId, 'crashed')
         tabsState = setTabProcessId(tabsState, tabId, null)
@@ -7594,7 +7708,16 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         broadcastState()
         throw error
       }
+      if (quotaSpawn) {
+        activeQuotaSpawns.set(tabId, quotaSpawn)
+        const ownedSpawn = quotaSpawn
+        replacement.once('exit', () => {
+          if (activeQuotaSpawns.get(tabId) === ownedSpawn) activeQuotaSpawns.delete(tabId)
+          void ownedSpawn.cleanupFiles().catch(() => {})
+        })
+      }
       managedTabs.set(tabId, { session: replacement })
+      cliQuotaService?.noteRegularTabOpened(cli)
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId) return candidate
         const { launchWorktreePath: _gone, ...rest } = candidate
@@ -8303,8 +8426,10 @@ async function updateWorkspaceProfile(
 
 async function retryResolution(restoreAllWorkspaces = false): Promise<DesktopState> {
   const probe = await probeCopilotResolution()
-  if (state.resolution && !sameCopilotResolution(state.resolution, probe.resolution)) invalidateCopilotModelCatalog()
+  const copilotChanged = Boolean(state.resolution && !sameCopilotResolution(state.resolution, probe.resolution))
+  if (copilotChanged) invalidateCopilotModelCatalog()
   state.resolution = probe.resolution
+  if (copilotChanged) void cliQuotaService?.invalidateCopilotContext()
   copilotResolutionRefreshFailureState = EMPTY_RESOLUTION_REFRESH_FAILURE_STATE
   await recheckCopilotCapabilities()
   broadcastState()
@@ -8356,6 +8481,7 @@ async function refreshCopilotResolutionIfChanged(): Promise<boolean> {
   }
   state.resolution = next
   invalidateCopilotModelCatalog()
+  void cliQuotaService?.invalidateCopilotContext()
   copilotResolutionRefreshFailureState = EMPTY_RESOLUTION_REFRESH_FAILURE_STATE
   await recheckCopilotCapabilities()
   broadcastState()
@@ -8556,6 +8682,7 @@ async function maintainCopilotCli(operation: 'install' | 'update'): Promise<void
     } finally { copilotBeingReplaced = false }
     await bestEffortUsage(usageService?.collect())
     invalidateCopilotModelCatalog()
+    void cliQuotaService?.invalidateCopilotContext()
     await retryResolution()
     if (!state.resolution || state.resolution.version === null) {
       throw new Error('The command completed, but Copilot CLI still could not be resolved')
@@ -8808,9 +8935,15 @@ function createWindow(
     if (showOnReady) window.show()
   })
   window.on('focus', refreshMenus)
-  window.on('focus', () => { if (desktopConfig.activeProfileId) gitService?.requestRefresh(desktopConfig.activeProfileId) })
+  window.on('focus', () => {
+    cliQuotaService?.noteWindowVisibility(true)
+    if (desktopConfig.activeProfileId) gitService?.requestRefresh(desktopConfig.activeProfileId)
+  })
   // A hidden window (tray mode) or a minimized one must not keep running git.
-  window.on('hide', () => gitService?.setPaused(true))
+  window.on('hide', () => {
+    gitService?.setPaused(true)
+    cliQuotaService?.noteWindowVisibility(false)
+  })
   // Ctrl+Shift+G toggles the Git panel. Handled here, before the page sees the key, so the terminal never receives ^G.
   window.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !input.shift || !(input.control || input.meta)) return
@@ -8818,9 +8951,18 @@ function createWindow(
     event.preventDefault()
     toggleGitPanel()
   })
-  window.on('minimize', () => gitService?.setPaused(true))
-  window.on('show', () => gitService?.setPaused(false))
-  window.on('restore', () => gitService?.setPaused(false))
+  window.on('minimize', () => {
+    gitService?.setPaused(true)
+    cliQuotaService?.noteWindowVisibility(false)
+  })
+  window.on('show', () => {
+    gitService?.setPaused(false)
+    cliQuotaService?.noteWindowVisibility(true)
+  })
+  window.on('restore', () => {
+    gitService?.setPaused(false)
+    cliQuotaService?.noteWindowVisibility(true)
+  })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event, targetUrl) => {
     if (targetUrl !== shellUrl()) event.preventDefault()
@@ -8915,13 +9057,18 @@ async function showSettingsWindow(): Promise<void> {
   window.webContents.session.setPermissionCheckHandler(() => false)
   window.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false))
   settingsWindow = window
+  cliQuotaService?.noteSettingsOpen(true)
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', (event, targetUrl) => {
     if (targetUrl !== settingsUrl()) event.preventDefault()
   })
   window.once('ready-to-show', () => window.show())
   window.on('closed', () => {
-    if (settingsWindow === window) { migrationService?.cancel(); settingsWindow = null }
+    if (settingsWindow === window) {
+      migrationService?.cancel()
+      settingsWindow = null
+      cliQuotaService?.noteSettingsOpen(false)
+    }
   })
   try {
     await window.loadFile(rendererPath('settings.html'))
@@ -8978,6 +9125,7 @@ function settingsPreferences(): DesktopPreferences {
     reviewerEntries: desktopConfig.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: desktopConfig.reviewerAllowAll,
     reviewerStartPrompt: desktopConfig.reviewerStartPrompt,
+    showCliUsage: desktopConfig.showCliUsage,
   }
 }
 
@@ -10238,6 +10386,7 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     'reviewerEntries',
     'reviewerAllowAll',
     'reviewerStartPrompt',
+    'showCliUsage',
   ])
   const keys = Object.keys(values)
   if (keys.length === 0 || keys.some((key) => !allowedKeys.has(key as keyof DesktopPreferences))) {
@@ -10263,6 +10412,7 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     || ('turnCheckpoints' in values && typeof values.turnCheckpoints !== 'boolean')
     || ('reviewerAllowAll' in values && typeof values.reviewerAllowAll !== 'boolean')
     || ('reviewerStartPrompt' in values && typeof values.reviewerStartPrompt !== 'boolean')
+    || ('showCliUsage' in values && typeof values.showCliUsage !== 'boolean')
   ) {
     throw new Error('Invalid desktop preferences')
   }
@@ -10276,6 +10426,7 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
   let outsideFilesChanged = false
   let maxTabsChanged = false
   let checkpointsTurnedOff = false
+  let showCliUsageChanged = false
   // The change is made when this save's turn in the write queue comes, not now, so no
   // other write can carry it to disk unless this save's own write succeeds.
   const requiredClis = validatedReviewerEntries
@@ -10329,6 +10480,8 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     if (typeof values.reviewerAllowAll === 'boolean') desktopConfig.reviewerAllowAll = values.reviewerAllowAll
     // Read when reviewers are about to start, so a start already waiting on its question still asks.
     if (typeof values.reviewerStartPrompt === 'boolean') desktopConfig.reviewerStartPrompt = values.reviewerStartPrompt
+    showCliUsageChanged = typeof values.showCliUsage === 'boolean' && desktopConfig.showCliUsage !== values.showCliUsage
+    if (typeof values.showCliUsage === 'boolean') desktopConfig.showCliUsage = values.showCliUsage
     // A remembered tray action is unusable without a tray icon. Move back to
     // the explicit prompt and restore a hidden window before persisting.
     if (!desktopConfig.trayEnabled && desktopConfig.closeBehavior === 'tray') {
@@ -10353,6 +10506,9 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
   if (desktopControlChanged) {
     if (!desktopConfig.desktopControl) await desktopControl?.disableAll('Turned off: desktop control was turned off in Settings.')
     broadcastState()
+  }
+  if (showCliUsageChanged) {
+    await cliQuotaService?.setEnabled(desktopConfig.showCliUsage)
   }
   // Only once the change is saved: a save that failed was rolled back, and the tabs keep what they show.
   if (outsideFilesChanged) await revalidateFileTabs()
@@ -10458,7 +10614,10 @@ ipcMain.handle('desktop-settings:update-provider', async (event, provider: unkno
   validateProviderConfig(next)
   const providerChanged = JSON.stringify(desktopConfig.provider) !== JSON.stringify(next)
   desktopConfig.provider = next
-  if (providerChanged) invalidateCopilotModelCatalog()
+  if (providerChanged) {
+    invalidateCopilotModelCatalog()
+    void cliQuotaService?.invalidateCopilotContext()
+  }
   await persistConfig()
   return settingsSnapshot()
 })
@@ -10490,7 +10649,10 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     // A failed or no-op installer therefore never requires a second database owner.
     try {
       usageService?.pauseCollection()
-      await withShutdownDeadline(usageService?.flush() ?? Promise.resolve())
+      await withShutdownDeadline(Promise.all([
+        usageService?.flush() ?? Promise.resolve(),
+        cliQuotaService?.setEnabled(false) ?? Promise.resolve(),
+      ]))
     } catch (error) {
       if (!(error instanceof UsageServiceUnavailableError)) throw error
       await writeAppLog(`Usage unavailable during update preparation: ${String(error)}`).catch(() => {})
@@ -10527,6 +10689,7 @@ ipcMain.handle('desktop-settings:save-credential', async (event, name: unknown, 
   if (!credentialStore) throw new Error('Protected credential storage is not initialized')
   await credentialStore.saveCredential(name as CredentialName, secret)
   invalidateCopilotModelCatalog()
+  void cliQuotaService?.invalidateCopilotContext()
   return settingsSnapshot()
 })
 ipcMain.handle('desktop-settings:delete-credential', async (event, name: unknown) => {
@@ -10535,6 +10698,7 @@ ipcMain.handle('desktop-settings:delete-credential', async (event, name: unknown
   if (!credentialStore) throw new Error('Protected credential storage is not initialized')
   await credentialStore.deleteCredential(name as CredentialName)
   invalidateCopilotModelCatalog()
+  void cliQuotaService?.invalidateCopilotContext()
   return settingsSnapshot()
 })
 ipcMain.handle('desktop-settings:install-copilot', async (event) => {
@@ -10635,6 +10799,32 @@ ipcMain.handle('desktop-settings:usage-restore', async (event) => {
   const result = await dialog.showOpenDialog({ title: 'Restore usage backup (merge with saved usage)', properties: ['openFile'], filters: [{ name: 'Usage database', extensions: ['sqlite'] }] })
   if (!result.canceled && result.filePaths[0]) await usageService.restoreFrom(result.filePaths[0])
   return !result.canceled
+})
+
+function validateOptionalSessionCli(value: unknown): SessionCli | undefined {
+  if (value === null || value === undefined) return undefined
+  if (typeof value === 'string' && (SESSION_CLIS as readonly string[]).includes(value)) return value as SessionCli
+  throw new Error('Invalid CLI selection')
+}
+ipcMain.handle('desktop:cli-quotas', (event) => {
+  assertTrustedIpcSender(event)
+  return cliQuotaService ? cliQuotaService.snapshot() : emptyCliQuotasState(desktopConfig.showCliUsage)
+})
+ipcMain.handle('desktop:refresh-cli-quotas', async (event, cli: unknown) => {
+  assertTrustedIpcSender(event)
+  const target = validateOptionalSessionCli(cli)
+  if (!cliQuotaService) return emptyCliQuotasState(desktopConfig.showCliUsage)
+  return cliQuotaService.refresh(target, { manual: true })
+})
+ipcMain.handle('desktop-settings:cli-quotas', (event) => {
+  assertTrustedSettingsSender(event)
+  return cliQuotaService ? cliQuotaService.snapshot() : emptyCliQuotasState(desktopConfig.showCliUsage)
+})
+ipcMain.handle('desktop-settings:refresh-cli-quotas', async (event, cli: unknown) => {
+  assertTrustedSettingsSender(event)
+  const target = validateOptionalSessionCli(cli)
+  if (!cliQuotaService) return emptyCliQuotasState(desktopConfig.showCliUsage)
+  return cliQuotaService.refresh(target, { manual: true })
 })
 
 function getMigrationService(): MigrationService {
@@ -10870,6 +11060,7 @@ if (!app.requestSingleInstanceLock()) {
     await startGuestMcp()
     const startHidden = process.argv.includes(BACKGROUND_START_ARGUMENT)
     const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
+    startCliQuotaCollection(packageSmokeTest)
     if (!packageSmokeTest) {
       await provisionExistingCliPrWorkflowSkills(bundledPrWorkflows().tools, process.env, undefined, {
         onlyExplicitEnvOverrides: isScriptedDevLaunch(),
@@ -10885,6 +11076,8 @@ if (!app.requestSingleInstanceLock()) {
             await usageService?.collect()
             await usageService?.stop()
             usageService = null
+            await cliQuotaService?.stop()
+            cliQuotaService = null
             // Desktop control's workers load koffi's native addon from app.asar.unpacked.
             if (process.platform === 'win32') {
               const { WindowsDesktopInputMonitor, WindowsDesktopNative } = await import('./desktop-native.js')
@@ -10943,7 +11136,7 @@ app.on('before-quit', (event) => {
     return
   }
   clearTimeout(updateQuitTimer)
-  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !usageService && !projectToolService) return
+  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !usageService && !cliQuotaService && !projectToolService) return
   event.preventDefault()
   quittingAllSessions = true
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -10952,13 +11145,15 @@ app.on('before-quit', (event) => {
   // already re-chained it) and awaiting it ensures Electron does not exit
   // before that last write actually lands on disk.
   const service = usageService
+  const quotaService = cliQuotaService
   void withShutdownDeadline(stopAllSessions()
     .then(() => configWriteQueue)
     .finally(async () => {
       usageService = null
+      cliQuotaService = null
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
-      await Promise.allSettled([projectToolService?.dispose(), service?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      await Promise.allSettled([projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))

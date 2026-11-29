@@ -1,0 +1,189 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { Sidebar } from '../renderer/components/Sidebar.js'
+import { SessionQuotaDetails } from '../renderer/components/SessionQuotaDetails.js'
+import { UsageSettings } from '../renderer/components/UsageSettings.js'
+import { emptyCliQuotasState, type CliQuotasState } from './cli-quota-types.js'
+import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
+import type { DesktopSessionTab, WorkspaceProfile } from './types.js'
+
+const PROFILE: WorkspaceProfile = {
+  id: '0123456789abcdef',
+  name: 'demo-repo',
+  path: '/tmp/demo-repo',
+  permissionPreset: 'default',
+  defaultResumeMode: 'new',
+  launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG },
+  tabs: [],
+}
+
+function makeTab(id: string, title: string, extra: Partial<DesktopSessionTab> = {}): DesktopSessionTab {
+  return {
+    id,
+    title,
+    workspaceProfileId: PROFILE.id,
+    lastSessionId: '11111111-1111-4111-8111-111111111111',
+    status: 'running',
+    processId: 100,
+    cliVersion: '1.0.117',
+    sessionPermissionPreset: 'default',
+    sessionPermissionMode: null,
+    permissionWarning: null,
+    remote: false,
+    lastActivityAt: 1000,
+    ...extra,
+  }
+}
+
+const NOOP = () => {}
+
+test('Sidebar applies amber/red title classes when 5h or weekly limits are close and gates remote, reviewer, provisional, and crashed tabs', () => {
+  const future = new Date(Date.now() + 2 * 3600_000).toISOString()
+  const quotas: CliQuotasState = emptyCliQuotasState(true)
+  quotas.snapshots.claude = {
+    cli: 'claude',
+    installed: true,
+    planLabel: 'Claude Max',
+    source: 'statusline',
+    provisional: false,
+    updatedAt: new Date().toISOString(),
+    staleReason: null,
+    error: null,
+    windows: [{ id: 'five_hour', label: '5h', usedPercent: 84, remainingPercent: 16, windowMinutes: 300, resetsAt: future }],
+  }
+  quotas.snapshots.codex = {
+    cli: 'codex',
+    installed: true,
+    planLabel: 'Pro Lite',
+    source: 'rpc',
+    provisional: false,
+    updatedAt: new Date().toISOString(),
+    staleReason: null,
+    error: null,
+    windows: [{ id: 'codex:primary', label: 'Weekly', usedPercent: 96, remainingPercent: 4, windowMinutes: 10080, resetsAt: future }],
+  }
+  quotas.snapshots.antigravity = {
+    cli: 'antigravity',
+    installed: true,
+    planLabel: null,
+    source: 'cached',
+    provisional: true,
+    updatedAt: new Date().toISOString(),
+    staleReason: null,
+    error: null,
+    windows: [{ id: 'gemini-weekly', label: 'Gemini weekly', usedPercent: 97, remainingPercent: 3, windowMinutes: 10080, resetsAt: future }],
+  }
+  quotas.snapshots.copilot = {
+    cli: 'copilot',
+    installed: true,
+    planLabel: 'GitHub Copilot',
+    source: 'rpc',
+    provisional: false,
+    updatedAt: new Date().toISOString(),
+    staleReason: null,
+    error: null,
+    windows: [{ id: 'chat', label: 'Chat', usedPercent: 96, remainingPercent: 4, resetsAt: future }],
+  }
+
+  const tabs = [
+    makeTab('tab-claude', 'Claude Warn', { cli: 'claude' }),
+    makeTab('tab-codex', 'Codex Critical', { cli: 'codex' }),
+    makeTab('tab-codex-crashed', 'Codex Crashed', { cli: 'codex', status: 'crashed' }),
+    makeTab('tab-agy', 'Agy Provisional', { cli: 'antigravity' }),
+    makeTab('tab-remote', 'Copilot Remote', { remote: true }),
+    makeTab('tab-reviewer', 'Copilot Reviewer', { reviewer: true }),
+  ]
+
+  const html = renderToStaticMarkup(
+    <Sidebar
+      profiles={[PROFILE]}
+      tabs={tabs}
+      installedCliVersion="1.0.117"
+      activeProfileId={PROFILE.id}
+      activeTabId="tab-claude"
+      cliQuotas={quotas}
+      canOpenTab
+      collapsed={false}
+      onToggleCollapsed={NOOP}
+      onSelectWorkspace={NOOP}
+      onActivateProfile={NOOP}
+      onRemoveProfile={NOOP}
+      onActivateTab={NOOP}
+      onPopOutTab={NOOP}
+      onRenameTab={NOOP}
+      onCloseTab={NOOP}
+      onRestartTab={NOOP}
+      onUnloadTab={NOOP}
+      onCreateTab={NOOP}
+      onCreateTabWithAttachments={NOOP}
+      onFanOut={NOOP}
+      onResumePicker={NOOP}
+      onOpenHistory={NOOP}
+      onConnectRemote={NOOP}
+      onOpenSettings={NOOP}
+    />,
+  )
+
+  assert.match(html, /sidebar-session-title sidebar-session-quota-warn">Claude Warn/)
+  assert.match(html, /5h limit 84% used/)
+  assert.match(html, /sidebar-session-title sidebar-session-quota-critical">Codex Critical/)
+  assert.match(html, /Weekly limit 96% used/)
+  // Crashed, provisional, remote, and reviewer tabs must NOT receive quota warning/critical title classes.
+  assert.match(html, /sidebar-session-title">Codex Crashed/)
+  assert.match(html, /sidebar-session-title">Agy Provisional/)
+  assert.match(html, /sidebar-session-title">Copilot Remote/)
+  assert.match(html, /sidebar-session-title">Copilot Reviewer/)
+})
+
+test('SessionQuotaDetails renders aria-disabled refresh button, provisional badge, counts, and empty hints', () => {
+  const future = new Date(Date.now() + 3600_000).toISOString()
+  const html = renderToStaticMarkup(
+    <SessionQuotaDetails
+      snapshot={{
+        cli: 'copilot',
+        installed: true,
+        planLabel: 'GitHub Copilot',
+        source: 'cached',
+        provisional: true,
+        updatedAt: new Date().toISOString(),
+        staleReason: null,
+        error: null,
+        windows: [{ id: 'chat', label: 'Chat', usedPercent: 16, remainingPercent: 84, usedCount: 32, limitCount: 200, resetsAt: future }],
+      }}
+      refreshing
+      onRefresh={NOOP}
+    />,
+  )
+  assert.match(html, /aria-disabled="true"/)
+  assert.doesNotMatch(html, /disabled=""/)
+  assert.match(html, /cached/)
+  assert.match(html, /16% \(32\/200\)/)
+
+  const emptyHtml = renderToStaticMarkup(
+    <SessionQuotaDetails
+      snapshot={{
+        cli: 'claude',
+        installed: true,
+        planLabel: null,
+        source: 'none',
+        provisional: false,
+        updatedAt: null,
+        staleReason: 'no-telemetry',
+        error: null,
+        windows: [],
+      }}
+    />,
+  )
+  assert.match(emptyHtml, /No live limits reported by Claude Code yet/)
+})
+
+test('UsageSettings renders Live CLI quotas section, toggle, and all 4 CLIs', () => {
+  const html = renderToStaticMarkup(<UsageSettings showCliUsage onToggleCliUsage={NOOP} />)
+  assert.match(html, /Live CLI quotas/)
+  assert.match(html, /Show automatic CLI usage alerts and details in sidebar/)
+  assert.match(html, /Copilot CLI/)
+  assert.match(html, /Claude Code/)
+  assert.match(html, /Codex CLI/)
+  assert.match(html, /Antigravity CLI/)
+})
