@@ -8715,6 +8715,8 @@ async function updateWorkspaceProfile(
     if (saved.reviewerEntries !== undefined) profile.reviewerEntries = saved.reviewerEntries
     else delete profile.reviewerEntries
     syncWorkspaceState()
+    // A window sent state while the write was pending holds the unsaved profile until told again.
+    broadcastState()
   })
   broadcastState()
 }
@@ -10935,8 +10937,11 @@ ipcMain.handle('desktop-settings:update-provider', async (event, provider: unkno
   }, () => {
     if (!previous) return
     desktopConfig.provider = previous.provider
-    // A catalog may have started loading for the provider that was not saved.
-    if (providerChanged) invalidateCopilotModelCatalog()
+    // A catalog or usage refresh may have started for the provider that was not saved.
+    if (providerChanged) {
+      invalidateCopilotModelCatalog()
+      void cliQuotaService?.invalidateCopilotContext()
+    }
   })
   if (providerChanged) void cliQuotaService?.invalidateCopilotContext()
   return settingsSnapshot()

@@ -2629,6 +2629,7 @@ test('a provider or workspace save that cannot be written is undone, and the nex
   const profile = createWorkspaceProfile(directory, 'default')
   // No reviewers, so a workspace save needs no CLI's model list.
   harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, reviewerEntries: [], profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.createTestWindow()
   type Snapshot = { provider: { type: string; baseUrl: string; model: string; offline: boolean }; profiles: { id: string; name: string; otherCli?: unknown }[] }
   const get = async (): Promise<Snapshot> => await harness.requestSettings('desktop-settings:get') as Snapshot
   const original = await get()
@@ -2644,7 +2645,12 @@ test('a provider or workspace save that cannot be written is undone, and the nex
   const saved = await readFile(config, 'utf8')
   await rm(config); await mkdir(config)
   await assert.rejects(async () => harness.requestSettings('desktop-settings:update-provider', unsavedProvider))
+  const beforeWorkspaceFailure = harness.windowFor().messages.length
   await assert.rejects(async () => saveWorkspace('Unsaved name'))
+  // An open window is told the restored profile, so one shown the unsaved name while the write was pending does not keep it.
+  const restoredStates = harness.windowFor().messages.slice(beforeWorkspaceFailure).filter(message => message.channel === 'desktop:state-changed')
+  assert.ok(restoredStates.length > 0, 'a failed workspace save broadcasts the restored state')
+  assert.equal((restoredStates.at(-1)!.payload as Snapshot).profiles.find(p => p.id === profile.id)!.name, originalName)
   const afterFailure = await get()
   assert.deepEqual(afterFailure.provider, original.provider, 'the provider that was not saved is not in effect')
   const failedProfile = afterFailure.profiles.find(p => p.id === profile.id)!
