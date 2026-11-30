@@ -153,6 +153,8 @@ import {
   type ResolvedReviewer, type ReviewerEntry, type ReviewerModelCatalogs,
 } from './reviewer-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, isReviewerCli, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli, type SessionCliChoice } from './session-cli.js'
+import { nativeCliUpdatesDisabledByEnvironment, withNativeCliUpdatePreference } from './cli-update-preferences.js'
+import { checkCodexNpmUpdate, type CodexUpdateState } from './codex-npm-update.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { killProcessTree } from './process-tree.js'
 import {
@@ -2939,7 +2941,32 @@ async function startSessionTab(
   return snapshot()
 }
 
-const otherCliResolution = createOtherCliCache((cli, fresh) => resolveAgentCli(cli, { fresh }))
+let codexUpdateState: CodexUpdateState = { status: 'idle', message: '' }
+let codexStartupUpdate: Promise<void> | undefined
+let quitAfterCodexUpdate = false
+const codexStartupUpdateAbort = new AbortController()
+const otherCliResolution = createOtherCliCache(async (cli, fresh) => {
+  if (cli === 'codex') await codexStartupUpdate
+  return resolveAgentCli(cli, { fresh })
+})
+
+function startCodexStartupUpdate(): void {
+  if (!desktopConfig.autoUpdateCodex) return
+  const status = (next: CodexUpdateState): void => {
+    codexUpdateState = next
+    const window = settingsWindow
+    if (window && !window.isDestroyed() && window.webContents.getURL() === settingsUrl()) {
+      window.webContents.send('desktop-settings:codex-update-changed', next)
+    }
+  }
+  status({ status: 'checking', message: 'Checking for a Codex CLI update through npm…' })
+  codexStartupUpdate = checkCodexNpmUpdate({
+    env: process.env,
+    workspaceFolders: desktopConfig.profiles.flatMap(({ path, tabs }) => [path, ...tabs.flatMap((tab) => tab.launchWorktreePath ? [tab.launchWorktreePath] : [])]),
+    signal: codexStartupUpdateAbort.signal,
+    status,
+  }).then(status, () => status({ status: 'failed', message: 'Could not prepare the Codex CLI update.' }))
+}
 
 interface CachedModelCatalog {
   providerKey: string
@@ -2974,7 +3001,7 @@ function getModelCatalog(cli: SessionCli, reload = false): Promise<CliModelOptio
   async function load(): Promise<CliModelOption[]> {
     const models = cli === 'copilot'
       ? await loadCopilot()
-      : await readOtherCliModelCatalog(await otherCliResolution(cli, reload))
+      : await readOtherCliModelCatalog(await otherCliResolution(cli, reload), withNativeCliUpdatePreference(cli, desktopConfig, process.env))
     return [...new Map(models.map((model) => [model.id, model])).values()]
   }
 
@@ -3164,12 +3191,12 @@ function setOtherCliBlocked(tabId: string, fields: IncompatibleField[] | null): 
 function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cwd: string, sessionId: string | null, stored: boolean,
   configArgs: string[], dimensions?: { cols: number; rows: number }, extraEnv?: Record<string, string>): PtySession {
   const prWorkflows = bundledPrWorkflows()
-  const env: NodeJS.ProcessEnv = {
+  const env = withNativeCliUpdatePreference(cli, desktopConfig, {
     ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
     ...(extraEnv ?? {}),
     COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools,
     COPILOT_DESKTOP_PR_STATE: prWorkflows.state,
-  }
+  })
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
   return new PtySession({
@@ -4958,13 +4985,13 @@ async function launchTempReviewerSeatNow(
       await writeFile(claudeSettingsPath, helperAccess.settings, { encoding: 'utf8', mode: 0o600 })
     }
     const addDirArgs = helperAccess.args
-    const env: NodeJS.ProcessEnv = {
+    const env = withNativeCliUpdatePreference(cli, desktopConfig, {
       ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
       COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools,
       COPILOT_DESKTOP_PR_STATE: seatStateDir,
       COPILOT_DESKTOP_SEAT_RECEIPT: seatReceiptPath,
       ...(allowHttpOrigin ? { COPILOT_DESKTOP_ALLOW_HTTP_ORIGIN: allowHttpOrigin } : {}),
-    }
+    })
     delete env.COPILOT_HOME
     let verifiedResumeId: string | null = null
     if (seat.lastSessionId) {
@@ -6202,7 +6229,7 @@ async function launchMeetingReviewerSeatNow(
     const claudeTrustsProject = cli === 'claude' && allowAll && await claudeProjectTrusted([claudeTrustFolderForCheckout(area.commonDir)])
     const helperAccess = reviewerHelperDirAccess(cli, help, area.helper, claudeSettingsPath, cli === 'claude' && claudeBypassesPermissions(configArgs))
     if (helperAccess.settings !== null) await writeFile(claudeSettingsPath, helperAccess.settings, { encoding: 'utf8', mode: 0o600 })
-    const env: NodeJS.ProcessEnv = { ...withCopilotPathAdditions(process.env, resolution.pathAdditions) }
+    const env = withNativeCliUpdatePreference(cli, desktopConfig, { ...withCopilotPathAdditions(process.env, resolution.pathAdditions) })
     delete env.COPILOT_HOME
     const cliArgs = buildOtherCliReviewerCliArgs(cli, {
       configArgs,
@@ -9338,6 +9365,8 @@ interface DesktopSettingsSnapshot extends DesktopPreferences {
   cliCapabilities: CopilotCapabilities
   cliMaintenance: CopilotMaintenanceState
   cliAutoUpdate: CopilotAutoUpdateState
+  codexUpdate: CodexUpdateState
+  nativeCliUpdatesBlocked: ReturnType<typeof nativeCliUpdatesDisabledByEnvironment>
   resources: CopilotResourcesState
 }
 
@@ -9352,6 +9381,9 @@ function settingsPreferences(): DesktopPreferences {
     trayEnabled: desktopConfig.trayEnabled,
     notifications: desktopConfig.notifications,
     automaticUpdateChecks: desktopConfig.automaticUpdateChecks,
+    allowClaudeAutoUpdate: desktopConfig.allowClaudeAutoUpdate,
+    allowAntigravityAutoUpdate: desktopConfig.allowAntigravityAutoUpdate,
+    autoUpdateCodex: desktopConfig.autoUpdateCodex,
     globalShortcutEnabled: desktopConfig.globalShortcutEnabled,
     browserProfile: desktopConfig.browserProfile,
     browserOverrides: desktopConfig.browserOverrides,
@@ -9401,6 +9433,8 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
     cliCapabilities: { ...copilotCapabilities },
     cliMaintenance: { ...copilotMaintenance },
     cliAutoUpdate,
+    codexUpdate: codexUpdateState,
+    nativeCliUpdatesBlocked: nativeCliUpdatesDisabledByEnvironment(process.env),
     resources: { ...copilotResources },
     update: updateController?.snapshot ?? {
       status: 'unavailable',
@@ -10613,6 +10647,9 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     'trayEnabled',
     'notifications',
     'automaticUpdateChecks',
+    'allowClaudeAutoUpdate',
+    'allowAntigravityAutoUpdate',
+    'autoUpdateCodex',
     'globalShortcutEnabled',
     'browserProfile',
     'browserOverrides',
@@ -10640,6 +10677,9 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     || ('trayEnabled' in values && typeof values.trayEnabled !== 'boolean')
     || ('notifications' in values && typeof values.notifications !== 'boolean')
     || ('automaticUpdateChecks' in values && typeof values.automaticUpdateChecks !== 'boolean')
+    || ('allowClaudeAutoUpdate' in values && typeof values.allowClaudeAutoUpdate !== 'boolean')
+    || ('allowAntigravityAutoUpdate' in values && typeof values.allowAntigravityAutoUpdate !== 'boolean')
+    || ('autoUpdateCodex' in values && typeof values.autoUpdateCodex !== 'boolean')
     || ('globalShortcutEnabled' in values && typeof values.globalShortcutEnabled !== 'boolean')
     || ('browserProfile' in values && !isBrowserProfileMode(values.browserProfile))
     || ('browserOverrides' in values && !isBrowserOverridesMode(values.browserOverrides))
@@ -10692,6 +10732,9 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     if (typeof values.automaticUpdateChecks === 'boolean') {
       desktopConfig.automaticUpdateChecks = values.automaticUpdateChecks
     }
+    if (typeof values.allowClaudeAutoUpdate === 'boolean') desktopConfig.allowClaudeAutoUpdate = values.allowClaudeAutoUpdate
+    if (typeof values.allowAntigravityAutoUpdate === 'boolean') desktopConfig.allowAntigravityAutoUpdate = values.allowAntigravityAutoUpdate
+    if (typeof values.autoUpdateCodex === 'boolean') desktopConfig.autoUpdateCodex = values.autoUpdateCodex
     if (typeof values.globalShortcutEnabled === 'boolean') {
       desktopConfig.globalShortcutEnabled = values.globalShortcutEnabled
     }
@@ -10885,6 +10928,9 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
   updatePreparationFailed = false
   refreshMenus()
   try {
+    if (codexUpdateState.status === 'checking') codexStartupUpdateAbort.abort()
+    if (codexUpdateState.status === 'checking' || codexUpdateState.status === 'updating') await codexStartupUpdate
+    if (quittingAllSessions || quitAfterCodexUpdate) { preparingUpdate = false; return }
     await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
     if (quittingAllSessions) { preparingUpdate = false; return }
     // Flush before the installer can launch, retaining the service until before-quit.
@@ -11247,6 +11293,9 @@ if (!app.requestSingleInstanceLock()) {
     const legacyTabsSanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
     if (legacyTabsSanitized) legacyTabSanitizationUnflushed = true
     await saveSettingsAtStartup(desktopConfigMigrated || legacyTabsSanitized)
+    const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
+    // Publish the gate before startup opens the launcher, quota service, or restored sessions.
+    if (!packageSmokeTest) startCodexStartupUpdate()
     startupConfigPending = false
     // Week-old folders no record owns (from an older version); recorded ones are the sweep's, which checks their worktree.
     // Runs only after desktop.json has recorded withholdAutoStart / removed confirmed reviewer tabs (or held the reservation if saving failed or recovery is pending).
@@ -11301,7 +11350,6 @@ if (!app.requestSingleInstanceLock()) {
 
     await startGuestMcp()
     const startHidden = process.argv.includes(BACKGROUND_START_ARGUMENT)
-    const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
     startCliQuotaCollection(packageSmokeTest)
     if (!packageSmokeTest) {
       await provisionExistingCliPrWorkflowSkills(bundledPrWorkflows().tools, process.env, undefined, {
@@ -11364,6 +11412,16 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   explicitQuitRequested = true
+  // npm may be replacing the package. Let it finish or reach its own deadline before releasing the process watchdog.
+  if (codexUpdateState.status === 'updating' && codexStartupUpdate) {
+    event.preventDefault()
+    if (!quitAfterCodexUpdate) {
+      quitAfterCodexUpdate = true
+      void codexStartupUpdate.then(() => app.quit())
+    }
+    return
+  }
+  codexStartupUpdateAbort.abort()
   // Stop the Git panel first: it aborts every git process it started and refuses new ones.
   gitServiceStopped = true
   void gitService?.dispose()

@@ -145,6 +145,25 @@ if (!process.versions.electron) {
       while (Date.now() < end) { if (await sui(`Boolean(${code})`)) return; await delay(50) }
       throw new Error(`Timed out: ${label}`)
     }
+    const updateControl = (caption) => `[...document.querySelectorAll('label')].find(label => label.textContent.trim() === ${JSON.stringify(caption)})?.querySelector('input')`
+    const claudeUpdate = updateControl('Allow native automatic updates for Claude Code')
+    const agyUpdate = updateControl('Allow native automatic updates for Antigravity CLI')
+    const codexUpdate = updateControl('Automatically update Codex CLI through npm')
+    const copilotUpdate = updateControl('Automatically update Copilot CLI when a session starts')
+    await suntil(claudeUpdate, 'per-CLI update controls')
+    assert.deepEqual(await sui(`[${claudeUpdate}, ${agyUpdate}, ${codexUpdate}, ${copilotUpdate}].map(input => input.checked)`), [true, true, false, true])
+    await sui(`${claudeUpdate}.click()`)
+    await suntil('window.copilotDesktopSettings.get().then(settings => !settings.allowClaudeAutoUpdate)', 'Claude update preference saved')
+    await sui(`${codexUpdate}.click()`)
+    await suntil('window.copilotDesktopSettings.get().then(settings => settings.autoUpdateCodex)', 'Codex update preference saved')
+    let updatePreferences = await readDesktopConfig(configPath)
+    for (let attempt = 0; attempt < 50 && !updatePreferences.autoUpdateCodex; attempt++) {
+      await delay(50)
+      updatePreferences = await readDesktopConfig(configPath)
+    }
+    assert.deepEqual([updatePreferences.allowClaudeAutoUpdate, updatePreferences.allowAntigravityAutoUpdate, updatePreferences.autoUpdateCodex], [false, true, true])
+    assert.equal(await sui('window.copilotDesktopSettings.get().then(settings => settings.codexUpdate.status)'), 'idle', 'Codex opt-in starts on the next app launch')
+    assert.equal(await sui(`${copilotUpdate}.closest('section').querySelector('select').value`), 'stable')
     await suntil('document.querySelector(".other-cli-settings")', 'per-CLI settings')
     await suntil('document.querySelector(\'.settings-card > .settings-form-grid option[value="local-test-model"]\')', 'workspace Copilot model from the configured provider')
     const selectOption = (selector, evaluate = sui) => evaluate(`(() => {
@@ -220,7 +239,7 @@ if (!process.versions.electron) {
       contextBridge.exposeInMainWorld('copilotDesktopSettings', {
         get: async () => state,
         getModelCatalog: async (cli) => cli === 'copilot' ? [{id: 'auto', label: 'Auto', efforts: []}] : [],
-        onUpdateStateChanged: unsubscribe, onPreferencesChanged: unsubscribe, onCopilotStateChanged: unsubscribe,
+        onUpdateStateChanged: unsubscribe, onPreferencesChanged: unsubscribe, onCopilotStateChanged: unsubscribe, onCodexUpdateChanged: unsubscribe,
         onMigrationProgress: unsubscribe,
         migrationStatus: async () => ({ recoveryIssues: [], recoveryJournals: [], backups: [], warnings: [], lastImport: null, busy: false, progress: null }),
         usageReport: async () => { throw new Error('Usage is unavailable in this fixture') },

@@ -50,8 +50,7 @@ export function isOtherCli(value: unknown): value is OtherCli {
 }
 
 /**
- * How each CLI is updated. The desktop never updates them itself: each CLI's own command updates the copy it was installed
- * as, and an install made with a package manager is updated through that manager, as the vendor's page explains.
+ * Manual update guidance. The appropriate command can depend on how the CLI was installed.
  */
 export const OTHER_CLI_UPDATES: Record<OtherCli, { command: string; url: string }> = {
   claude: { command: 'claude update', url: 'https://code.claude.com/docs/en/setup#update-claude-code' },

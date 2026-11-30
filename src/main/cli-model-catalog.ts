@@ -82,10 +82,11 @@ async function readJsonLines<T>(
   resolution: AgentCliResolution,
   args: string[],
   cwd: string,
+  env: NodeJS.ProcessEnv,
   exchange: (send: (message: object) => void, receive: () => Promise<Record<string, unknown>>) => Promise<T>,
 ): Promise<T> {
   const child = spawn(resolution.command, [...resolution.prefixArgs, ...args], {
-    cwd, env: withCopilotPathAdditions(process.env, resolution.pathAdditions), windowsHide: true, detached: detachedGroup(),
+    cwd, env, windowsHide: true, detached: detachedGroup(),
     stdio: ['pipe', 'pipe', 'ignore'],
   })
   const watchdog = child.pid ? startProcessWatchdog(child.pid) : null
@@ -118,14 +119,15 @@ async function readJsonLines<T>(
   }
 }
 
-export async function readOtherCliModelCatalog(resolution: AgentCliResolution): Promise<CliModelOption[]> {
+export async function readOtherCliModelCatalog(resolution: AgentCliResolution, env = process.env): Promise<CliModelOption[]> {
   if (resolution.version === null) return []
   const { cli } = resolution
   const efforts = otherCliReasoningEfforts(cli)
+  const cliEnv = withCopilotPathAdditions(env, resolution.pathAdditions)
   return inCatalogDirectory(async (cwd) => {
     if (cli === 'claude') {
       const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--setting-sources', 'user']
-      return readJsonLines(resolution, args, cwd, async (send, receive) => {
+      return readJsonLines(resolution, args, cwd, cliEnv, async (send, receive) => {
         // The Claude Agent SDK's initialize response includes supportedModels() before any user message.
         send({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } })
         for (;;) {
@@ -142,7 +144,7 @@ export async function readOtherCliModelCatalog(resolution: AgentCliResolution): 
       })
     }
     if (cli === 'codex') {
-      return readJsonLines(resolution, ['app-server'], cwd, async (send, receive) => {
+      return readJsonLines(resolution, ['app-server'], cwd, cliEnv, async (send, receive) => {
         let id = 0
         const request = async (method: string, params: object): Promise<Record<string, unknown>> => {
           const requestId = ++id
@@ -177,7 +179,7 @@ export async function readOtherCliModelCatalog(resolution: AgentCliResolution): 
       })
     }
     const { stdout } = await execFileAsync(resolution.command, [...resolution.prefixArgs, 'models'], {
-      cwd, env: withCopilotPathAdditions(process.env, resolution.pathAdditions), windowsHide: true,
+      cwd, env: cliEnv, windowsHide: true,
       timeout: TIMEOUT, maxBuffer: MAX_OUTPUT,
     })
     // agy emits one slug and label per line. The slug already identifies the thinking variant.

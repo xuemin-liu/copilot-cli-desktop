@@ -730,9 +730,9 @@ export function App(): JSX.Element {
                 The tab is {sessionCliLabel(newSessionCli)} itself, in this project’s folder, with its own sign-in, settings and approvals.
                 Permission presets, side chats and tasks are for Copilot sessions; it can still join a meeting as an outside agent.
                 {newSessionExisting !== null && <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>}
-                <> The desktop never updates it: <code>{OTHER_CLI_UPDATES[newSessionCli].command}</code> does, and an
-                  install made with a package manager updates through that manager (<button type="button" className="link-button"
-                  onClick={() => { void window.copilotDesktop.openExternalUrl(OTHER_CLI_UPDATES[newSessionCli].url).catch((error: unknown) => setOperationError(errorMessage(error))) }}>how to update</button>).</>
+                <> See Settings → CLI updates for automatic updates. For manual updates, use <code>{OTHER_CLI_UPDATES[newSessionCli].command}</code> or follow the
+                  <button type="button" className="link-button"
+                    onClick={() => { void window.copilotDesktop.openExternalUrl(OTHER_CLI_UPDATES[newSessionCli].url).catch((error: unknown) => setOperationError(errorMessage(error))) }}> update instructions for your installation</button>.</>
               </p>
             )}
             {inputDialog.kind === 'new-session' && newSessionCliMissing && (
