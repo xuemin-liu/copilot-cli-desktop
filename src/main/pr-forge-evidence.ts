@@ -884,7 +884,8 @@ export async function fetchForgePullEvidence(options: {
       items.push({
         kind: 'review',
         id: reviewId,
-        state: rawState === 'APPROVED' ? 'APPROVED' : rawState === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
+        // Gitea keeps a dismissed review's state and only sets `dismissed`.
+        state: rec.dismissed === true ? 'DISMISSED' : rawState === 'APPROVED' ? 'APPROVED' : rawState === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED',
         user: user.login ?? '',
         userId: user.id ?? null,
         body: typeof rec.body === 'string' ? rec.body : '',
@@ -895,12 +896,13 @@ export async function fetchForgePullEvidence(options: {
         const countField = rec.comments_count ?? rec.pull_comments_count
         const shouldFetchInline = countField === undefined ? true : Number(countField) > 0
         if (shouldFetchInline) {
-          const inlineRaw = await safeForgePaginateArray(
+          // Gitea answers this endpoint with every comment at once and ignores page and limit, so it is read once.
+          const inlineRaw = await safeForgeGetJson(
             endpoint.httpOrigin,
             `${repoApi}/pulls/${endpoint.prNumber}/reviews/${reviewId}/comments`,
             authHeaders,
-            'gitea',
           )
+          if (!Array.isArray(inlineRaw)) throw new Error('Gitea returned invalid PR review comment evidence.')
           for (const c of inlineRaw) {
             const cRec = c as Record<string, unknown>
             const cId = Number(cRec.id)
@@ -1017,6 +1019,8 @@ export function hasAffirmativeFindingLabel(body: string): boolean {
 
 export function isItemExplicitApproval(item: ForgeEvidenceItem, head: string, base: string, baseMovedInGroup: boolean): boolean {
   if (!SHA_RE.test(head) || !SHA_RE.test(base)) return false
+  // A dismissed review approves nothing, whatever its body says.
+  if (item.kind === 'review' && item.state === 'DISMISSED') return false
   const raw = item.body.trim()
   const unquotedLines = raw
     .split(/\r?\n/)

@@ -140,7 +140,7 @@ export function resolveForgeEndpoint({
   let parsedUrl = null
   if (urlCandidate) {
     parsedUrl = parsePrHttpUrl(urlCandidate)
-    if (!POSITIVE_INT_RE.test(rawPr) && /^https?:\/\//i.test(rawPr) === false && rawPr !== '') {
+    if (/^https?:\/\//i.test(rawPr) === false && rawPr !== '') {
       const cleaned = rawPr.replace(/^[#!]/, '')
       if (!POSITIVE_INT_RE.test(cleaned) || Number(cleaned) !== parsedUrl.prNumber) {
         throw new Error('Conflicting pull request number and URL.')
@@ -602,7 +602,9 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
       const countField = r.comments_count ?? r.pull_comments_count
       const shouldFetch = countField === undefined ? true : Number(countField) > 0
       if (!shouldFetch) continue
-      const sub = await forgePaginateArray(endpoint, `${repoApi}/pulls/${endpoint.prNumber}/reviews/${reviewId}/comments`, cred)
+      // Gitea answers this endpoint with every comment at once and ignores page and limit, so it is read once.
+      const { data: sub } = await forgeFetchJson(endpoint, `${repoApi}/pulls/${endpoint.prNumber}/reviews/${reviewId}/comments`, { cred })
+      if (!Array.isArray(sub)) throw new Error('Gitea returned invalid PR review comment evidence.')
       for (const c of sub) {
         if (!seenInlineIds.has(Number(c.id))) {
           seenInlineIds.add(Number(c.id))
@@ -631,7 +633,8 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
       },
       reviews: rawReviews.map((r) => {
         const rawState = String(r.state ?? '').toUpperCase()
-        const normState = rawState === 'APPROVED' ? 'APPROVED' : rawState === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED'
+        // Gitea keeps a dismissed review's state and only sets `dismissed`.
+        const normState = r.dismissed === true ? 'DISMISSED' : rawState === 'APPROVED' ? 'APPROVED' : rawState === 'REQUEST_CHANGES' ? 'CHANGES_REQUESTED' : 'COMMENTED'
         const updatedAt = r.updated_at ?? r.submitted_at ?? ''
         const body = r.body ?? ''
         return {
@@ -828,6 +831,8 @@ export function evaluateRevisionApprovals({
   const approvingItems = []
   for (const r of reviews) {
     if ((r.body ?? '').startsWith(marker)) continue
+    // A dismissed review approves nothing, whatever its body says.
+    if (r.state === 'DISMISSED') continue
     const unquotedBody = String(r.body ?? '')
       .split(/\r?\n/)
       .filter((line) => !line.trimStart().startsWith('>'))
