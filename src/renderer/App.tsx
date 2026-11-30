@@ -21,6 +21,7 @@ import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
 import { MAX_SESSION_TITLE_CHARS, worktreeNamePrefix } from '../main/session-name.js'
 import { OTHER_CLI_UPDATES, OTHER_CLIS, otherCliLaunchKey, sessionCliLabel, type OtherCli, type SessionCli, type SessionCliChoice } from '../main/session-cli.js'
 import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-types.js'
+import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
 
@@ -39,7 +40,7 @@ const EMPTY_STATE: DesktopState = {
 type InputDialog =
   | { kind: 'rename'; tabId: string; value: string; pending: boolean; error: string | null }
   | { kind: 'remote'; value: string; pending: boolean; error: string | null }
-  | { kind: 'fork'; tabId: string; value: string; sourceSessionId: string; pending: boolean; error: string | null }
+  | { kind: 'fork'; tabId: string; cli?: OtherCli; value: string; sourceSessionId: string; pending: boolean; error: string | null }
   | { kind: 'fan-out'; value: string; count: number; pending: boolean; error: string | null }
   /** A project folder the person picks next, or a general workspace named here (`value`), whose folder the desktop makes. */
   | { kind: 'add-workspace'; general: boolean; value: string; pending: boolean; error: string | null }
@@ -613,7 +614,7 @@ export function App(): JSX.Element {
             onUseCliSettings={(tabId, keys) => handleOperation(window.copilotDesktop.useCliSettings(tabId, keys))}
             onShowLog={(tabId) => showLog(tabId)}
             onCreate={() => openNewSession()}
-            onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
+            onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
           </ToolPanelWorkspace>
           </>
         )}
@@ -640,8 +641,17 @@ export function App(): JSX.Element {
                 <label htmlFor="fork-source-id">Source session UUID</label>
                 <input id="fork-source-id" type="text" value={inputDialog.sourceSessionId} required maxLength={36} disabled={inputDialog.pending}
                   onChange={(event) => setInputDialog({ ...inputDialog, sourceSessionId: event.target.value, error: null })} />
-                <p className="fork-hint">Last ID known to Desktop. If you used /fork, /resume, /new, or /clear inside Copilot, check /session and enter the current ID here.</p>
-                <p className="fork-hint">Read/search tools only. Both sessions share files; this is not an OS sandbox and does not isolate local hooks or manually entered commands. Unfinished output may not yet be saved.</p>
+                {inputDialog.cli && isSideChatOtherCli(inputDialog.cli) ? (
+                  <>
+                    <p className="fork-hint">Last ID known to Desktop. If you used /resume, /new, or /clear inside {sessionCliLabel(inputDialog.cli)}, enter the current session ID here. It must be a session that ran in this tab’s folder.</p>
+                    <p className="fork-hint">{otherCliSideChatWarning(inputDialog.cli)} Both sessions share files. Unfinished output may not yet be saved.</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="fork-hint">Last ID known to Desktop. If you used /fork, /resume, /new, or /clear inside Copilot, check /session and enter the current ID here.</p>
+                    <p className="fork-hint">Read/search tools only. Both sessions share files; this is not an OS sandbox and does not isolate local hooks or manually entered commands. Unfinished output may not yet be saved.</p>
+                  </>
+                )}
               </>
             )}
             {inputDialog.kind === 'fan-out' && (
@@ -728,7 +738,7 @@ export function App(): JSX.Element {
             {inputDialog.kind === 'new-session' && newSessionDefault !== null && newSessionOther && (
               <p className="fork-hint">
                 The tab is {sessionCliLabel(newSessionCli)} itself, in this project’s folder, with its own sign-in, settings and approvals.
-                Permission presets, side chats and tasks are for Copilot sessions; it can still join a meeting as an outside agent.
+                Permission presets and tasks are for Copilot sessions{isSideChatOtherCli(newSessionCli) ? '' : ', and so are side chats'}; it can still join a meeting as an outside agent.
                 {newSessionExisting !== null && <> It starts in the existing worktree <code>{newSessionExisting}</code>, on whatever it has checked out.</>}
                 <> See Settings → CLI updates for automatic updates. For manual updates, use <code>{OTHER_CLI_UPDATES[newSessionCli].command}</code> or follow the
                   <button type="button" className="link-button"

@@ -33,6 +33,7 @@ export interface NewTabInput {
   lastActivityAt?: number
   sideChat?: true
   sideParentTabId?: string
+  sideForkSourceId?: string
   canFork?: boolean
   /** Nobody named the session: the title follows the name Copilot gives it. */
   autoTitle?: boolean
@@ -104,6 +105,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     lastActivityAt: input.lastActivityAt ?? Date.now(),
     ...(input.sideChat ? { sideChat: true as const } : {}),
     ...(input.sideParentTabId ? { sideParentTabId: input.sideParentTabId } : {}),
+    ...(input.sideChat && input.sideForkSourceId ? { sideForkSourceId: input.sideForkSourceId } : {}),
     ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
     ...(input.launchWorktree !== undefined ? { launchWorktree: input.launchWorktree } : {}),
     ...(input.launchWorktreePath ? { launchWorktreePath: input.launchWorktreePath } : {}),

@@ -514,6 +514,29 @@ test('SessionWorkspace strips right-panel/tool/pop-out controls from tempReviewe
     assert.doesNotMatch(sandboxedHtml, /Desktop control/i, 'sandboxed reviewer omits Desktop Control')
     assert.doesNotMatch(sandboxedHtml, /session-fork/, 'sandboxed reviewer omits Fork')
     assert.doesNotMatch(sandboxedHtml, /session-restart/, 'sandboxed reviewer omits Restart')
+
+    // Claude Code and Codex tabs fork side chats; Antigravity does not. A Codex tab waits until its session is saved.
+    const forkButton = (tab: DesktopSessionTab, side?: DesktopSessionTab): string => {
+      const html = renderToStaticMarkup(
+        <SessionWorkspace tabs={side ? [tab, side] : [tab]} activeTabId={tab.id} activeProfileId={PROFILE.id} canOpenTab
+          onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop} />,
+      )
+      return /<button[^>]*session-fork[^>]*>/.exec(html)?.[0] ?? ''
+    }
+    const claudeFork = forkButton(makeTab('tab-claude', 'Claude', { cli: 'claude', canFork: true }))
+    assert.match(claudeFork, /title="Copy saved conversation history/)
+    assert.doesNotMatch(claudeFork, /disabled/)
+    const codexUnsaved = forkButton(makeTab('tab-codex', 'Codex', { cli: 'codex', canFork: true, lastSessionId: null }))
+    assert.match(codexUnsaved, /disabled/)
+    assert.match(codexUnsaved, /Send a prompt first so Codex CLI saves the conversation/)
+    assert.match(forkButton(makeTab('tab-old', 'Claude', { cli: 'claude', canFork: false })), /Update Claude Code and restart this session/)
+    assert.equal(forkButton(makeTab('tab-agy', 'Agy', { cli: 'antigravity', canFork: false })), '')
+    const codexSide = makeTab('tab-codex-side', 'Side', { cli: 'codex', sideChat: true, sideParentTabId: 'tab-codex', permissionWarning: 'Read-only sandbox; approval requests refused.' })
+    const pairHtml = renderToStaticMarkup(
+      <SessionWorkspace tabs={[makeTab('tab-codex', 'Codex', { cli: 'codex', canFork: true }), codexSide]} activeTabId="tab-codex-side" activeProfileId={PROFILE.id} canOpenTab
+        onActivate={noop} onFork={noop} onClose={noop} onRestart={noop} onShowLog={noop} onCreate={noop} />,
+    )
+    assert.match(pairHtml, /title="Read-only sandbox; approval requests refused\."[^>]*>Read-only sandbox</)
   } finally {
     await rm(tempDir, { recursive: true, force: true })
   }

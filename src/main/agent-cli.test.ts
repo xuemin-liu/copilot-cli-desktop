@@ -13,8 +13,10 @@ import {
   antigravitySessionStored,
   buildAgentCliArgs,
   claudeProjectTrusted,
+  claudeSessionCwd,
   claudeSessionStored,
   codexAcceptsMcpOverride,
+  codexSessionCwd,
   resolveAgentCli,
 } from './agent-cli.js'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
@@ -40,6 +42,15 @@ test('buildAgentCliArgs starts Antigravity bare and resumes only a stored conver
   assert.deepEqual(buildAgentCliArgs('antigravity', { id: null, stored: false }), [])
   assert.deepEqual(buildAgentCliArgs('antigravity', { id: ID, stored: false }), [])
   assert.deepEqual(buildAgentCliArgs('antigravity', { id: ID, stored: true }), ['--conversation', ID])
+})
+
+test('buildAgentCliArgs forks a Claude Code side chat at launch into its own new id, and nothing else forks', () => {
+  assert.deepEqual(buildAgentCliArgs('claude', { id: OTHER_ID, stored: false, forkFrom: ID }), ['--resume', ID, '--fork-session', '--session-id', OTHER_ID])
+  assert.throws(() => buildAgentCliArgs('claude', { id: OTHER_ID, stored: true, forkFrom: ID }), /Invalid session fork/)
+  assert.throws(() => buildAgentCliArgs('claude', { id: null, stored: false, forkFrom: ID }), /Invalid session fork/)
+  assert.throws(() => buildAgentCliArgs('claude', { id: OTHER_ID, stored: false, forkFrom: '--continue' }), /Invalid session fork/)
+  assert.throws(() => buildAgentCliArgs('codex', { id: OTHER_ID, stored: false, forkFrom: ID }), /Invalid session fork/)
+  assert.throws(() => buildAgentCliArgs('antigravity', { id: OTHER_ID, stored: false, forkFrom: ID }), /Invalid session fork/)
 })
 
 test('buildAgentCliArgs refuses an id that is not a UUID, so nothing else can become an argument', () => {
@@ -375,6 +386,43 @@ test('claudeSessionStored finds a session only once Claude Code has written it',
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('claudeSessionCwd reads the folder from the first record that has one, in whichever project the session is filed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-claude-'))
+  try {
+    const env = { CLAUDE_CONFIG_DIR: root }
+    assert.equal(await claudeSessionCwd(ID, env), undefined)
+    await mkdir(join(root, 'projects', 'D--work-project'), { recursive: true })
+    await mkdir(join(root, 'projects', 'D--other'), { recursive: true })
+    await writeFile(join(root, 'projects', 'D--work-project', `${ID}.jsonl`), [
+      JSON.stringify({ type: 'summary', summary: 'no folder here' }),
+      'not json',
+      JSON.stringify({ type: 'user', cwd: 'D:\\work\\project', sessionId: ID }),
+      JSON.stringify({ type: 'user', cwd: 'D:\\elsewhere' }),
+    ].join('\n'))
+    assert.equal(await claudeSessionCwd(ID, env), 'D:\\work\\project')
+    // Stored, but nothing says where it ran: not the same as not stored.
+    await writeFile(join(root, 'projects', 'D--other', `${OTHER_ID}.jsonl`), `${JSON.stringify({ type: 'summary' })}\n`)
+    assert.equal(await claudeSessionCwd(OTHER_ID, env), null)
+    assert.equal(await claudeSessionCwd('../../etc/passwd', env), undefined)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('codexSessionCwd finds a rollout by id in any day folder and reads its first record only', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  try {
+    const env = { CODEX_HOME: root }
+    assert.equal(await codexSessionCwd(ID, env), undefined)
+    const old = join(root, 'sessions', '2025', '03', '07')
+    await mkdir(old, { recursive: true })
+    await writeFile(join(old, `rollout-2025-03-07T10-00-00-${ID}.jsonl`), `${rollout(ID, 'D:\\work\\project')}${JSON.stringify({ type: 'session_meta', payload: { cwd: 'D:\\copied' } })}\n`)
+    assert.equal(await codexSessionCwd(ID, env), 'D:\\work\\project')
+    assert.equal(await codexSessionCwd(ID.toUpperCase(), env), 'D:\\work\\project')
+    await writeFile(join(old, `rollout-2025-03-07T10-00-01-${OTHER_ID}.jsonl`), `${JSON.stringify({ type: 'event' })}\n`)
+    assert.equal(await codexSessionCwd(OTHER_ID, env), null)
+    assert.equal(await codexSessionCwd('not-an-id', env), undefined)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 function dayFolder(root: string, time: number): string {
   const day = new Date(time)
   return join(root, String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0'))
@@ -412,6 +460,59 @@ test('CodexSessionDiscovery takes the new session in the tab folder and nothing 
     await discovery.ready()
     assert.equal(await discovery.find(), ID)
     assert.deepEqual(claimed, [ID])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('CodexSessionDiscovery never takes a forked session, which belongs to a side chat, in either order', async () => {
+  for (const forkFirst of [true, false]) {
+    const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+    try {
+      const now = Date.now()
+      const folder = dayFolder(root, now)
+      const cwd = join(root, 'project')
+      await mkdir(folder, { recursive: true })
+      const fork = `${JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID, forked_from_id: '33333333-3333-4333-8333-333333333333', cwd } })}\n`
+      // Both appear in the same poll; the file names decide which one the search looks at first.
+      const [forkTime, ownTime] = forkFirst ? ['00-00-01', '00-00-02'] : ['00-00-02', '00-00-01']
+      let polls = 0
+      const claimed: string[] = []
+      const discovery = new CodexSessionDiscovery({
+        root, cwd, now: () => now,
+        claim: (id) => { claimed.push(id); return true },
+        sleep: async () => {
+          polls += 1
+          if (polls === 1) {
+            await writeFile(join(folder, `rollout-2026-01-01T${forkTime}-${OTHER_ID}.jsonl`), fork)
+            await writeFile(join(folder, `rollout-2026-01-01T${ownTime}-${ID}.jsonl`), rollout(ID, cwd))
+          }
+          if (polls > 5) throw new Error('not found')
+        },
+      })
+      await discovery.ready()
+      assert.equal(await discovery.find(), ID)
+      assert.deepEqual(claimed, [ID])
+    } finally { await rm(root, { recursive: true, force: true }) }
+  }
+  // With only a fork there, nothing is ever taken.
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  try {
+    const now = Date.now()
+    const folder = dayFolder(root, now)
+    const cwd = join(root, 'project')
+    await mkdir(folder, { recursive: true })
+    const claimed: string[] = []
+    let polls = 0
+    const discovery: CodexSessionDiscovery = new CodexSessionDiscovery({
+      root, cwd, now: () => now,
+      claim: (id) => { claimed.push(id); return true },
+      sleep: async () => {
+        polls += 1
+        if (polls === 1) await writeFile(join(folder, `rollout-2026-01-01T00-00-01-${OTHER_ID}.jsonl`), `${JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID, forked_from_id: ID, cwd } })}\n`)
+        if (polls === 4) discovery.cancel()
+      },
+    })
+    assert.equal(await discovery.find(), null)
+    assert.deepEqual(claimed, [])
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 

@@ -387,6 +387,25 @@ test('a non-Copilot tab keeps its snapshotted per-CLI config; an older tab stays
   ])
 })
 
+test('a saved Claude Code or Codex side chat keeps only its model and effort; an Antigravity one is dropped', () => {
+  const config = normalizeDesktopConfig({ profiles: [{ id: 'p', name: 'project', path: 'D:\\project', tabs: [
+    { title: 'Claude', lastSessionId: 'a', cli: 'claude', otherCliConfig: { approval: 'allow-all', model: 'm' } },
+    { title: 'Claude side', lastSessionId: 'b', cli: 'claude', otherCliConfig: { approval: 'allow-all', model: 'm', reasoningEffort: 'high' },
+      sideChat: true, sideParentSessionId: 'a', sideForkSourceId: 'a' },
+    { title: 'Codex side', lastSessionId: 'c', cli: 'codex', otherCliConfig: { approval: 'allow-all', sandbox: 'danger-full-access' },
+      sideChat: true, sideParentSessionId: 'x' },
+    { title: 'Antigravity side', lastSessionId: 'd', cli: 'antigravity', otherCliConfig: { model: 'g' }, sideChat: true },
+    { title: 'Antigravity', lastSessionId: 'e', cli: 'antigravity' },
+  ] }] })
+  assert.deepEqual(config.profiles[0]!.tabs, [
+    { title: 'Claude', lastSessionId: 'a', cli: 'claude', otherCliConfig: { approval: 'allow-all', model: 'm' } },
+    { title: 'Claude side', lastSessionId: 'b', cli: 'claude', otherCliConfig: { model: 'm', reasoningEffort: 'high' },
+      sideChat: true, sideParentSessionId: 'a', sideForkSourceId: 'a' },
+    { title: 'Codex side', lastSessionId: 'c', cli: 'codex', sideChat: true, sideParentSessionId: 'x' },
+    { title: 'Antigravity', lastSessionId: 'e', cli: 'antigravity' },
+  ])
+})
+
 test('a saved tab keeps whether it was on screen, and a config from an older release loses its unloaded flag', () => {
   const config = normalizeDesktopConfig({ profiles: [{ id: 'p', name: 'project', path: 'D:\project', tabs: [
     { title: 'Asleep', lastSessionId: 'a', unloaded: true },

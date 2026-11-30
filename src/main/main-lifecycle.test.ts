@@ -80,6 +80,12 @@ interface Harness {
   recheckFinds(capabilities: CopilotCapabilities): { count: number }
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
+  /** Claude Code and Codex resolve to an inert PTY whose help lists every side-chat flag. `folders` says where a session
+   * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
+  mockOtherCliSideChat(): {
+    folders: Map<string, string | null>
+    codex: { calls: { kind: 'probe' | 'fork'; configArgs?: string[]; rootArgs?: string[]; cwd: string; source?: string; prTools?: string }[]; fork: (source: string) => Promise<string> }
+  }
   mockDormantCliQuotaResolution(): string[]
   /** Like blockSpawnPlan, but only plans for a profile the predicate accepts wait; the others run at once. */
   blockSpawnPlanWhen(accept: (profile: WorkspaceProfile) => boolean, work: Promise<void>): void
@@ -306,6 +312,22 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           codexUpdateFixture.probes++;
           return Promise.resolve({ cli, command: 'fixture', prefixArgs: [], resolvedPath: null, version: codexUpdateFixture.version, error: null });
         }
+        // Where a session ran, by 'claude:<id>' or 'codex:<id>': never read from this computer's real session stores.
+        export const sessionFolders = new Map();
+        export async function claudeSessionCwd(id) { return sessionFolders.has('claude:' + id) ? sessionFolders.get('claude:' + id) : undefined; }
+        export async function codexSessionCwd(id) { return sessionFolders.has('codex:' + id) ? sessionFolders.get('codex:' + id) : undefined; }
+      `,
+      // The probe and the fork run Codex; their own tests cover them. Here they record what they were given.
+      './codex-side-chat.js': `
+        export const codexSideChatFixture = { calls: [], fork: async () => '33333333-3333-4333-8333-333333333333' };
+        export async function codexSideChatRootArgs(resolution, configArgs, cwd, env) {
+          codexSideChatFixture.calls.push({ kind: 'probe', configArgs: [...configArgs], cwd, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
+          return [...configArgs, '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '-c', 'mcp_servers.fixture.enabled=false'];
+        }
+        export async function forkCodexThread(resolution, rootArgs, cwd, env, source) {
+          codexSideChatFixture.calls.push({ kind: 'fork', rootArgs: [...rootArgs], cwd, source, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
+          return codexSideChatFixture.fork(source);
+        }
       `,
       './pr-workflow-skills.js': 'export function cliHasExplicitEnvOverride() { return false; } export async function provisionPrWorkflowSkillsForCli() {} export async function provisionExistingCliPrWorkflowSkills() {}',
       './copilot-maintenance.js': `
@@ -408,6 +430,8 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import { spawns, setNextSpawn } from './node-pty-backend.js';
         import { maintenanceCalls, holdCopilotCommand } from './copilot-maintenance.js';
         import { holdCodexUpdate } from './codex-npm-update.js';
+        import { sessionFolders } from './agent-cli.js';
+        import { codexSideChatFixture } from './codex-side-chat.js';
         import { lastBounds, blockBrowserDispose, browserConfigs } from './browser-debug.js';
         import { blockWorktreeLookups } from './git-discovery.js';
         import { holdMeetingWrite } from './meeting-session.js';
@@ -480,6 +504,12 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               invalidateCopilotContext: async () => {},
               stop: async () => {},
             };
+          },
+          mockOtherCliSideChat() {
+            otherCliLaunchResolution = async (cli) => ({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null, pathAdditions: [] });
+            otherCliHelp = async () => 'Commands:\\n  mcp\\n  resume\\n  app-server\\nOptions:\\n  --model --effort --config --permission-mode --dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --settings --mcp-config\\n  --tools --strict-mcp-config --resume --fork-session --session-id\\n  --no-daemon --sandbox --ask-for-approval --disable';
+            cliQuotaService = null;
+            return { folders: sessionFolders, codex: codexSideChatFixture };
           },
           mockDormantCliQuotaResolution() {
             const lookedUp = [];
@@ -882,7 +912,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       // working when the lifecycle fixture bundles it into a temporary ESM entry.
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|workflow-github|pr-review-launch)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|workflow-github|pr-review-launch)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -5942,9 +5972,9 @@ test('sandboxed PR review tabs enforce full isolation, provenance checks, close 
     h.seedHeldInputForTest(revTab.id, [])
 
     await assert.rejects(() => h.request('desktop:restart-tab', revTab.id), /cannot be restarted/)
-    await assert.rejects(() => h.request('desktop:fork-side-chat', revTab.id, reviewSessionId, 'Fork'), /Select a local main Copilot session/)
+    await assert.rejects(() => h.request('desktop:fork-side-chat', revTab.id, reviewSessionId, 'Fork'), /Select a local main Copilot, Claude Code or Codex session/)
     const tempRevId = await h.addBackgroundReviewer(profile.id, hostTabId)
-    await assert.rejects(() => h.request('desktop:fork-side-chat', tempRevId, reviewSessionId, 'Fork'), /Select a local main Copilot session/)
+    await assert.rejects(() => h.request('desktop:fork-side-chat', tempRevId, reviewSessionId, 'Fork'), /Select a local main Copilot, Claude Code or Codex session/)
     await assert.rejects(async () => h.request('desktop:pop-out-tab', revTab.id), /cannot be opened in a separate window/)
     await assert.rejects(async () => h.request('desktop:browser-show-main', revTab.id), /do not have a tools panel or browser/)
     await assert.rejects(async () => h.request('desktop:desktop-control-set', revTab.id, true), /sandboxed|Allow desktop control/i)
@@ -6541,4 +6571,142 @@ test('restarting another CLI tab preserves a resize that arrives while quota set
   } finally {
     releaseQuotaSetup()
   }
+}))
+
+const CODEX_FORK = '33333333-3333-4333-8333-333333333333'
+const CLAUDE_RESTRICTIONS = ['--tools', 'Read,Grep,Glob', '--strict-mcp-config']
+
+function assertSideChatEnvironment(env: NodeJS.ProcessEnv | undefined): void {
+  assert.ok(!env?.COPILOT_DESKTOP_PR_TOOLS, 'a side chat gets no PR workflow helpers')
+  assert.ok(!env?.COPILOT_DESKTOP_PR_STATE)
+}
+
+test('a Claude Code tab forks a side chat that keeps its restrictions, its fork and its folder on every restart', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders } = h.mockOtherCliSideChat()
+  profile.otherCli = { claude: { approval: 'allow-all', model: 'opus' } }
+  const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+  const mainId = created.activeTabId!
+  const main = created.tabs.find((tab) => tab.id === mainId)!
+  const source = main.lastSessionId!
+  assert.equal(main.canFork, true)
+  assert.ok(h.spawns[0]!.args.includes('--dangerously-skip-permissions'))
+
+  await assert.rejects(h.request('desktop:fork-side-chat', mainId, source, 'Side'), /has not stored session .* yet/)
+  folders.set(`claude:${source}`, join(directory, 'elsewhere'))
+  await assert.rejects(h.request('desktop:fork-side-chat', mainId, source, 'Side'), /ran in .*elsewhere, not in/)
+  folders.set(`claude:${source}`, directory)
+  const opened = await h.request('desktop:fork-side-chat', mainId, source, 'Side')
+  const side = opened.tabs.find((tab) => tab.sideChat)!
+  const child = side.lastSessionId!
+  assert.notEqual(child, source)
+  assert.equal(side.cli, 'claude')
+  assert.equal(side.sideParentTabId, mainId)
+  assert.equal(side.sideForkSourceId, source)
+  assert.equal(side.canFork, false)
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only; no MCP servers/)
+  assert.deepEqual(side.otherCliConfig, { model: 'opus' }, 'only the model reaches the side chat, never the approval mode')
+  assert.equal(opened.tabs.find((tab) => tab.id === mainId)!.canFork, true)
+  const forkArgs = ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', source, '--fork-session', '--session-id', child]
+  assert.deepEqual(h.spawns.at(-1)!.args, forkArgs)
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+  await assert.rejects(h.request('desktop:fork-side-chat', mainId, source, 'Again'), /already has a side chat/)
+
+  // Never used: it forks again into the same id. Once stored, it resumes it.
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, forkArgs)
+  folders.set(`claude:${child}`, directory)
+  profile.otherCli = { claude: { approval: 'allow-all' } }
+  const restarted = await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', child])
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+  const after = restarted.tabs.find((tab) => tab.id === side.id)!
+  assert.equal(after.canFork, false)
+  assert.match(after.permissionWarning ?? '', /Read, Grep and Glob only/)
+  assert.equal(restarted.tabs.find((tab) => tab.id === mainId)!.canFork, true)
+
+  await h.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  const savedSide = saved.profiles[0]!.tabs.find((tab) => tab.sideChat)!
+  assert.equal(savedSide.cli, 'claude')
+  assert.equal(savedSide.sideForkSourceId, source)
+  assert.equal(savedSide.sideParentSessionId, source)
+  assert.deepEqual(savedSide.otherCliConfig, { model: 'opus' })
+
+  // A session filed under another folder is never resumed or forked into.
+  const spawned = h.spawns.length
+  folders.set(`claude:${child}`, join(directory, 'elsewhere'))
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /ran in .*elsewhere/)
+  assert.equal(h.spawns.length, spawned)
+  folders.set(`claude:${child}`, null)
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /Could not read which folder/)
+  assert.equal(h.spawns.length, spawned)
+}))
+
+test('a Codex side chat is forked before it starts, gets the probed flags, and always resumes that fork', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders, codex } = h.mockOtherCliSideChat()
+  profile.tabs = [{ title: 'Codex', lastSessionId: SOURCE, cli: 'codex', otherCliConfig: { approval: 'allow-all', model: 'gpt-x' } }]
+  await h.restore()
+  const main = (await h.request('desktop:get-state')).tabs[0]!
+  assert.equal(main.canFork, true)
+  assert.ok(h.spawns[0]!.args.includes('--dangerously-bypass-approvals-and-sandbox'))
+  folders.set(`codex:${SOURCE}`, directory)
+
+  codex.fork = async () => { throw new Error('Codex could not fork the session: thread not found') }
+  await assert.rejects(h.request('desktop:fork-side-chat', main.id, SOURCE, 'Side'), /thread not found/)
+  assert.equal((await h.request('desktop:get-state')).tabs.some((tab) => tab.sideChat), false)
+  assert.equal(h.spawns.length, 1)
+
+  codex.fork = async () => CODEX_FORK
+  codex.calls.length = 0
+  const opened = await h.request('desktop:fork-side-chat', main.id, SOURCE, 'Side')
+  const side = opened.tabs.find((tab) => tab.sideChat)!
+  assert.equal(side.lastSessionId, CODEX_FORK)
+  assert.equal(side.cli, 'codex')
+  assert.equal(side.sideForkSourceId, undefined)
+  assert.match(side.permissionWarning ?? '', /Read-only sandbox; approval requests refused/)
+  const [probe, forked] = codex.calls
+  assert.deepEqual(codex.calls.map((call) => call.kind), ['probe', 'fork'])
+  assert.deepEqual(probe!.configArgs, ['--model', 'gpt-x'], 'the parent\'s approval mode never reaches the side chat')
+  assert.equal(probe!.cwd, directory)
+  assert.equal(forked!.source, SOURCE)
+  assert.equal(forked!.cwd, directory)
+  assert.ok(!probe!.prTools)
+  assert.ok(!forked!.prTools)
+  // The terminal runs with exactly the flags the fork ran with.
+  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, 'resume', CODEX_FORK])
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+
+  codex.calls.length = 0
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(codex.calls.map((call) => call.kind), ['probe'], 'a restart checks the MCP servers again and never forks again')
+  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, 'resume', CODEX_FORK])
+}))
+
+test('a restored Claude Code side chat keeps its restrictions and pairing, and Antigravity cannot fork one', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders } = h.mockOtherCliSideChat()
+  profile.tabs = [
+    { title: 'Agy', lastSessionId: CODEX_FORK, cli: 'antigravity' },
+    { title: 'Claude', lastSessionId: SOURCE, cli: 'claude', otherCliConfig: { approval: 'allow-all' } },
+    { title: 'Side', lastSessionId: FORK, cli: 'claude', sideChat: true, sideParentSessionId: SOURCE, sideForkSourceId: SOURCE, otherCliConfig: { model: 'opus' } },
+  ]
+  folders.set(`claude:${SOURCE}`, directory)
+  await h.restore()
+  const state = await h.request('desktop:get-state')
+  const main = state.tabs.find((tab) => tab.lastSessionId === SOURCE)!
+  const side = state.tabs.find((tab) => tab.sideChat)!
+  const agy = state.tabs.find((tab) => tab.cli === 'antigravity')!
+  assert.equal(side.sideParentTabId, main.id)
+  assert.equal(side.canFork, false)
+  assert.equal(main.canFork, true)
+  assert.equal(agy.canFork, false)
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only/)
+  // On screen with its parent, it starts at once; never used, it forks again from its source.
+  const sideSpawn = h.spawns.find((spawn) => spawn.args.includes(FORK))!
+  assert.deepEqual(sideSpawn.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', SOURCE, '--fork-session', '--session-id', FORK])
+  assertSideChatEnvironment(sideSpawn.env)
+  await assert.rejects(h.request('desktop:fork-side-chat', agy.id, CODEX_FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
+  await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
 }))

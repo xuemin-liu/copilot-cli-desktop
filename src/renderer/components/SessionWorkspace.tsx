@@ -3,6 +3,7 @@ import type { JSX, ReactNode } from 'react'
 import type { DesktopSessionTab } from '../../main/types.js'
 import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
+import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
@@ -154,10 +155,15 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
               ) : tab.reviewer ? (
                 <span className="side-chat-badge" title="Sandboxed pull request review session">PR reviewer</span>
               ) : tab.sideChat ? (
-                <span className="side-chat-badge" title={tab.permissionWarning ?? 'Only file-view and search tools are exposed to the model; not an OS sandbox.'}>Read/search only</span>
-              ) : !tab.remote && !tab.cli && (
-                <button type="button" className="icon-button session-fork" aria-label="Fork into side chat" disabled={busy || !canOpenTab || side !== null || !tab.canFork || tab.status === 'dormant' || tab.status === 'completed' || tab.status === 'crashed'}
-                  title={!tab.canFork ? 'Requires Copilot CLI 1.0.82 or newer; update and restart this session' : side ? 'Close the existing side chat before forking again' : 'Copy saved conversation history into an independent right-hand pane'}
+                <span className="side-chat-badge" title={tab.permissionWarning ?? 'Only file-view and search tools are exposed to the model; not an OS sandbox.'}>{tab.cli === 'codex' ? 'Read-only sandbox' : 'Read/search only'}</span>
+              ) : !tab.remote && (!tab.cli || isSideChatOtherCli(tab.cli)) && (
+                <button type="button" className="icon-button session-fork" aria-label="Fork into side chat"
+                  disabled={busy || !canOpenTab || side !== null || !tab.canFork || (tab.cli !== undefined && !tab.lastSessionId) || tab.status === 'dormant' || tab.status === 'completed' || tab.status === 'crashed'}
+                  title={!tab.canFork
+                    ? (tab.cli ? `Update ${sessionCliLabel(tab.cli)} and restart this session to fork a side chat` : 'Requires Copilot CLI 1.0.82 or newer; update and restart this session')
+                    : side ? 'Close the existing side chat before forking again'
+                      : tab.cli && !tab.lastSessionId ? `Send a prompt first so ${sessionCliLabel(tab.cli)} saves the conversation`
+                        : 'Copy saved conversation history into an independent right-hand pane'}
                   onClick={() => onFork(tab)}><SideChatIcon /></button>
               )}
               {!tab.remote && !tab.tempReviewer && !tab.reviewer && (

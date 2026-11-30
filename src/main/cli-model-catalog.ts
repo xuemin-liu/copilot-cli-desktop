@@ -78,7 +78,8 @@ export async function readCopilotModelCatalog(resolution: CopilotResolution, env
   })
 }
 
-async function readJsonLines<T>(
+/** Runs the CLI with these arguments and exchanges JSON lines with it, then ends it; its answer must come within 15 s. */
+export async function readJsonLines<T>(
   resolution: AgentCliResolution,
   args: string[],
   cwd: string,

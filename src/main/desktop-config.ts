@@ -7,7 +7,8 @@ import { isPermissionPreset, type PermissionPreset } from './permission-presets.
 import { isSessionPermissionMode } from './permission-modes.js'
 import { isOtherCli, DEFAULT_REVIEWER_CLIS, type OtherCli } from './session-cli.js'
 import { normalizeReviewerEntries, type ReviewerEntry } from './reviewer-settings.js'
-import { normalizeOtherCliConfig, normalizePerCliConfig } from './agent-cli-settings.js'
+import { normalizeOtherCliConfig, normalizePerCliConfig, otherCliModelSelection } from './agent-cli-settings.js'
+import { isSideChatOtherCli } from './side-chat.js'
 import { isResumeMode, type ResumeMode } from './resume-args.js'
 import { DEFAULT_PROVIDER_CONFIG, normalizeProviderConfig, type CopilotProviderConfig } from './provider-config.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG, normalizeSessionLaunchConfig } from './session-launch.js'
@@ -310,10 +311,20 @@ function readRestoredTabs(value: unknown): RestoredTab[] {
       ? tab.lastSessionId
       : null
     const browserProfileId = normalizeBrowserProfileId(tab.browserProfileId)
+    const sideChat = tab.sideChat === true
+    // A side chat of a CLI that cannot run one restricted is left out: restored as a regular tab it would get that
+    // CLI's full permissions. One that can keeps only its model and effort, never approval or sandbox settings.
+    if (sideChat && isOtherCli(tab.cli) && !isSideChatOtherCli(tab.cli)) continue
+    const cliFields: Pick<RestoredTab, 'cli' | 'otherCliConfig'> = isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}
+    if (sideChat && cliFields.otherCliConfig) {
+      const selection = otherCliModelSelection(cliFields.otherCliConfig)
+      if (selection) cliFields.otherCliConfig = selection
+      else delete cliFields.otherCliConfig
+    }
     tabs.push({
       title: tab.title,
       lastSessionId,
-      ...(isOtherCli(tab.cli) ? otherCliTabFields(tab.cli, tab.otherCliConfig) : {}),
+      ...cliFields,
       ...(browserProfileId ? { browserProfileId } : {}),
       ...(isPermissionPreset(tab.sessionPermissionPreset)
         ? { sessionPermissionPreset: tab.sessionPermissionPreset }
@@ -329,10 +340,12 @@ function readRestoredTabs(value: unknown): RestoredTab[] {
         ? { launchWorktreePath: tab.launchWorktreePath } : {}),
       ...(tab.privateOverrides === true ? { privateOverrides: true as const } : {}),
       ...(tab.active === true ? { active: true as const } : {}),
-      ...(tab.sideChat === true ? {
+      ...(sideChat ? {
         sideChat: true as const,
         ...(typeof tab.sideParentSessionId === 'string' && tab.sideParentSessionId.length <= 128
           ? { sideParentSessionId: tab.sideParentSessionId } : {}),
+        ...(typeof tab.sideForkSourceId === 'string' && tab.sideForkSourceId.length <= 128
+          ? { sideForkSourceId: tab.sideForkSourceId } : {}),
       } : {}),
     })
     if (tabs.length >= MAX_RESTORED_TABS) break
