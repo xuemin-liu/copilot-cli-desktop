@@ -2625,6 +2625,49 @@ test('the Settings page turns opening files outside the workspace on and off, sa
   assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).openFilesOutsideWorkspace, false)
 }))
 
+test('a provider or workspace save that cannot be written is undone, and the next save does not write it', async () => fixture(async (harness, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  // No reviewers, so a workspace save needs no CLI's model list.
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, reviewerEntries: [], profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  type Snapshot = { provider: { type: string; baseUrl: string; model: string; offline: boolean }; profiles: { id: string; name: string; otherCli?: unknown }[] }
+  const get = async (): Promise<Snapshot> => await harness.requestSettings('desktop-settings:get') as Snapshot
+  const original = await get()
+  const originalName = original.profiles.find(p => p.id === profile.id)!.name
+  const unsavedProvider = { type: 'openai', baseUrl: 'https://unsaved.example.test/v1', model: 'unsaved-model', offline: false }
+  const saveWorkspace = (name: string) => harness.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, name, profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined)
+
+  // A save that works first, so desktop.json exists.
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: false })
+  await harness.flushConfig()
+  const config = join(directory, 'desktop.json')
+  const saved = await readFile(config, 'utf8')
+  await rm(config); await mkdir(config)
+  await assert.rejects(async () => harness.requestSettings('desktop-settings:update-provider', unsavedProvider))
+  await assert.rejects(async () => saveWorkspace('Unsaved name'))
+  const afterFailure = await get()
+  assert.deepEqual(afterFailure.provider, original.provider, 'the provider that was not saved is not in effect')
+  const failedProfile = afterFailure.profiles.find(p => p.id === profile.id)!
+  assert.equal(failedProfile.name, originalName, 'the workspace name that was not saved is not in effect')
+  assert.equal('otherCli' in failedProfile, 'otherCli' in original.profiles.find(p => p.id === profile.id)!, 'an absent field stays absent')
+
+  // Another save once the file can be written again carries neither failed change.
+  await rm(config, { recursive: true }); await writeFile(config, saved)
+  await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: true })
+  await harness.flushConfig()
+  const written = JSON.parse(await readFile(config, 'utf8')) as Snapshot
+  assert.notEqual(written.provider.baseUrl, unsavedProvider.baseUrl)
+  assert.equal(written.profiles.find(p => p.id === profile.id)!.name, originalName)
+
+  // And a save that is written takes effect as before.
+  await harness.requestSettings('desktop-settings:update-provider', unsavedProvider)
+  await saveWorkspace('Saved name')
+  await harness.flushConfig()
+  const later = JSON.parse(await readFile(config, 'utf8')) as Snapshot
+  assert.equal(later.provider.baseUrl, unsavedProvider.baseUrl)
+  assert.equal(later.profiles.find(p => p.id === profile.id)!.name, 'Saved name')
+}))
+
 test('the Settings page turns turn checkpoints off and on, saved, and turning them off deletes the snapshots', async () => fixture(async (harness, directory) => {
   const profile = createWorkspaceProfile(directory, 'default')
   harness.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)

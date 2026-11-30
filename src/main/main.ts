@@ -8671,6 +8671,11 @@ async function updateWorkspaceProfile(
   const workspaceReviewers = () => reviewerEntries === undefined ? profile.reviewerEntries : submittedReviewers
   const desktopReviewers = () => profile.general ? [] : desktopConfig.reviewerEntries
   const requiredClis = () => reviewerCatalogClis(workspaceReviewers() ?? desktopReviewers(), [workspaceModels])
+  // Taken when this save's turn comes, right before the change, so undoing a failed save keeps what earlier saves wrote.
+  let before: Pick<WorkspaceProfile, 'name' | 'permissionPreset' | 'defaultResumeMode' | 'launch'> & {
+    otherCli: WorkspaceProfile['otherCli'] | undefined
+    reviewerEntries: WorkspaceProfile['reviewerEntries'] | undefined
+  } | null = null
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
     const validatedReviewerEntries = workspaceReviewers()
@@ -8680,6 +8685,14 @@ async function updateWorkspaceProfile(
       workspaceModels,
       validatedReviewerEntries ? undefined : 'the Desktop list',
     )
+    before = {
+      name: profile.name,
+      permissionPreset: profile.permissionPreset,
+      defaultResumeMode: profile.defaultResumeMode,
+      launch: profile.launch,
+      otherCli: profile.otherCli,
+      reviewerEntries: profile.reviewerEntries,
+    }
     profile.name = normalizedName
     profile.permissionPreset = permissionPreset
     profile.defaultResumeMode = defaultResumeMode
@@ -8687,6 +8700,19 @@ async function updateWorkspaceProfile(
     if (Object.keys(validatedOtherCli).length > 0) profile.otherCli = validatedOtherCli
     else delete profile.otherCli
     if (validatedReviewerEntries) profile.reviewerEntries = validatedReviewerEntries
+    else delete profile.reviewerEntries
+    syncWorkspaceState()
+  }, () => {
+    // The settings were not saved: they must neither stay in effect nor be written by the next save.
+    const saved = before
+    if (!saved) return
+    profile.name = saved.name
+    profile.permissionPreset = saved.permissionPreset
+    profile.defaultResumeMode = saved.defaultResumeMode
+    profile.launch = saved.launch
+    if (saved.otherCli !== undefined) profile.otherCli = saved.otherCli
+    else delete profile.otherCli
+    if (saved.reviewerEntries !== undefined) profile.reviewerEntries = saved.reviewerEntries
     else delete profile.reviewerEntries
     syncWorkspaceState()
   })
@@ -10897,13 +10923,22 @@ ipcMain.handle('desktop-settings:update-provider', async (event, provider: unkno
     offline: value.offline,
   }
   validateProviderConfig(next)
-  const providerChanged = JSON.stringify(desktopConfig.provider) !== JSON.stringify(next)
-  desktopConfig.provider = next
-  if (providerChanged) {
-    invalidateCopilotModelCatalog()
-    void cliQuotaService?.invalidateCopilotContext()
-  }
-  await persistConfig()
+  // Changed when this save's turn in the write queue comes, and undone if it is not written,
+  // so a provider that failed to save neither takes effect nor reaches disk with a later write.
+  let previous: { provider: CopilotProviderConfig } | null = null
+  let providerChanged = false
+  await persistConfig(() => {
+    previous = { provider: desktopConfig.provider }
+    providerChanged = JSON.stringify(desktopConfig.provider) !== JSON.stringify(next)
+    desktopConfig.provider = next
+    if (providerChanged) invalidateCopilotModelCatalog()
+  }, () => {
+    if (!previous) return
+    desktopConfig.provider = previous.provider
+    // A catalog may have started loading for the provider that was not saved.
+    if (providerChanged) invalidateCopilotModelCatalog()
+  })
+  if (providerChanged) void cliQuotaService?.invalidateCopilotContext()
   return settingsSnapshot()
 })
 ipcMain.handle('desktop-settings:check-for-updates', async (event) => {
