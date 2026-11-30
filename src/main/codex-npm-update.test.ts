@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { codexUpdateEnvironment, matchesNpmPrefix, replaceCodexPackage, runCodexNpmCommand, verifyStagedCodex } from './codex-npm-update.js'
+import { codexUpdateEnvironment, matchesNpmPrefix, recoverInterruptedCodexSwap, replaceCodexPackage, runCodexNpmCommand, verifyStagedCodex } from './codex-npm-update.js'
 
 test('Codex npm updates keep npm and network configuration but exclude workspace paths and credentials', async () => {
   const workspace = process.cwd()
@@ -107,6 +107,30 @@ test('the original Codex package is restored if verification fails after the swa
     }), /fixture verification failed/)
     assert.equal(await readFile(join(current, 'version'), 'utf8'), 'working')
     assert.equal(await readFile(join(staged, 'version'), 'utf8'), 'candidate')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('an interrupted Codex package swap restores the verified backup before the CLI can be probed', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-npm-recovery-test-')))
+  try {
+    const current = join(root, 'codex')
+    const stage = await mkdtemp(join(root, '.desktop-codex-update-'))
+    const backup = join(stage, 'previous-package')
+    await mkdir(current)
+    const manifest = JSON.stringify({ name: '@openai/codex', version: '0.171.0' })
+    await writeFile(join(current, 'package.json'), manifest)
+    await recoverInterruptedCodexSwap(current, async () => assert.fail('a live package needs no recovery'))
+    await rename(current, backup)
+    await assert.rejects(recoverInterruptedCodexSwap(current, async () => 'codex-cli 0.172.0'), /files are retained/)
+    assert.equal(await readFile(join(backup, 'package.json'), 'utf8'), manifest)
+    await recoverInterruptedCodexSwap(current, async (folder) => {
+      assert.equal(folder, backup)
+      return 'codex-cli 0.171.0'
+    })
+    assert.equal(await readFile(join(current, 'package.json'), 'utf8'), manifest)
+    await assert.rejects(readFile(join(backup, 'package.json'), 'utf8'), { code: 'ENOENT' })
   } finally {
     await rm(root, { recursive: true, force: true })
   }

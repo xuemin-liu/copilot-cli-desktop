@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, realpath, rename, rm, rmdir } from 'node:fs/promises'
+import { lstat, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 import { resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
@@ -8,7 +8,7 @@ import { compareCopilotVersions } from './copilot-version.js'
 import { isSameOrInside, samePath } from './host-path.js'
 import { absolutePathEntries, findPosixExecutable } from './posix-executables.js'
 import { detachedGroup, killProcessTree, startProcessWatchdog } from './process-tree.js'
-import { defaultExecFile, resolveWindowsCommand, unwrapNpmShim } from './resolve-copilot.js'
+import { defaultExecFile, locateNodeExecutable, resolveWindowsCommand, unwrapNpmShim } from './resolve-copilot.js'
 import { withoutSensitiveEnvironment } from './secure-credentials.js'
 
 export interface CodexUpdateState {
@@ -22,6 +22,8 @@ const NPM_QUERY_MS = 15_000
 const NPM_INSTALL_MS = 180_000
 const NPM_OUTPUT_BYTES = 256 * 1024
 const STAGE_PREFIX = '.desktop-codex-update-'
+const STAGE_DIRECTORY = /^\.desktop-codex-update-[0-9A-Za-z]{6}$/
+const PREVIOUS_PACKAGE = 'previous-package'
 const SKIPPED_INSTALL: CodexUpdateState = {
   status: 'skipped', message: 'Automatic Codex updates require the global npm installation that Desktop uses.',
 }
@@ -34,6 +36,15 @@ class CodexRollbackError extends Error {
 
 function codexNpmPackage(prefix: string): string {
   return join(prefix, ...(process.platform === 'win32' ? [] : ['lib']), 'node_modules', '@openai', 'codex')
+}
+
+function codexNpmLauncher(prefix: string): string {
+  return process.platform === 'win32' ? join(prefix, 'codex.cmd') : join(prefix, 'bin', 'codex')
+}
+
+async function packageVersion(folder: string): Promise<string | null> {
+  const manifest = JSON.parse(await readFile(join(folder, 'package.json'), 'utf8')) as { name?: unknown; version?: unknown }
+  return manifest.name === PACKAGE && typeof manifest.version === 'string' && STABLE_VERSION.test(manifest.version) ? manifest.version : null
 }
 
 async function outsideWorkspaces(path: string, roots: readonly string[]): Promise<boolean> {
@@ -125,21 +136,61 @@ export function runCodexNpmCommand(npm: NpmCommand, args: string[], options: {
 export async function matchesNpmPrefix(codex: AgentCliResolution, prefix: string, roots: readonly string[]): Promise<boolean> {
   if (!codex.resolvedPath || !await outsideWorkspaces(prefix, roots) || !await outsideWorkspaces(codex.resolvedPath, roots)) return false
   const onWindows = process.platform === 'win32'
-  const launcher = onWindows ? join(prefix, 'codex.cmd') : join(prefix, 'bin', 'codex')
-  if (!samePath(codex.resolvedPath, launcher)) return false
+  if (!samePath(codex.resolvedPath, codexNpmLauncher(prefix))) return false
   // Reject npm links and other package managers' shims. npm must replace the exact package this launcher uses.
   const packageFolder = codexNpmPackage(await realpath(prefix))
   const expectedEntry = join(packageFolder, 'bin', 'codex.js')
   const entry = onWindows ? codex.prefixArgs[0] : codex.command
   if (!entry || !samePath(await realpath(entry), expectedEntry)) return false
-  const manifest = JSON.parse(await readFile(join(packageFolder, 'package.json'), 'utf8')) as { name?: unknown; version?: unknown }
-  return manifest.name === PACKAGE && manifest.version === codex.version
+  return await packageVersion(packageFolder) === codex.version
+}
+
+function reportsVersion(output: string, version: string): boolean {
+  return output.split(/\r?\n/, 1)[0] === `codex-cli ${version}`
+}
+
+async function pathIsMissing(path: string): Promise<boolean> {
+  try { await lstat(path); return false }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true; throw error }
+}
+
+async function removeStage(stage: string, parent: string): Promise<void> {
+  if (!STAGE_DIRECTORY.test(basename(stage)) || !samePath(dirname(stage), parent)) return
+  const canonical = await realpath(stage).catch(() => null)
+  if (canonical !== null && samePath(canonical, stage)) await rm(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {})
+}
+
+/** A stage's previous package exists only after promotion has started. Recover it before probing the live launcher. */
+export async function recoverInterruptedCodexSwap(current: string, runVersion: (folder: string) => Promise<string>): Promise<void> {
+  if (!await pathIsMissing(current)) return
+  const parent = dirname(current)
+  const entries = await readdir(parent, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  const backups = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !STAGE_DIRECTORY.test(entry.name)) continue
+    const stage = join(parent, entry.name)
+    const backup = join(stage, PREVIOUS_PACKAGE)
+    const canonical = await realpath(backup).catch(() => null)
+    if (canonical && samePath(canonical, backup)) backups.push({ stage, backup })
+  }
+  if (backups.length === 0) return
+  if (backups.length > 1) throw new Error('Multiple interrupted Codex updates need recovery.')
+  const { stage, backup } = backups[0]!
+  const version = await packageVersion(backup).catch(() => null)
+  if (version === null || !reportsVersion(await runVersion(backup).catch(() => ''), version)) throw new CodexRollbackError(backup)
+  if (!await pathIsMissing(current)) return
+  try { await rename(backup, current) }
+  catch { throw new CodexRollbackError(backup) }
+  await removeStage(stage, parent)
 }
 
 /** The live installation is untouched until the staged package, including its nested platform executable, has run. */
 export async function verifyStagedCodex(packageFolder: string, platformPackage: string, version: string, runVersion: () => Promise<string>): Promise<void> {
   const dependency = join(packageFolder, 'node_modules', '@openai', platformPackage, 'package.json')
-  if (!existsSync(dependency) || (await runVersion()).split(/\r?\n/, 1)[0] !== `codex-cli ${version}`) {
+  if (!existsSync(dependency) || !reportsVersion(await runVersion(), version)) {
     throw new Error('The staged Codex CLI could not be verified.')
   }
 }
@@ -149,7 +200,7 @@ export async function replaceCodexPackage(current: string, staged: string, stage
   staged(): Promise<void>; installed(): Promise<void>
 }): Promise<void> {
   await checks.staged()
-  const backup = join(stage, 'previous-package')
+  const backup = join(stage, PREVIOUS_PACKAGE)
   await rename(current, backup)
   let replaced = false
   try {
@@ -172,7 +223,7 @@ export async function checkCodexNpmUpdate(options: {
   env: NodeJS.ProcessEnv; workspaceFolders: readonly string[]; signal: AbortSignal
   status(state: CodexUpdateState): void
 }): Promise<CodexUpdateState> {
-  if (!['win32', 'darwin', 'linux'].includes(process.platform) || !['x64', 'arm64'].includes(process.arch)) return SKIPPED_INSTALL
+  if (!['win32', 'darwin', 'linux'].includes(process.platform)) return SKIPPED_INSTALL
   const cwd = await mkdtemp(join(tmpdir(), 'desktop-codex-update-'))
   let installing = false
   let stage: string | undefined
@@ -183,29 +234,41 @@ export async function checkCodexNpmUpdate(options: {
     // Filtering PATH could select another installation. Defer when a workspace can affect executable discovery.
     if (workspaceOnPath) return { status: 'skipped', message: 'Codex automatic updates are paused while a workspace folder is on PATH.' }
     const resolve = (fresh = false) => resolveAgentCli('codex', { env, fresh, execFile: (file, args, opts) => defaultExecFile(file, args, { ...opts, cwd: opts.cwd ?? cwd }) })
-    const installed = await resolve()
-    if (!installed.version || !STABLE_VERSION.test(installed.version)) return SKIPPED_INSTALL
     const npm = await resolveNpm(env, roots)
     if (!npm) return SKIPPED_INSTALL
     const run = (args: string[], timeout = NPM_QUERY_MS) => runCodexNpmCommand(npm, args, { cwd, env, signal: options.signal, timeout })
     const prefix = await run(['prefix', '--global'])
+    if (!await outsideWorkspaces(prefix, roots)) return SKIPPED_INSTALL
+    const livePackage = codexNpmPackage(await realpath(prefix))
+    const node = process.platform === 'win32'
+      ? await locateNodeExecutable(prefix, env, defaultExecFile, existsSync)
+      : await findPosixExecutable('node', env)
+    if (!node || !await outsideWorkspaces(node, roots)) return SKIPPED_INSTALL
+    const runNode = (args: string[]) => runCodexNpmCommand({ command: node, prefixArgs: [] }, args, { cwd, env, signal: options.signal, timeout: NPM_QUERY_MS })
+    const runVersion = (folder: string) => runNode([join(folder, 'bin', 'codex.js'), '--version'])
+    // The original npm launcher and the previous package must still be present to recover an interrupted move.
+    if (!await pathIsMissing(codexNpmLauncher(prefix))) await recoverInterruptedCodexSwap(livePackage, runVersion)
+    const installed = await resolve()
+    if (!installed.version || !STABLE_VERSION.test(installed.version)) return SKIPPED_INSTALL
     if (!await matchesNpmPrefix(installed, prefix, roots)) return SKIPPED_INSTALL
     const npmOptions = ['--global', '--prefix', prefix, '--fetch-retries=0', '--fetch-timeout=10000']
-    const metadata = JSON.parse(await run(['view', `${PACKAGE}@latest`, 'version', 'optionalDependencies', '--json', ...npmOptions])) as {
+    const metadata = JSON.parse(await run(['view', `${PACKAGE}@latest`, 'version', 'optionalDependencies', '--json', ...npmOptions])) as string | {
       version?: unknown; optionalDependencies?: Record<string, unknown>
     }
-    const version = metadata.version
+    const version = typeof metadata === 'string' ? metadata : metadata.version
     if (typeof version !== 'string' || !STABLE_VERSION.test(version)) throw new Error('npm did not return a stable Codex version.')
     const comparison = compareCopilotVersions(version, installed.version)
     if (comparison === null) return SKIPPED_INSTALL
     if (comparison <= 0) return { status: 'current', message: `Codex CLI ${installed.version} is current for this npm registry.` }
-    const platformPackage = `codex-${process.platform}-${process.arch}`
-    if (typeof metadata.optionalDependencies?.[`@openai/${platformPackage}`] !== 'string') {
+    // The npm launcher selects its binary using Node's architecture, which can differ from Electron's.
+    const arch = await runNode(['-p', 'process.arch'])
+    if (arch !== 'x64' && arch !== 'arm64') return SKIPPED_INSTALL
+    const platformPackage = `codex-${process.platform}-${arch}`
+    if (typeof metadata === 'string' || typeof metadata.optionalDependencies?.[`@openai/${platformPackage}`] !== 'string') {
       return { status: 'skipped', message: 'The available Codex npm update does not list an executable for this platform.' }
     }
     const globalConfig = await run(['config', 'get', 'globalconfig', ...npmOptions])
     if (!isAbsolute(globalConfig)) return SKIPPED_INSTALL
-    const livePackage = codexNpmPackage(await realpath(prefix))
     stageParent = dirname(livePackage)
     stage = await mkdtemp(join(stageParent, STAGE_PREFIX))
     const stagedPackage = codexNpmPackage(stage)
@@ -214,15 +277,10 @@ export async function checkCodexNpmUpdate(options: {
     installing = true
     await run(['install', `${PACKAGE}@${version}`, '--global', '--prefix', stage, '--globalconfig', globalConfig,
       '--fetch-retries=0', '--fetch-timeout=10000', '--install-strategy=nested', '--ignore-scripts', '--include=optional',
-      `--os=${process.platform}`, `--cpu=${process.arch}`, '--no-audit', '--no-fund'], NPM_INSTALL_MS)
-    const stagedLauncher = process.platform === 'win32'
-      ? { command: installed.command, prefixArgs: [join(stagedPackage, 'bin', 'codex.js')] }
-      : { command: join(stage, 'bin', 'codex'), prefixArgs: [] }
+      `--os=${process.platform}`, `--cpu=${arch}`, '--no-audit', '--no-fund'], NPM_INSTALL_MS)
     await replaceCodexPackage(livePackage, stagedPackage, stage, {
       async staged() {
-        await verifyStagedCodex(stagedPackage, platformPackage, version, () => runCodexNpmCommand(stagedLauncher, ['--version'], {
-          cwd, env, signal: options.signal, timeout: NPM_QUERY_MS,
-        }))
+        await verifyStagedCodex(stagedPackage, platformPackage, version, () => runVersion(stagedPackage))
         if (!samePath(codexNpmPackage(await realpath(prefix)), livePackage) || !await matchesNpmPrefix(installed, prefix, roots)) {
           throw new Error('The Codex installation changed while the update was being prepared.')
         }
@@ -247,10 +305,7 @@ export async function checkCodexNpmUpdate(options: {
           : 'Could not check for a Codex update through npm.',
     }
   } finally {
-    if (stage && !keepStage && stageParent && basename(stage).startsWith(STAGE_PREFIX) && samePath(dirname(stage), stageParent)) {
-      const canonical = await realpath(stage).catch(() => null)
-      if (canonical !== null && samePath(canonical, stage)) await rm(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {})
-    }
+    if (stage && !keepStage && stageParent) await removeStage(stage, stageParent)
     await rmdir(cwd).catch(() => {})
   }
 }

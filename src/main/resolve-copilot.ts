@@ -143,7 +143,7 @@ function packageDirectoryForEntry(entry: string, packageName: string): string | 
   return normalized.slice(0, markerIndex + marker.length - 1)
 }
 
-async function locateNodeExecutable(
+export async function locateNodeExecutable(
   shimDirectory: string,
   env: NodeJS.ProcessEnv,
   execFileFn: ExecFileFn,
