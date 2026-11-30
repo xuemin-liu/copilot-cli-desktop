@@ -64,6 +64,47 @@ test('a fast SSH startup banner stays queued until the terminal view has subscri
   }
 })
 
+test('the fitted grid reaches the native terminal on startup and after reconnect', async () => {
+  const bundle = await build({ entryPoints: ['src/renderer/myterminal-host.ts'], bundle: true, platform: 'node', format: 'esm', write: false })
+  const { createMyTerminalHost } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0]!.contents).toString('base64')}`) as typeof import('../renderer/myterminal-host.js')
+  const previous = globalThis.window
+  type State = import('./tool-terminal.js').TerminalSnapshot
+  const snapshot = (generation: string, status: State['status']): State => ({ id: 'terminal', generation, status, output: '', cursor: 0, start: 0 })
+  let push!: (profileId: string, state: State) => void
+  let finishRead!: (state: State) => void
+  const resizes: number[][] = []
+  Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: { copilotDesktop: {
+    onToolTerminalOutput: (listener: typeof push) => { push = listener; return () => {} },
+    toolTerminal: (_profile: string, request: { action: string; cols: number; rows: number }) => {
+      if (request.action === 'resize') {
+        resizes.push([request.cols, request.rows])
+        return Promise.resolve({})
+      }
+      return new Promise<State>(resolve => { finishRead = resolve })
+    },
+  } } })
+  const host = createMyTerminalHost('project', 'terminal', () => {}, message => assert.fail(message))
+  try {
+    const ready = new Promise<void>(resolve => { host.api.ssh.onReady(() => resolve()) })
+    host.setActive(true)
+    host.start()
+    host.onTerminal({} as import('@xterm/xterm').Terminal)
+    host.api.local.resize('terminal', 48, 32)
+    host.api.local.resize('terminal', 48, 37)
+    assert.deepEqual(resizes, [], 'the terminal cannot resize before its transport is ready')
+    finishRead(snapshot('first', 'running'))
+    await ready
+    assert.deepEqual(resizes, [[48, 37]], 'the first running snapshot flushes the latest fitted grid')
+    push('project', snapshot('first', 'exited'))
+    push('project', snapshot('second', 'running'))
+    assert.deepEqual(resizes, [[48, 37], [48, 37]], 'a replacement PTY receives the grid even if the pane has not changed size')
+  } finally {
+    host.stop()
+    if (previous === undefined) Reflect.deleteProperty(globalThis, 'window')
+    else Object.defineProperty(globalThis, 'window', { configurable: true, writable: true, value: previous })
+  }
+})
+
 test('a surviving split keeps receiving resize updates after its parent shell exits', async () => {
   const bundle = await build({ entryPoints: ['src/renderer/myterminal-host.ts'], bundle: true, platform: 'node', format: 'esm', write: false })
   const { createMyTerminalHost } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0]!.contents).toString('base64')}`) as typeof import('../renderer/myterminal-host.js')

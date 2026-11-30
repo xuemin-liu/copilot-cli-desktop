@@ -64,6 +64,25 @@ test('closing a tab during asynchronous spawn cannot leak the eventual process',
   assert.equal(pty.kills, 1); assert.equal(pty.disposed, 1)
 })
 
+test('terminal resize skips an unchanged grid and applies changes to each process', async () => {
+  const resizes: number[][] = []
+  const manager = new ToolTerminals(() => {
+    const pty = mockPty()
+    pty.resize = (cols, rows) => { resizes.push([cols, rows]) }
+    return pty
+  })
+  await manager.start('p', 't', 'local', {}, '/work', {})
+  manager.resize('p', 't', 80, 24)
+  manager.resize('p', 't', 48, 37)
+  manager.resize('p', 't', 48, 37)
+  assert.deepEqual(resizes, [[48, 37]])
+  manager.close('p', 't')
+  await manager.start('p', 't', 'local', {}, '/work', {})
+  manager.resize('p', 't', 48, 37)
+  assert.deepEqual(resizes, [[48, 37], [48, 37]])
+  manager.close('p', 't')
+})
+
 test('closing a terminal forces termination even if its shell ignores graceful signals', async () => {
   const pty = mockPty(), signals: (string | undefined)[] = []
   pty.kill = signal => { signals.push(signal) }
