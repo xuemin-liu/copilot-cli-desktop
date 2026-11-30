@@ -13,6 +13,7 @@ import { formatPickedElement } from './browser-pick-format.js'
 import { validateBrowserTestPlan } from './browser-test-plan.js'
 import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, TestDelivery } from './browser-test-plan.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
+import { capturedActivePage } from './browser-active-page.js'
 import { redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 import { TestConsoleWatch, type ConsoleSource } from './browser-test-console.js'
 import { compareCapture, type TestCapture } from './browser-test-compare.js'
@@ -257,6 +258,9 @@ export class BrowserReader {
     // a new run starts. The running-step indicator describes the current test.
     this.testProgress = { running: true, step: 0, total: plan.steps.length, label: '', report: this.testProgress.report, lastCompletedAction: this.testProgress.lastCompletedAction ?? null }
     const active = (): boolean => !this.disposed && !page.contents.isDestroyed() && this.activeId() === page.contents.id && this.testPageId === page.contents.id
+    // Failure rules are checked from debugger events, outside this request's async context: use the session page read now.
+    const sessionPage = capturedActivePage(this.cursor.getStore(), () => this.options.active())
+    const networkActive = (): boolean => !this.disposed && !page.contents.isDestroyed() && sessionPage() === page.contents.id && this.testPageId === page.contents.id
     let executionStarted = false
     try {
       const frames = await this.frames(page, this.testAbort.signal)
@@ -271,7 +275,7 @@ export class BrowserReader {
       }
       page.testNetwork = new BrowserTestNetwork(plan.networkFailures ?? [], origin,
         new Set(frames.filter(frame => this.httpOrigin(frame.url) === origin).map(frame => frame.id)),
-        (method, params, session) => this.command(page, method, params, session, 3000), () => active() && !signal.aborted && !this.testAbort?.signal.aborted,
+        (method, params, session) => this.command(page, method, params, session, 3000), () => networkActive() && !signal.aborted && !this.testAbort?.signal.aborted,
         plan.networkConditions)
       await page.testNetwork.start()
       executionStarted = true
