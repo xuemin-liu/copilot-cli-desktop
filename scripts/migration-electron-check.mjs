@@ -81,6 +81,41 @@ async function runElectronCheck() {
     settings.webContents.setBackgroundThrottling(false)
     const evaluate = (code) => settings.webContents.executeJavaScript(code)
     await waitFor(() => evaluate('Boolean(document.querySelector("#migration-title"))'))
+    const transferLayout = (forceWrap = false) => evaluate(`(() => {
+      const grid = document.querySelector('#migration-title ~ fieldset .settings-form-grid');
+      const labels = [...grid.querySelectorAll(':scope > label')];
+      const measure = (label) => {
+        const checkbox = label.querySelector('input').getBoundingClientRect();
+        const range = document.createRange();
+        range.selectNodeContents(label.lastChild);
+        const lines = range.getClientRects();
+        const firstLine = lines[0];
+        const center = checkbox.top + checkbox.height / 2;
+        const aligned = Boolean(checkbox.width && firstLine?.width && checkbox.right < firstLine.left && center > firstLine.top && center < firstLine.bottom);
+        return { aligned, wraps: lines.length > 1 };
+      };
+      if (${forceWrap}) {
+        const label = labels.find((label) => label.textContent.startsWith('Tools, hooks, and extensions'));
+        const originalWidth = label.style.inlineSize;
+        label.style.inlineSize = '160px';
+        try { return measure(label); }
+        finally { label.style.inlineSize = originalWidth; }
+      }
+      return {
+        columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+        labels: labels.length,
+        aligned: labels.every((label) => measure(label).aligned),
+      };
+    })()`)
+    const [width, height] = settings.getContentSize()
+    settings.setContentSize(760, height)
+    await waitFor(() => evaluate('!matchMedia("(max-width: 680px)").matches'), 'wide Settings layout')
+    assert.deepEqual(await transferLayout(), { columns: 2, labels: 8, aligned: true })
+    settings.setContentSize(640, height)
+    await waitFor(() => evaluate('matchMedia("(max-width: 680px)").matches'), 'narrow Settings layout')
+    assert.deepEqual(await transferLayout(), { columns: 1, labels: 8, aligned: true })
+    assert.deepEqual(await transferLayout(true), { aligned: true, wraps: true }, 'checkbox aligns with the first line of a wrapped caption')
+    settings.setContentSize(width, height)
     await waitFor(() => statusRequests > 0)
     settings.webContents.send('desktop-settings:migration-progress', { phase: 'Progress while mounting', completed: 1, total: 2 })
     await waitFor(() => evaluate(`document.body.textContent.includes('Progress while mounting')`))
