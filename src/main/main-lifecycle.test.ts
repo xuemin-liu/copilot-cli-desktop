@@ -322,7 +322,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         export const codexSideChatFixture = { calls: [], fork: async () => '33333333-3333-4333-8333-333333333333' };
         export async function codexSideChatRootArgs(resolution, configArgs, cwd, env) {
           codexSideChatFixture.calls.push({ kind: 'probe', configArgs: [...configArgs], cwd, prTools: env.COPILOT_DESKTOP_PR_TOOLS });
-          return [...configArgs, '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '-c', 'mcp_servers.fixture.enabled=false'];
+          return [...configArgs, '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks', '-c', 'mcp_servers.fixture.enabled=false'];
         }
         export async function forkCodexThread(resolution, rootArgs, cwd, env, source) {
           codexSideChatFixture.calls.push({ kind: 'fork', rootArgs: [...rootArgs], cwd, source, prTools: env.COPILOT_DESKTOP_PR_TOOLS });

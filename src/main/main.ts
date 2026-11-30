@@ -3050,6 +3050,16 @@ async function listSessionClis(): Promise<SessionCliChoice[]> {
 /** Session ids already given to a Codex or Antigravity tab, so two new tabs in one folder never take the same one. */
 const claimedOtherCliSessions = new Set<string>()
 
+/**
+ * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
+ * the fork before it answers its id, so until the id is claimed a regular tab's search must not take it.
+ */
+const pendingCodexSideForks = new Map<string, number>()
+
+function codexSideForkPending(forkedFromId: string): boolean {
+  return pendingCodexSideForks.has(forkedFromId.toLowerCase())
+}
+
 function claimOtherCliSession(id: string): boolean {
   if (claimedOtherCliSessions.has(id) || tabsState.tabs.some((tab) => tab.lastSessionId === id)) return false
   claimedOtherCliSessions.add(id)
@@ -3291,8 +3301,16 @@ async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOthe
   assertSideChatParent(parent.id)
   let sessionId: string
   if (cli === 'codex') {
-    sessionId = await forkCodexThread(resolution, launchArgs, cwd, otherCliEnvironment(cli, resolution, true), sourceSessionId)
-    claimOtherCliSession(sessionId)
+    const source = sourceSessionId.toLowerCase()
+    pendingCodexSideForks.set(source, (pendingCodexSideForks.get(source) ?? 0) + 1)
+    try {
+      sessionId = await forkCodexThread(resolution, launchArgs, cwd, otherCliEnvironment(cli, resolution, true), sourceSessionId)
+      claimOtherCliSession(sessionId.toLowerCase())
+    } finally {
+      const left = (pendingCodexSideForks.get(source) ?? 1) - 1
+      if (left > 0) pendingCodexSideForks.set(source, left)
+      else pendingCodexSideForks.delete(source)
+    }
   } else {
     sessionId = randomUUID()
   }
@@ -3338,6 +3356,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,
       claim: claimOtherCliSession,
+      skipFork: codexSideForkPending,
     }) } : {}),
     ...(cli === 'antigravity' && knownId === null ? { sessionIdDiscovery: new AntigravitySessionDiscovery({
       root: antigravityDataRoot(env), cwd,

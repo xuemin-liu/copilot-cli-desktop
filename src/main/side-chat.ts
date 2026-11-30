@@ -41,7 +41,7 @@ export function isSideChatOtherCli(cli: unknown): cli is SideChatOtherCli {
 export function otherCliSideChatWarning(cli: SideChatOtherCli): string {
   return cli === 'claude'
     ? 'Read, Grep and Glob only; no MCP servers. Hooks and commands you type are not limited.'
-    : 'Read-only sandbox; approval requests refused; MCP servers, plugins and apps off. Commands you type are not limited.'
+    : 'Read-only sandbox; approval requests refused; MCP servers, plugins, apps and hooks off. Commands you type are not limited.'
 }
 
 /**
@@ -52,11 +52,12 @@ export const CLAUDE_SIDE_CHAT_ARGS: readonly string[] = ['--tools', 'Read,Grep,G
 
 /**
  * Codex, before its MCP servers are turned off one by one: the read-only sandbox, approval requests refused rather than
- * asked, and plugins and apps (which bring their own MCP servers) off. `--no-daemon` keeps those switches to this
- * process: through the shared background server Codex would first ask to restart it with them, for every client.
+ * asked, plugins and apps (which bring their own MCP servers) off, and lifecycle hooks off, since a hook command runs
+ * outside the sandbox. `--no-daemon` keeps those switches to this process: through the shared background server Codex
+ * would first ask to restart it with them, for every client.
  */
 export const CODEX_SIDE_CHAT_ARGS: readonly string[] = [
-  '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps',
+  '--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks',
 ]
 
 /**

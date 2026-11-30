@@ -33,7 +33,7 @@ test('only Claude Code and Codex can fork a side chat of another CLI, each with 
   assert.equal(isSideChatOtherCli('antigravity'), false)
   assert.equal(isSideChatOtherCli('copilot'), false)
   assert.match(otherCliSideChatWarning('claude'), /Read, Grep and Glob only; no MCP servers/)
-  assert.match(otherCliSideChatWarning('codex'), /Read-only sandbox; approval requests refused; MCP servers, plugins and apps off/)
+  assert.match(otherCliSideChatWarning('codex'), /Read-only sandbox; approval requests refused; MCP servers, plugins, apps and hooks off/)
 })
 
 test('a side chat refuses an installation whose help does not list every restriction it needs', () => {

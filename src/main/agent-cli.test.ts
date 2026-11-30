@@ -463,7 +463,8 @@ test('CodexSessionDiscovery takes the new session in the tab folder and nothing 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test('CodexSessionDiscovery never takes a forked session, which belongs to a side chat, in either order', async () => {
+test('CodexSessionDiscovery never takes a fork the desktop is making for a side chat, in either order', async () => {
+  const SIDE_SOURCE = '33333333-3333-4333-8333-333333333333'
   for (const forkFirst of [true, false]) {
     const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
     try {
@@ -471,7 +472,7 @@ test('CodexSessionDiscovery never takes a forked session, which belongs to a sid
       const folder = dayFolder(root, now)
       const cwd = join(root, 'project')
       await mkdir(folder, { recursive: true })
-      const fork = `${JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID, forked_from_id: '33333333-3333-4333-8333-333333333333', cwd } })}\n`
+      const fork = `${JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID, forked_from_id: SIDE_SOURCE.toUpperCase(), cwd } })}\n`
       // Both appear in the same poll; the file names decide which one the search looks at first.
       const [forkTime, ownTime] = forkFirst ? ['00-00-01', '00-00-02'] : ['00-00-02', '00-00-01']
       let polls = 0
@@ -479,6 +480,7 @@ test('CodexSessionDiscovery never takes a forked session, which belongs to a sid
       const discovery = new CodexSessionDiscovery({
         root, cwd, now: () => now,
         claim: (id) => { claimed.push(id); return true },
+        skipFork: (source) => source === SIDE_SOURCE,
         sleep: async () => {
           polls += 1
           if (polls === 1) {
@@ -493,27 +495,30 @@ test('CodexSessionDiscovery never takes a forked session, which belongs to a sid
       assert.deepEqual(claimed, [ID])
     } finally { await rm(root, { recursive: true, force: true }) }
   }
-  // With only a fork there, nothing is ever taken.
-  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
-  try {
-    const now = Date.now()
-    const folder = dayFolder(root, now)
-    const cwd = join(root, 'project')
-    await mkdir(folder, { recursive: true })
-    const claimed: string[] = []
-    let polls = 0
-    const discovery: CodexSessionDiscovery = new CodexSessionDiscovery({
-      root, cwd, now: () => now,
-      claim: (id) => { claimed.push(id); return true },
-      sleep: async () => {
-        polls += 1
-        if (polls === 1) await writeFile(join(folder, `rollout-2026-01-01T00-00-01-${OTHER_ID}.jsonl`), `${JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID, forked_from_id: ID, cwd } })}\n`)
-        if (polls === 4) discovery.cancel()
-      },
-    })
-    assert.equal(await discovery.find(), null)
-    assert.deepEqual(claimed, [])
-  } finally { await rm(root, { recursive: true, force: true }) }
+  // With only the side chat's fork there, nothing is ever taken; a fork made in the tab itself (`/fork`) is its own.
+  for (const sideFork of [true, false]) {
+    const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+    try {
+      const now = Date.now()
+      const folder = dayFolder(root, now)
+      const cwd = join(root, 'project')
+      await mkdir(folder, { recursive: true })
+      const claimed: string[] = []
+      let polls = 0
+      const discovery: CodexSessionDiscovery = new CodexSessionDiscovery({
+        root, cwd, now: () => now,
+        claim: (id) => { claimed.push(id); return true },
+        skipFork: (source) => sideFork && source === ID,
+        sleep: async () => {
+          polls += 1
+          if (polls === 1) await writeFile(join(folder, `rollout-2026-01-01T00-00-01-${OTHER_ID}.jsonl`), `${JSON.stringify({ type: 'session_meta', payload: { id: OTHER_ID, forked_from_id: ID, cwd } })}\n`)
+          if (polls === 4) discovery.cancel()
+        },
+      })
+      assert.equal(await discovery.find(), sideFork ? null : OTHER_ID)
+      assert.deepEqual(claimed, sideFork ? [] : [OTHER_ID])
+    } finally { await rm(root, { recursive: true, force: true }) }
+  }
 })
 
 test('CodexSessionDiscovery leaves a session another tab already has, and stops when cancelled', async () => {

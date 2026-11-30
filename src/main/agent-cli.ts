@@ -457,6 +457,8 @@ export interface CodexDiscoveryOptions {
   cwd: string
   /** Called with a matching session's id; false when another tab already has it, and the search goes on. */
   claim(sessionId: string): boolean
+  /** True for a fork of this (lower-case) session that the desktop is making for a side chat right now: never taken. */
+  skipFork?(forkedFromId: string): boolean
   now?(): number
   sleep?(ms: number): Promise<void>
   pollMs?: number
@@ -490,7 +492,7 @@ async function rolloutFiles(root: string, time: number): Promise<string[]> {
  * from; undefined while the record is not written yet, null when it has no readable cwd. Only the first record is read,
  * so a later record copied from another session cannot count.
  */
-async function rolloutMeta(path: string): Promise<{ cwd: string; forked: boolean } | null | undefined> {
+async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null } | null | undefined> {
   const head = await readHead(path, HEAD_BYTES)
   if (head === undefined) return undefined
   const newline = head.indexOf('\n')
@@ -500,7 +502,8 @@ async function rolloutMeta(path: string): Promise<{ cwd: string; forked: boolean
   if (!match) return newline === -1 ? undefined : null
   try {
     const cwd: unknown = JSON.parse(match[1]!)
-    return typeof cwd === 'string' ? { cwd, forked: /"forked_from_id":"[^"]/.test(first) } : null
+    const forkedFrom = /"forked_from_id":"([^"]+)"/.exec(first)?.[1]?.toLowerCase() ?? null
+    return typeof cwd === 'string' ? { cwd, forkedFrom } : null
   } catch {
     return null
   }
@@ -544,9 +547,10 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
         const meta = await rolloutMeta(file)
         if (meta === undefined) continue
         const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
-        // A fork is a side chat's, which gets its id from the fork itself; a tab started without one has no session of
-        // its own to fork from yet, so it never needs a forked rollout.
-        if (meta === null || meta.forked || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+        // A fork the desktop is making for a side chat belongs to that side chat, which takes its id from the fork itself.
+        // A fork made in this tab (`/fork`) is this tab's.
+        const sideFork = meta?.forkedFrom ? this.options.skipFork?.(meta.forkedFrom) === true : false
+        if (meta === null || sideFork || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
         return this.cancelled ? null : id
       }
     }

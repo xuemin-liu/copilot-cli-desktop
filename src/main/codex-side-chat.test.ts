@@ -7,7 +7,7 @@ import type { ExecFileFn } from './resolve-copilot.js'
 const SOURCE = '01a22c87-c725-7182-8a90-146dfb82d343'
 const CHILD = '01a22c95-1b62-7a03-bd22-2c3b0aa1bc67'
 const resolution: AgentCliResolution = { cli: 'codex', command: 'codex.exe', prefixArgs: ['--x'], resolvedPath: 'codex.exe', version: '0.172.0', error: null }
-const RESTRICTIONS = ['--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps',
+const RESTRICTIONS = ['--no-daemon', '--sandbox', 'read-only', '--ask-for-approval', 'never', '--disable', 'plugins', '--disable', 'apps', '--disable', 'hooks',
   '-c', 'mcp_servers.codex_tui.command=copilot-desktop-disabled', '-c', 'mcp_servers.codex_tui.enabled=false']
 
 /**
