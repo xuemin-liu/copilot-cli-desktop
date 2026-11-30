@@ -456,6 +456,7 @@ const sharedSitePermissions = (): SitePermissions => sitePermissions ??= new Sit
 let browserZoom: BrowserZoom | null = null
 const sharedBrowserZoom = (): BrowserZoom => browserZoom ??= new BrowserZoom(join(app.getPath('userData'), 'browser-zoom.json'), logBrowserError)
 const lastDockedToolSession = new Map<string, string>()
+const lastFocusedWorkspaceTab = new Map<string, string>()
 let focusedPeekTabId: string | null = null
 const sessionWindows = new Map<string, BrowserWindow>()
 
@@ -1714,6 +1715,8 @@ function syncWorkspaceState(): void {
 function syncTabState(): void {
   state.tabs = tabsState.tabs.map((tab) => ({ ...tab }))
   state.activeTabId = tabsState.activeTabId
+  const active = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
+  if (active && !active.tempReviewer) lastFocusedWorkspaceTab.set(active.workspaceProfileId, active.id)
   sessionNavigation.record(tabsState)
 }
 
@@ -2724,6 +2727,7 @@ function activateWorkspace(folder: string, options: { general?: boolean; manualS
     onEvicted: (evicted) => {
       profilesWithSessionTabs.delete(evicted.id)
       unrestoredProfileTabs.delete(evicted.id)
+      lastFocusedWorkspaceTab.delete(evicted.id)
       observe(projectToolService?.removeProject(evicted.id) ?? Promise.resolve(), `Could not clean up the workspace ${evicted.name}`)
       void writeAppLog(`The workspace ${evicted.name} (${evicted.path}) was dropped to make room for ${folder}; it had no sessions or tools.`).catch(() => {})
     },
@@ -8684,7 +8688,6 @@ async function restoreSavedWorkspaceTabs(): Promise<void> {
   for (const profile of savedProfiles) {
     if (profile !== shownProfile) await restoreTabsForProfile(profile, false)
   }
-  desktopConfig.activeProfileId = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId)?.workspaceProfileId ?? activeProfile.id
   syncWorkspaceState()
   syncTabState()
   persistProfileTabs()
@@ -8786,16 +8789,21 @@ async function createGeneralWorkspace(name: string): Promise<DesktopState> {
   return activateProfile(profile.id, { allowFreshSession: false })
 }
 
+function workspaceTabToShow(profileId: string): DesktopSessionTab | undefined {
+  const tabs = tabsState.tabs.filter((tab) => tab.workspaceProfileId === profileId && !tab.tempReviewer)
+  return tabs.find((tab) => tab.id === lastFocusedWorkspaceTab.get(profileId)) ?? tabs[0]
+}
+
 async function activateProfile(profileId: string, { allowFreshSession = true } = {}): Promise<DesktopState> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
   desktopConfig.activeProfileId = profile.id
   focusedPeekTabId = null
   const activeTabBelongsToProfile = tabsState.tabs.some((tab) => tab.id === tabsState.activeTabId && !tab.tempReviewer && tab.workspaceProfileId === profile.id)
-  const firstProfileTab = activeTabBelongsToProfile ? undefined
-    : tabsState.tabs.find((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer)
-  const needsRestore = !activeTabBelongsToProfile && !firstProfileTab
-  if (needsRestore && tabsState.activeTabId !== null) {
+  const profileTab = activeTabBelongsToProfile ? undefined : workspaceTabToShow(profile.id)
+  const needsRestore = !activeTabBelongsToProfile && !profileTab
+  // A regular switch to a legacy workspace can retain the previous tab for a quick return.
+  if (needsRestore && (profile.manualSessionStart || !allowFreshSession) && tabsState.activeTabId !== null) {
     tabsState = { ...tabsState, activeTabId: null }
     syncTabState()
   }
@@ -8813,9 +8821,9 @@ async function activateProfile(profileId: string, { allowFreshSession = true } =
     if (mainWindow && !mainWindow.isDestroyed() && tabsState.activeTabId) {
       mainWindow.webContents.send('desktop:clear-peek-focus-request', tabsState.activeTabId)
     }
-  } else if (firstProfileTab) {
-    selectSessionInMain(firstProfileTab.id)
-    const popout = sessionWindows.get(firstProfileTab.id)
+  } else if (profileTab) {
+    selectSessionInMain(profileTab.id)
+    const popout = sessionWindows.get(profileTab.id)
     if (popout) focusSessionWindow(popout)
   }
   await persistConfig()
@@ -8829,6 +8837,7 @@ async function activateProfile(profileId: string, { allowFreshSession = true } =
 /** Forgets a workspace with no sessions open in it. Its folder is not touched. */
 async function removeWorkspace(profileId: string): Promise<void> {
   let removed: RemovedWorkspaceProfile | null = null
+  let fallbackProfileId: string | null = null
   // Checked and applied when this save's turn comes, so a session opened in the
   // meantime still blocks it.
   await persistConfig(() => {
@@ -8845,6 +8854,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
     // The active session's workspace takes over, so the sidebar and the session stay in step.
     const activeTabProfileId = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)?.workspaceProfileId ?? null
     removed = removeWorkspaceProfile(desktopConfig, profileId, activeTabProfileId)
+    if (removed.previousActiveId === profileId) fallbackProfileId = removed.activeIdAfterRemoval
     profilesWithSessionTabs.delete(profileId)
     unrestoredProfileTabs.delete(profileId)
     syncWorkspaceState()
@@ -8855,6 +8865,15 @@ async function removeWorkspace(profileId: string): Promise<void> {
     broadcastState()
     refreshMenus()
   })
+  lastFocusedWorkspaceTab.delete(profileId)
+  if (fallbackProfileId && desktopConfig.activeProfileId === fallbackProfileId && tabsState.activeTabId === null) {
+    const tab = workspaceTabToShow(fallbackProfileId)
+    if (tab) {
+      tabsState = activateTab(tabsState, tab.id)
+      syncTabState()
+      persistProfileTabs()
+    }
+  }
   await projectToolService?.removeProject(profileId)
   broadcastState()
   refreshMenus()
