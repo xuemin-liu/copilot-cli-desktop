@@ -547,10 +547,10 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
         const meta = await rolloutMeta(file)
         if (meta === undefined) continue
         const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
-        // A fork the desktop is making for a side chat belongs to that side chat, which takes its id from the fork itself.
-        // A fork made in this tab (`/fork`) is this tab's.
-        const sideFork = meta?.forkedFrom ? this.options.skipFork?.(meta.forkedFrom) === true : false
-        if (meta === null || sideFork || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+        // While the desktop is forking the same session for a side chat, a fork of it waits: once the side chat has
+        // claimed its own fork, that one is refused by `claim` and any other (a `/fork` made in this tab) is this tab's.
+        if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
+        if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
         return this.cancelled ? null : id
       }
     }

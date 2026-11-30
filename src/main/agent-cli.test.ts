@@ -519,6 +519,38 @@ test('CodexSessionDiscovery never takes a fork the desktop is making for a side 
       assert.deepEqual(claimed, sideFork ? [] : [OTHER_ID])
     } finally { await rm(root, { recursive: true, force: true }) }
   }
+  // A `/fork` made while the desktop forks the same session waits, then is found once the side chat has its own fork.
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  try {
+    const now = Date.now()
+    const folder = dayFolder(root, now)
+    const cwd = join(root, 'project')
+    await mkdir(folder, { recursive: true })
+    const SIDE_CHILD = '44444444-4444-4444-8444-444444444444'
+    const forkOf = (id: string) => `${JSON.stringify({ type: 'session_meta', payload: { id, forked_from_id: ID, cwd } })}\n`
+    let pending = true
+    const sideClaimed = new Set<string>()
+    const claimed: string[] = []
+    let polls = 0
+    const discovery = new CodexSessionDiscovery({
+      root, cwd, now: () => now,
+      claim: (id) => { if (sideClaimed.has(id)) return false; claimed.push(id); return true },
+      skipFork: (source) => pending && source === ID,
+      sleep: async () => {
+        polls += 1
+        if (polls === 1) {
+          await writeFile(join(folder, `rollout-2026-01-01T00-00-01-${SIDE_CHILD}.jsonl`), forkOf(SIDE_CHILD))
+          await writeFile(join(folder, `rollout-2026-01-01T00-00-02-${OTHER_ID}.jsonl`), forkOf(OTHER_ID))
+        }
+        if (polls === 3) { sideClaimed.add(SIDE_CHILD); pending = false }
+        if (polls > 6) throw new Error('not found')
+      },
+    })
+    await discovery.ready()
+    assert.equal(await discovery.find(), OTHER_ID)
+    assert.deepEqual(claimed, [OTHER_ID])
+    assert.ok(polls >= 3, 'nothing was taken while the side chat fork was pending')
+  } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 test('CodexSessionDiscovery leaves a session another tab already has, and stops when cancelled', async () => {
