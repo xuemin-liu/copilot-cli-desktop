@@ -2943,6 +2943,7 @@ async function startSessionTab(
 
 let codexUpdateState: CodexUpdateState = { status: 'idle', message: '' }
 let codexStartupUpdate: Promise<void> | undefined
+let quitAfterCodexUpdate = false
 const codexStartupUpdateAbort = new AbortController()
 const otherCliResolution = createOtherCliCache(async (cli, fresh) => {
   if (cli === 'codex') await codexStartupUpdate
@@ -10927,6 +10928,9 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
   updatePreparationFailed = false
   refreshMenus()
   try {
+    if (codexUpdateState.status === 'checking') codexStartupUpdateAbort.abort()
+    if (codexUpdateState.status === 'checking' || codexUpdateState.status === 'updating') await codexStartupUpdate
+    if (quittingAllSessions || quitAfterCodexUpdate) { preparingUpdate = false; return }
     await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
     if (quittingAllSessions) { preparingUpdate = false; return }
     // Flush before the installer can launch, retaining the service until before-quit.
@@ -11408,6 +11412,15 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   explicitQuitRequested = true
+  // npm may be replacing the package. Let it finish or reach its own deadline before releasing the process watchdog.
+  if (codexUpdateState.status === 'updating' && codexStartupUpdate) {
+    event.preventDefault()
+    if (!quitAfterCodexUpdate) {
+      quitAfterCodexUpdate = true
+      void codexStartupUpdate.then(() => app.quit())
+    }
+    return
+  }
   codexStartupUpdateAbort.abort()
   // Stop the Git panel first: it aborts every git process it started and refuses new ones.
   gitServiceStopped = true

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { codexUpdateEnvironment, matchesNpmPrefix, runCodexNpmCommand } from './codex-npm-update.js'
+import { codexUpdateEnvironment, matchesNpmPrefix, replaceCodexPackage, runCodexNpmCommand, verifyStagedCodex } from './codex-npm-update.js'
 
 test('Codex npm updates keep npm and network configuration but exclude workspace paths and credentials', async () => {
   const workspace = process.cwd()
@@ -65,5 +65,49 @@ test('timing out npm terminates its child before opening the update gate', { tim
     assert.equal(await readFile(marker, 'utf8'), after, 'descendant cannot keep writing after timeout')
   } finally {
     await rm(cwd, { recursive: true, force: true })
+  }
+})
+
+test('a broken staged platform dependency leaves the existing Codex package in place', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-npm-stage-test-'))
+  try {
+    const stage = join(root, 'stage')
+    const current = join(root, 'codex')
+    const staged = join(stage, 'codex')
+    await mkdir(current)
+    await mkdir(staged, { recursive: true })
+    await writeFile(join(current, 'version'), 'working')
+    await writeFile(join(staged, 'version'), 'broken')
+    await assert.rejects(replaceCodexPackage(current, staged, stage, {
+      staged: () => verifyStagedCodex(staged, 'codex-test-platform', '1.2.3', async () => assert.fail('missing platform package')),
+      installed: async () => assert.fail('a broken staged package must not be published'),
+    }), /staged Codex CLI could not be verified/)
+    assert.equal(await readFile(join(current, 'version'), 'utf8'), 'working')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('the original Codex package is restored if verification fails after the swap', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-npm-rollback-test-'))
+  try {
+    const stage = join(root, 'stage')
+    const current = join(root, 'codex')
+    const staged = join(stage, 'codex')
+    await mkdir(current)
+    await mkdir(staged, { recursive: true })
+    await writeFile(join(current, 'version'), 'working')
+    await writeFile(join(staged, 'version'), 'candidate')
+    await assert.rejects(replaceCodexPackage(current, staged, stage, {
+      async staged() { assert.equal(await readFile(join(current, 'version'), 'utf8'), 'working') },
+      async installed() {
+        assert.equal(await readFile(join(current, 'version'), 'utf8'), 'candidate')
+        throw new Error('fixture verification failed')
+      },
+    }), /fixture verification failed/)
+    assert.equal(await readFile(join(current, 'version'), 'utf8'), 'working')
+    assert.equal(await readFile(join(staged, 'version'), 'utf8'), 'candidate')
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })

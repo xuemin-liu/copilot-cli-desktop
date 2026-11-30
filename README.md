@@ -583,7 +583,8 @@ Use **Settings → CLI updates** to configure each CLI.
   package-manager rules can also control updates.
 - **Codex CLI** updates through npm at Desktop startup if you opt in and Desktop
   uses the matching global npm installation. It installs a newer stable version
-  from your configured npm registry. Other installations use their usual update
+  from your configured npm registry and verifies it before replacing the working
+  package. Other installations use their usual update
   method, including Homebrew, the Microsoft Store, standalone installs, and
   pnpm. Leave the Desktop option off for centrally managed installs. If npm
   reports an error while Codex is open outside Desktop, close it and retry by

@@ -63,7 +63,9 @@ interface Harness {
   holdConfigWrite(work: Promise<void>): void
   /** Keep the next CLI install or update command running until `work` settles. */
   holdMaintenance(work: Promise<void>): void
-  startTestCodexUpdate(work: Promise<CodexUpdateState>): { calls: number; probes: number; version: string }
+  startTestCodexUpdate(work: Promise<CodexUpdateState>, installing?: boolean): {
+    calls: number; probes: number; version: string; signal: AbortSignal
+  }
   codexLaunchResolution(): Promise<AgentCliResolution>
   codexBackgroundResolution(): Promise<AgentCliResolution>
   /** Run the startup settings save with every save failing; resolves with what was written to the app log. */
@@ -287,8 +289,13 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       './antigravity-mcp.js': 'export async function configureAntigravityMeetingMcp() {}',
       './codex-npm-update.js': `
         export let codexUpdateFixture = null;
-        export function holdCodexUpdate(work) { codexUpdateFixture = { work, calls: 0, probes: 0, version: '0.171.0' }; return codexUpdateFixture; }
-        export async function checkCodexNpmUpdate() { codexUpdateFixture.calls++; return codexUpdateFixture.work; }
+        export function holdCodexUpdate(work, installing) { codexUpdateFixture = { work, installing, calls: 0, probes: 0, version: '0.171.0' }; return codexUpdateFixture; }
+        export async function checkCodexNpmUpdate({ signal, status }) {
+          codexUpdateFixture.calls++;
+          codexUpdateFixture.signal = signal;
+          if (codexUpdateFixture.installing) status({ status: 'updating', message: 'Installing fixture' });
+          return codexUpdateFixture.work;
+        }
       `,
       './agent-cli.js': `
         import * as real from ${JSON.stringify(join(dirname(mainPath), 'agent-cli.js'))};
@@ -434,7 +441,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           configureMigrationExport(service, path, senderDestroyed = false) { migrationService = service; settingsSenderDestroyed = senderDestroyed; dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }); dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); },
           configureBrowserExportDialog(result) { dialog.showSaveDialog = async (owner) => { if (!owner || owner.isDestroyed()) throw new Error('Missing live export owner'); return result; }; },
           holdMaintenance(work) { usageService.noteSourceChanged ??= () => {}; holdCopilotCommand(work); },
-          startTestCodexUpdate(work) { const fixture = holdCodexUpdate(work); desktopConfig.autoUpdateCodex = true; startCodexStartupUpdate(); return fixture; },
+          startTestCodexUpdate(work, installing) { const fixture = holdCodexUpdate(work, installing); desktopConfig.autoUpdateCodex = true; startCodexStartupUpdate(); return fixture; },
           codexLaunchResolution: () => otherCliLaunchResolution('codex'),
           codexBackgroundResolution: () => otherCliResolution('codex'),
           holdUsageFlush(work) { usageService.noteSourceChanged ??= () => {}; usageService.flush = async () => { await work; }; },
@@ -2304,6 +2311,21 @@ test('session and background Codex resolution share the startup update gate', as
     }
     assert.deepEqual((await Promise.all([background, launch])).map((result) => result.version), [update.version, update.version])
     assert.equal(update.calls, 1)
+  })
+})
+
+test('quit cancels a Codex update check and waits for an active npm installation', async () => {
+  for (const installing of [false, true]) await fixture(async (harness) => {
+    let finish!: (state: CodexUpdateState) => void
+    const update = harness.startTestCodexUpdate(new Promise((resolve) => { finish = resolve }), installing)
+    const previousQuitCalls = harness.quitCalls()
+    assert.equal(harness.beginQuit(), installing)
+    assert.equal(update.signal.aborted, !installing)
+    if (installing) assert.equal(harness.beginQuit(), true, 'repeated quit stays deferred')
+    assert.equal(harness.quitCalls(), previousQuitCalls)
+    finish({ status: 'current', message: 'Fixture finished' })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(harness.quitCalls(), previousQuitCalls + Number(installing))
   })
 })
 
