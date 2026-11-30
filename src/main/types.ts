@@ -68,6 +68,8 @@ export interface WorkspaceProfile {
   /** Optional per-workspace override of the hidden reviewer list; absent inherits the global setting. */
   reviewerEntries?: ReviewerEntry[]
   tabs: RestoredTab[]
+  /** An empty workspace waits for an explicit session start, including after the last tab closes. Saved. */
+  manualSessionStart?: true
   /** For work with no project behind it, in a folder the desktop made. Saved. */
   general?: true
 }

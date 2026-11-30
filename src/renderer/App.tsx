@@ -572,7 +572,7 @@ export function App(): JSX.Element {
           <div className="empty-state welcome-state">
             <div className="welcome-mark" aria-hidden="true">C</div>
             <h1>Start with a workspace</h1>
-            <p>Add a project folder, or a general workspace for work with no project, to open GitHub Copilot CLI.</p>
+            <p>Add a project folder or create a general workspace. Start a session when you’re ready.</p>
             <button type="button" className="primary-button" onClick={openAddWorkspace}>
               Add workspace
             </button>

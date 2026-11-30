@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { build } from 'esbuild'
-import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, type DesktopConfig } from './desktop-config.js'
+import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
 import type { DesktopState, SessionHistoryEntry, WorkspaceProfile } from './types.js'
 import { MigrationService } from './migration-service.js'
@@ -748,6 +748,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             tabsState = { tabs: [], activeTabId: null };
             profilesWithSessionTabs.clear();
             unrestoredProfileTabs.clear();
+            lastFocusedWorkspaceTab.clear();
             knownReviewerSessionIds.clear();
             knownUnboundReviewerReservations.clear();
             unverifiedProvenanceLaunchIds.clear();
@@ -2380,6 +2381,225 @@ test('a settings save that fails at startup is logged and does not stop the app 
   const logged = await harness.startupSaveWithFailingDisk()
   assert.equal(logged.length, 1)
   assert.match(logged[0]!, /Could not save the settings at startup.*ENOSPC/)
+}))
+
+test('adding and reselecting workspaces does not create sessions', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  harness.chooseFolder(profile.path)
+  const legacy = await harness.request('desktop:select-workspace')
+  assert.equal(legacy.activeProfileId, profile.id)
+  assert.equal(legacy.activeTabId, null)
+  assert.equal(harness.spawns.length, 0, 'reselecting an empty legacy profile does not create a tab')
+
+  const first = (await harness.createMain()).activeTabId!
+  const second = (await harness.createMain()).activeTabId!
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  const project = await harness.request('desktop:select-workspace')
+  const projectId = project.activeProfileId!
+  assert.notEqual(projectId, profile.id)
+  assert.equal(project.profiles.find((candidate) => candidate.id === projectId)?.path, folder)
+  assert.equal(project.activeTabId, null)
+  assert.deepEqual(project.tabs.map((tab) => tab.id), [first, second])
+  assert.equal(harness.spawns.length, 2)
+
+  const afterBackgroundClose = await harness.request('desktop:close-tab', first)
+  assert.equal(afterBackgroundClose.activeProfileId, projectId)
+  assert.equal(afterBackgroundClose.activeTabId, null)
+  assert.equal(afterBackgroundClose.tabs[0]?.status, 'running')
+
+  const general = await harness.request('desktop:create-general-workspace', 'Notes')
+  const generalId = general.activeProfileId!
+  assert.ok(general.profiles.find((candidate) => candidate.id === generalId)?.general)
+  assert.equal(general.activeTabId, null)
+  assert.deepEqual(general.tabs.map((tab) => tab.id), [second])
+  assert.equal(harness.spawns.length, 2)
+
+  harness.chooseFolder(profile.path)
+  const reselected = await harness.request('desktop:select-workspace')
+  assert.equal(reselected.activeTabId, second)
+  assert.equal(reselected.activeProfileId, profile.id)
+  const switched = await harness.request('desktop:activate-profile', projectId)
+  assert.equal(switched.activeTabId, null)
+  assert.equal(harness.spawns.length, 2)
+
+  const opened = await harness.request('desktop:create-tab', 'new', projectId)
+  assert.equal(opened.tabs.find((tab) => tab.id === opened.activeTabId)?.workspaceProfileId, projectId)
+  assert.equal(harness.spawns.length, 3)
+  await harness.request('desktop:close-tab', opened.activeTabId)
+  for (const id of [projectId, generalId]) {
+    const state = await harness.request('desktop:activate-profile', id)
+    assert.equal(state.activeProfileId, id)
+    assert.equal(state.activeTabId, null)
+    assert.equal(harness.spawns.length, 3)
+  }
+
+  harness.chooseFolder(profile.path)
+  await harness.request('desktop:select-workspace')
+  const scratch = await harness.request('desktop:create-general-workspace', 'Scratch')
+  const removed = await harness.request('desktop:remove-profile', scratch.activeProfileId)
+  assert.equal(removed.activeProfileId, profile.id)
+  assert.equal(removed.activeTabId, second, 'removing the empty workspace reveals the existing session')
+  assert.equal(harness.spawns.length, 3)
+}))
+
+test('startup and CLI resolution recovery keep a newly added empty workspace selected', async () => {
+  for (const unresolved of [false, true]) await fixture(async (harness, directory) => {
+    const { profile, capabilities } = configure(harness, directory)
+    harness.createTestWindow()
+    profile.tabs = [{ title: 'Saved elsewhere', lastSessionId: SOURCE }]
+    const folder = join(directory, 'project'); await mkdir(folder)
+    harness.chooseFolder(folder)
+    const added = await harness.request('desktop:select-workspace')
+    const projectId = added.activeProfileId!
+    await harness.flushConfig()
+
+    const reloadedConfig = await readDesktopConfig(join(directory, 'desktop.json'))
+    assert.equal(reloadedConfig.activeProfileId, projectId)
+    harness.configure(reloadedConfig, capabilities)
+    if (unresolved) {
+      harness.setUnresolvedCopilot()
+      await harness.restoreSaved()
+      assert.deepEqual((await harness.request('desktop:get-state')).tabs, [])
+      await harness.request('desktop:retry-resolution')
+    } else {
+      await harness.restoreSaved()
+    }
+    const restored = await harness.request('desktop:get-state')
+    assert.equal(restored.activeProfileId, projectId)
+    assert.equal(restored.activeTabId, null)
+    assert.deepEqual(restored.tabs.map((tab) => [tab.workspaceProfileId, tab.lastSessionId, tab.status]), [
+      [profile.id, SOURCE, 'dormant'],
+    ])
+    assert.equal(harness.spawns.length, 0)
+
+    const selected = await harness.request('desktop:activate-profile', profile.id)
+    assert.equal(selected.activeTabId, restored.tabs[0]!.id)
+    assert.equal(harness.spawns.length, 0, 'the saved session still waits for Resume')
+  })
+})
+
+test('finishing startup restoration keeps a workspace added during the restore selected', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  profile.tabs = [{ title: 'Saved for startup', lastSessionId: SOURCE }]
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  let signalSpawn!: () => void
+  const spawning = new Promise<void>((resolve) => { signalSpawn = resolve })
+  let releaseSpawn!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseSpawn = resolve })
+  harness.setNextSpawn(async () => {
+    signalSpawn()
+    await blocked
+  })
+  const restoring = harness.restoreSaved()
+  await spawning
+  let added: DesktopState
+  try {
+    added = await harness.request('desktop:select-workspace')
+  } finally {
+    releaseSpawn()
+    await restoring
+  }
+  const state = await harness.request('desktop:get-state')
+  assert.notEqual(added.activeProfileId, profile.id)
+  assert.equal(state.activeProfileId, added.activeProfileId)
+  assert.equal(state.activeTabId, null)
+  assert.deepEqual(state.tabs.map((tab) => [tab.workspaceProfileId, tab.status]), [[profile.id, 'running']])
+  await harness.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).activeProfileId, added.activeProfileId)
+}))
+
+test('startup drops a pending fresh session after the user adds another workspace', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  let releasePlan!: () => void
+  harness.blockSpawnPlan(new Promise<void>((resolve) => { releasePlan = resolve }))
+  const restoring = harness.restoreSaved()
+  let added: DesktopState
+  try {
+    added = await harness.request('desktop:select-workspace')
+  } finally {
+    releasePlan()
+    await restoring
+  }
+  const state = await harness.request('desktop:get-state')
+  assert.notEqual(added.activeProfileId, profile.id)
+  assert.equal(state.activeProfileId, added.activeProfileId)
+  assert.equal(state.activeTabId, null)
+  assert.deepEqual(state.tabs, [])
+  assert.equal(harness.spawns.length, 0)
+  await harness.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).activeProfileId, added.activeProfileId)
+}))
+
+test('an empty workspace keeps the last focused tab of another workspace across restart', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  harness.createTestWindow()
+  await harness.request('desktop:create-tab', 'new', profile.id, 'First session')
+  await harness.request('desktop:create-tab', 'new', profile.id, 'Last focused session')
+  const folder = join(directory, 'project'); await mkdir(folder)
+  harness.chooseFolder(folder)
+  const added = await harness.request('desktop:select-workspace')
+
+  await harness.resetRuntimeForColdStartForTest()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles.find((candidate) => candidate.id === profile.id)?.tabs.find(tab => tab.active)?.title, 'Last focused session')
+  harness.configure(saved, capabilities)
+  await harness.restoreSaved()
+  const restored = await harness.request('desktop:get-state')
+  assert.equal(restored.activeProfileId, added.activeProfileId)
+  assert.equal(restored.activeTabId, null)
+  assert.deepEqual(restored.tabs.map(tab => tab.status), ['dormant', 'dormant'])
+
+  const switched = await harness.request('desktop:activate-profile', profile.id)
+  assert.equal(switched.tabs.find(tab => tab.id === switched.activeTabId)?.title, 'Last focused session')
+  assert.equal(harness.spawns.length, 2)
+}))
+
+test('selecting a workspace during startup shows its saved tab when startup lists it first', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [{ title: 'Resuming elsewhere', lastSessionId: SOURCE }]
+  const folder = join(directory, 'project'); await mkdir(folder)
+  const second = createWorkspaceProfile(folder)
+  second.manualSessionStart = true
+  second.tabs = [
+    { title: 'First saved tab', lastSessionId: FORK },
+    { title: 'Last focused tab', lastSessionId: null, active: true },
+  ]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+
+  let signalSpawn!: () => void
+  const spawning = new Promise<void>((resolve) => { signalSpawn = resolve })
+  let releaseSpawn!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseSpawn = resolve })
+  harness.setNextSpawn(async () => {
+    signalSpawn()
+    await blocked
+  })
+  const restoring = harness.restoreSaved()
+  await spawning
+
+  let finishSave!: () => void
+  harness.holdConfigWrite(new Promise<void>((resolve) => { finishSave = resolve }))
+  const selecting = harness.request('desktop:activate-profile', second.id)
+  try {
+    releaseSpawn()
+    await restoring
+  } finally {
+    finishSave()
+  }
+  const state = await selecting
+  assert.equal(state.activeProfileId, second.id)
+  const selected = state.tabs.find(tab => tab.id === state.activeTabId)
+  assert.equal(selected?.title, 'Last focused tab')
+  assert.equal(selected?.status, 'dormant')
+  assert.equal(harness.spawns.length, 1)
 }))
 
 test('at the workspace limit a workspace with saved sessions or open tools is never dropped; an idle one is, with its cleanup', async () => fixture(async (harness, directory) => {
@@ -5639,9 +5859,9 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   assert.equal(standaloneLogItem.enabled, true, 'Show Active Session Log enables for focused standalone peek')
   const beforeStandaloneLog = h.shellCalls.length
   standaloneLogItem.click?.({}, {})
-  await pause(50)
-  assert.ok(
-    h.shellCalls.slice(beforeStandaloneLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws2RevId}.log`)),
+  await waitFor(
+    () => h.shellCalls.slice(beforeStandaloneLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws2RevId}.log`)),
+    Boolean,
     'Show Active Session Log opens the focused standalone reviewer log',
   )
   const win = h.windowFor()
@@ -5685,15 +5905,16 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   assert.equal(findMenuItem('File', 'Unload Active Session').enabled, true, 'switching back to ws1 re-enables Unload Active Session')
   assert.equal(findMenuItem('Help', 'Show Active Session Log').enabled, true, 'switching back to ws1 re-enables Show Active Session Log')
 
-  // Overlap case: with a side chat retained as ws1's activeTabId, switch to empty ws2, then select ws1 while its
+  // Overlap case: with a side chat focused in ws1, switch to a new empty ws2, then select ws1 while its
   // config write is still pending and immediately click ws1's reviewer. The clear-peek-focus-request must precede
   // desktop:peek-reviewer-request so the earlier workspace switch cannot cancel the later reviewer selection:
   h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [ws1, ws2, ws3], activeProfileId: ws1.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true, supportedOptions: ['--resume', '--add-dir', '--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'] })
   const ws1SideState = await h.createSide(ws1, ws1TabId)
   const ws1SideTabId = ws1SideState.activeTabId!
   assert.notEqual(ws1SideTabId, ws1TabId)
+  ws2.manualSessionStart = true
   h.setUnresolvedCopilot()
-  await h.request('desktop:activate-profile', ws2.id)
+  assert.equal((await h.request('desktop:activate-profile', ws2.id)).activeTabId, null)
   let releaseConfigWrite!: () => void
   h.holdConfigWrite(new Promise<void>((resolve) => { releaseConfigWrite = resolve }))
   const beforeOverlap = win.messages.length
@@ -5730,8 +5951,11 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
     'selecting standalone reviewer while ws3 save is pending initially peeks under profile:<ws3>',
   )
   releaseWs3Save()
-  await pause(30)
-  const restoredHostTab = (await h.request('desktop:get-state')).tabs.find(tab => tab.workspaceProfileId === ws3.id && !tab.tempReviewer)
+  const restoredHostTab = await waitFor(
+    async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.workspaceProfileId === ws3.id && !tab.tempReviewer),
+    Boolean,
+    'the restored host tab is published',
+  )
   assert.equal(restoredHostTab?.title, 'Saved WS3', 'saved regular tab in ws3 is published before startup finishes')
   assert.ok(
     win.messages.slice(beforeWs3Restore).some(msg => msg.channel === 'desktop:peek-reviewer-request' && msg.payload?.tabId === ws3RevId && msg.payload?.peekKey === restoredHostTab!.id),
@@ -5752,9 +5976,9 @@ test('foreign-workspace activeTabId survives Close Session Tab menu while standa
   assert.equal(findMenuItem('File', 'Restart Active Session').enabled, false, 'focused second reviewer stays focused after ws3 tab startup')
   const beforeSecondLog = h.shellCalls.length
   findMenuItem('Help', 'Show Active Session Log').click?.({}, {})
-  await pause(50)
-  assert.ok(
-    h.shellCalls.slice(beforeSecondLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws3Rev2Id}.log`)),
+  await waitFor(
+    () => h.shellCalls.slice(beforeSecondLog).some(call => call.action === 'reveal' && call.target.endsWith(`${ws3Rev2Id}.log`)),
+    Boolean,
     'Show Active Session Log targets the second reviewer selected during startup',
   )
 }))
