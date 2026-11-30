@@ -64,7 +64,7 @@ test('closing a tab during asynchronous spawn cannot leak the eventual process',
   assert.equal(pty.kills, 1); assert.equal(pty.disposed, 1)
 })
 
-test('terminal resize skips an unchanged grid and applies changes to each process', async () => {
+test('terminal layout can reapply a grid and tolerates a concurrently closed PTY', async () => {
   const resizes: number[][] = []
   const manager = new ToolTerminals(() => {
     const pty = mockPty()
@@ -72,14 +72,15 @@ test('terminal resize skips an unchanged grid and applies changes to each proces
     return pty
   })
   await manager.start('p', 't', 'local', {}, '/work', {})
-  manager.resize('p', 't', 80, 24)
-  manager.resize('p', 't', 48, 37)
-  manager.resize('p', 't', 48, 37)
-  assert.deepEqual(resizes, [[48, 37]])
+  manager.resize('p', 't', 48, 37, true)
+  manager.resize('p', 't', 48, 37, true)
+  assert.deepEqual(resizes, [[48, 37], [48, 37]], 'a refit can restore a grid changed by the shell')
   manager.close('p', 't')
+  manager.resize('p', 't', 48, 37, true)
+  assert.throws(() => manager.resize('p', 't', 48, 37), /not connected/)
   await manager.start('p', 't', 'local', {}, '/work', {})
   manager.resize('p', 't', 48, 37)
-  assert.deepEqual(resizes, [[48, 37], [48, 37]])
+  assert.deepEqual(resizes, [[48, 37], [48, 37], [48, 37]])
   manager.close('p', 't')
 })
 

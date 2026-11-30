@@ -10,9 +10,8 @@ export interface TerminalSnapshot {
   id: string; generation: string; status: 'starting' | 'running' | 'exited' | 'error'; output: string; cursor: number; start: number
   pid?: number; exitCode?: number; error?: string; splitId?: string
 }
-interface Runtime { profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController; grid?: { cols: number; rows: number } }
+interface Runtime { profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController }
 const MAX_OUTPUT = 512 * 1024
-const INITIAL_GRID = { cols: 80, rows: 24 }
 
 export function terminalLaunch(kind: TerminalKind, config: TerminalConfig = {}, cwd = homedir(), platform = process.platform): { file: string; args: string[]; cwd: string; config: TerminalConfig } {
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('Invalid terminal settings')
@@ -64,13 +63,12 @@ export class ToolTerminals {
     if (this.runtimes.has(id)) return this.read(profileId, id)
     if (this.runtimes.size >= 32) throw new Error('Close a terminal tab before opening more (32 maximum)')
     const launch = terminalLaunch(kind, config, cwd ?? homedir())
-    const managed = kind === 'ssh' && config.transport === 'managed'
-    const runtime: Runtime = { profileId, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController(), ...(managed ? {} : { grid: INITIAL_GRID }) }
+    const runtime: Runtime = { profileId, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
     this.runtimes.set(id, runtime)
     try {
-      const pty = managed
+      const pty = kind === 'ssh' && config.transport === 'managed'
         ? await this.hooks!.managed(profileId, id, config, runtime.abort.signal)
-        : await spawnMyTerminal(this.spawn, launch.file, launch.args, { cwd: launch.cwd, env, ...INITIAL_GRID, signal: runtime.abort.signal })
+        : await spawnMyTerminal(this.spawn, launch.file, launch.args, { cwd: launch.cwd, env, cols: 80, rows: 24, signal: runtime.abort.signal })
       if (runtime.closed) { pty.kill('SIGKILL'); pty.dispose?.(); throw new Error('Terminal closed during startup') }
       runtime.pty = pty; runtime.state.status = 'running'
       if (pty.pid !== undefined) runtime.state.pid = pty.pid
@@ -108,13 +106,12 @@ export class ToolTerminals {
     if (runtime.state.status !== 'running' || !runtime.pty) throw new Error('Terminal is not running')
     runtime.pty.write(text)
   }
-  resize(profileId: string, id: string, cols: number, rows: number): void {
+  resize(profileId: string, id: string, cols: number, rows: number, layoutResize = false): void {
     if (![cols, rows].every(n => Number.isInteger(n) && n >= 2 && n <= 500)) throw new Error('Invalid terminal dimensions')
-    const runtime = this.get(profileId, id)
-    // A repeated resize can trigger an unnecessary ConPTY redraw.
-    if (!runtime.pty || (runtime.grid?.cols === cols && runtime.grid.rows === rows)) return
-    runtime.pty.resize(cols, rows)
-    runtime.grid = { cols, rows }
+    // A saved tab can outlive its PTY while reconnecting.
+    if (layoutResize && !this.runtimes.has(id)) return
+    // A shell can change its own console grid between two identical refits.
+    this.get(profileId, id).pty?.resize(cols, rows)
   }
   close(profileId: string, id: string): void {
     const runtime = this.runtimes.get(id)
