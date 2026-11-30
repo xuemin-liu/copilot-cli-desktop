@@ -1865,8 +1865,10 @@ function persistProfileTabs(): void {
     : rawActive?.reviewer
       ? (tabsState.tabs.find((tab) => tab.workspaceProfileId === rawActive.workspaceProfileId && !tab.remote && !tab.tempReviewer && !tab.reviewer)?.id ?? null)
       : tabsState.activeTabId
+  const activeWorkspaceForPersist = tabsState.tabs.find((tab) => tab.id === activeForPersist)?.workspaceProfileId
   for (const profile of desktopConfig.profiles) {
     if (!profilesWithSessionTabs.has(profile.id)) continue
+    const focusedTabId = activeWorkspaceForPersist === profile.id ? activeForPersist : lastFocusedWorkspaceTab.get(profile.id)
     profile.tabs = tabsState.tabs
       .filter((tab) => tab.workspaceProfileId === profile.id && !tab.remote && !tab.tempReviewer && !tab.reviewer && !(tab.lastSessionId && knownReviewerSessionIds.has(tab.lastSessionId)))
       .map((tab) => {
@@ -1882,7 +1884,7 @@ function persistProfileTabs(): void {
           ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
           ...(tab.renamePending ? { renamePending: true as const } : {}),
           ...(tab.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
-          ...(tab.id === activeForPersist ? { active: true as const } : {}),
+          ...(tab.id === focusedTabId ? { active: true as const } : {}),
           ...(tab.browserProfileId ? { browserProfileId: tab.browserProfileId } : {}),
           ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
           ...(tab.lastSessionId && tab.sessionPermissionMode && !tab.sideChat
@@ -2778,6 +2780,8 @@ async function startSessionTab(
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
   sideOptions: { sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+    /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
+    expectedActiveProfileId?: string | null
     /** A review loop's session: sandboxed, in the desktop's own clone of the PR, with its own Copilot home (pr-review-launch.ts). */
     reviewer?: { area: ReviewerArea; policy: ReviewerPolicy } } = {},
   sessionPermissionPresetOverride: PermissionPreset | null = null,
@@ -2832,6 +2836,7 @@ async function startSessionTab(
   let desktopEnvironment: NodeJS.ProcessEnv | null
   try {
     plan = await buildSessionSpawnPlan(launchProfile, resumeMode, resumeSessionId, attachmentPaths, connectSessionId, sessionTitle)
+    if (sideOptions.expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== sideOptions.expectedActiveProfileId) return snapshot()
     plan.nameSession = !autoTitle
     if (existingWorktree) plan.cwd = existingWorktree.root
     if (reusedSessionId) plan.sessionId = reusedSessionId
@@ -2854,6 +2859,12 @@ async function startSessionTab(
   finally { pendingSessionCreations-- }
   // Recheck after credential resolution: another creation or shutdown may
   // have completed during the await. Register the new tab synchronously.
+  if (sideOptions.expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== sideOptions.expectedActiveProfileId) {
+    meetingControl.forget(id)
+    await removeBrowserLaunch(app.getPath('userData'), launchId, id)
+      .catch((error) => writeAppLog(`Could not remove the unused session helpers for ${id}: ${String(error)}`))
+    return snapshot()
+  }
   if (shuttingDown()) throw new Error('The app is shutting down or updating')
   if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
@@ -8625,7 +8636,12 @@ async function restoreTabsForProfile(
     if (!restored.length) {
       if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
       if (!activate || !allowFreshSession || profile.manualSessionStart) return
-      try { await createSessionTab(profile, 'new', null, [], null, profile.name, { carryStandalonePeek: true }) }
+      try {
+        await createSessionTab(profile, 'new', null, [], null, profile.name, {
+          carryStandalonePeek: true,
+          expectedActiveProfileId: desktopConfig.activeProfileId,
+        })
+      }
       catch (error) { await writeAppLog(`Failed to start a session for ${profile.path}: ${String(error)}`) }
       return
     }
@@ -8653,6 +8669,7 @@ async function restoreTabsForProfile(
       else unrestoredProfileTabs.delete(profile.id)
     }
     const target = nonAmbiguousShown ?? nonAmbiguousLast ?? shown ?? last
+    if (!activate && shown) lastFocusedWorkspaceTab.set(profile.id, shown)
     if (activate && target) {
       tabsState = activateTab(tabsState, target)
       desktopConfig.activeProfileId = profile.id
