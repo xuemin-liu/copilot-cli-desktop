@@ -1,4 +1,4 @@
-// Real Electron: the Add workspace dialog takes the keyboard when it opens, and Escape closes it without reaching the session.
+// Real Electron: the Add workspace dialog owns its keyboard input and adds workspaces without starting a CLI.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
@@ -13,22 +13,26 @@ if (!process.versions.electron) {
   const timer = setTimeout(() => child.kill(), 180_000)
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
-  console.log('PASS: the Add workspace dialog takes the focus and closes on Escape')
+  console.log('PASS: the Add workspace dialog owns focus and both workspace types wait for Start a session')
 } else {
-  const { app, BrowserWindow, ipcMain } = await import('electron')
+  const { app, BrowserWindow, dialog, ipcMain } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   // What is typed into the session while the dialog is open.
   const written = []
+  const addedWorkspaces = []
   const handle = ipcMain.handle.bind(ipcMain)
-  ipcMain.handle = (name, handler) => handle(name, (event, ...args) => {
+  ipcMain.handle = (name, handler) => handle(name, async (event, ...args) => {
     if (name === 'desktop:write-tab') written.push(args[1])
-    return handler(event, ...args)
+    const result = await handler(event, ...args)
+    if (name === 'desktop:select-workspace' || name === 'desktop:create-general-workspace') addedWorkspaces.push(result)
+    return result
   })
   void run().catch(error => { console.error(error); app.exit(1) })
   async function run() {
     await mkdir(join(directory, 'userdata'), { recursive: true })
     await mkdir(join(directory, 'copilot-home'), { recursive: true })
+    app.setPath('documents', directory)
     process.env.COPILOT_HOME = join(directory, 'copilot-home')
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const workspace = join(directory, 'workspace'); await mkdir(workspace)
@@ -53,7 +57,7 @@ if (!process.versions.electron) {
     const key = keyCode => { for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode }) }
     const open = async () => {
       // As a person does: the terminal has the keyboard, then the sidebar button is clicked.
-      await ui('document.querySelector(".session-pane .xterm-helper-textarea").focus()')
+      await ui('document.querySelector(".session-pane .xterm-helper-textarea")?.focus()')
       const spot = await ui('(() => { const r = document.querySelector(\'[aria-label="Add workspace"]\').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()')
       for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...spot, button: 'left', clickCount: 1 })
       await until('document.querySelector(".input-dialog")', 'dialog opens')
@@ -91,6 +95,43 @@ if (!process.versions.electron) {
     await delay(300)
     const typed = written.filter(data => !/^\u001b\[[IO]$/.test(data))
     assert.deepEqual(typed, [], 'nothing typed for the dialog reached the session')
+
+    const checkWorkspace = async (index, verify) => {
+      const deadline = Date.now() + 20_000
+      while (!addedWorkspaces[index] && Date.now() < deadline) await delay(30)
+      const state = addedWorkspaces[index]
+      const added = state?.profiles.find(profile => profile.id === state.activeProfileId)
+      assert.ok(added, 'workspace creation finished with a selected profile')
+      verify(added)
+      assert.equal(state.activeTabId, null)
+      assert.deepEqual(state.tabs.map(tab => tab.workspaceProfileId), [profile.id], 'only the original session is open')
+      await closed('Add workspace closes after creating the workspace')
+      const startButton = '[...document.querySelectorAll(".terminal-area .empty-state button")].find(button => button.textContent === "Start a session")'
+      await until(startButton, 'empty workspace offers Start a session')
+      await ui(`${startButton}.click()`)
+      await until('document.querySelector("#new-session-cli")', 'Start a session opens the CLI selector')
+      const choices = await ui('[...document.querySelector("#new-session-cli").options].map(option => option.value)')
+      assert.ok(choices.includes('copilot') && choices.includes('codex'), 'the selector offers Copilot and other CLIs')
+      key('Escape')
+      await closed('CLI choice can be cancelled')
+    }
+
+    const project = join(directory, 'dialog-project')
+    await mkdir(project)
+    // Replace only the operating system picker. The real form and IPC add the workspace.
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [project] })
+    await open()
+    await ui('document.querySelector(".input-dialog").requestSubmit()')
+    await checkWorkspace(0, added => assert.equal(added.path, project))
+
+    await open()
+    key('Down')
+    await until('document.querySelector("#input-dialog-value") === document.activeElement', 'General name field is focused')
+    win.webContents.insertText('Notes')
+    await until('document.querySelector("#input-dialog-value").value === "Notes"', 'General name is entered')
+    await ui('document.querySelector(".input-dialog").requestSubmit()')
+    await checkWorkspace(1, added => { assert.equal(added.name, 'Notes'); assert.equal(added.general, true) })
+
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.closeTab(tab.id)})()').catch(() => {})
     await delay(1000); app.exit(0)
   }

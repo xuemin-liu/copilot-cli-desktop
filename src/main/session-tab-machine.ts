@@ -75,9 +75,12 @@ export function createBackgroundTab(state: TabsState, input: NewTabInput, maxTem
   }
 }
 
-/** A saved tab listed without starting its process; it takes focus only when nothing else has it. */
-export function addDormantTab(state: TabsState, input: NewTabInput, maxTabs = MAX_SESSION_TABS): TabsState {
-  return { tabs: [...state.tabs, newTab(state, input, 'dormant', maxTabs)], activeTabId: state.activeTabId ?? input.id }
+/** A saved tab listed without starting its process. Background restores leave focus where it is. */
+export function addDormantTab(state: TabsState, input: NewTabInput, maxTabs = MAX_SESSION_TABS, takeFocusWhenEmpty = true): TabsState {
+  return {
+    tabs: [...state.tabs, newTab(state, input, 'dormant', maxTabs)],
+    activeTabId: state.activeTabId ?? (takeFocusWhenEmpty ? input.id : null),
+  }
 }
 
 function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleStatus, maxTabs: number): DesktopSessionTab {

@@ -201,12 +201,16 @@ export function activateWorkspaceProfile(
   config: DesktopConfig,
   path: string,
   protectedProfileIds: ReadonlySet<string> = new Set(),
-  options: { general?: boolean; onEvicted?: ((profile: WorkspaceProfile) => void) | undefined } = {},
+  options: { general?: boolean; manualSessionStart?: boolean; onEvicted?: ((profile: WorkspaceProfile) => void) | undefined } = {},
 ): WorkspaceProfile {
   const normalized = resolve(path)
   const id = workspaceProfileId(normalized)
   const existing = config.profiles.find((profile) => profile.id === id)
-  const profile = existing ?? { ...createWorkspaceProfile(normalized), ...(options.general ? { general: true as const } : {}) }
+  const profile: WorkspaceProfile = existing ?? {
+    ...createWorkspaceProfile(normalized),
+    ...(options.general ? { general: true } : {}),
+    ...(options.manualSessionStart ? { manualSessionStart: true } : {}),
+  }
   const ordered = [profile, ...config.profiles.filter((candidate) => candidate.id !== id)]
   if (ordered.length > MAX_PROFILES) {
     const evictable = (candidate: WorkspaceProfile, index: number): boolean => index > 0 && !protectedProfileIds.has(candidate.id)
@@ -431,6 +435,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
         ...otherCliProfileField(profile.otherCli),
         ...reviewerEntriesProfileField(profile.reviewerEntries, profile.reviewerClis),
         tabs: readRestoredTabs(profile.tabs),
+        ...(profile.manualSessionStart === true ? { manualSessionStart: true } : {}),
         ...(profile.general === true ? { general: true as const } : {}),
       })
       if (profiles.length >= MAX_PROFILES) break

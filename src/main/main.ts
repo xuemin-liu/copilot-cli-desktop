@@ -2718,7 +2718,7 @@ function workspacesInUse(): Set<string> {
  * Adds or selects a workspace. At the limit the least recently used idle workspace makes room, and gets the same
  * cleanup as one removed by hand, so nothing of it keeps running or is offered again under a project that is gone.
  */
-function activateWorkspace(folder: string, options: { general?: boolean } = {}): WorkspaceProfile {
+function activateWorkspace(folder: string, options: { general?: boolean; manualSessionStart?: boolean } = {}): WorkspaceProfile {
   return activateWorkspaceProfile(desktopConfig, folder, workspacesInUse(), {
     ...options,
     onEvicted: (evicted) => {
@@ -8385,7 +8385,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
 /** Lists a saved tab without starting it (bounded only by the hard tab limit: a caller opening a new tab checks the
  * configured one first), so a launch with many saved tabs starts one Copilot process instead of all of
  * them. Showing it does not start it: only Resume does, apart from the starts that call `startDormantTab`. */
-function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab): string {
+function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab, takeFocusWhenEmpty = true): string {
   assertWorkspaceListed(profile)
   const id = `tab-${nextTabSequence++}`
   const parent = candidate.sideParentSessionId
@@ -8419,7 +8419,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
         ...(parent && !tabsState.tabs.some((tab) => tab.sideParentTabId === parent.id) ? { sideParentTabId: parent.id } : {}),
         ...(sideCli === 'claude' && candidate.sideForkSourceId ? { sideForkSourceId: candidate.sideForkSourceId } : {}),
       } : {}),
-    }, MAX_MAX_SESSION_TABS)
+    }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty)
     profilesWithSessionTabs.add(profile.id)
     if (!sideCli && (candidate.cli === 'claude' || candidate.cli === 'antigravity')) {
       cliQuotaService?.noteStatusLineTabRestored(candidate.cli)
@@ -8447,7 +8447,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
     autoTitle: candidate.autoTitle ?? candidate.title === profile.name,
     renamePending: candidate.renamePending === true,
     ...(candidate.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
-  }, MAX_MAX_SESSION_TABS)
+  }, MAX_MAX_SESSION_TABS, takeFocusWhenEmpty)
   profilesWithSessionTabs.add(profile.id)
   if (candidate.lastSessionId) {
     const reading = applyDormantSessionCwd(id, candidate.lastSessionId)
@@ -8574,7 +8574,11 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
 }
 
 /** `activate`: show this project's last saved tab; restoring other projects' tabs in the background leaves focus alone. */
-async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopConfig), activate = true): Promise<void> {
+async function restoreTabsForProfile(
+  profile = activeWorkspaceProfile(desktopConfig),
+  activate = true,
+  allowFreshSession = true,
+): Promise<void> {
   if (!profile || !state.resolution || state.resolution.version === null) return
   const pending = pendingProfileRestores.get(profile.id)
   if (pending) return pending
@@ -8616,7 +8620,7 @@ async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopCon
     // A fresh tab for an empty workspace is not a saved session to retain.
     if (!restored.length) {
       if (droppedLegacyReviewerTabs) void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
-      if (!activate) return
+      if (!activate || !allowFreshSession || profile.manualSessionStart) return
       try { await createSessionTab(profile, 'new', null, [], null, profile.name, { carryStandalonePeek: true }) }
       catch (error) { await writeAppLog(`Failed to start a session for ${profile.path}: ${String(error)}`) }
       return
@@ -8631,7 +8635,7 @@ async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopCon
       // Saved tabs come back even above a limit lowered since they were opened; only new tabs follow the setting.
       if (shuttingDown() || tabsState.tabs.length >= MAX_MAX_SESSION_TABS) break
       const ambiguous = candidate.withholdAutoStart === true || isAmbiguousUnboundReviewerTab(candidate)
-      try { last = addDormantSessionTab(profile, ambiguous ? { ...candidate, withholdAutoStart: true } : candidate) }
+      try { last = addDormantSessionTab(profile, ambiguous ? { ...candidate, withholdAutoStart: true } : candidate, activate) }
       catch (error) { await writeAppLog(`Failed to restore tab for ${profile.path}: ${String(error)}`); continue }
       if (ambiguous) {
         ambiguousUnboundTabIds.add(last)
@@ -8672,12 +8676,14 @@ async function restoreTabsForProfile(profile = activeWorkspaceProfile(desktopCon
 async function restoreSavedWorkspaceTabs(): Promise<void> {
   const activeProfile = activeWorkspaceProfile(desktopConfig)
   if (!activeProfile) return
-  const profiles = [activeProfile, ...desktopConfig.profiles.filter(profile => profile.id !== activeProfile.id)]
-    .filter(profile => profile.tabs.length > 0)
-  // Do not spend a saved session's slot on a fresh tab in an empty workspace.
-  if (!profiles.length) profiles.push(activeProfile)
-  await restoreTabsForProfile(profiles[0])
-  for (const profile of profiles.slice(1)) await restoreTabsForProfile(profile, false)
+  const savedProfiles = desktopConfig.profiles.filter(profile => profile.tabs.length > 0)
+  // Older empty workspaces fall back to a saved session when there is one.
+  const shownProfile = activeProfile.manualSessionStart || activeProfile.tabs.length > 0
+    ? activeProfile : savedProfiles[0] ?? activeProfile
+  await restoreTabsForProfile(shownProfile)
+  for (const profile of savedProfiles) {
+    if (profile !== shownProfile) await restoreTabsForProfile(profile, false)
+  }
   desktopConfig.activeProfileId = tabsState.tabs.find(tab => tab.id === tabsState.activeTabId)?.workspaceProfileId ?? activeProfile.id
   syncWorkspaceState()
   syncTabState()
@@ -8755,7 +8761,7 @@ async function selectWorkspace(): Promise<DesktopState> {
   if (selection.canceled || !workspace) return snapshot()
   let profile: WorkspaceProfile
   try {
-    profile = activateWorkspace(workspace)
+    profile = activateWorkspace(workspace, { manualSessionStart: true })
   } catch (error) {
     await dialog.showMessageBox(mainWindow, {
       type: 'warning',
@@ -8764,7 +8770,7 @@ async function selectWorkspace(): Promise<DesktopState> {
     })
     return snapshot()
   }
-  return openAddedWorkspace(profile)
+  return activateProfile(profile.id, { allowFreshSession: false })
 }
 
 /** Adds a workspace for work with no project: the desktop makes its folder, so the person only gives it a name. */
@@ -8772,28 +8778,27 @@ async function createGeneralWorkspace(name: string): Promise<DesktopState> {
   const folder = await createGeneralWorkspaceFolder(join(app.getPath('documents'), GENERAL_WORKSPACES_FOLDER), name)
   let profile: WorkspaceProfile
   try {
-    profile = activateWorkspace(folder, { general: true })
+    profile = activateWorkspace(folder, { general: true, manualSessionStart: true })
   } catch (error) {
     await rmdir(folder).catch(() => {})
     throw error
   }
-  return openAddedWorkspace(profile)
+  return activateProfile(profile.id, { allowFreshSession: false })
 }
 
-async function openAddedWorkspace(profile: WorkspaceProfile): Promise<DesktopState> {
-  syncWorkspaceState()
-  await persistConfig()
-  broadcastState()
-  refreshMenus()
-  if (isCopilotResolved()) await createSessionTab(profile, 'new')
-  return snapshot()
-}
-
-async function activateProfile(profileId: string): Promise<DesktopState> {
+async function activateProfile(profileId: string, { allowFreshSession = true } = {}): Promise<DesktopState> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
   desktopConfig.activeProfileId = profile.id
   focusedPeekTabId = null
+  const activeTabBelongsToProfile = tabsState.tabs.some((tab) => tab.id === tabsState.activeTabId && !tab.tempReviewer && tab.workspaceProfileId === profile.id)
+  const firstProfileTab = activeTabBelongsToProfile ? undefined
+    : tabsState.tabs.find((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer)
+  const needsRestore = !activeTabBelongsToProfile && !firstProfileTab
+  if (needsRestore && tabsState.activeTabId !== null) {
+    tabsState = { ...tabsState, activeTabId: null }
+    syncTabState()
+  }
   syncWorkspaceState()
   broadcastState()
   refreshMenus()
@@ -8804,26 +8809,19 @@ async function activateProfile(profileId: string): Promise<DesktopState> {
   // Publish workspace and focus transitions synchronously before awaiting
   // persistence so a subsequent reviewer selection made while saving cannot be
   // cancelled by a delayed clear-peek-focus request.
-  const activeTabBelongsToProfile = tabsState.tabs.some((tab) => tab.id === tabsState.activeTabId && !tab.tempReviewer && tab.workspaceProfileId === profile.id)
-  let needsRestore = false
   if (activeTabBelongsToProfile) {
     if (mainWindow && !mainWindow.isDestroyed() && tabsState.activeTabId) {
       mainWindow.webContents.send('desktop:clear-peek-focus-request', tabsState.activeTabId)
     }
-  } else {
-    const firstProfileTab = tabsState.tabs.find((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer)
-    if (firstProfileTab) {
-      selectSessionInMain(firstProfileTab.id)
-      const popout = sessionWindows.get(firstProfileTab.id)
-      if (popout) focusSessionWindow(popout)
-    } else {
-      needsRestore = true
-    }
+  } else if (firstProfileTab) {
+    selectSessionInMain(firstProfileTab.id)
+    const popout = sessionWindows.get(firstProfileTab.id)
+    if (popout) focusSessionWindow(popout)
   }
   await persistConfig()
   if (needsRestore && desktopConfig.activeProfileId === profile.id && isCopilotResolved()
     && !tabsState.tabs.some((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer)) {
-    await restoreTabsForProfile()
+    await restoreTabsForProfile(profile, true, allowFreshSession)
   }
   return snapshot()
 }
@@ -8936,6 +8934,7 @@ async function updateWorkspaceProfile(
 }
 
 async function retryResolution(restoreAllWorkspaces = false): Promise<DesktopState> {
+  const wasUnresolved = state.resolution?.version === null
   const probe = await probeCopilotResolution()
   const copilotChanged = Boolean(state.resolution && !sameCopilotResolution(state.resolution, probe.resolution))
   if (copilotChanged) invalidateCopilotModelCatalog()
@@ -8946,7 +8945,9 @@ async function retryResolution(restoreAllWorkspaces = false): Promise<DesktopSta
   broadcastState()
   broadcastCopilotSettingsState()
   if (state.resolution.version !== null && desktopConfig.activeProfileId && tabsState.tabs.length === 0) {
-    if (restoreAllWorkspaces) await restoreSavedWorkspaceTabs()
+    const activeProfile = activeWorkspaceProfile(desktopConfig)
+    const recoveringEmptyWorkspace = wasUnresolved && activeProfile?.manualSessionStart && activeProfile.tabs.length === 0
+    if (restoreAllWorkspaces || recoveringEmptyWorkspace) await restoreSavedWorkspaceTabs()
     else await restoreTabsForProfile()
   }
   return snapshot()
