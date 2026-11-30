@@ -160,10 +160,7 @@ async function removeStage(stage: string, parent: string): Promise<void> {
   if (canonical !== null && samePath(canonical, stage)) await rm(stage, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {})
 }
 
-/** A stage's previous package exists only after promotion has started. Recover it before probing the live launcher. */
-export async function recoverInterruptedCodexSwap(current: string, runVersion: (folder: string) => Promise<string>): Promise<void> {
-  if (!await pathIsMissing(current)) return
-  const parent = dirname(current)
+async function previousCodexPackages(parent: string): Promise<{ stage: string; backup: string }[]> {
   const entries = await readdir(parent, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return []
     throw error
@@ -176,6 +173,14 @@ export async function recoverInterruptedCodexSwap(current: string, runVersion: (
     const canonical = await realpath(backup).catch(() => null)
     if (canonical && samePath(canonical, backup)) backups.push({ stage, backup })
   }
+  return backups
+}
+
+/** A stage's previous package exists only after promotion has started. Recover it before probing the live launcher. */
+export async function recoverInterruptedCodexSwap(current: string, runVersion: (folder: string) => Promise<string>): Promise<void> {
+  if (!await pathIsMissing(current)) return
+  const parent = dirname(current)
+  const backups = await previousCodexPackages(parent)
   if (backups.length === 0) return
   if (backups.length > 1) throw new Error('Multiple interrupted Codex updates need recovery.')
   const { stage, backup } = backups[0]!
@@ -185,6 +190,16 @@ export async function recoverInterruptedCodexSwap(current: string, runVersion: (
   try { await rename(backup, current) }
   catch { throw new CodexRollbackError(backup) }
   await removeStage(stage, parent)
+}
+
+/** Call only with a verified live installation. A later swap needs exactly one possible recovery backup. */
+export async function retirePreviousCodexPackages(current: string): Promise<boolean> {
+  const parent = dirname(current)
+  for (const { stage, backup } of await previousCodexPackages(parent)) {
+    await removeStage(stage, parent)
+    if (!await pathIsMissing(backup)) return false
+  }
+  return true
 }
 
 /** The live installation is untouched until the staged package, including its nested platform executable, has run. */
@@ -251,6 +266,9 @@ export async function checkCodexNpmUpdate(options: {
     const installed = await resolve()
     if (!installed.version || !STABLE_VERSION.test(installed.version)) return SKIPPED_INSTALL
     if (!await matchesNpmPrefix(installed, prefix, roots)) return SKIPPED_INSTALL
+    if (!await retirePreviousCodexPackages(livePackage)) {
+      return { status: 'skipped', message: 'Desktop could not clear a previous Codex update. The installed CLI is still available.' }
+    }
     const npmOptions = ['--global', '--prefix', prefix, '--fetch-retries=0', '--fetch-timeout=10000']
     const metadata = JSON.parse(await run(['view', `${PACKAGE}@latest`, 'version', 'optionalDependencies', '--json', ...npmOptions])) as string | {
       version?: unknown; optionalDependencies?: Record<string, unknown>

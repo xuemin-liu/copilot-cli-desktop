@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { codexUpdateEnvironment, matchesNpmPrefix, recoverInterruptedCodexSwap, replaceCodexPackage, runCodexNpmCommand, verifyStagedCodex } from './codex-npm-update.js'
+import { codexUpdateEnvironment, matchesNpmPrefix, recoverInterruptedCodexSwap, replaceCodexPackage, retirePreviousCodexPackages, runCodexNpmCommand, verifyStagedCodex } from './codex-npm-update.js'
 
 test('Codex npm updates keep npm and network configuration but exclude workspace paths and credentials', async () => {
   const workspace = process.cwd()
@@ -131,6 +131,32 @@ test('an interrupted Codex package swap restores the verified backup before the 
     })
     assert.equal(await readFile(join(current, 'package.json'), 'utf8'), manifest)
     await assert.rejects(readFile(join(backup, 'package.json'), 'utf8'), { code: 'ENOENT' })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('an obsolete Codex backup cannot make the next interrupted swap ambiguous', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'codex-npm-sequential-swaps-')))
+  try {
+    const current = join(root, 'codex')
+    const previousStage = await mkdtemp(join(root, '.desktop-codex-update-'))
+    const previousBackup = join(previousStage, 'previous-package')
+    const manifest = (version: string) => JSON.stringify({ name: '@openai/codex', version })
+    await mkdir(current)
+    await mkdir(previousBackup)
+    await writeFile(join(current, 'package.json'), manifest('0.172.0'))
+    await writeFile(join(previousBackup, 'package.json'), manifest('0.171.0'))
+    assert.equal(await retirePreviousCodexPackages(current), true)
+    await assert.rejects(readFile(join(previousBackup, 'package.json'), 'utf8'), { code: 'ENOENT' })
+
+    const laterStage = await mkdtemp(join(root, '.desktop-codex-update-'))
+    await rename(current, join(laterStage, 'previous-package'))
+    await recoverInterruptedCodexSwap(current, async (folder) => {
+      const saved = JSON.parse(await readFile(join(folder, 'package.json'), 'utf8')) as { version: string }
+      return `codex-cli ${saved.version}`
+    })
+    assert.equal(await readFile(join(current, 'package.json'), 'utf8'), manifest('0.172.0'))
   } finally {
     await rm(root, { recursive: true, force: true })
   }
