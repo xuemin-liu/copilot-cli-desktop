@@ -38,6 +38,8 @@ export interface RestoredTab {
   sessionPermissionMode?: SessionPermissionMode
   sideChat?: true
   sideParentSessionId?: string
+  /** A Claude Code side chat's source session: it forks from it again while its own session is not stored yet. */
+  sideForkSourceId?: string
   /** Whether the session was started in its own Git worktree. Absent in config files written by older releases. */
   launchWorktree?: boolean
   /** The existing linked worktree the session was started in, when it was. Checked again before every launch. */
@@ -74,7 +76,8 @@ export interface DesktopSessionTab {
   id: string
   title: string
   /** Set when the tab runs another CLI (Claude Code, Codex CLI) instead of Copilot: a terminal for it in the project
-   * folder, without the desktop's Copilot features (permission presets, meetings as a tab, side chats, tasks). Saved. */
+   * folder, without the desktop's Copilot features (permission presets, meetings as a tab, tasks). Claude Code and Codex
+   * tabs can fork a side chat. Saved. */
   cli?: OtherCli
   /** For a non-Copilot tab: the permission/model settings this session launches with, snapshotted from the profile
    * at creation and reused verbatim on restart/restore. Absent for Copilot tabs and pre-feature saved tabs. */
@@ -109,6 +112,8 @@ export interface DesktopSessionTab {
   /** Restricted fork; preserved even when its parent tab is closed. */
   sideChat?: true
   sideParentTabId?: string
+  /** A Claude Code side chat's source session: it forks from it again while its own session is not stored yet. Saved. */
+  sideForkSourceId?: string
   canFork?: boolean
   /** Last local lifecycle, output, or user-activation activity for sidebar ordering. */
   lastActivityAt: number

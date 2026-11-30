@@ -142,7 +142,7 @@ import {
   type CopilotProviderConfig,
 } from './provider-config.js'
 import { PtySession, type PtySessionExit } from './pty-session.js'
-import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionStored, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
+import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
 import { createOtherCliCache } from './agent-cli-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
@@ -198,7 +198,8 @@ import {
   MEETING_REVIEWER_BRIEF_FILE, MeetingReviewerError, MeetingReviewerRegistry, meetingCopilotPrimer, meetingSeatStallReason, meetingReviewerBrief, meetingReviewerConsentDetail, meetingReviewerPromptLine,
   type MeetingReviewerGroup, type MeetingReviewerSeat,
 } from './meeting-reviewers.js'
-import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, validateOtherCliConfig, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
+import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
@@ -232,7 +233,10 @@ import { MeetingGrants, type GrantAnswer, type GrantQuestion } from './meeting-g
 import { hostPath, isSameOrInside, samePath } from './host-path.js'
 import { desktopPosixPath } from './posix-executables.js'
 import { linuxAutostartEnabled, setLinuxAutostart } from './linux-autostart.js'
-import { sideChatProfile, SIDE_CHAT_PERMISSION_WARNING } from './side-chat.js'
+import {
+  assertSideChatFlags, CLAUDE_SIDE_CHAT_ARGS, isSideChatOtherCli, otherCliSideChatWarning, sideChatProfile, SIDE_CHAT_PERMISSION_WARNING,
+  type SideChatOtherCli,
+} from './side-chat.js'
 import { resolveCopilotBinary, withCopilotPathAdditions } from './resolve-copilot.js'
 import { buildResumeArgs, isResumeMode, type ResumeMode } from './resume-args.js'
 import {
@@ -1883,6 +1887,7 @@ function persistProfileTabs(): void {
             : {}),
           ...(tab.sideChat ? { sideChat: true as const } : {}),
           ...(parentSessionId ? { sideParentSessionId: parentSessionId } : {}),
+          ...(tab.sideChat && tab.sideForkSourceId ? { sideForkSourceId: tab.sideForkSourceId } : {}),
         }
       }).concat(unrestoredProfileTabs.get(profile.id) ?? [])
   }
@@ -3045,6 +3050,16 @@ async function listSessionClis(): Promise<SessionCliChoice[]> {
 /** Session ids already given to a Codex or Antigravity tab, so two new tabs in one folder never take the same one. */
 const claimedOtherCliSessions = new Set<string>()
 
+/**
+ * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
+ * the fork before it answers its id, so until the id is claimed a regular tab's search must not take it.
+ */
+const pendingCodexSideForks = new Map<string, number>()
+
+function codexSideForkPending(forkedFromId: string): boolean {
+  return pendingCodexSideForks.has(forkedFromId.toLowerCase())
+}
+
 function claimOtherCliSession(id: string): boolean {
   if (claimedOtherCliSessions.has(id) || tabsState.tabs.some((tab) => tab.lastSessionId === id)) return false
   claimedOtherCliSessions.add(id)
@@ -3184,26 +3199,152 @@ function setOtherCliBlocked(tabId: string, fields: IncompatibleField[] | null): 
 }
 
 /**
+ * The environment of another CLI's processes. A side chat gets no PR workflow helpers: like a Copilot side chat, it only
+ * reads and discusses.
+ */
+function otherCliEnvironment(cli: OtherCli, resolution: AgentCliResolution, sideChat: boolean, extraEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const prWorkflows = bundledPrWorkflows()
+  const env = withNativeCliUpdatePreference(cli, desktopConfig, {
+    ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
+    ...(extraEnv ?? {}),
+    ...(sideChat ? {} : { COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools, COPILOT_DESKTOP_PR_STATE: prWorkflows.state }),
+  })
+  if (sideChat) {
+    // Not even ones the desktop itself inherited: emptied rather than left out, since a session's environment is laid
+    // over the desktop's own.
+    env.COPILOT_DESKTOP_PR_TOOLS = ''
+    env.COPILOT_DESKTOP_PR_STATE = ''
+  }
+  return env
+}
+
+/** Whether a main tab of this CLI offers to fork a side chat. */
+function otherCliCanFork(cli: OtherCli): boolean {
+  return isSideChatOtherCli(cli)
+}
+
+/**
+ * The root flags of a side chat of another CLI, built the same way for its fork, its first launch, a restart and a
+ * restore: the parent's model and effort, never its approval or sandbox settings, then the CLI's read-only
+ * restrictions. No meeting-tools address: a side chat only reads and discusses.
+ */
+async function otherCliSideChatArgs(cli: SideChatOtherCli, resolution: AgentCliResolution, config: PerCliConfig | undefined, cwd: string): Promise<string[]> {
+  assertSideChatFlags(cli, await otherCliHelp(resolution))
+  const configArgs = await otherCliLaunchArgs(cli, resolution, otherCliModelSelection(config))
+  if (cli === 'claude') return [...configArgs, ...CLAUDE_SIDE_CHAT_ARGS]
+  return codexSideChatRootArgs(resolution, configArgs, cwd, otherCliEnvironment(cli, resolution, true))
+}
+
+/**
+ * The folder a side chat of another CLI runs in: its parent's (or its own saved) worktree while that is still one of the
+ * project's, else the project folder. A worktree that is gone refuses: the CLI files the session under the folder it ran
+ * in, so another folder would not find it.
+ */
+async function otherCliSideChatFolder(profile: WorkspaceProfile, worktreePath: string | undefined): Promise<{ cwd: string; worktree: string | null }> {
+  if (!worktreePath) return { cwd: profile.path, worktree: null }
+  const linked = await resolveLinkedWorktree(profile.path, worktreePath)
+  if (!linked) throw new Error(`This side chat's worktree no longer exists: ${worktreePath}`)
+  return { cwd: linked.root, worktree: linked.root }
+}
+
+/**
+ * Checks that `sessionId` is stored by the CLI and ran in `cwd`. `role` names it in the refusal. Answers whether it is
+ * stored; a session that ran elsewhere, or whose folder cannot be read, throws.
+ */
+async function otherCliSessionInFolder(cli: SideChatOtherCli, sessionId: string, cwd: string, role: string): Promise<boolean> {
+  const folder = cli === 'claude' ? await claudeSessionCwd(sessionId) : await codexSessionCwd(sessionId)
+  if (folder === undefined) return false
+  if (folder === null) throw new Error(`Could not read which folder ${role} ${sessionId} ran in.`)
+  if (!samePath(folder, cwd)) throw new Error(`${role[0]!.toUpperCase()}${role.slice(1)} ${sessionId} ran in ${folder}, not in ${cwd}.`)
+  return true
+}
+
+/** What `startOtherCliTab` needs to open a side chat of another CLI, prepared by `forkOtherCliSideChat`. */
+interface OtherCliSideChatStart {
+  parentTabId: string
+  resolution: AgentCliResolution
+  /** From `otherCliSideChatArgs`, for this resolution and folder. */
+  launchArgs: string[]
+  /** The side chat's own session: the new id a Claude Code fork takes, or the id of the Codex fork already made. */
+  sessionId: string
+  /** Claude Code only: the stored session it forks from at launch. */
+  forkFrom?: string
+  /** The parent's model and effort. */
+  config?: PerCliConfig
+}
+
+/** Refuses a side chat whose parent tab was closed, or already has one, while the fork was being prepared. */
+function assertSideChatParent(parentTabId: string): void {
+  if (!tabsState.tabs.some((tab) => tab.id === parentTabId)) throw new Error('The main session was closed before its side chat opened')
+  if (tabsState.tabs.some((tab) => tab.sideParentTabId === parentTabId)) throw new Error('This session already has a side chat. Close it before creating another fork.')
+}
+
+/**
+ * Forks a Claude Code or Codex main tab's stored session into a side chat beside it. The source must be stored and have
+ * run in the folder the side chat runs in (its parent's worktree, when it has one). A Codex fork is made first, through
+ * its app server, so the side chat knows its session id before it starts; Claude Code forks at launch into an id the
+ * desktop gives it.
+ */
+async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOtherCli, sourceSessionId: string, title: string): Promise<DesktopState> {
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === parent.workspaceProfileId)
+  if (!profile) throw new Error('This session workspace is no longer available')
+  const label = sessionCliLabel(cli)
+  const { cwd, worktree } = await otherCliSideChatFolder(profile, parent.launchWorktreePath)
+  if (!await otherCliSessionInFolder(cli, sourceSessionId, cwd, 'session')) {
+    throw new Error(`${label} has not stored session ${sourceSessionId} yet. Send a prompt in it first.`)
+  }
+  const resolution = await otherCliLaunchResolution(cli)
+  if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
+  const config = otherCliModelSelection(parent.otherCliConfig)
+  const launchArgs = await otherCliSideChatArgs(cli, resolution, config, cwd)
+  if (shuttingDown()) throw new Error('The app is shutting down or updating')
+  assertSideChatParent(parent.id)
+  let sessionId: string
+  if (cli === 'codex') {
+    const source = sourceSessionId.toLowerCase()
+    pendingCodexSideForks.set(source, (pendingCodexSideForks.get(source) ?? 0) + 1)
+    try {
+      sessionId = await forkCodexThread(resolution, launchArgs, cwd, otherCliEnvironment(cli, resolution, true), sourceSessionId)
+      claimOtherCliSession(sessionId.toLowerCase())
+    } finally {
+      const left = (pendingCodexSideForks.get(source) ?? 1) - 1
+      if (left > 0) pendingCodexSideForks.set(source, left)
+      else pendingCodexSideForks.delete(source)
+    }
+  } else {
+    sessionId = randomUUID()
+  }
+  const sessionTitle = title.trim().slice(0, 120) || `Side: ${parent.title}`.slice(0, 120)
+  try {
+    return await startOtherCliTab(profile, cli, sessionTitle, worktree, {
+      privateOverrides: parent.privateOverrides === true,
+      side: { parentTabId: parent.id, resolution, launchArgs, sessionId, ...(cli === 'claude' ? { forkFrom: sourceSessionId } : {}), ...(config ? { config } : {}) },
+    }, null)
+  } catch (error) {
+    if (cli !== 'codex') throw error
+    // Like a Copilot fork: the copied conversation is kept, and named so it can be resumed by hand.
+    throw new Error(`Fork ${sessionId} was saved, but its side terminal could not open: ${error instanceof Error ? error.message : String(error)}. Resume that ID to recover it.`)
+  }
+}
+
+/**
  * The process for a tab that runs another CLI: its own terminal UI in `cwd`, with the desktop's own environment and none
  * of Copilot's credentials, helpers or flags. `sessionId` is the CLI's session id when the tab has one; `stored` says
  * whether the CLI can resume it.
  */
 function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cwd: string, sessionId: string | null, stored: boolean,
-  configArgs: string[], dimensions?: { cols: number; rows: number }, extraEnv?: Record<string, string>): PtySession {
-  const prWorkflows = bundledPrWorkflows()
-  const env = withNativeCliUpdatePreference(cli, desktopConfig, {
-    ...withCopilotPathAdditions(process.env, resolution.pathAdditions),
-    ...(extraEnv ?? {}),
-    COPILOT_DESKTOP_PR_TOOLS: prWorkflows.tools,
-    COPILOT_DESKTOP_PR_STATE: prWorkflows.state,
-  })
+  configArgs: string[], dimensions?: { cols: number; rows: number }, extraEnv?: Record<string, string>,
+  side?: { forkFrom?: string }): PtySession {
+  const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
   return new PtySession({
     file: resolution.command,
     // The descriptor's permission/model flags are global options; the resume/session-id args (a bare Codex `resume`
     // subcommand, Claude's --session-id/--resume) follow them.
-    args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, { id: knownId, stored: resuming })],
+    args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, {
+      id: knownId, stored: resuming, ...(side?.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {}),
+    })],
     cwd,
     env,
     spawnPty: spawnNodePty,
@@ -3215,6 +3356,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,
       claim: claimOtherCliSession,
+      skipFork: codexSideForkPending,
     }) } : {}),
     ...(cli === 'antigravity' && knownId === null ? { sessionIdDiscovery: new AntigravitySessionDiscovery({
       root: antigravityDataRoot(env), cwd,
@@ -3230,12 +3372,14 @@ async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { privateOverrides?: boolean; authorizeAutomatic?: () => boolean },
+  options: { privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart },
   onCreated: ((tabId: string) => void) | null,
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
+  const side = options.side
   // Snapshot the workspace's settings for this CLI now, so a later profile edit never changes how this tab relaunches.
-  const otherCliConfig = profile.otherCli?.[cli]
+  // A side chat keeps only its parent's model and effort.
+  const otherCliConfig = side ? side.config : profile.otherCli?.[cli]
   const cwd = worktreeRoot ?? profile.path
   const id = `tab-${nextTabSequence++}`
   pendingSessionCreations++
@@ -3245,12 +3389,18 @@ async function startOtherCliTab(
   let quotaSkipReason: StatusLineBridgeSkipReason | null = null
   const meetingTag = newMeetingTabTag()
   try {
+    if (side) {
+      // Prepared by the fork: the restricted flags, checked against this resolution. No meeting tools or status line.
+      resolution = side.resolution
+      configArgs = side.launchArgs
+    } else {
     resolution = await otherCliLaunchResolution(cli)
     if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
     configArgs = await otherCliLaunchArgs(cli, resolution, otherCliConfig)
     // Before the checks below: they must hold after this wait too, or two launches could both pass the tab limit.
     configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
-    if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+    }
+    if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
       if (!desktopConfig.showCliUsage) {
         quotaSkipReason = 'disabled'
       } else {
@@ -3284,6 +3434,7 @@ async function startOtherCliTab(
     if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
+    if (side) assertSideChatParent(side.parentTabId)
   } catch (error) {
     if (quotaSpawn) {
       quotaSpawn.retireToken()
@@ -3292,10 +3443,14 @@ async function startOtherCliTab(
     throw error
   }
 
-  // Claude Code takes the id of a new session. The other CLIs pick their own ids.
+  // Claude Code takes the id of a new session. The other CLIs pick their own ids. A Codex side chat resumes the fork it
+  // was given; a Claude Code one forks at launch into its own new id.
   let session: PtySession
   try {
-    session = createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, undefined, quotaSpawn?.envAdditions)
+    session = side
+      ? createOtherCliSession(cli, resolution, cwd, side.sessionId, side.forkFrom === undefined, configArgs, undefined, undefined,
+        side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {})
+      : createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, undefined, quotaSpawn?.envAdditions)
     tabsState = createTab(tabsState, {
       id,
       title: titleOverride?.trim().slice(0, 120) || label,
@@ -3305,15 +3460,20 @@ async function startOtherCliTab(
       workspaceProfileId: profile.id,
       sessionPermissionPreset: null,
       sessionPermissionMode: null,
-      permissionWarning: null,
+      permissionWarning: side && isSideChatOtherCli(cli) ? otherCliSideChatWarning(cli) : null,
       remote: false,
       cliVersion: resolution.version,
       lastSessionId: session.lastSessionId,
       privateOverrides: options.privateOverrides ?? desktopConfig.browserOverrides === 'private',
-      canFork: false,
+      canFork: side ? false : otherCliCanFork(cli),
       launchWorktree: false,
       ...(worktreeRoot ? { launchWorktreePath: worktreeRoot } : {}),
       autoTitle: false,
+      ...(side ? {
+        sideChat: true as const,
+        sideParentTabId: side.parentTabId,
+        ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}),
+      } : {}),
     }, desktopConfig.maxSessionTabs)
   } catch (error) {
     if (quotaSpawn) {
@@ -3322,7 +3482,7 @@ async function startOtherCliTab(
     }
     throw error
   }
-  meetingTabTags.set(meetingTag, id)
+  if (!side) meetingTabTags.set(meetingTag, id)
   if (quotaSpawn) {
     activeQuotaSpawns.set(id, quotaSpawn)
     const ownedSpawn = quotaSpawn
@@ -3334,7 +3494,7 @@ async function startOtherCliTab(
   managedTabs.set(id, { session })
   cliQuotaService?.noteRegularTabOpened(
     cli,
-    cli === 'claude' || cli === 'antigravity' ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
+    !side && (cli === 'claude' || cli === 'antigravity') ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
   )
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
@@ -3395,10 +3555,13 @@ async function forkSideChat(tabId: string, sourceSessionId: string, title: strin
   const operation = queueTabTransition(tabId, async () => {
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
-    if (!tab || tab.remote || tab.sideChat || tab.cli || tab.tempReviewer || tab.reviewer) throw new Error('Select a local main Copilot session to fork into a side chat')
+    if (!tab || tab.remote || tab.sideChat || (tab.cli && !isSideChatOtherCli(tab.cli)) || tab.tempReviewer || tab.reviewer) {
+      throw new Error('Select a local main Copilot, Claude Code or Codex session to fork into a side chat')
+    }
     const existing = tabsState.tabs.find((candidate) => candidate.sideParentTabId === tabId)
     if (existing) throw new Error('This session already has a side chat. Close it before creating another fork.')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error('Close a session tab before opening a side chat')
+    if (tab.cli && isSideChatOtherCli(tab.cli)) return await forkOtherCliSideChat(tab, tab.cli, sourceSessionId, title)
     const sourceProfile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId)
     if (!sourceProfile || !state.resolution) throw new Error('This session workspace is no longer available')
     const profile = sideChatProfile(sourceProfile, copilotCapabilities)
@@ -7891,24 +8054,33 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     if (tab.cli) {
       // Another CLI: the same program in the same folder, resuming its own session when it stored one.
       const cli = tab.cli
+      // A side chat relaunches with its restrictions every time, and only in the folder its session is filed under.
+      const sideCli = tab.sideChat ? (isSideChatOtherCli(cli) ? cli : null) : undefined
+      if (sideCli === null) throw new Error(`A ${sessionCliLabel(cli)} side chat cannot be started`)
+      if (sideCli === 'codex' && !(managed?.session.lastSessionId ?? tab.lastSessionId)) {
+        throw new Error('This Codex side chat has no saved session. Close it and fork a new one.')
+      }
       const resolution = await otherCliLaunchResolution(cli)
       if (resolution.version === null) throw new Error(resolution.error ?? `${sessionCliLabel(cli)} is not available`)
-      const linked = tab.launchWorktreePath ? await resolveLinkedWorktree(savedProfile.path, tab.launchWorktreePath) : null
-      const gone = !linked && !!tab.launchWorktreePath
+      const sideFolder = sideCli ? await otherCliSideChatFolder(savedProfile, tab.launchWorktreePath) : null
+      const linked = !sideFolder && tab.launchWorktreePath ? await resolveLinkedWorktree(savedProfile.path, tab.launchWorktreePath) : null
+      const gone = !sideFolder && !linked && !!tab.launchWorktreePath
       if (gone) void writeAppLog(`A session's worktree is no longer one of the project's; it restarts in the project folder: ${tab.launchWorktreePath}`).catch(() => {})
-      const cwd = linked?.root ?? savedProfile.path
+      const cwd = sideFolder?.cwd ?? linked?.root ?? savedProfile.path
       // Build the permission/model args from the tab's own saved snapshot (never the profile's current settings) and
       // check them against the resolved binary BEFORE stopping the live process, so a saved value this installation
       // cannot apply leaves the session running and names the fields the user can clear.
       let configArgs: string[]
       try {
-        configArgs = await otherCliLaunchArgs(cli, resolution, tab.otherCliConfig)
+        configArgs = sideCli
+          ? await otherCliSideChatArgs(sideCli, resolution, tab.otherCliConfig, cwd)
+          : await otherCliLaunchArgs(cli, resolution, tab.otherCliConfig)
       } catch (error) {
         if (error instanceof OtherCliSettingsError) setOtherCliBlocked(tabId, error.fields)
         throw error
       }
       setOtherCliBlocked(tabId, null)
-      configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
+      if (!sideCli) configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
       stopRequested = true
       cancelHeldInput(tabId)
       if (managed) await managed.session.stop()
@@ -7920,15 +8092,44 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         cliQuotaService?.noteRegularTabExited(cli, tabId)
       }
       const sessionId = managed?.session.lastSessionId ?? tab.lastSessionId ?? null
+      const failStopped = (error: unknown): never => {
+        managedTabs.delete(tabId)
+        tabsState = setTabStatus(tabsState, tabId, 'crashed')
+        tabsState = setTabProcessId(tabsState, tabId, null)
+        cliQuotaService?.noteRegularTabExited(cli, tabId)
+        syncTabState()
+        broadcastState()
+        throw error
+      }
       // Codex ids are only ever read from its store. Claude Code and Antigravity store a conversation with its first prompt.
-      const stored = sessionId !== null && (
-        cli === 'codex'
-        || (cli === 'claude' && await claudeSessionStored(sessionId))
-        || (cli === 'antigravity' && await antigravitySessionStored(sessionId))
-      )
+      let stored: boolean
+      let forkFrom: string | undefined
+      if (sideCli === 'claude') {
+        // A Claude Code side chat that was never used forks again into the same id; once stored, it resumes it. Its
+        // session must have run here: forking into an id that is stored elsewhere would not be a resume.
+        try {
+          if (!sessionId) throw new Error('This Claude Code side chat has no session id. Close it and fork a new one.')
+          stored = await otherCliSessionInFolder('claude', sessionId, cwd, 'this side chat\'s session')
+          if (!stored) {
+            const source = tab.sideForkSourceId
+            if (!source || !await otherCliSessionInFolder('claude', source, cwd, 'its source session')) {
+              throw new Error('This Claude Code side chat was never used and its source session is no longer stored. Close it and fork a new one.')
+            }
+            forkFrom = source
+          }
+        } catch (error) {
+          return failStopped(error)
+        }
+      } else {
+        stored = sessionId !== null && (
+          cli === 'codex'
+          || (cli === 'claude' && await claudeSessionStored(sessionId))
+          || (cli === 'antigravity' && await antigravitySessionStored(sessionId))
+        )
+      }
       let quotaSpawn: PreparedStatusLineSpawn | null = null
       let quotaSkipReason: StatusLineBridgeSkipReason | null = null
-      if ((cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
+      if (!sideCli && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
         if (!desktopConfig.showCliUsage) {
           quotaSkipReason = 'disabled'
         } else {
@@ -7954,7 +8155,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       const dimensions = terminalSizes.get(tabId) ?? managed?.session.dimensions
       let replacement: PtySession
       try {
-        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions, quotaSpawn?.envAdditions)
+        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions, quotaSpawn?.envAdditions,
+          sideCli ? (forkFrom !== undefined ? { forkFrom } : {}) : undefined)
       } catch (error) {
         if (quotaSpawn) {
           quotaSpawn.retireToken()
@@ -7985,11 +8187,15 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       }) }
       sessionWorktreeGitDirs.delete(tabId)
       tabsState = setTabStatus(tabsState, tabId, 'starting')
-      tabsState = setTabLaunchConfig(tabsState, tabId, { cliVersion: resolution.version, sessionPermissionPreset: null, sessionPermissionMode: null, permissionWarning: null, canFork: false })
+      tabsState = setTabLaunchConfig(tabsState, tabId, {
+        cliVersion: resolution.version, sessionPermissionPreset: null, sessionPermissionMode: null,
+        permissionWarning: sideCli ? otherCliSideChatWarning(sideCli) : null,
+        canFork: sideCli ? false : otherCliCanFork(cli),
+      })
       tabsState = setTabSessionId(tabsState, tabId, replacement.lastSessionId)
       cliQuotaService?.noteRegularTabOpened(
         cli,
-        cli === 'claude' || cli === 'antigravity' ? { tabId, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
+        !sideCli && (cli === 'claude' || cli === 'antigravity') ? { tabId, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
       )
       syncTabState()
       broadcastState()
@@ -8186,7 +8392,10 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
     ? tabsState.tabs.find((tab) => tab.workspaceProfileId === profile.id && !tab.sideChat && tab.lastSessionId === candidate.sideParentSessionId)
     : undefined
   if (candidate.cli) {
-    // Another CLI's tab: no Copilot permission, name or side chat to restore, and its folder is the one it started in.
+    // Another CLI's tab: no Copilot permission or name to restore, and its folder is the one it started in. A side chat
+    // keeps its restriction notice and its pairing; a saved side chat of a CLI that cannot run one was dropped on load.
+    const sideCli = candidate.sideChat && isSideChatOtherCli(candidate.cli) ? candidate.cli : null
+    if (candidate.sideChat && !sideCli) throw new Error(`A ${sessionCliLabel(candidate.cli)} side chat cannot be restored`)
     tabsState = addDormantTab(tabsState, {
       id,
       title: candidate.title.trim().slice(0, 120) || sessionCliLabel(candidate.cli),
@@ -8197,17 +8406,22 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab)
       lastSessionId: candidate.lastSessionId,
       sessionPermissionPreset: null,
       sessionPermissionMode: null,
-      permissionWarning: null,
+      permissionWarning: sideCli ? otherCliSideChatWarning(sideCli) : null,
       remote: false,
       cliVersion: null,
-      canFork: false,
+      canFork: sideCli ? false : otherCliCanFork(candidate.cli),
       privateOverrides: candidate.privateOverrides === true,
       launchWorktree: false,
       ...(candidate.launchWorktreePath ? { launchWorktreePath: candidate.launchWorktreePath } : {}),
       autoTitle: false,
+      ...(sideCli ? {
+        sideChat: true as const,
+        ...(parent && !tabsState.tabs.some((tab) => tab.sideParentTabId === parent.id) ? { sideParentTabId: parent.id } : {}),
+        ...(sideCli === 'claude' && candidate.sideForkSourceId ? { sideForkSourceId: candidate.sideForkSourceId } : {}),
+      } : {}),
     }, MAX_MAX_SESSION_TABS)
     profilesWithSessionTabs.add(profile.id)
-    if (candidate.cli === 'claude' || candidate.cli === 'antigravity') {
+    if (!sideCli && (candidate.cli === 'claude' || candidate.cli === 'antigravity')) {
       cliQuotaService?.noteStatusLineTabRestored(candidate.cli)
     }
     return id

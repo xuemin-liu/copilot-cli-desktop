@@ -219,8 +219,13 @@ export async function codexAcceptsMcpOverride(
  * name their own sessions, so a new one gets no id (it is read from the CLI's session store later) and a stored one is
  * resumed by id.
  */
-export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; stored: boolean }): string[] {
+export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; stored: boolean; forkFrom?: string }): string[] {
   if (session.id !== null && !UUID.test(session.id)) throw new Error('Invalid session id')
+  if (session.forkFrom !== undefined) {
+    // Only Claude Code forks at launch, into the new id it is given. A Codex side chat is forked before it starts.
+    if (cli !== 'claude' || session.id === null || session.stored || !UUID.test(session.forkFrom)) throw new Error('Invalid session fork')
+    return ['--resume', session.forkFrom, '--fork-session', '--session-id', session.id]
+  }
   if (cli === 'claude') {
     if (session.id === null) return []
     return session.stored ? ['--resume', session.id] : ['--session-id', session.id]
@@ -278,6 +283,76 @@ export async function claudeSessionStored(sessionId: string, env: NodeJS.Process
     try { await access(join(projects, folder, `${sessionId}.jsonl`)); return true } catch { /* not in this project */ }
   }
   return false
+}
+
+const SESSION_HEAD_BYTES = 1024 * 1024
+
+/**
+ * The folder a stored Claude Code session ran in: the `cwd` of the first record of `<id>.jsonl` that has one (records
+ * such as `summary` have none). Undefined when the session is not stored; null when it is, but no folder could be read
+ * from its first megabyte. Everything read is data Claude Code wrote.
+ */
+export async function claudeSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
+  if (!UUID.test(sessionId)) return undefined
+  const projects = join(claudeConfigRoot(env), 'projects')
+  let folders: string[]
+  try { folders = await readdir(projects) } catch { return undefined }
+  for (const folder of folders) {
+    const head = await readHead(join(projects, folder, `${sessionId}.jsonl`), SESSION_HEAD_BYTES)
+    if (head === undefined) continue
+    for (const line of head.split('\n')) {
+      let record: unknown
+      try { record = JSON.parse(line) } catch { continue }
+      const cwd = (record as { cwd?: unknown } | null)?.cwd
+      if (typeof cwd === 'string' && cwd.length > 0) return cwd
+    }
+    return null
+  }
+  return undefined
+}
+
+/** The first `bytes` of a file as text; undefined when it cannot be opened. */
+async function readHead(path: string, bytes: number): Promise<string | undefined> {
+  let handle
+  try {
+    handle = await open(path, 'r')
+    const buffer = Buffer.alloc(bytes)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    return buffer.subarray(0, bytesRead).toString('utf8')
+  } catch {
+    return undefined
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
+/**
+ * The folder a stored Codex session ran in, from the `session_meta` record that heads its rollout, which Codex files as
+ * `<root>/YYYY/MM/DD/rollout-<time>-<id>.jsonl`. Undefined when no rollout has the id; null when one does, but its
+ * folder could not be read.
+ */
+export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
+  if (!UUID.test(sessionId)) return undefined
+  const id = sessionId.toLowerCase()
+  const root = codexSessionsRoot(env)
+  const children = async (folder: string): Promise<string[]> => {
+    try { return (await readdir(folder)).sort().reverse() } catch { return [] }
+  }
+  for (const year of await children(root)) {
+    if (!/^\d{4}$/.test(year)) continue
+    for (const month of await children(join(root, year))) {
+      if (!/^\d{2}$/.test(month)) continue
+      for (const day of await children(join(root, year, month))) {
+        if (!/^\d{2}$/.test(day)) continue
+        const folder = join(root, year, month, day)
+        const name = (await children(folder)).find((file) => ROLLOUT.exec(file)?.[1]?.toLowerCase() === id)
+        if (!name) continue
+        const meta = await rolloutMeta(join(folder, name))
+        return meta ? meta.cwd : null
+      }
+    }
+  }
+  return undefined
 }
 
 interface AntigravitySummaryRow {
@@ -382,6 +457,8 @@ export interface CodexDiscoveryOptions {
   cwd: string
   /** Called with a matching session's id; false when another tab already has it, and the search goes on. */
   claim(sessionId: string): boolean
+  /** True for a fork of this (lower-case) session that the desktop is making for a side chat right now: never taken. */
+  skipFork?(forkedFromId: string): boolean
   now?(): number
   sleep?(ms: number): Promise<void>
   pollMs?: number
@@ -410,23 +487,25 @@ async function rolloutFiles(root: string, time: number): Promise<string[]> {
   return files
 }
 
-/** The cwd in the `session_meta` record that heads a rollout file; undefined while the record is not written yet. */
-async function rolloutCwd(path: string): Promise<string | null | undefined> {
-  let handle
+/**
+ * The cwd in the `session_meta` record that heads a rollout file, and whether that record names a session it was forked
+ * from; undefined while the record is not written yet, null when it has no readable cwd. Only the first record is read,
+ * so a later record copied from another session cannot count.
+ */
+async function rolloutMeta(path: string): Promise<{ cwd: string; forkedFrom: string | null } | null | undefined> {
+  const head = await readHead(path, HEAD_BYTES)
+  if (head === undefined) return undefined
+  const newline = head.indexOf('\n')
+  const first = newline === -1 ? head : head.slice(0, newline)
+  if (!first.includes('"session_meta"')) return newline === -1 ? undefined : null
+  const match = /"cwd":("(?:[^"\\]|\\.)*")/.exec(first)
+  if (!match) return newline === -1 ? undefined : null
   try {
-    handle = await open(path, 'r')
-    const buffer = Buffer.alloc(HEAD_BYTES)
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
-    const head = buffer.subarray(0, bytesRead).toString('utf8')
-    if (!head.includes('"session_meta"')) return head.includes('\n') ? null : undefined
-    const match = /"cwd":("(?:[^"\\]|\\.)*")/.exec(head)
-    if (!match) return head.includes('\n') ? null : undefined
     const cwd: unknown = JSON.parse(match[1]!)
-    return typeof cwd === 'string' ? cwd : null
+    const forkedFrom = /"forked_from_id":"([^"]+)"/.exec(first)?.[1]?.toLowerCase() ?? null
+    return typeof cwd === 'string' ? { cwd, forkedFrom } : null
   } catch {
-    return undefined
-  } finally {
-    await handle?.close().catch(() => {})
+    return null
   }
 }
 
@@ -465,10 +544,13 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
       if (this.cancelled) break
       for (const file of await rolloutFiles(this.options.root, this.now())) {
         if (this.before.has(file) || this.rejected.has(file)) continue
-        const cwd = await rolloutCwd(file)
-        if (cwd === undefined) continue
+        const meta = await rolloutMeta(file)
+        if (meta === undefined) continue
         const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
-        if (cwd === null || !id || !samePath(cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+        // While the desktop is forking the same session for a side chat, a fork of it waits: once the side chat has
+        // claimed its own fork, that one is refused by `claim` and any other (a `/fork` made in this tab) is this tab's.
+        if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
+        if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
         return this.cancelled ? null : id
       }
     }
