@@ -723,7 +723,8 @@ export class ProjectToolService {
     const value = request as Record<string, unknown>, project = this.project(profileId)
     const owner = actor ? actor.ownerId : project.ownerId
     // Retained terminal components keep their buffers and sizes across panel switches.
-    const backgroundRead = !actor && (value.action === 'read' || value.action === 'resize')
+    const layoutResize = !actor && value.action === 'resize'
+    const backgroundRead = (!actor && value.action === 'read') || layoutResize
     const allowed = (tab: ToolTab): boolean => backgroundRead || (tab.ownerId ? tab.ownerId === owner
       : !actor || (actor.workspaceAccess ?? (owner !== undefined && owner === this.foreground(profileId))))
     if (this.releasing.has(owner ?? '')) throw new Error('Session tools are closing')
@@ -743,6 +744,8 @@ export class ProjectToolService {
     }
     if (typeof value.id !== 'string') throw new Error('A terminal ID is required')
     const tab = this.terminalTab(profileId, value.id)
+    // A fit from a retained view can arrive after its terminal has already closed.
+    if (!tab && layoutResize) return { ok: true }
     if (!tab || !allowed(tab)) throw new Error('Terminal does not belong to this session or workspace')
     if (value.action === 'broadcast') {
       if (!project.broadcast || !project.visible || this.shownProject !== profileId || project.activeId !== tab.id) throw new Error('Broadcast is not active for this terminal')
@@ -793,7 +796,7 @@ export class ProjectToolService {
       else await this.action(profileId, { type: 'close', id: tab.id }, actor)
       return { closed: true }
     }
-    if (value.action === 'resize') this.terminals.resize(profileId, tab.id, value.cols as number, value.rows as number)
+    if (value.action === 'resize') this.terminals.resize(profileId, tab.id, value.cols as number, value.rows as number, layoutResize)
     else if (value.action === 'interrupt') this.terminals.write(profileId, tab.id, '\x03')
     else if (value.action === 'write') {
       if (typeof value.text !== 'string' || value.text.length > 64000) throw new Error('Input must be a string of at most 64000 characters')

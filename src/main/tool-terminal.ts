@@ -106,8 +106,11 @@ export class ToolTerminals {
     if (runtime.state.status !== 'running' || !runtime.pty) throw new Error('Terminal is not running')
     runtime.pty.write(text)
   }
-  resize(profileId: string, id: string, cols: number, rows: number): void {
+  resize(profileId: string, id: string, cols: number, rows: number, layoutResize = false): void {
     if (![cols, rows].every(n => Number.isInteger(n) && n >= 2 && n <= 500)) throw new Error('Invalid terminal dimensions')
+    // A saved tab can outlive its PTY while reconnecting.
+    if (layoutResize && !this.runtimes.has(id)) return
+    // A shell can change its own console grid between two identical refits.
     this.get(profileId, id).pty?.resize(cols, rows)
   }
   close(profileId: string, id: string): void {

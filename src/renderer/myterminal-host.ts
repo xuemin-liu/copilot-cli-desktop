@@ -27,6 +27,7 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
   const revisions = new Map<string, number>()
   const latestOutput = new Map<string, Snapshot>()
   const pendingOutput = new Map<string, Snapshot[]>()
+  const grids = new Map<string, { cols: number; rows: number }>()
   let terminal: Terminal | null = null
   const project = typeof window.copilotDesktop.myTerminal === 'function' ? projectTerminal(profileId) : null
   const children = new Map<string, { cursor: number; generation: string; status: string; initialized: boolean }>()
@@ -73,7 +74,11 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
     if (next.status !== prior.status && next.status === 'error') emit('error', next.error ?? 'Terminal failed', channel)
     prior.status = next.status
     if (channel === id) { cursor = prior.cursor; generation = prior.generation; status = prior.status }
-    if (becameReady) emit('ready', '', channel)
+    if (becameReady) {
+      const grid = grids.get(channel)
+      if (grid) send({ action: 'resize', ...grid }, channel)
+      emit('ready', '', channel)
+    }
   }
   const replay = (next: Snapshot, channel = id): void => {
     if (channel === id && !terminal) return
@@ -111,7 +116,7 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
         try { response = await call({ action: 'read', cursor: prior.cursor, generation: prior.generation }, channel) as Snapshot }
         catch (error) {
           const latest = await call({ action: 'read' }) as Snapshot
-          if (latest.splitId !== channel) { children.delete(channel); pendingOutput.delete(channel); continue }
+          if (latest.splitId !== channel) { disconnect(channel); continue }
           throw error
         }
         if (stopped || children.get(channel) !== prior) continue
@@ -137,13 +142,17 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
   }
   const write = (channel: string, text: string): void => send({ action: 'write', text }, channel)
   const resize = (channel: string, cols: number, rows: number): void => {
+    // xterm can fit before the first running snapshot. Keep that grid for the
+    // native PTY and resend it to a replacement process even if xterm did not resize.
+    const grid = { cols, rows }
+    grids.set(channel, grid)
     const channelStatus = channel === id ? status : children.get(channel)?.status
-    if (channelStatus === 'running') send({ action: 'resize', cols, rows }, channel)
+    if (channelStatus === 'running') send({ action: 'resize', ...grid }, channel)
   }
   // Detaching a view does not close a project-owned process. Closing its tab does.
   const disconnect = (channel?: string): void => {
     if (channel && channel !== id) {
-      children.delete(channel); pendingOutput.delete(channel)
+      children.delete(channel); pendingOutput.delete(channel); grids.delete(channel)
       topologyRevision++
     }
   }
