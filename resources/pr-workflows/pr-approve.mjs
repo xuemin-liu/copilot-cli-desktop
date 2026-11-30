@@ -129,7 +129,8 @@ async function main() {
     }
     const reviews = await forgePaginateArray(endpoint, `${repoApi}/pulls/${endpoint.prNumber}/reviews`, cred)
     const existing = Array.isArray(reviews)
-      ? reviews.find((r) => r.user?.id === actor.id && String(r.commit_id ?? '').toLowerCase() === head && r.body === body)
+      // A dismissed review no longer approves, so it is never the approval to reuse.
+      ? reviews.find((r) => r.user?.id === actor.id && String(r.commit_id ?? '').toLowerCase() === head && r.body === body && r.dismissed !== true)
       : null
     const created = existing ?? (await forgeFetchJson(endpoint, `${repoApi}/pulls/${endpoint.prNumber}/reviews`, {
       method: 'POST',
@@ -137,7 +138,7 @@ async function main() {
       body: { commit_id: head, event: 'COMMENT', body },
     })).data
     const { data: confirmed } = await forgeFetchJson(endpoint, `${repoApi}/pulls/${endpoint.prNumber}/reviews/${created.id}`, { cred })
-    if (String(confirmed.commit_id ?? '').toLowerCase() !== head || confirmed.body !== body || confirmed.user?.id !== actor.id) {
+    if (String(confirmed.commit_id ?? '').toLowerCase() !== head || confirmed.body !== body || confirmed.user?.id !== actor.id || confirmed.dismissed === true) {
       throw new Error('Gitea review approval could not be verified after posting.')
     }
     console.log(

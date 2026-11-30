@@ -974,8 +974,10 @@ export class CliQuotaService {
 
   private async refreshCodex(gen: number, ctxGen: number): Promise<void> {
     const isStale = (): boolean => this.closed || !this.enabled || gen !== this.generation || ctxGen !== this.contextGenerations.codex
-    const resolution = await this.deps.getOtherCliResolution('codex', false).catch(() => null)
+    const resolution = await this.deps.getOtherCliResolution('codex', false).catch(() => undefined)
     if (isStale()) return
+    // A lookup that could not complete says nothing about whether Codex is installed: keep what is shown.
+    if (resolution === undefined || resolution?.probeFailed) return
     if (!resolution || resolution.version === null) {
       this.snapshotVersions.codex++
       this.snapshots.codex = emptyCliQuotaSnapshot('codex', false)

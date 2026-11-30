@@ -149,6 +149,59 @@ test('CliQuotaService handles Copilot BYOK/offline/-32601, live Codex RPC supers
   })
 })
 
+test('a Codex lookup that could not complete keeps its quota; one that finds no Codex shows it not installed', async () => {
+  await withTempDir(async (dir) => {
+    let nowMs = Date.parse('2026-11-29T05:00:00.000Z')
+    const found: AgentCliResolution = { cli: 'codex', command: 'codex', prefixArgs: [], resolvedPath: 'codex', version: '1.0.0', error: null }
+    let lookup: () => Promise<AgentCliResolution | null> = async () => found
+    const svc = new CliQuotaService({
+      userDataDir: dir,
+      initialEnabled: true,
+      skipStartupDeferredRefresh: true,
+      now: () => nowMs,
+      getCopilotResolution: () => ({ kind: 'direct', command: 'copilot', prefixArgs: [], resolvedPath: 'copilot', version: '1.0.117', error: null }),
+      getCopilotEnv: async () => ({ env: { COPILOT_HOME: join(dir, 'cop') }, providerType: 'github', offline: false }),
+      getOtherCliResolution: async (cli) => cli === 'codex' ? lookup() : null,
+      hasOpenRegularTab: (cli) => cli === 'codex',
+      onChange: () => {},
+      readCodexRolloutSeed: async () => null,
+      fetchCopilotQuota: async () => ({ quotaSnapshots: {} }),
+      fetchCodexRateLimits: async () => ({
+        rateLimits: {
+          limitId: 'codex',
+          primary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: Math.floor(Date.parse('2026-12-03T00:00:00.000Z') / 1000) },
+          planType: 'prolite',
+        },
+      }),
+    })
+    await svc.start()
+    try {
+      const live = await svc.refresh('codex', { manual: true })
+      assert.equal(live.snapshots.codex.installed, true)
+      assert.equal(live.snapshots.codex.windows[0]?.usedPercent, 40)
+
+      for (const failed of [
+        async () => ({ ...found, version: null, error: 'Timed out looking for codex', probeFailed: true }),
+        async () => { throw new Error('where.exe timed out') },
+      ] satisfies (() => Promise<AgentCliResolution | null>)[]) {
+        nowMs += 60_000
+        lookup = failed
+        const kept = await svc.refresh('codex', { manual: true })
+        assert.equal(kept.snapshots.codex.installed, true, 'a failed lookup does not mark Codex not installed')
+        assert.equal(kept.snapshots.codex.windows[0]?.usedPercent, 40, 'a failed lookup keeps the windows shown')
+      }
+
+      nowMs += 60_000
+      lookup = async () => null
+      const missing = await svc.refresh('codex', { manual: true })
+      assert.equal(missing.snapshots.codex.installed, false)
+      assert.equal(missing.snapshots.codex.windows.length, 0)
+    } finally {
+      await svc.stop()
+    }
+  })
+})
+
 test('CliQuotaService decays expired windows automatically while idle and marks no-telemetry tabs', async () => {
   await withTempDir(async (dir) => {
     const startMs = Date.now()

@@ -510,6 +510,24 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
     assert.equal(approveDup.code, 0, approveDup.stderr)
     assert.equal(reviews.length, 3, 'pr-approve.mjs deduplicates matching existing approval even with host-prefixed repo arg')
 
+    // Once that approval is dismissed, approving again with the same note posts a new review instead of reusing the dismissed one,
+    // and the poller counts the new one.
+    reviews[2] = { ...reviews[2], dismissed: true }
+    const dismissedState = join(dir, 'dismissed-state.json')
+    const whileDismissed = await runNodeScript(PR_POLL, ['12', dismissedState, '--pr-url', prUrl, '--origin', gitOrigin, '--snapshot', '--require-tag', '[Claude Code]'], { env })
+    assert.equal(whileDismissed.code, 0, whileDismissed.stderr)
+    assert.equal(JSON.parse(whileDismissed.stdout).approvalForHead, false, 'a dismissed approval does not count')
+    const reapprove = await runNodeScript(PR_APPROVE, [prUrl, '12', HEAD_1, BASE_1, noteClaude, '--origin', gitOrigin], { env })
+    assert.equal(reapprove.code, 0, reapprove.stderr)
+    assert.equal(reviews.length, 4, 'a dismissed review is not reused as the approval')
+    assert.notEqual(JSON.parse(reapprove.stdout).id, reviews[2]!.id)
+    const reapproved = await runNodeScript(PR_POLL, ['12', dismissedState, '--pr-url', prUrl, '--origin', gitOrigin, '--snapshot', '--require-tag', '[Claude Code]'], { env })
+    assert.equal(reapproved.code, 0, reapproved.stderr)
+    assert.equal(JSON.parse(reapproved.stdout).approvalForHead, true, 'the new approval counts')
+    // Back to the single approval the later steps expect.
+    reviews.pop()
+    reviews[2] = { ...reviews[2], dismissed: false }
+
     // Mark watermark past review 501, then verify full-list approvalForHead STILL stays true across --mark!
     await runNodeScript(
       PR_POLL,
@@ -2006,4 +2024,129 @@ test('a remaining seat in a multi-seat run needs its own unquoted tag and exact 
   }
   assert.equal(forge.evaluateRevisionApprovals(poll).approvalForHead, true, 'legacy formal approval is allowed for an original singleton')
   assert.equal(forge.evaluateRevisionApprovals({ ...poll, requireExactReviewerTags: true }).approvalForHead, false)
+})
+
+test('Gitea: a review with 50+ inline comments is read in one request, a dismissed approval counts for nothing, and a bare PR number must match --pr-url', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pr-poll-gitea-dismissed-'))
+  const tag = '[Claude Code]'
+  // Like Gitea, the per-review comments endpoint returns every comment and ignores page and limit.
+  const manyInline = Array.from({ length: 55 }, (_, index) => ({
+    id: 1000 + index,
+    path: 'src/index.ts',
+    position: index + 1,
+    user: { id: 7, login: 'alice' },
+    body: `Non-blocking: ${tag} inline note ${index}`,
+    original_commit_id: HEAD_1,
+    created_at: '2026-11-26T00:00:30Z',
+    updated_at: '2026-11-26T00:00:30Z',
+  }))
+  const reviews: Array<Record<string, unknown>> = [
+    {
+      id: 11, state: 'COMMENT', user: { id: 7, login: 'alice' }, body: `Non-blocking: ${tag} see inline notes`, commit_id: HEAD_1,
+      comments_count: manyInline.length, submitted_at: '2026-11-26T00:00:30Z', updated_at: '2026-11-26T00:00:30Z',
+    },
+    {
+      // A formal approval a maintainer dismissed: Gitea keeps state APPROVED and sets dismissed.
+      id: 12, state: 'APPROVED', dismissed: true, user: { id: 7, login: 'alice' }, body: `Approved at ${HEAD_1} ${tag}`, commit_id: HEAD_1,
+      comments_count: 0, submitted_at: '2026-11-26T00:01:00Z', updated_at: '2026-11-26T00:02:00Z',
+    },
+  ]
+  let reviewCommentRequests = 0
+  const giteaServer = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const json = (body: unknown): void => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)) }
+    if (url.pathname === '/api/v1/version') return json({ version: '1.22.0' })
+    if (url.pathname === '/api/v1/user') return json({ id: 7, login: 'alice' })
+    if (url.pathname === '/api/v1/repos/daq/service/pulls/12') {
+      return json({
+        number: 12, state: 'open', merged: false, user: { id: 7, login: 'alice' },
+        head: { ref: 'feat/test', sha: HEAD_1, repo: { id: 99, full_name: 'daq/service' } },
+        base: { ref: 'main', sha: BASE_1, repo: { id: 99, full_name: 'daq/service' } },
+      })
+    }
+    if (url.pathname === '/api/v1/repos/daq/service/pulls/12/reviews') {
+      return json(Number(url.searchParams.get('page') ?? '1') === 1 ? reviews : [])
+    }
+    if (url.pathname === '/api/v1/repos/daq/service/pulls/12/reviews/11/comments') {
+      reviewCommentRequests++
+      return json(manyInline)
+    }
+    if (/^\/api\/v1\/repos\/daq\/service\/pulls\/12\/reviews\/\d+\/comments$/.test(url.pathname)) return json([])
+    if (url.pathname === '/api/v1/repos/daq/service/issues/12/comments') return json([])
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ message: `Not found: ${url.pathname}` }))
+  })
+
+  const port = await listenServer(giteaServer)
+  const prevGiteaTok = process.env.GITEA_TOKEN
+  const prevGiteaUrl = process.env.GITEA_URL
+  try {
+    const httpOrigin = `http://127.0.0.1:${port}`
+    const prUrl = `${httpOrigin}/daq/service/pulls/12`
+    const gitOrigin = `${httpOrigin}/daq/service.git`
+    const stateFile = join(dir, 'state.json')
+    const env = { GITEA_TOKEN: 'test-gitea-token', GITEA_URL: httpOrigin }
+
+    // A bare number that names another pull request than --pr-url is refused, not silently replaced by the URL's.
+    const conflicting = await runNodeScript(PR_POLL, ['13', stateFile, '--pr-url', prUrl, '--origin', gitOrigin, '--snapshot'], { env })
+    assert.notEqual(conflicting.code, 0)
+    assert.match(conflicting.stderr, /Conflicting pull request number and URL/)
+
+    const snap = await runNodeScript(PR_POLL, ['12', stateFile, '--pr-url', prUrl, '--origin', gitOrigin, '--snapshot', '--require-tag', tag], { env })
+    assert.equal(snap.code, 0, snap.stderr)
+    const snapJson = JSON.parse(snap.stdout)
+    assert.equal(snapJson.newInline.length, manyInline.length, 'every inline comment of the review is read')
+    assert.equal(snapJson.newInline.at(-1).id, manyInline.at(-1)!.id)
+    assert.equal(reviewCommentRequests, 1, 'the per-review comments are read once, not page after page')
+    assert.equal(snapJson.approvalForHead, false, 'a dismissed approval does not approve the head')
+    assert.equal(snapJson.approvedReview, false)
+    assert.equal(snapJson.approvalHint, false, 'a dismissed approval is not reported as a hint of one')
+    assert.deepEqual(snapJson.missingTags, [tag])
+
+    clearForgeProbeCacheForTests()
+    process.env.GITEA_TOKEN = 'test-gitea-token'
+    process.env.GITEA_URL = httpOrigin
+    reviewCommentRequests = 0
+    const endpoint = await resolveVerifiedForgeKind({ endpoint: resolveTrustedForgeEndpoint({ origin: gitOrigin, prNumber: 12, prUrl })!, projectCwd: dir, runner: null })
+    assert.equal(endpoint?.forge, 'gitea')
+    const evidence = await fetchForgePullEvidence({ endpoint: endpoint!, userDataDir: dir, projectCwd: dir, runner: null })
+    assert.equal(evidence.items.filter((item) => item.kind === 'inline').length, manyInline.length)
+    assert.equal(reviewCommentRequests, 1, 'Desktop reads the per-review comments once too')
+    const dismissed = evidence.items.find((item) => item.kind === 'review' && item.id === 12)!
+    assert.equal(dismissed.state, 'DISMISSED')
+    assert.equal(isItemExplicitApproval(dismissed, HEAD_1, BASE_1, false), false, 'Desktop does not count a dismissed approval')
+
+    // A later comment-only review that says "Approved at <head>" still approves.
+    reviews.push({
+      id: 13, state: 'COMMENT', user: { id: 7, login: 'alice' }, body: `Approved at ${HEAD_1} ${tag}`, commit_id: HEAD_1,
+      comments_count: 0, submitted_at: '2026-11-26T00:03:00Z', updated_at: '2026-11-26T00:03:00Z',
+    })
+    const approved = await runNodeScript(PR_POLL, ['12', stateFile, '--pr-url', prUrl, '--origin', gitOrigin, '--snapshot', '--require-tag', tag], { env })
+    assert.equal(approved.code, 0, approved.stderr)
+    const approvedJson = JSON.parse(approved.stdout)
+    assert.equal(approvedJson.approvalForHead, true)
+    assert.deepEqual(approvedJson.approvedTags, [tag])
+    const later = (await fetchForgePullEvidence({ endpoint: endpoint!, userDataDir: dir, projectCwd: dir, runner: null }))
+      .items.find((item) => item.kind === 'review' && item.id === 13)!
+    assert.equal(isItemExplicitApproval(later, HEAD_1, BASE_1, false), true)
+  } finally {
+    if (prevGiteaTok === undefined) delete process.env.GITEA_TOKEN
+    else process.env.GITEA_TOKEN = prevGiteaTok
+    if (prevGiteaUrl === undefined) delete process.env.GITEA_URL
+    else process.env.GITEA_URL = prevGiteaUrl
+    await closeServer(giteaServer)
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('pr-forge.mjs: a GitHub review dismissed after its "Approved at" body approves nothing', async () => {
+  const forge = await import(pathToFileURL(join(TOOLS_DIR, 'pr-forge.mjs')).href) as PrForgeModule
+  const tag = '[Claude Code]'
+  const review = { id: 5, state: 'DISMISSED', user: 'rev', userId: 9, body: `Approved at ${HEAD_1} ${tag}`, commitId: HEAD_1 }
+  const options = { inline: [], issue: [], headSha: HEAD_1, baseSha: BASE_1, allowedApproverLogins: ['rev'], requiredTags: [tag] }
+  assert.equal(forge.evaluateRevisionApprovals({ ...options, reviews: [review] }).approvalForHead, false)
+  assert.equal(forge.evaluateRevisionApprovals({ ...options, reviews: [{ ...review, state: 'COMMENTED' }] }).approvalForHead, true)
+  const item = { kind: 'review' as const, id: 5, state: 'DISMISSED', user: 'rev', userId: 9, body: review.body, commitId: HEAD_1, createdAtMs: null }
+  assert.equal(isItemExplicitApproval(item, HEAD_1, BASE_1, false), false)
+  assert.equal(isItemExplicitApproval({ ...item, state: 'COMMENTED' }, HEAD_1, BASE_1, false), true)
 })

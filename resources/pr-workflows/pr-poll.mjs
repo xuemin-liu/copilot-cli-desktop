@@ -290,7 +290,7 @@ async function evaluateOnce({ prArg, stateFile }) {
   }
 
   const approvingHintItem = (item) =>
-    item.state === 'APPROVED' || /^Approved at [0-9a-f]{40,64}\b/im.test(item.body ?? '')
+    item.state !== 'DISMISSED' && (item.state === 'APPROVED' || /^Approved at [0-9a-f]{40,64}\b/im.test(item.body ?? ''))
   const approvalHint = authorMode && (fullApproval.approvalForHead || [...newReviews, ...newInline, ...newIssue].some(approvingHintItem))
   const approvedReview = authorMode && fullApproval.approvingItems.some((item) => item.kind === 'review' && item.formal)
 

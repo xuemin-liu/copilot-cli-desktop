@@ -138,12 +138,13 @@ async function startSession(status: 'starting' | 'restarting', instance: PtySess
       return
     }
     await updateState({ status: 'running', processId: instance.processId, error: null })
-    await log(`copilot started for ${workspace} (pid ${String(instance.processId)})`)
+    // A log that cannot be written does not make a running Copilot a crashed one.
+    await log(`copilot started for ${workspace} (pid ${String(instance.processId)})`).catch(() => undefined)
   } catch (error) {
     if (session !== instance || stoppingRequested) return
     const message = error instanceof Error ? error.message : String(error)
     await updateState({ status: 'crashed', processId: null, error: message })
-    await log(`copilot failed to start: ${message}`)
+    await log(`copilot failed to start: ${message}`).catch(() => undefined)
   }
 }
 
