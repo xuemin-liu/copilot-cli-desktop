@@ -20,6 +20,8 @@ import { findGitForTests } from './fixtures/git-fixture.js'
 import type { MeetingCommand, MeetingResponse } from './meeting-session.js'
 import type { SessionBindingReader } from './session-binding.js'
 import type { CliQuotasState } from './cli-quota-types.js'
+import type { AgentCliResolution } from './agent-cli.js'
+import type { CodexUpdateState } from './codex-npm-update.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -61,6 +63,9 @@ interface Harness {
   holdConfigWrite(work: Promise<void>): void
   /** Keep the next CLI install or update command running until `work` settles. */
   holdMaintenance(work: Promise<void>): void
+  startTestCodexUpdate(work: Promise<CodexUpdateState>): { calls: number; probes: number; version: string }
+  codexLaunchResolution(): Promise<AgentCliResolution>
+  codexBackgroundResolution(): Promise<AgentCliResolution>
   /** Run the startup settings save with every save failing; resolves with what was written to the app log. */
   startupSaveWithFailingDisk(): Promise<string[]>
   /** The folder the next "choose a workspace" dialog answers with. */
@@ -280,6 +285,21 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       './migration-writers.js': 'export async function assertMigrationWritersStopped() {}',
       // The real launch and MCP config checks cover Antigravity and multi-CLI skill provisioning without touching this harness's user settings.
       './antigravity-mcp.js': 'export async function configureAntigravityMeetingMcp() {}',
+      './codex-npm-update.js': `
+        export let codexUpdateFixture = null;
+        export function holdCodexUpdate(work) { codexUpdateFixture = { work, calls: 0, probes: 0, version: '0.171.0' }; return codexUpdateFixture; }
+        export async function checkCodexNpmUpdate() { codexUpdateFixture.calls++; return codexUpdateFixture.work; }
+      `,
+      './agent-cli.js': `
+        import * as real from ${JSON.stringify(join(dirname(mainPath), 'agent-cli.js'))};
+        export * from ${JSON.stringify(join(dirname(mainPath), 'agent-cli.js'))};
+        import { codexUpdateFixture } from './codex-npm-update.js';
+        export function resolveAgentCli(cli, options) {
+          if (cli !== 'codex' || !codexUpdateFixture) return real.resolveAgentCli(cli, options);
+          codexUpdateFixture.probes++;
+          return Promise.resolve({ cli, command: 'fixture', prefixArgs: [], resolvedPath: null, version: codexUpdateFixture.version, error: null });
+        }
+      `,
       './pr-workflow-skills.js': 'export function cliHasExplicitEnvOverride() { return false; } export async function provisionPrWorkflowSkillsForCli() {} export async function provisionExistingCliPrWorkflowSkills() {}',
       './copilot-maintenance.js': `
         export const maintenanceCalls = [];
@@ -380,6 +400,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         let quitCleanupForTest, quitWorkForTest, deferredTaskEnter;
         import { spawns, setNextSpawn } from './node-pty-backend.js';
         import { maintenanceCalls, holdCopilotCommand } from './copilot-maintenance.js';
+        import { holdCodexUpdate } from './codex-npm-update.js';
         import { lastBounds, blockBrowserDispose, browserConfigs } from './browser-debug.js';
         import { blockWorktreeLookups } from './git-discovery.js';
         import { holdMeetingWrite } from './meeting-session.js';
@@ -413,6 +434,9 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           configureMigrationExport(service, path, senderDestroyed = false) { migrationService = service; settingsSenderDestroyed = senderDestroyed; dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }); dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); },
           configureBrowserExportDialog(result) { dialog.showSaveDialog = async (owner) => { if (!owner || owner.isDestroyed()) throw new Error('Missing live export owner'); return result; }; },
           holdMaintenance(work) { usageService.noteSourceChanged ??= () => {}; holdCopilotCommand(work); },
+          startTestCodexUpdate(work) { const fixture = holdCodexUpdate(work); desktopConfig.autoUpdateCodex = true; startCodexStartupUpdate(); return fixture; },
+          codexLaunchResolution: () => otherCliLaunchResolution('codex'),
+          codexBackgroundResolution: () => otherCliResolution('codex'),
           holdUsageFlush(work) { usageService.noteSourceChanged ??= () => {}; usageService.flush = async () => { await work; }; },
           holdConfigWrite(work) { const original = persistConfig; persistConfig = async (...args) => { persistConfig = original; await work; return original(...args); }; },
           async startupSaveWithFailingDisk() { const logged = []; const save = persistConfig, log = writeAppLog; persistConfig = async () => { throw new Error('ENOSPC: no space left on device'); }; writeAppLog = async (message) => { logged.push(message); };
@@ -851,7 +875,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       // working when the lifecycle fixture bundles it into a temporary ESM entry.
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|workflow-github|pr-review-launch)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|workflow-github|pr-review-launch)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -2260,6 +2284,28 @@ test('installing or updating the CLI and starting a Copilot session keep each ot
   await harness.maintain('update')
   assert.equal(harness.maintenanceStatus(), 'succeeded')
 }))
+
+test('session and background Codex resolution share the startup update gate', async () => {
+  for (const succeeds of [true, false]) await fixture(async (harness) => {
+    let finish!: (state: CodexUpdateState) => void
+    let fail!: (error: Error) => void
+    const work = new Promise<CodexUpdateState>((resolve, reject) => { finish = resolve; fail = reject })
+    const update = harness.startTestCodexUpdate(work)
+    const background = harness.codexBackgroundResolution()
+    const launch = harness.codexLaunchResolution()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.equal(update.calls, 1)
+    assert.equal(update.probes, 0, 'no Codex consumer probes an installation while the update is in progress')
+    if (succeeds) {
+      update.version = '0.172.0'
+      finish({ status: 'updated', message: 'Fixture update succeeded' })
+    } else {
+      fail(new Error('Fixture update failed'))
+    }
+    assert.deepEqual((await Promise.all([background, launch])).map((result) => result.version), [update.version, update.version])
+    assert.equal(update.calls, 1)
+  })
+})
 
 test('a session cannot slip in between the checks of a CLI update and the update itself', async () => fixture(async (harness, directory) => {
   configure(harness, directory)

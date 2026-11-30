@@ -73,4 +73,9 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
     ipcRenderer.on('desktop-settings:copilot-state-changed', handler)
     return () => ipcRenderer.removeListener('desktop-settings:copilot-state-changed', handler)
   },
+  onCodexUpdateChanged: (listener) => {
+    const handler = (_event, state) => listener(state)
+    ipcRenderer.on('desktop-settings:codex-update-changed', handler)
+    return () => ipcRenderer.removeListener('desktop-settings:codex-update-changed', handler)
+  },
 })

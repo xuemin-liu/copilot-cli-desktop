@@ -567,15 +567,27 @@ The resolver and real pty launch path are exercised against Copilot CLI in
 local smoke testing. Approval detection still requires maintenance if the
 CLI's human-readable output changes.
 
-## Copilot CLI automatic updates
+## CLI automatic updates
 
-Copilot CLI's native automatic updater is enabled by default on the stable
-channel and runs when a session starts. Settings can disable it or opt into the
-prerelease channel. The desktop app re-detects the installed version without
-restarting; a session that was already running keeps its original executable
-and receives an **Old CLI** badge until that session is restarted (or, for a
-remote connection, closed and reconnected). The manual update action remains
-available, but requires all active sessions to be closed.
+Use **Settings → CLI updates** to configure each CLI.
+
+- **Copilot CLI** uses its own session-start update setting. The stable channel
+  is the default, and the prerelease channel is available. Desktop re-detects
+  updates and marks sessions still using an older version with **Old CLI**.
+  Restart the session, or reconnect a remote session, to use the new version.
+  Close running Copilot sessions before using the manual update action.
+- **Claude Code** and **Antigravity CLI** use their native updaters where
+  supported. Desktop allows native updates by default. Turning them off passes
+  the vendor's opt-out to newly launched Desktop sessions and their child
+  processes. Inherited environment settings, organization settings, and
+  package-manager rules can also control updates.
+- **Codex CLI** updates through npm at Desktop startup if you opt in and Desktop
+  uses the matching global npm installation. It installs a newer stable version
+  from your configured npm registry. Other installations use their usual update
+  method, including Homebrew, the Microsoft Store, standalone installs, and
+  pnpm. Leave the Desktop option off for centrally managed installs. If npm
+  reports an error while Codex is open outside Desktop, close it and retry by
+  restarting Desktop. Codex's own startup update prompts follow its own settings.
 
 ## Requirements
 

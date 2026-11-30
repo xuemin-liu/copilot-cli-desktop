@@ -2,6 +2,8 @@ import { createRequire } from 'node:module'
 
 export interface ProcessWatchdogLease {
   release(): void
+  /** Terminate the job even if its original child has already exited. */
+  terminate?(): boolean
 }
 
 const require = createRequire(import.meta.url)
@@ -81,6 +83,7 @@ function loadJobApi() {
     create: kernel.func('void * __stdcall CreateJobObjectW(void *attributes, void *name)'),
     open: kernel.func('void * __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)'),
     assign: kernel.func('int __stdcall AssignProcessToJobObject(void *job, void *process)'),
+    terminate: kernel.func('int __stdcall TerminateJobObject(void *job, uint32_t exitCode)'),
     wait: kernel.func('uint32_t __stdcall WaitForSingleObject(void *handle, uint32_t timeout)'),
     close: kernel.func('int __stdcall CloseHandle(void *handle)'),
     lastError,
@@ -200,7 +203,7 @@ export function startWindowsProcessWatchdog(pid: number): ProcessWatchdogLease {
       // complete enrollment; closing this armed job here would kill the session.
       try { assignExistingDescendants(api, job, pid, processHandle) } catch (error) { reportFailure(error) }
       let released = false
-      return { release() {
+      return { terminate: () => !released && api.terminate(job, 1) !== 0, release() {
         if (released) return
         // Disarm before closing so that a normal release preserves surviving descendants.
         if (!api.setKillOnClose(job, false)) { reportFailure(`Could not disarm the job (${api.lastError()})`); return }

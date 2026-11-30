@@ -16,6 +16,7 @@ import type { CopilotMaintenanceState } from '../main/copilot-maintenance.js'
 import type { CopilotResourceAction, CopilotResourceKind, CopilotResourcesState } from '../main/copilot-resources.js'
 import type { DesktopPreferences } from '../main/desktop-config.js'
 import type { CopilotAutoUpdateState, CopilotUpdateChannel } from '../main/copilot-auto-update.js'
+import type { CodexUpdateState } from '../main/codex-npm-update.js'
 import type { SessionTaskSend } from '../main/session-task.js'
 import type { SessionNavigationDirection } from '../main/session-navigation.js'
 import type { GitBranchView, GitCommitDetails, GitCommitHead, GitDiffView, GitHeadCommitView, GitLogEntry, GitLogPage, GitOperationResult, GitProgressEvent, GitProjectView, GitRepoStatusView, GitWorktreeView } from '../main/git-types.js'
@@ -227,6 +228,8 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences {
   cliCapabilities: CopilotCapabilities
   cliMaintenance: CopilotMaintenanceState
   cliAutoUpdate: CopilotAutoUpdateState
+  codexUpdate: CodexUpdateState
+  nativeCliUpdatesBlocked: OtherCli[]
   resources: CopilotResourcesState
 }
 
@@ -287,6 +290,7 @@ export interface CopilotDesktopSettingsBridge {
   openCopilotConfig(): Promise<void>
   onUpdateStateChanged(listener: (state: DesktopSettingsSnapshot['update']) => void): () => void
   onPreferencesChanged(listener: (preferences: DesktopPreferences) => void): () => void
+  onCodexUpdateChanged(listener: (state: CodexUpdateState) => void): () => void
   onCopilotStateChanged(
     listener: (state: Pick<DesktopSettingsSnapshot, 'cliVersion' | 'cliCapabilities' | 'cliMaintenance' | 'copilotModelCatalogRevision'>) => void,
   ): () => void

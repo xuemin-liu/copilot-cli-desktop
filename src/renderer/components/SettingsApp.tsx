@@ -13,6 +13,7 @@ import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts, type OtherCliConfig } fro
 import { OTHER_CLIS, SESSION_CLIS, SUPPORTED_REVIEWER_CLIS, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli } from '../../main/session-cli.js'
 import type { CopilotResourceAction, CopilotResourceKind } from '../../main/copilot-resources.js'
 import type { CopilotUpdateChannel } from '../../main/copilot-auto-update.js'
+import type { CliUpdatePreferences } from '../../main/cli-update-preferences.js'
 import { UsageSettings } from './UsageSettings.js'
 import { MigrationSettings } from './MigrationSettings.js'
 import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
@@ -862,10 +863,14 @@ export function SettingsApp(): JSX.Element | null {
     const unsubscribeCopilotState = window.copilotDesktopSettings.onCopilotStateChanged((copilotState) => {
       setSnapshot((previous) => (previous ? { ...previous, ...copilotState } : previous))
     })
+    const unsubscribeCodexUpdate = window.copilotDesktopSettings.onCodexUpdateChanged((codexUpdate) => {
+      setSnapshot((previous) => previous ? { ...previous, codexUpdate } : previous)
+    })
     return () => {
       unsubscribeUpdate()
       unsubscribePreferences()
       unsubscribeCopilotState()
+      unsubscribeCodexUpdate()
     }
   }, [])
 
@@ -912,7 +917,7 @@ export function SettingsApp(): JSX.Element | null {
   const updatePreference = (
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
-      'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'showCliUsage'
     >>,
   ): void => {
     setSnapshot((previous) => (previous ? { ...previous, ...patch } : previous))
@@ -1397,7 +1402,7 @@ export function SettingsApp(): JSX.Element | null {
       </section>
 
       <section>
-        <h2>Copilot CLI</h2>
+        <h2>CLI updates</h2>
         <div className="settings-card">
           <label className="settings-row">
             <input
@@ -1424,9 +1429,40 @@ export function SettingsApp(): JSX.Element | null {
           </label>
           {snapshot.cliAutoUpdate.error && <p className="settings-warning">{snapshot.cliAutoUpdate.error}</p>}
           <p className="settings-disclaimer">
-            Copilot updates at session start. Existing sessions keep their current CLI and are marked until restarted.
+            Saved in Copilot CLI’s own settings. Existing sessions keep their current CLI and are marked until restarted.
           </p>
         </div>
+        <div className="settings-card">
+          <label className="settings-row">
+            <input type="checkbox" checked={snapshot.allowClaudeAutoUpdate}
+              onChange={(event) => updatePreference({ allowClaudeAutoUpdate: event.target.checked })} />
+            Allow native automatic updates for Claude Code
+          </label>
+          <label className="settings-row">
+            <input type="checkbox" checked={snapshot.allowAntigravityAutoUpdate}
+              onChange={(event) => updatePreference({ allowAntigravityAutoUpdate: event.target.checked })} />
+            Allow native automatic updates for Antigravity CLI
+          </label>
+          <p className="settings-disclaimer">Applies to new Desktop sessions. Package managers and organization settings can control updates.</p>
+          {snapshot.nativeCliUpdatesBlocked.length > 0 && <p className="settings-disclaimer">
+            Your environment disables native updates for {snapshot.nativeCliUpdatesBlocked.map(sessionCliLabel).join(' and ')}.
+          </p>}
+        </div>
+        <div className="settings-card">
+          <label className="settings-row">
+            <input type="checkbox" checked={snapshot.autoUpdateCodex}
+              onChange={(event) => updatePreference({ autoUpdateCodex: event.target.checked })} />
+            Automatically update Codex CLI through npm
+          </label>
+          <p className="settings-disclaimer">Takes effect when Desktop restarts. It updates the global npm installation Desktop uses. Keep this off if your organization manages CLI updates.</p>
+          {snapshot.codexUpdate.message && <p role="status" className={snapshot.codexUpdate.status === 'failed' ? 'settings-warning' : 'settings-disclaimer'}>
+            {snapshot.codexUpdate.message}
+          </p>}
+        </div>
+      </section>
+
+      <section>
+        <h2>Copilot CLI</h2>
         <p>Detected version: {snapshot.cliVersion ?? 'not installed'}</p>
         <p>{snapshot.cliMaintenance.message}</p>
         {snapshot.cliVersion && (

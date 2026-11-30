@@ -16,8 +16,9 @@ import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } fro
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
+import type { CliUpdatePreferences } from './cli-update-preferences.js'
 
-export interface DesktopConfig {
+export interface DesktopConfig extends CliUpdatePreferences {
   profiles: WorkspaceProfile[]
   activeProfileId: string | null
   lastRunVersion: string | null
@@ -59,7 +60,7 @@ export interface DesktopConfig {
   provider: CopilotProviderConfig
 }
 
-export type DesktopPreferences = Pick<
+export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
   'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'showCliUsage'
 >
@@ -147,6 +148,9 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   trayEnabled: true,
   notifications: true,
   automaticUpdateChecks: true,
+  allowClaudeAutoUpdate: true,
+  allowAntigravityAutoUpdate: true,
+  autoUpdateCodex: false,
   globalShortcutEnabled: false,
   launchAtLogin: false,
   browserProfile: 'separate',
@@ -439,6 +443,9 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     trayEnabled: typeof value.trayEnabled === 'boolean' ? value.trayEnabled : true,
     notifications: typeof value.notifications === 'boolean' ? value.notifications : true,
     automaticUpdateChecks: typeof value.automaticUpdateChecks === 'boolean' ? value.automaticUpdateChecks : true,
+    allowClaudeAutoUpdate: value.allowClaudeAutoUpdate !== false,
+    allowAntigravityAutoUpdate: value.allowAntigravityAutoUpdate !== false,
+    autoUpdateCodex: value.autoUpdateCodex === true,
     globalShortcutEnabled: typeof value.globalShortcutEnabled === 'boolean' ? value.globalShortcutEnabled : false,
     launchAtLogin: typeof value.launchAtLogin === 'boolean' ? value.launchAtLogin : false,
     browserProfile: isBrowserProfileMode(value.browserProfile) ? value.browserProfile : 'separate',
