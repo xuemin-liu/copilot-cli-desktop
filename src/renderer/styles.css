@@ -1276,6 +1276,17 @@ button:disabled {
   font-size: 12px;
 }
 
+.settings-form-grid > label.settings-checkbox {
+  flex-direction: row;
+  align-items: flex-start;
+  line-height: 1.4;
+}
+
+.settings-form-grid > label.settings-checkbox > input {
+  flex: none;
+  margin: 2px 0 0;
+}
+
 .settings-grid-wide {
   grid-column: 1 / -1;
 }
