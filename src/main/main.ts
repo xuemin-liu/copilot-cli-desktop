@@ -8588,6 +8588,19 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   return snapshot()
 }
 
+function publishRestoredTabs(profile: WorkspaceProfile, tabId: string | null): void {
+  if (tabId) {
+    tabsState = activateTab(tabsState, tabId)
+    desktopConfig.activeProfileId = profile.id
+    syncWorkspaceState()
+  }
+  syncTabState()
+  persistProfileTabs()
+  broadcastState()
+  if (tabId) carryStandalonePeekToHost(profile.id, tabId)
+  refreshMenus()
+}
+
 /** `activate`: show this project's last saved tab; restoring other projects' tabs in the background leaves focus alone. */
 async function restoreTabsForProfile(
   profile = activeWorkspaceProfile(desktopConfig),
@@ -8670,16 +8683,7 @@ async function restoreTabsForProfile(
     }
     const target = nonAmbiguousShown ?? nonAmbiguousLast ?? shown ?? last
     if (!activate && shown) lastFocusedWorkspaceTab.set(profile.id, shown)
-    if (activate && target) {
-      tabsState = activateTab(tabsState, target)
-      desktopConfig.activeProfileId = profile.id
-      syncWorkspaceState()
-    }
-    syncTabState()
-    persistProfileTabs()
-    broadcastState()
-    if (activate && target) carryStandalonePeekToHost(profile.id, target)
-    refreshMenus()
+    publishRestoredTabs(profile, activate ? target : null)
     // A restore that showed its tab starts it, with its side chat on screen, and is over once they have started. One
     // that only listed its tabs starts nothing. Ambiguous pre-beforePaste tabs stay dormant until the person resumes them.
     if (!activate || !target) return
@@ -8844,9 +8848,11 @@ async function activateProfile(profileId: string, { allowFreshSession = true } =
     if (popout) focusSessionWindow(popout)
   }
   await persistConfig()
-  if (needsRestore && desktopConfig.activeProfileId === profile.id && isCopilotResolved()
-    && !tabsState.tabs.some((tab) => tab.workspaceProfileId === profile.id && !tab.tempReviewer)) {
-    await restoreTabsForProfile(profile, true, allowFreshSession)
+  if (needsRestore && desktopConfig.activeProfileId === profile.id && !activeWorkspaceRegularTabId()) {
+    // Startup may have listed this workspace's saved tabs while the selection was being saved.
+    const restoredTab = workspaceTabToShow(profile.id)
+    if (restoredTab) publishRestoredTabs(profile, restoredTab.id)
+    else if (isCopilotResolved()) await restoreTabsForProfile(profile, true, allowFreshSession)
   }
   return snapshot()
 }

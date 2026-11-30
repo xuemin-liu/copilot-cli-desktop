@@ -2561,6 +2561,47 @@ test('an empty workspace keeps the last focused tab of another workspace across 
   assert.equal(harness.spawns.length, 2)
 }))
 
+test('selecting a workspace during startup shows its saved tab when startup lists it first', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.tabs = [{ title: 'Resuming elsewhere', lastSessionId: SOURCE }]
+  const folder = join(directory, 'project'); await mkdir(folder)
+  const second = createWorkspaceProfile(folder)
+  second.manualSessionStart = true
+  second.tabs = [
+    { title: 'First saved tab', lastSessionId: FORK },
+    { title: 'Last focused tab', lastSessionId: null, active: true },
+  ]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+
+  let signalSpawn!: () => void
+  const spawning = new Promise<void>((resolve) => { signalSpawn = resolve })
+  let releaseSpawn!: () => void
+  const blocked = new Promise<void>((resolve) => { releaseSpawn = resolve })
+  harness.setNextSpawn(async () => {
+    signalSpawn()
+    await blocked
+  })
+  const restoring = harness.restoreSaved()
+  await spawning
+
+  let finishSave!: () => void
+  harness.holdConfigWrite(new Promise<void>((resolve) => { finishSave = resolve }))
+  const selecting = harness.request('desktop:activate-profile', second.id)
+  try {
+    releaseSpawn()
+    await restoring
+  } finally {
+    finishSave()
+  }
+  const state = await selecting
+  assert.equal(state.activeProfileId, second.id)
+  const selected = state.tabs.find(tab => tab.id === state.activeTabId)
+  assert.equal(selected?.title, 'Last focused tab')
+  assert.equal(selected?.status, 'dormant')
+  assert.equal(harness.spawns.length, 1)
+}))
+
 test('at the workspace limit a workspace with saved sessions or open tools is never dropped; an idle one is, with its cleanup', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   harness.createTestWindow()
