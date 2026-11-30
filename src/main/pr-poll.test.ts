@@ -510,6 +510,24 @@ test('pr-poll.mjs + pr-approve.mjs work end-to-end on Gitea REST API, preserve a
     assert.equal(approveDup.code, 0, approveDup.stderr)
     assert.equal(reviews.length, 3, 'pr-approve.mjs deduplicates matching existing approval even with host-prefixed repo arg')
 
+    // Once that approval is dismissed, approving again with the same note posts a new review instead of reusing the dismissed one,
+    // and the poller counts the new one.
+    reviews[2] = { ...reviews[2], dismissed: true }
+    const dismissedState = join(dir, 'dismissed-state.json')
+    const whileDismissed = await runNodeScript(PR_POLL, ['12', dismissedState, '--pr-url', prUrl, '--origin', gitOrigin, '--snapshot', '--require-tag', '[Claude Code]'], { env })
+    assert.equal(whileDismissed.code, 0, whileDismissed.stderr)
+    assert.equal(JSON.parse(whileDismissed.stdout).approvalForHead, false, 'a dismissed approval does not count')
+    const reapprove = await runNodeScript(PR_APPROVE, [prUrl, '12', HEAD_1, BASE_1, noteClaude, '--origin', gitOrigin], { env })
+    assert.equal(reapprove.code, 0, reapprove.stderr)
+    assert.equal(reviews.length, 4, 'a dismissed review is not reused as the approval')
+    assert.notEqual(JSON.parse(reapprove.stdout).id, reviews[2]!.id)
+    const reapproved = await runNodeScript(PR_POLL, ['12', dismissedState, '--pr-url', prUrl, '--origin', gitOrigin, '--snapshot', '--require-tag', '[Claude Code]'], { env })
+    assert.equal(reapproved.code, 0, reapproved.stderr)
+    assert.equal(JSON.parse(reapproved.stdout).approvalForHead, true, 'the new approval counts')
+    // Back to the single approval the later steps expect.
+    reviews.pop()
+    reviews[2] = { ...reviews[2], dismissed: false }
+
     // Mark watermark past review 501, then verify full-list approvalForHead STILL stays true across --mark!
     await runNodeScript(
       PR_POLL,
