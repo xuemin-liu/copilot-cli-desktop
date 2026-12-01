@@ -10,6 +10,7 @@ import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import type { DesktopControlTabView } from '../../main/types.js'
+import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 
 interface SessionWorkspaceProps {
   tabs: DesktopSessionTab[]
@@ -18,7 +19,7 @@ interface SessionWorkspaceProps {
   canOpenTab: boolean
   onActivate: (tabId: string) => void
   onFork: (tab: DesktopSessionTab) => void
-  onClose: (tabId: string) => void
+  onClose: (tabId: string, options?: SessionCloseOptions) => void
   onRestart: (tabId: string) => void
   /** Clear the named saved settings of a tab that could not launch with them, then start it again. */
   onUseCliSettings?: (tabId: string, keys: string[]) => void
@@ -170,9 +171,12 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                   aria-label={`Restart ${tab.title}`}
                   title="Restart this session with its saved settings, keeping the same conversation">↻</button>
               )}
-              <button type="button" className="icon-button session-close" onClick={() => onClose(tab.id)}
+              <button type="button" className="icon-button session-close"
+                data-close-session-id={tab.id}
+                onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
+                onClick={(event) => onClose(tab.id, { skipConfirm: shouldSkipCloseConfirm(event), source: 'header' })}
                 aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
-                title={tab.sideChat ? 'Close side chat — keep the main session running' : 'Close session'}>×</button>
+                title={sessionCloseButtonTitle(tab)}>×</button>
             </header>
             {tab.cli && tab.otherCliBlocked && tab.otherCliBlocked.length > 0 && (
               <div className="other-cli-blocked" role="alert">

@@ -1,0 +1,300 @@
+// Real Electron: closing a session via the header × or sidebar ⋯ menu prompts to confirm,
+// Shift+pointer click closes directly without prompting, keyboard Shift+Enter/Space still prompts,
+// focus is trapped and restored cleanly, and deferred / non-closing / rejected IPC replies settle safely.
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const out = resolve('test-results/session-close-confirm')
+const delay = (ms) => new Promise((resolveDelay) => setTimeout(resolveDelay, ms))
+
+if (!process.versions.electron) {
+  await mkdir(out, { recursive: true })
+  const env = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
+    env,
+    stdio: 'inherit',
+    windowsHide: true,
+  })
+  const timer = setTimeout(() => child.kill(), 180_000)
+  try {
+    assert.equal(await new Promise((res, rej) => {
+      child.once('error', rej)
+      child.once('exit', res)
+    }), 0)
+  } finally {
+    clearTimeout(timer)
+  }
+  console.log('PASS: session close confirmation dialog and Shift+click bypass verified in Electron')
+} else {
+  const { app, BrowserWindow, ipcMain } = await import('electron')
+  const directory = join(out, `run-${Date.now()}`)
+  app.setPath('userData', join(directory, 'userdata'))
+
+  let closeMode = 'real'
+  let deferredResolver = null
+  let realGetStateHandler = null
+  const closeCalls = []
+
+  const origHandle = ipcMain.handle.bind(ipcMain)
+  ipcMain.handle = (name, handler) => {
+    if (name === 'desktop:get-state') realGetStateHandler = handler
+    if (name === 'desktop:close-tab') {
+      return origHandle(name, async (event, tabId, ...rest) => {
+        closeCalls.push({ tabId, mode: closeMode })
+        if (closeMode === 'deferred-stay') {
+          await new Promise((resolvePending) => { deferredResolver = resolvePending })
+          deferredResolver = null
+          closeMode = 'real'
+          return await realGetStateHandler(event)
+        }
+        if (closeMode === 'reject') {
+          closeMode = 'real'
+          throw new Error('Simulated close failure')
+        }
+        return await handler(event, tabId, ...rest)
+      })
+    }
+    return origHandle(name, handler)
+  }
+
+  void run().catch((error) => {
+    console.error(error)
+    app.exit(1)
+  })
+
+  async function run() {
+    await mkdir(join(directory, 'userdata'), { recursive: true })
+    await mkdir(join(directory, 'copilot-home'), { recursive: true })
+    app.setPath('documents', directory)
+    process.env.COPILOT_HOME = join(directory, 'copilot-home')
+    process.env.COPILOT_DISABLE_KEYTAR = '1'
+    const workspace = join(directory, 'workspace')
+    await mkdir(workspace)
+    await writeFile(join(workspace, 'readme.txt'), 'close confirm fixture\n')
+
+    const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+    const baseProfile = createWorkspaceProfile(workspace)
+    const profile = {
+      ...baseProfile,
+      manualSessionStart: true,
+      tabs: [
+        { title: 'Alpha', lastSessionId: null, withholdAutoStart: true, active: true },
+        { title: 'Beta', lastSessionId: null, withholdAutoStart: true },
+        { title: 'Gamma', lastSessionId: null, withholdAutoStart: true },
+        { title: 'Delta', lastSessionId: null, withholdAutoStart: true },
+        { title: 'Epsilon', lastSessionId: null, withholdAutoStart: true },
+        { title: 'Zeta', lastSessionId: null, withholdAutoStart: true },
+      ],
+    }
+    await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), {
+      ...DEFAULT_DESKTOP_CONFIG,
+      profiles: [profile],
+      activeProfileId: profile.id,
+      closeBehavior: 'quit',
+      trayEnabled: false,
+      notifications: false,
+      automaticUpdateChecks: false,
+    })
+
+    await import('../dist/src/main/main.js')
+    await app.whenReady()
+
+    let win
+    for (let index = 0; index < 600 && !win; index++) {
+      win = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('index.html'))
+      if (!win) await delay(100)
+    }
+    assert.ok(win, 'main window opened')
+    win.setContentSize(1400, 900)
+    win.show()
+    win.focus()
+    win.webContents.focus()
+
+    const ui = (code) => win.webContents.executeJavaScript(code)
+    const until = async (code, label) => {
+      const end = Date.now() + 20_000
+      while (Date.now() < end) {
+        if (await ui(`Boolean(${code})`)) return
+        await delay(30)
+      }
+      throw new Error(`Timed out: ${label}`)
+    }
+    const clickEl = async (selector, modifiers = []) => {
+      const spot = await ui(`(() => {
+        const el = document.querySelector(${JSON.stringify(selector)})
+        if (!el) return null
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        const r = el.getBoundingClientRect()
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+      })()`)
+      assert.ok(spot, `element found for click: ${selector}`)
+      for (const type of ['mouseDown', 'mouseUp']) {
+        win.webContents.sendInputEvent({ type, ...spot, button: 'left', clickCount: 1, modifiers })
+      }
+    }
+    const pressKey = (keyCode, modifiers = []) => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
+      if (keyCode === 'Return' || keyCode === 'Enter') {
+        win.webContents.sendInputEvent({ type: 'char', keyCode: '\r', modifiers })
+      } else if (keyCode === 'Space') {
+        win.webContents.sendInputEvent({ type: 'char', keyCode: ' ', modifiers })
+      }
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers })
+    }
+    const getTabs = () => ui('window.copilotDesktop.getState().then(s => s.tabs)')
+    const shortcutMod = process.platform === 'darwin' ? 'meta' : 'control'
+
+    await until('document.querySelectorAll(".sidebar-session").length === 6', 'all 6 seeded tabs loaded')
+    await until('document.querySelector(".session-pane-visible button.session-close")', 'active pane close button')
+    const initialTabs = await getTabs()
+    const byTitle = (title) => initialTabs.find((tab) => tab.title === title)
+
+    // 1. Header × normal click -> dialog opens, Cancel focused, focus trapped, shortcuts blocked, Cancel/Escape restore focus.
+    const alpha = byTitle('Alpha')
+    const headerCloseSel = `.session-pane-visible button[data-close-session-id="${alpha.id}"]`
+    await clickEl(headerCloseSel)
+    await until('document.querySelector(".close-session-dialog")', 'header × opens close confirmation')
+    assert.equal(await ui('document.activeElement?.textContent'), 'Cancel', 'Cancel button has default focus')
+    assert.equal(closeCalls.length, 0, 'normal click did not close session yet')
+
+    // Tab and Shift+Tab stay inside the dialog.
+    pressKey('Tab')
+    await until('document.activeElement?.textContent === "Close session"', 'Tab moves to confirm button')
+    pressKey('Tab')
+    await until('document.activeElement?.textContent === "Cancel"', 'Tab wraps back to Cancel')
+    pressKey('Tab', ['shift'])
+    await until('document.activeElement?.textContent === "Close session"', 'Shift+Tab wraps to confirm button')
+    pressKey('Tab', ['shift'])
+    await until('document.activeElement?.textContent === "Cancel"', 'Shift+Tab returns to Cancel')
+
+    // External focus grab behind backdrop is pulled back into dialog.
+    await ui('document.querySelector(".session-pane-visible .xterm-helper-textarea")?.focus()')
+    await until('document.activeElement?.closest(".close-session-dialog") !== null', 'stray background focusin is pulled back into dialog')
+
+    // Ctrl/Cmd+W and Ctrl/Cmd+T are suppressed while confirmation is open.
+    pressKey('W', [shortcutMod])
+    pressKey('T', [shortcutMod])
+    await delay(200)
+    assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), true, 'close confirm remains open')
+    assert.equal(await ui('Boolean(document.querySelector(".input-dialog:not(.close-session-dialog)"))'), false, 'Ctrl/Cmd+T did not open new-session dialog')
+    assert.equal((await getTabs()).length, 6, 'Ctrl/Cmd+W did not close any session')
+
+    // Cancel dismisses dialog and restores focus to header ×.
+    await clickEl('.close-session-dialog .input-dialog-actions button:first-child')
+    await until('!document.querySelector(".close-session-dialog")', 'Cancel closes confirmation')
+    await until(`document.activeElement?.getAttribute("data-close-session-id") === ${JSON.stringify(alpha.id)}`, 'focus restored to header × after Cancel')
+    assert.equal((await getTabs()).length, 6)
+
+    // Keyboard Shift+Enter and Shift+Space on × still open confirmation (pointer-only bypass).
+    pressKey('Return', ['shift'])
+    await until('document.querySelector(".close-session-dialog")', 'Shift+Enter still opens confirmation')
+    pressKey('Escape')
+    await until('!document.querySelector(".close-session-dialog")', 'Escape closes confirmation')
+    await until(`document.activeElement?.getAttribute("data-close-session-id") === ${JSON.stringify(alpha.id)}`, 'focus restored to header × after Escape')
+
+    pressKey('Space', ['shift'])
+    await until('document.querySelector(".close-session-dialog")', 'Shift+Space still opens confirmation')
+    pressKey('Escape')
+    await until('!document.querySelector(".close-session-dialog")', 'Escape closes after Shift+Space')
+
+    // 2. Deferred IPC reply -> pending state traps focus; resolved reply where tab survives (beforeunload Stay) clears dialog.
+    await clickEl(headerCloseSel)
+    await until('document.querySelector(".close-session-dialog")', 'reopen for deferred check')
+    closeMode = 'deferred-stay'
+    await clickEl('.close-session-dialog button.danger-button')
+    await until('document.querySelector(".close-session-dialog button.danger-button")?.textContent === "Closing…"', 'dialog enters pending state')
+    assert.equal(await ui('document.activeElement?.closest(".close-session-dialog") !== null'), true, 'focus stays inside dialog while buttons are disabled')
+    pressKey('Escape')
+    await delay(120)
+    assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), true, 'Escape does not dismiss while pending')
+    assert.ok(deferredResolver, 'deferred closeTab IPC is in flight')
+    deferredResolver()
+    await until('!document.querySelector(".close-session-dialog")', 'resolved closeTab clears dialog even when tab survives')
+    assert.equal((await getTabs()).length, 6, 'surviving tab remains open after Stay')
+
+    // 3. Rejected closeTab -> surfaces inline alert error and keeps dialog open with Cancel re-enabled.
+    await clickEl(headerCloseSel)
+    await until('document.querySelector(".close-session-dialog")', 'reopen for reject check')
+    closeMode = 'reject'
+    await clickEl('.close-session-dialog button.danger-button')
+    await until('document.querySelector(".close-session-dialog [role=alert]")?.textContent.includes("Simulated close failure")', 'rejection error rendered in dialog')
+    assert.equal(await ui('document.activeElement?.textContent'), 'Cancel', 'focus returns to Cancel after failure')
+    pressKey('Escape')
+    await until('!document.querySelector(".close-session-dialog")', 'Escape dismisses after error')
+
+    // 4. Real Shift+click on header × closes directly without dialog and without creating stray selection.
+    await ui('window.getSelection()?.removeAllRanges()')
+    await clickEl(headerCloseSel, ['shift'])
+    await until('document.querySelectorAll(".sidebar-session").length === 5', 'Shift+click on header × closed Alpha directly')
+    assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), false, 'no dialog opened for Shift+click')
+    assert.equal(await ui('window.getSelection()?.toString() ?? ""'), '', 'Shift+click left no text selection')
+
+    // 5. Sidebar ⋯ menu (expanded): normal click opens dialog, Escape restores focus to ⋯, Confirm closes tab.
+    const gamma = byTitle('Gamma')
+    const gammaToggleSel = `button[data-session-actions-toggle-id="${gamma.id}"]`
+    await clickEl(gammaToggleSel)
+    await until('document.querySelector(".sidebar-session-actions button.session-close")', 'expanded sidebar actions open')
+    await clickEl('.sidebar-session-actions button.session-close')
+    await until('document.querySelector(".close-session-dialog")', 'sidebar × opens confirmation')
+    assert.match(await ui('document.querySelector(".close-session-message").textContent'), /Gamma/, 'dialog names the sidebar tab')
+    // Ctrl/Cmd+W from inactive-tab dialog must not close the active tab either!
+    pressKey('W', [shortcutMod])
+    await delay(150)
+    assert.equal((await getTabs()).length, 5, 'Ctrl/Cmd+W did not close active tab while confirming inactive sidebar tab')
+    pressKey('Escape')
+    await until('!document.querySelector(".close-session-dialog")', 'Escape dismisses sidebar confirmation')
+    await until(`document.activeElement?.getAttribute("data-session-actions-toggle-id") === ${JSON.stringify(gamma.id)}`, 'focus restored to surviving sidebar ⋯ toggle')
+
+    await clickEl(gammaToggleSel)
+    await until('document.querySelector(".sidebar-session-actions button.session-close")', 'reopen expanded sidebar actions')
+    await clickEl('.sidebar-session-actions button.session-close')
+    await until('document.querySelector(".close-session-dialog")', 'reopen dialog for Confirm')
+    await clickEl('.close-session-dialog button.danger-button')
+    await until('document.querySelectorAll(".sidebar-session").length === 4', 'Confirm closed Gamma')
+
+    // 6. Sidebar ⋯ menu (expanded): real Shift+click closes directly without dialog.
+    const delta = byTitle('Delta')
+    await clickEl(`button[data-session-actions-toggle-id="${delta.id}"]`)
+    await until('document.querySelector(".sidebar-session-actions button.session-close")', 'open actions for Delta')
+    await clickEl('.sidebar-session-actions button.session-close', ['shift'])
+    await until('document.querySelectorAll(".sidebar-session").length === 3', 'Shift+click in expanded sidebar closed Delta directly')
+    assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), false)
+
+    // 7. Sidebar ⋯ menu (collapsed popover): normal click opens dialog & Cancel restores focus to ⋯; Shift+click closes directly.
+    await clickEl('.sidebar-collapse-button')
+    await until('document.querySelector(".sidebar-collapsed")', 'sidebar collapsed')
+    const epsilon = byTitle('Epsilon')
+    const epsilonToggleSel = `button[data-session-actions-toggle-id="${epsilon.id}"]`
+    await clickEl(epsilonToggleSel)
+    await until('document.querySelector(".sidebar-session-popover button.session-close")', 'collapsed popover opened')
+    await clickEl('.sidebar-session-popover button.session-close')
+    await until('document.querySelector(".close-session-dialog")', 'collapsed popover × opens confirmation')
+    await clickEl('.close-session-dialog .input-dialog-actions button:first-child')
+    await until('!document.querySelector(".close-session-dialog")', 'Cancel closes collapsed popover confirmation')
+    await until(`document.activeElement?.getAttribute("data-session-actions-toggle-id") === ${JSON.stringify(epsilon.id)}`, 'focus restored to collapsed sidebar ⋯ toggle')
+
+    await clickEl(epsilonToggleSel)
+    await until('document.querySelector(".sidebar-session-popover button.session-close")', 'reopen collapsed popover')
+    await clickEl('.sidebar-session-popover button.session-close', ['shift'])
+    await until('document.querySelectorAll(".sidebar-session").length === 2', 'Shift+click in collapsed popover closed Epsilon directly')
+    assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), false)
+
+    // 8. External tab removal while confirmation dialog is open auto-dismisses the dialog cleanly.
+    const zeta = byTitle('Zeta')
+    await clickEl(`button[data-session-actions-toggle-id="${zeta.id}"]`)
+    await until('document.querySelector(".sidebar-session-popover button.session-close")', 'open popover for Zeta')
+    await clickEl('.sidebar-session-popover button.session-close')
+    await until('document.querySelector(".close-session-dialog")', 'confirmation open for Zeta')
+    await ui(`window.copilotDesktop.closeTab(${JSON.stringify(zeta.id)})`)
+    await until('!document.querySelector(".close-session-dialog")', 'external close auto-dismissed dialog')
+    assert.equal((await getTabs()).length, 1, 'only Beta remains')
+
+    await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.closeTab(tab.id)})()').catch(() => {})
+    await delay(500)
+    app.exit(0)
+  }
+}
