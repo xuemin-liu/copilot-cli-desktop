@@ -168,10 +168,85 @@ if (!process.versions.electron) {
         assert.equal(await page.executeJavaScript(`document.querySelector('#note').value`), '', 'the page was reloaded')
         assert.equal(closing.isDestroyed(), false, 'reload keeps the page in its window')
       }
+      // Back, forward and the address field act on the windowed page; the toolbar follows it.
+      const bar = code => closingToolbar.executeJavaScript(code)
+      const submit = id => bar(`document.querySelector(${JSON.stringify(id)}).form.requestSubmit()`)
+      const settled = async (test, label) => {
+        const end = Date.now() + 20_000
+        while (!(await test())) { assert.ok(Date.now() < end, label); await delay(30) }
+      }
+      const pageAt = path => settled(async () => !page.isLoading() && page.getURL() === address + path && await bar('document.querySelector("#address").value') === address + path, `page and address at ${path}`)
+      await pageAt('/popout')
+      assert.equal(await bar('document.querySelector("#back").disabled'), true, 'a page loaded once has nothing to go back to')
+      await bar(`document.querySelector('#address').focus(); document.querySelector('#address').value=${JSON.stringify(`127.0.0.1:${new URL(address).port}/second`)}`)
+      await submit('#address')
+      await pageAt('/second')
+      assert.equal(await bar('document.activeElement === document.querySelector("#address")'), false, 'an accepted address ends editing')
+      await settled(() => bar('!document.querySelector("#back").disabled && document.querySelector("#forward").disabled'), 'back enabled after a navigation')
+      await submit('#back')
+      await pageAt('/popout')
+      await settled(() => bar('!document.querySelector("#forward").disabled'), 'forward enabled after going back')
+      await submit('#forward')
+      await pageAt('/second')
+      // A refused address keeps the typed text and says why, in the window.
+      await bar(`document.querySelector('#address').focus(); document.querySelector('#address').value='file:///C:/secret'`)
+      await submit('#address')
+      await settled(() => bar('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("HTTP")'), 'refused address error shows')
+      assert.equal(await bar('document.querySelector("#address").value'), 'file:///C:/secret')
+      assert.equal(page.getURL(), `${address}/second`)
+      // Escape reaches the main process (its input event) and the field (its key handler).
+      closingToolbar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
+      await bar(`document.querySelector('#address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`)
+      assert.equal(await bar('document.querySelector("#address").value'), `${address}/second`, 'Escape shows the page address again')
+      await settled(() => bar('document.querySelector("#error").hidden'), 'Escape clears the refused address error')
+      // DevTools docks in the window and the toolbar button toggles it; it stays the same running DevTools.
+      const docked = () => closing.contentView.children.some(view => view.webContents?.id === page.devToolsWebContents?.id)
+      await submit('#devtools')
+      await settled(() => docked() && bar('document.querySelector("#devtools").getAttribute("aria-pressed")==="true"'), 'DevTools docks in the window')
+      const frontend = page.devToolsWebContents
+      const pageBounds = closing.contentView.children.find(view => view.webContents?.id === page.id).getBounds()
+      const [, closingHeight] = closing.getContentSize()
+      assert.ok(pageBounds.y === 40 && pageBounds.height < closingHeight - 40, 'the page shares the window with DevTools')
+      await submit('#devtools')
+      await settled(async () => !docked() && await bar('document.querySelector("#devtools").getAttribute("aria-pressed")==="false"'), 'DevTools hides')
+      assert.equal(frontend.isDestroyed(), false, 'hiding keeps DevTools running')
+      closingToolbar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      assert.ok(docked(), 'F12 in the toolbar opens DevTools')
+      assert.equal(page.devToolsWebContents, frontend)
+      frontend.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      assert.ok(!docked() && !frontend.isDestroyed(), 'F12 in DevTools hides it without closing it')
+      closingToolbar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      assert.ok(docked())
+      await settled(() => bar('document.querySelector("#devtools").getAttribute("aria-pressed")==="true"'), 'toolbar shows DevTools open')
+      await writeFile(join(directory, 'popup-toolbar-devtools.png'), (await closingToolbar.capturePage()).toPNG())
+      // A window the detached page opens gets the same controls, and the size it asked for below them.
+      const before = new Set(BaseWindow.getAllWindows().map(window => window.id))
+      page.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, x: 300, y: 300 })
+      page.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, x: 300, y: 300 })
+      await delay(100)
+      await page.executeJavaScript(`window.open('/child', 'child', 'width=420,height=360'); void 0`)
+      let child
+      await settled(() => (child = BaseWindow.getAllWindows().find(window => !before.has(window.id) && !window.isDestroyed())), 'the detached page opens a window')
+      const childPage = child.contentView.children[0].webContents
+      const childBar = child.contentView.children[1].webContents
+      await settled(async () => !childPage.isLoading() && childPage.getURL() === `${address}/child` && !childBar.isLoading()
+        && await childBar.executeJavaScript('document.querySelector("#address").value') === `${address}/child`, 'child window loads with its toolbar')
+      const viewport = await childPage.executeJavaScript('[innerWidth, innerHeight]')
+      assert.ok(Math.abs(viewport[0] - 420) <= 2 && Math.abs(viewport[1] - 360) <= 2, `child viewport sized as asked below the toolbar: ${viewport}`)
+      assert.deepEqual(await childBar.executeJavaScript('["back","forward","reload","address","devtools","return"].filter(id => !document.getElementById(id))'), [], 'child window has every control')
+      childBar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      await settled(() => childPage.devToolsWebContents && child.contentView.children.some(view => view.webContents?.id === childPage.devToolsWebContents.id), 'child DevTools docks in the child window')
+      await writeFile(join(directory, 'child-toolbar.png'), (await childBar.capturePage()).toPNG())
+      await childBar.executeJavaScript('document.querySelector("#return").form.requestSubmit()')
+      await settled(() => child.isDestroyed() && !childPage.isDestroyed(), 'child window returns to the panel')
+      await until(`document.querySelector(".workspace-tabbar-host").innerText.includes("/child")`, 'returned child is a panel tab')
+      const childTab = (await current()).tabs.find(t => t.pageId === childPage.id)
+      await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)},{type:'close',id:${JSON.stringify(childTab.id)}})`)
+      // Closed with DevTools open: page, toolbar and DevTools all go.
       closing.close()
       const closed = Date.now() + 20_000
-      while (!page.isDestroyed() || !closingToolbar.isDestroyed()) { assert.ok(Date.now() < closed, 'closing popup disposes page and toolbar'); await delay(30) }
-      await writeFile(join(directory,'result.json'),JSON.stringify({passed:true,cycles:4,pageStatePreserved:true,actionRepliesCurrent:true,popupReturnButton:true,leavesStrip:true,blankPanel:true,neighbourSelected:true,minimizedPopupRestored:true,hiddenPanelReturn:true,otherWorkspaceReturn:true,toolbarDisposed:true,popupCloseDisposed:true,toolbarReload:true,toolbarHardReload:true,maximizedStatePreserved:true,minimizedWindowRestored:true},null,2))
+      while (!page.isDestroyed() || !closingToolbar.isDestroyed() || !frontend.isDestroyed()) { assert.ok(Date.now() < closed, 'closing popup disposes page and toolbar'); await delay(30) }
+      await writeFile(join(directory,'result.json'),JSON.stringify({passed:true,cycles:4,pageStatePreserved:true,actionRepliesCurrent:true,popupReturnButton:true,leavesStrip:true,blankPanel:true,neighbourSelected:true,minimizedPopupRestored:true,hiddenPanelReturn:true,otherWorkspaceReturn:true,toolbarDisposed:true,popupCloseDisposed:true,toolbarReload:true,toolbarHardReload:true,toolbarHistory:true,toolbarAddress:true,toolbarDevtools:true,childWindowControls:true,maximizedStatePreserved:true,minimizedWindowRestored:true},null,2))
       console.log('Browser pop-out button actual-app check passed:',directory)
     } finally {
       for(const tab of (await current()).tabs) await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)},{type:'close',id:${JSON.stringify(tab.id)}})`)

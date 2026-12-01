@@ -237,16 +237,42 @@ if (!process.versions.electron) {
       assert.ok(owner.contentView.children[0].getVisible(), 'the popup page stays in its window')
       browser.action('view:devtools')
       await until(() => popup.devToolsWebContents, 'popup DevTools')
+      // The popup's own window can take that DevTools, and the panel can take it back: the last request wins, and
+      // it stays the same DevTools in exactly one window.
+      const popupPage = browser.pages.get(entry.id), popupTools = popupPage.tools
+      const toolsIn = target => target.contentView.children.includes(popupTools)
+      popup.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      assert.ok(toolsIn(owner) && !toolsIn(window), 'F12 in the popup docks its DevTools in the popup window')
+      assert.equal(browser.snapshot.view, 'page', 'the panel stops showing what the window took')
+      const [, popupContentHeight] = owner.getContentSize()
+      assert.ok(owner.contentView.children[0].getBounds().height < popupContentHeight - 40, 'the page shares its window with DevTools')
+      browser.action('view:devtools')
+      assert.ok(toolsIn(window) && !toolsIn(owner), 'the panel takes DevTools back')
+      assert.equal(owner.contentView.children[0].getBounds().height, popupContentHeight - 40, 'the page fills its window again')
+      popup.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      assert.ok(toolsIn(owner) && !toolsIn(window), 'and the window again')
+      assert.equal(popupPage.tools, popupTools)
       browser.action('view:page')
+      assert.ok(toolsIn(owner), 'the panel showing the page leaves window DevTools alone')
+      popup.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      assert.ok(!toolsIn(owner), 'F12 hides window DevTools')
       // The right-click menu shows in the popup window and acts on the popup even when the browser shows another page.
       browser.action(`select-page:${opener}`)
       menu = await rightClick(60, 100, popup)
       assert.equal(menuWindows[0], owner, 'the menu opens in the popup window')
       // Closing a selected popup selects its opener again.
       browser.action(`select-page:${entry.id}`)
+      // Closed with its DevTools docked: the panel's DevTools still works for the page left.
+      popup.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+      assert.ok(owner.contentView.children.includes(popupTools))
       owner.close()
       await until(() => popup.isDestroyed() && browser.snapshot.pages.length === 1, 'closing the window closes its page')
       assert.equal(browser.snapshot.activePageId, opener)
+      browser.action('view:devtools')
+      await until(() => contents.devToolsWebContents, 'opener DevTools after a popup closed with its own open')
+      const openerTools = browser.pages.get(opener).tools
+      assert.ok(window.contentView.children.includes(openerTools) && openerTools.getVisible(), 'the panel shows the opener DevTools')
+      browser.action('view:page')
       // window.close() from the opener, and Ctrl+W in the popup, close the window.
       ;({ popup, owner } = await openPopup('/scripted'))
       await contents.executeJavaScript('window.popup.close()')
