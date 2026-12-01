@@ -252,8 +252,12 @@ export function acquireGitProjectSubscription(
     entry.seq++
     publish({ view: payload.view, error: null })
   })
-  listener(entry.state)
-  if (entry.count === 1 && !entry.subscribed) void open()
+  if (!entry.subscribed && !entry.inFlight) {
+    publish({ error: null, reconnecting: entry.recovering })
+    void open()
+  } else {
+    listener(entry.state)
+  }
 
   return {
     rescan: async () => {
@@ -604,6 +608,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     setFeedbackByRepo(current => new Map(current).set(repoId, feedback))
   }, [])
   const [working, setWorking] = useState(false)
+  const [interruptedWrite, setInterruptedWrite] = useState<{ profileId: string; relativePath: string } | null>(null)
   // Writes: one at a time. `messages` keeps a draft per repository; `hooks` is set when a commit needs hook approval.
   const [messages, setMessages] = useState<Record<string, string>>({})
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
@@ -838,12 +843,22 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
   }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  const reportWriteError = (cause: unknown, owner: { id: string; key: string }, area: FeedbackArea): void => {
+    const handled = requests.reportError(cause)
+    if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) {
+      // This rejection happens before the write starts. Its repository can have a different ID after reopening.
+      setInterruptedWrite({ profileId, relativePath: owner.key })
+    } else if (!handled) {
+      updateFeedback(owner.id, { area, error: errorMessage(cause) })
+    }
+  }
   const trust = (): void => {
     if (!repo?.configHash) return
+    setInterruptedWrite(null)
     setWorking(true)
     updateFeedback(repo.id, { area: 'trust' })
     window.copilotDesktop.gitTrust(profileId, repo.id, repo.configHash).then(replace)
-      .catch((cause: unknown) => { if (!requests.reportError(cause)) updateFeedback(repo.id, { area: 'trust', error: errorMessage(cause) }) }).finally(() => setWorking(false))
+      .catch((cause: unknown) => reportWriteError(cause, { id: repo.id, key: repo.relativePath }, 'trust')).finally(() => setWorking(false))
   }
 
   const addToPrompt = (): void => {
@@ -923,6 +938,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     indexMove?: { paths: readonly string[]; staged: boolean }
   } = {}): void => {
     if (operationRepo.current !== null || visibleRepo.current !== owner.id) return
+    setInterruptedWrite(null)
     operationRepo.current = owner.id
     setOperation({ kind, repoId: owner.id })
     setProgress('')
@@ -977,7 +993,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
       } else {
         updateFeedback(owner.id, { area, error: result.message, output })
       }
-    }).catch((cause: unknown) => { if (!requests.reportError(cause)) updateFeedback(owner.id, { area, error: errorMessage(cause) }) }).finally(() => {
+    }).catch((cause: unknown) => reportWriteError(cause, owner, area)).finally(() => {
       operationRepo.current = null
       setOperation(null)
       if (kind === 'branch') setBranchReload(count => count + 1)
@@ -1174,6 +1190,8 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
 
       {error && <p className="git-message git-message-error" role="alert">{error}</p>}
       {!view && !error && <p className="git-message" role="status">{reconnecting ? 'Reconnecting to Git repositories…' : 'Looking for repositories…'}</p>}
+      {repo && interruptedWrite?.profileId === profileId && interruptedWrite.relativePath === repo.relativePath &&
+        <p className="git-message git-message-error" role="alert">The Git action was cancelled before it started. Try the action again.</p>}
       {view && !view.git.available && <p className="git-message git-message-error" role="alert">{view.git.error}</p>}
       {view && view.git.available && !view.git.supported && <p className="git-message git-message-error" role="alert">{view.git.error}</p>}
       {view && view.git.available && view.repos.length === 0 && (

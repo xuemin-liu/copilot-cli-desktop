@@ -134,6 +134,7 @@ if (!process.versions.electron) {
 
     const { GitService } = await import('../dist/src/main/git-service.js')
     const { GitRunner, resolveGitExecutable } = await import('../dist/src/main/git-runner.js')
+    const { discoverRepos } = await import('../dist/src/main/git-discovery.js')
     const { GitTrustStore } = await import('../dist/src/main/git-trust.js')
     const { registerGitIpc } = await import('../dist/src/main/git-ipc.js')
     await app.whenReady()
@@ -151,7 +152,14 @@ if (!process.versions.electron) {
     const bin = join(directory, 'bin')
     await mkdir(copies, { recursive: true }); await mkdir(bin, { recursive: true })
     const { rename } = await import('node:fs/promises')
+    let beforeDiscovery
     const service = new GitService({
+      discover: (folder, options) => {
+        const before = beforeDiscovery
+        beforeDiscovery = undefined
+        before?.()
+        return discoverRepos(folder, options)
+      },
       sessionActivity: () => agentBusy ? { busy: true, detail: '"Main session" is working' } : { busy: false, detail: '' },
       sessionWorktrees: () => reportedWorktrees,
       confirm: async (_profileId, request) => { confirmations.push(request); return confirmAnswer },
@@ -1329,14 +1337,29 @@ ${point.missing}`)
       await click('button[aria-label="Rescan repositories"]')
       await until('document.querySelector(".git-changes")?.innerText.includes("recovered.txt")', 'Rescan restored Changes with the new file')
       assert.match(await text('.git-repo-selected'), /^beta/)
+      service.unsubscribeAll(window.webContents.id)
+      await click('button[aria-label="Stage recovered.txt"]')
+      await until('document.querySelector(".git-panel > [role=alert]")?.textContent.includes("Try the action again")', 'a cancelled write is reported after reconnecting')
+      assert.equal(git(beta, 'diff', '--cached', '--name-only').trim(), '', 'the interrupted command was not replayed')
+      await until('!!document.querySelector(\'button[aria-label="Stage recovered.txt"]:enabled\')', 'staging is available again')
+      await click('button[aria-label="Stage recovered.txt"]')
+      await until('!!document.querySelector(\'button[aria-label="Unstage recovered.txt"]\')', 'the explicit retry succeeds')
+      assert.equal(git(beta, 'diff', '--cached', '--name-only').trim(), 'recovered.txt')
+      assert.equal(await ui('!!document.querySelector(".git-panel > [role=alert]")'), false, 'the retry clears the interrupted write message')
       results.subscriptionRecovery = true
 
-      // A committed reload releases the old runtime before the restored panel subscribes again.
+      // A reload releases the old runtime. Interrupt the next discovery, as minimizing does, so the panel has to reopen.
       const beforeReload = (await service.rescan(window.webContents.id, PROFILE)).repos.find(repo => repo.relativePath === 'beta')
+      let reloadOpens = 0
+      service.subscribe = (...args) => { reloadOpens++; return realSubscribe(...args) }
+      beforeDiscovery = () => service.setPaused(true)
       const reloaded = waitForNavigation('did-finish-load')
       window.webContents.reload()
       await reloaded
       await until('/beta/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'Git panel reopened after reload')
+      service.setPaused(false)
+      service.subscribe = realSubscribe
+      assert.equal(reloadOpens, 2, 'the panel retries the interrupted initial scan')
       const afterReload = (await service.rescan(window.webContents.id, PROFILE)).repos.find(repo => repo.relativePath === 'beta')
       assert.ok(beforeReload && afterReload)
       assert.notEqual(afterReload.id, beforeReload.id, 'a committed reload releases the prior subscription')

@@ -269,7 +269,9 @@ export class GitService {
     await this.refreshProject(project, true)
     if (cancelled()) throw new GitCancelledError(GIT_OPEN_CANCELLED)
     if (this.projects.get(key) === project) this.arm(project)
-    return this.viewOf(project)
+    // Minimizing can interrupt the first refresh after the subscriber is registered. Let the panel retry this open.
+    if (!project.view) throw new GitCancelledError(GIT_OPEN_CANCELLED)
+    return project.view
   }
 
   unsubscribe(subscriberId: number, profileId: string): void {

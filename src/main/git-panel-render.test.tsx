@@ -697,6 +697,33 @@ test('an active cancelled Git open is retried once', async () => {
   sub.dispose()
 })
 
+test('opening another Git panel retries a failed open for the same workspace', async () => {
+  const view: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  let opens = 0
+  const ipc: GitPanelIpcClient = {
+    gitOpen: async () => {
+      if (++opens === 1) throw new Error('Workspace temporarily unavailable')
+      return view
+    },
+    gitRescan: async () => assert.fail('no Rescan was requested'),
+    gitClose: async () => undefined,
+    onGitChanged: () => () => undefined,
+  }
+  const store = new Map()
+  const firstView = { view: null as GitProjectView | null, error: null as string | null }
+  const secondView = { ...firstView }
+  const first = acquireGitProjectSubscription('workspace', ipc, ({ view, error }) => Object.assign(firstView, { view, error }), store)
+  await Promise.resolve()
+  assert.match(firstView.error ?? '', /Workspace temporarily unavailable/)
+  const second = acquireGitProjectSubscription('workspace', ipc, ({ view, error }) => Object.assign(secondView, { view, error }), store)
+  await Promise.resolve()
+  assert.equal(opens, 2)
+  assert.deepEqual(firstView, { view, error: null })
+  assert.deepEqual(secondView, firstView)
+  first.dispose()
+  second.dispose()
+})
+
 test('deliverBrowserPrompt reports failure when no terminal accepts the prompt insert instead of falsely claiming success', () => {
   const rejectedText = deliverBrowserPrompt({
     independent: false,
