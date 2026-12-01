@@ -7,7 +7,7 @@ import { isValidSessionId } from './session-id.js'
 /** The few `webContents` members the Git IPC needs, so the handlers can be tested without Electron. */
 export interface GitIpcSender {
   id: number
-  on(event: 'render-process-gone' | 'did-start-loading' | 'destroyed', listener: () => void): unknown
+  on(event: 'render-process-gone' | 'did-navigate' | 'destroyed', listener: () => void): unknown
 }
 
 export interface GitIpcEvent {
@@ -107,7 +107,8 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     watched.add(id)
     const release = (): void => { deps.service()?.unsubscribeAll(id) }
     event.sender.on('render-process-gone', release)
-    event.sender.on('did-start-loading', release)
+    // Child-frame loads and vetoed navigations also start the loading spinner. Only a committed main navigation replaces the shell.
+    event.sender.on('did-navigate', release)
     event.sender.on('destroyed', () => { release(); watched.delete(id) })
   }
   const handle = (channel: string, run: (service: GitService, event: GitIpcEvent, ...args: unknown[]) => unknown): void => {

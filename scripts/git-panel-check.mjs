@@ -10,7 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const cursorOnly = process.argv.includes('--cursor-context')
 const activeSession = process.argv.includes('--active-session')
-const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context' : 'test-results/git-panel')
+const subscriptionOnly = process.argv.includes('--subscription-recovery')
+const artifacts = resolve(activeSession ? 'test-results/git-active-session' : cursorOnly ? 'test-results/git-cursor-context'
+  : subscriptionOnly ? 'test-results/git-subscription-recovery' : 'test-results/git-panel')
 const delay = ms => new Promise(accept => setTimeout(accept, ms))
 const PROFILE = '0123456789abcdef'
 
@@ -62,14 +64,16 @@ if (!process.versions.electron) {
   const directory = await mkdtemp(join(tmpdir(), 'git-panel-check-'))
   const env = { ...process.env, GIT_PANEL_CHECK_DIR: directory, GIT_PANEL_CHECK_ARTIFACTS: artifacts }
   delete env.ELECTRON_RUN_AS_NODE
-  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...(cursorOnly ? ['--cursor-context'] : []), ...(activeSession ? ['--active-session'] : [])], { env, stdio: 'inherit', windowsHide: true })
-  const timer = setTimeout(() => child.kill(), 300_000)
+  const flags = process.argv.slice(2).filter(flag => ['--cursor-context', '--active-session', '--subscription-recovery'].includes(flag))
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...flags], { env, stdio: 'inherit', windowsHide: true })
+  const timer = setTimeout(() => child.kill(), subscriptionOnly ? 120_000 : 360_000)
   try {
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
     assert.equal(code, 0, 'Git panel check failed')
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
     console.log(activeSession ? 'Project tools: current-session prompt delivery, session switching, no destination UI and unavailable-session guards passed.' : cursorOnly ? 'Git cursor context: native pointer, terminal Enter, preload IPC, target isolation and invalidation passed.'
-      : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh and teardown all work in Electron.')
+      : subscriptionOnly ? 'Git panel: navigation lifecycle and subscription recovery work in Electron.'
+        : 'Git panel: repositories, changes, diffs, history, trust review, add-to-prompt, live refresh, subscription recovery and teardown all work in Electron.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {})
@@ -252,6 +256,13 @@ ${point.missing}`)
 
     // 1. The panel opens on the repository with changes and lists the others.
     await until('!!document.querySelector(".git-repo-selected")', 'repositories listed')
+    if (subscriptionOnly) {
+      await checkSubscriptionRecovery()
+      await service.dispose()
+      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
+      app.quit()
+      return
+    }
     assert.match(await ui('document.querySelector(".git-repo-switch").getAttribute("aria-label")'), /4 repositories/)
     assert.equal(await ui('document.querySelector(".git-repos").getBoundingClientRect().height'), 0, 'repository list starts closed')
     assert.match(await text('.git-repo-selected'), /alpha/)
@@ -1234,6 +1245,8 @@ ${point.missing}`)
     assert.deepEqual(await hashes(), deepHashes.slice(0, 100))
     results.shallowHistory = true
 
+    await checkSubscriptionRecovery()
+
     assert.equal(service.hasSubscribers(), true)
     await click('button[aria-label="Close Git panel"]')
     await until('!!document.querySelector("#closed")', 'panel closed')
@@ -1245,5 +1258,89 @@ ${point.missing}`)
     await service.dispose()
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
+
+    async function checkSubscriptionRecovery() {
+      // A sandboxed email-style preview and a vetoed main navigation leave this document in place.
+      const { once } = await import('node:events')
+      await chooseRepo('beta')
+      await clickByText('.git-tabs button', 'History')
+      await until('document.querySelector(".git-log")?.innerText.includes("init beta")', 'beta history shown')
+      const waitForNavigation = (event) => once(window.webContents, event, { signal: AbortSignal.timeout(10_000) })
+        .catch(cause => { throw new Error('Timed out waiting for ' + event, { cause }) })
+      const iframeStarted = waitForNavigation('did-start-loading')
+      await Promise.all([iframeStarted, ui(`(() => {
+        const iframe = document.createElement('iframe')
+        iframe.id = 'email-preview-fixture'
+        iframe.setAttribute('sandbox', '')
+        iframe.srcdoc = '<p>Email preview</p>'
+        document.body.append(iframe)
+      })()`)])
+      assert.equal(service.hasSubscribers(), true, 'subframe navigation did not release Git')
+      await ui("document.getElementById('email-preview-fixture').remove()")
+      await ui(`(() => {
+        const link = document.createElement('a')
+        link.id = 'navigation-veto-fixture'
+        link.href = './navigation-veto.html'
+        link.textContent = 'Test navigation'
+        link.style.cssText = 'position: fixed; top: 0; left: 0; z-index: 10000'
+        document.body.append(link)
+      })()`)
+      window.webContents.once('will-navigate', event => event.preventDefault())
+      await Promise.all([waitForNavigation('will-navigate'), click('#navigation-veto-fixture')])
+      assert.equal(service.hasSubscribers(), true, 'a blocked main navigation did not release Git')
+      await ui("document.getElementById('navigation-veto-fixture').remove()")
+      await ui("history.replaceState(null, '', '#preview'); undefined")
+      assert.equal(service.hasSubscribers(), true, 'a same-document navigation did not release Git')
+
+      // Turns and panel status can both find the same loss. Hold the open so the recovery message is observable.
+      const realSubscribe = service.subscribe.bind(service)
+      const reopening = Promise.withResolvers()
+      let opens = 0
+      service.subscribe = async (...args) => { opens++; await reopening.promise; return realSubscribe(...args) }
+      service.unsubscribeAll(window.webContents.id)
+      await clickByText('.git-tabs button', 'Turns')
+      await until('document.querySelector(".git-panel > [role=status]")?.textContent.includes("Reconnecting")', 'Turns reconnects while mounted')
+      assert.equal(await ui('document.querySelectorAll(".git-message").length'), 1, 'only the shared recovery status is shown')
+      await until('document.querySelector("button[aria-label=\\"Rescan repositories\\"]").disabled', 'Rescan is disabled during recovery')
+      reopening.resolve()
+      await until('document.querySelector(".git-turns")?.innerText.includes("Turn checkpoints are not available")', 'Turns reloaded after reconnect')
+      service.subscribe = realSubscribe
+      assert.equal(opens, 1, 'one reopen for simultaneous requests')
+      assert.match(await text('.git-repo-selected'), /^beta/)
+      assert.equal(await text('.git-tabs [aria-selected=true]'), 'Turns')
+
+      // A child request can discover the loss while the History tab is already mounted.
+      await clickByText('.git-tabs button', 'History')
+      await until('document.querySelector(".git-log")?.innerText.includes("init beta")', 'History reopened on beta')
+      service.unsubscribeAll(window.webContents.id)
+      git(beta, 'commit', '--allow-empty', '-qm', 'History after reconnect')
+      await clickByText('.git-log-subject', 'init beta')
+      await until('document.querySelector(".git-log-subject")?.textContent === "History after reconnect"', 'History loaded the current tip')
+      assert.equal(await text('.git-tabs [aria-selected=true]'), 'History')
+
+      service.unsubscribeAll(window.webContents.id)
+      git(beta, 'branch', 'branch-after-reconnect')
+      await clickByText('.git-tabs button', 'Branches')
+      await until('document.querySelector(".git-branches")?.innerText.includes("branch-after-reconnect")', 'Branches loaded a new branch after reconnect')
+      await clickByText('.git-tabs button', 'Changes')
+      await until('/clean/i.test(document.querySelector(".git-changes")?.innerText || "")', 'Changes shown before losing the subscription')
+      service.unsubscribeAll(window.webContents.id)
+      await writeFile(join(beta, 'recovered.txt'), 'fresh working tree\n')
+      await click('button[aria-label="Rescan repositories"]')
+      await until('document.querySelector(".git-changes")?.innerText.includes("recovered.txt")', 'Rescan restored Changes with the new file')
+      assert.match(await text('.git-repo-selected'), /^beta/)
+      results.subscriptionRecovery = true
+
+      // A committed reload releases the old runtime before the restored panel subscribes again.
+      const beforeReload = (await service.rescan(window.webContents.id, PROFILE)).repos.find(repo => repo.relativePath === 'beta')
+      const reloaded = waitForNavigation('did-finish-load')
+      window.webContents.reload()
+      await reloaded
+      await until('/beta/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'Git panel reopened after reload')
+      const afterReload = (await service.rescan(window.webContents.id, PROFILE)).repos.find(repo => repo.relativePath === 'beta')
+      assert.ok(beforeReload && afterReload)
+      assert.notEqual(afterReload.id, beforeReload.id, 'a committed reload releases the prior subscription')
+      results.navigationLifecycle = true
+    }
   }
 }

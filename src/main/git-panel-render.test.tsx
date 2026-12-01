@@ -17,7 +17,8 @@ import { GitBranchList, upstreamLabel } from '../renderer/components/GitBranchLi
 import { GitWorktreeList, removeBlocker, worktreeFlags } from '../renderer/components/GitWorktreeList.js'
 import type { GitBranchListProps } from '../renderer/components/GitBranchList.js'
 import { GIT_PANEL_MIN_WIDTH, ProjectDock, SESSION_MIN_WIDTH, dockLayout } from '../renderer/components/ProjectDock.js'
-import type { GitBranchView, GitDiffView as GitDiff, GitRepoSummary, GitWorktreeView } from './git-types.js'
+import type { GitBranchView, GitDiffView as GitDiff, GitProjectView, GitRepoSummary, GitWorktreeView } from './git-types.js'
+import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 
 const diff = (text: string, extra: Partial<GitDiff> = {}): GitDiff => ({ entryId: 'e1-0', path: 'a.ts', kind: 'text', text, truncated: false, added: 1, deleted: 1, ...extra })
 
@@ -565,10 +566,12 @@ test('acquireGitProjectSubscription retries failed gitOpen via single-flight res
 
   let currentView: Parameters<typeof pickRepo>[0] | null = null
   let currentError: string | null = null
+  let generation = 0
   const store = new Map()
   const sub = acquireGitProjectSubscription('prof-1', ipc, update => {
-    if (update.error !== undefined) currentError = update.error
-    if (update.view !== undefined) currentView = update.view
+    currentError = update.error
+    currentView = update.view
+    generation = update.generation
   }, store)
 
   await new Promise(resolve => setTimeout(resolve, 10))
@@ -597,12 +600,101 @@ test('acquireGitProjectSubscription retries failed gitOpen via single-flight res
   assert.equal(currentView, pushedView)
 
   const replacedView = { ...okView, notes: ['replaced'] }
-  sub.replace(replacedView)
+  sub.replace(replacedView, generation)
   assert.equal(currentError, null)
   assert.equal(currentView, replacedView)
 
   sub.dispose()
   assert.equal(closeCalls, 1)
+})
+
+test('panels share recovery, discard old results, and allow Rescan after a failed open', async () => {
+  const originalView: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: [] }
+  const freshView = { ...originalView, notes: ['fresh'] }
+  const lateView = { ...originalView, notes: ['late'] }
+  let rejectReopen!: (cause: Error) => void
+  const reopen = new Promise<GitProjectView>((_resolve, reject) => { rejectReopen = reject })
+  let resolveRescan!: (view: GitProjectView) => void
+  const oldRescan = new Promise<GitProjectView>(resolve => { resolveRescan = resolve })
+  let openCalls = 0
+  let closeCalls = 0
+  let push: (payload: { profileId: string; view: typeof originalView }) => void = () => assert.fail('listener was not registered')
+  const ipc: GitPanelIpcClient = {
+    gitOpen: () => {
+      openCalls++
+      if (openCalls === 1) return Promise.resolve(originalView)
+      if (openCalls === 2) return reopen
+      return Promise.resolve(freshView)
+    },
+    gitRescan: () => oldRescan,
+    gitClose: async () => { closeCalls++ },
+    onGitChanged: listener => { push = listener; return () => undefined },
+  }
+  const store = new Map()
+  const panel = { generation: 0, view: null as typeof originalView | null, error: null as string | null, reconnecting: false }
+  const otherPanel = { ...panel }
+  const first = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store)
+  const second = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(otherPanel, state), store)
+  await Promise.resolve()
+  assert.equal(openCalls, 1)
+  assert.equal(panel.view, originalView)
+  assert.deepEqual(panel, otherPanel)
+  const oldGeneration = panel.generation
+  const rescan = first.rescan()
+  assert.equal(first.reportError(new Error('Invalid repository'), oldGeneration), false)
+  const missing = new Error("Error invoking remote method 'desktop:git-turns': Error: " + GIT_SUBSCRIPTION_MISSING)
+  assert.equal(first.reportError(missing, oldGeneration), true)
+  assert.equal(second.reportError(missing, oldGeneration), true)
+  assert.equal(openCalls, 2)
+  assert.equal(panel.reconnecting, true)
+  assert.equal(panel.view, null)
+  assert.deepEqual(panel, otherPanel)
+
+  const sharedReopen = second.rescan()
+  push({ profileId: 'workspace', view: lateView })
+  first.replace(lateView, oldGeneration)
+  resolveRescan(lateView)
+  await rescan
+  assert.equal(panel.view, null)
+  first.dispose()
+  assert.equal(closeCalls, 0, 'the second panel still owns the subscription')
+  rejectReopen(new Error('Workspace unavailable'))
+  await sharedReopen
+  assert.equal(otherPanel.reconnecting, false)
+  assert.match(otherPanel.error ?? '', /Use Rescan repositories to reconnect/)
+
+  await second.rescan()
+  second.replace(lateView, oldGeneration)
+  assert.equal(second.reportError(missing, oldGeneration), true)
+  assert.equal(otherPanel.view, freshView)
+  assert.equal(otherPanel.error, null)
+  assert.equal(openCalls, 3, 'a late failure from the prior subscription does not reopen')
+  assert.equal(second.reportError(missing, otherPanel.generation), true)
+  assert.equal(openCalls, 3, 'a second loss before a successful read requires Rescan')
+  await second.rescan()
+  second.readSucceeded(otherPanel.generation)
+  assert.equal(second.reportError(missing, otherPanel.generation), true)
+  assert.equal(openCalls, 5, 'a successful read restores automatic recovery')
+  await Promise.resolve()
+  second.dispose()
+  assert.equal(closeCalls, 1)
+})
+
+test('an active cancelled Git open is retried once', async () => {
+  let attempts = 0
+  let error: string | null = null
+  let reconnecting = false
+  const sub = acquireGitProjectSubscription('workspace', {
+    gitOpen: async () => { attempts++; throw new Error('GitCancelledError: ' + GIT_OPEN_CANCELLED) },
+    gitRescan: async () => assert.fail('no subscription to rescan'),
+    gitClose: async () => undefined,
+    onGitChanged: () => () => undefined,
+  }, state => { error = state.error; reconnecting = state.reconnecting }, new Map())
+  await sub.rescan()
+  assert.equal(attempts, 2)
+  assert.equal(reconnecting, false)
+  assert.match(error ?? '', /Use Rescan repositories to reconnect/)
+  sub.dispose()
 })
 
 test('deliverBrowserPrompt reports failure when no terminal accepts the prompt insert instead of falsely claiming success', () => {
