@@ -36,7 +36,7 @@ import { CertificateExceptions, certificateCanProceed, certificateHost, type Cer
 import { BrowserZoom, nextZoomFactor, zoomSite } from './browser-zoom.js'
 import { contextMenuItems, type ContextMenuId, type ContextMenuInput } from './browser-context-menu.js'
 import { BrowserHistory } from './browser-history.js'
-import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar } from './browser-popout-toolbar.js'
+import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, type BrowserPopoutToolbar, type ToolbarCommand } from './browser-popout-toolbar.js'
 import { OVERRIDES_SCRIPT, POPUP_OVERRIDES_LOADED_SCRIPT, POPUP_OVERRIDES_READY_SCRIPT, overridesFromDevtools, overridesFromPreferences, popupOverrideResponseScript, type OverridesSetting } from './browser-overrides.js'
 import { ConsoleBuffer } from './browser-console-buffer.js'
 import type { ConsoleMessage } from './browser-test-console.js'
@@ -70,6 +70,9 @@ interface BrowserPage {
   contents: WebContents
   view: WebContentsView
   tools: WebContentsView | null
+  /** Where the DevTools view is mounted: the browser's window (shown in the panel), the page's own window, or nowhere. */
+  toolsHost: 'owner' | 'window' | null
+  /** Whether the page belongs in the browser's window: its view (unless it has a window of its own) and its panel DevTools. */
   attached: boolean
   loading: boolean
   error: string | null
@@ -81,8 +84,10 @@ interface BrowserPage {
   panel: 'console' | 'network' | 'sources' | null
   /** Local Overrides as this page's running DevTools last reported it. */
   overrides: OverridesSetting | null
-  /** The page's own window, when it opened as a popup window instead of a tab; its DevTools still shows in the browser. */
+  /** The page's own window, when it opened as a popup window or was popped out of the panel. */
   window: BaseWindow | null
+  /** The controls of that window. */
+  chrome: WindowChrome | null
   /** The page that opened it, selected again when a popup window closes. */
   opener: number | null
   /** When someone last clicked, tapped or typed in the page (0 once a popup window used it). */
@@ -91,7 +96,23 @@ interface BrowserPage {
   certificateFailure: CertificateFailure | null
   /** The refused certificate the user is being asked about; the panel shows this warning in place of the page. */
   certificateWarning: CertificateFailure | null
+  /** The error of the last failed load, which the next navigation to another document replaces. */
+  loadFailure: string | null
 }
+
+/** A page window's toolbar and layout: the page fills it below the toolbar, with its DevTools docked below the page. */
+interface WindowChrome {
+  readonly window: BaseWindow
+  readonly toolbar: BrowserPopoutToolbar
+  /** An address the toolbar refused, shown until the next accepted one. */
+  addressError: string | null
+  fit(): void
+  /** Remove what the window added to its page, once. */
+  dispose(): void
+}
+
+/** DevTools takes this share of a page window below its toolbar, as Chrome docks it at the bottom. */
+const WINDOW_DEVTOOLS_SHARE = 0.45
 
 /** Input that lets a page open a popup window, and how long it lasts: Chromium's transient user activation. */
 const ACTIVATING_INPUT = new Set(['mouseDown', 'mouseUp', 'rawKeyDown', 'keyDown', 'char', 'touchEnd', 'gestureTap'])
@@ -164,7 +185,13 @@ export class BrowserDebug {
   constructor(private owner: BrowserWindow, private readonly settingsPath: string,
     options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window') => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void } = {}) {
     this.projectMode = options.projectMode === true
-    this.changed = () => { if (!this.disposed) queueMicrotask(() => options.changed?.()) }
+    this.changed = () => {
+      if (!this.disposed) queueMicrotask(() => {
+        // Page windows show their own page's state; the panel shows the rest.
+        for (const page of this.pages.values()) this.syncWindow(page)
+        options.changed?.()
+      })
+    }
     this.onReturnToPanel = options.onReturnToPanel
     this.onPageFocus = options.onPageFocus
     this.panelAllowsPage = options.panelAllowsPage ?? (() => true)
@@ -326,15 +353,19 @@ export class BrowserDebug {
       if (page.window.isMinimized()) page.window.restore()
       page.window.show(); page.window.focus(); return
     }
+    // The panel's DevTools for this page closes with it, as Return leaves it: the window opens its own on request.
+    this.leavePanelTools(page)
     this.detach(page)
     page.window = new BaseWindow({ width: 1000, height: 750, minWidth: 280, minHeight: 180, backgroundColor: '#171b22', title: page.contents.getTitle() || 'Browser' })
     page.window.setMenu(null)
-    this.showInWindow(page, page.window, true)
-    this.changed()
+    this.showInWindow(page, page.window)
+    this.layout(); this.changed()
   }
   returnPage(id: number): void {
     const page = this.pages.get(id); if (!page?.window) return
     const window = page.window
+    this.mountTools(page, null)
+    page.chrome?.dispose()
     window.contentView.removeChildView(page.view)
     this.detach(page)
     page.window = null
@@ -364,7 +395,7 @@ export class BrowserDebug {
   private addPage(view: WebContentsView, activate: boolean, window: BaseWindow | null = null, opener: number | null = null): BrowserPage {
     const contents = view.webContents
     const storage = contents.session
-    const page: BrowserPage = { contents, view, tools: null, attached: false, loading: false, error: null, lastUrl: '', priming: false, devtools: false, panel: null, overrides: null, window, opener, activatedAt: 0, certificateFailure: null, certificateWarning: null }
+    const page: BrowserPage = { contents, view, tools: null, toolsHost: null, attached: false, loading: false, error: null, lastUrl: '', priming: false, devtools: false, panel: null, overrides: null, window, chrome: null, opener, activatedAt: 0, certificateFailure: null, certificateWarning: null, loadFailure: null }
     this.pages.set(contents.id, page)
     if (opener !== null) this.onPopup?.(contents.id, opener)
     this.reader.add(contents)
@@ -435,11 +466,7 @@ export class BrowserDebug {
       const handled = ((): boolean => {
         if (this.projectMode && command && !input.shift && key === 'w') { void this.closePage(contents.id).catch(error => this.reportError(String(error))); return true }
         if (this.projectMode && command && !input.shift && key === 't') { this.onNewTab?.(contents.id); return true }
-        if (command && !input.shift && key === 'w' && page.window) { page.window.close(); return true }
-        if ((key === 'f12' || (command && input.shift && key === 'i')) && page.window) {
-          void this.inspectPage(page).catch(error => this.reportError(String(error)))
-          return true
-        }
+        if (page.window && this.windowShortcut(page, input)) return true
         if (!selected) return false
         if (command && (key === '=' || key === '+')) { this.action('zoom-in'); return true }
         if (command && (key === '-' || key === '_')) { this.action('zoom-out'); return true }
@@ -470,6 +497,10 @@ export class BrowserDebug {
     contents.on('did-start-loading', () => { page.loading = true })
     contents.on('did-start-navigation', details => {
       if (!details.isMainFrame || details.isSameDocument) return
+      if (page.chrome) page.chrome.addressError = null
+      // A failed load's error belongs to that load: the new document reports its own failure, if any.
+      if (page.loadFailure !== null && page.error === page.loadFailure) page.error = null
+      page.loadFailure = null
       page.certificateFailure = null
       if (page.certificateWarning) { page.certificateWarning = null; this.layout() }
       if (this.findQuery && this.activePageId === contents.id) { this.stopFind(); this.notifyShortcut('find-close') }
@@ -483,7 +514,7 @@ export class BrowserDebug {
     contents.on('did-stop-loading', () => { page.loading = false })
     contents.on('did-fail-load', (_event, code, description, _url, main) => {
       if (!main || code === -3) return
-      page.error = sanitizedText(description)
+      page.error = page.loadFailure = sanitizedText(description)
       if (page.certificateFailure) {
         page.certificateWarning = page.certificateFailure
         page.certificateFailure = null
@@ -524,6 +555,7 @@ export class BrowserDebug {
     })
     const id = contents.id
     contents.on('devtools-closed', () => {
+      if (page.toolsHost === 'window') { this.mountTools(page, null); page.chrome?.fit(); this.syncWindow(page) }
       page.devtools = false
       page.overrides = null
       if (id === this.activePageId && ['console', 'network', 'devtools'].includes(this.state.view)) this.state.view = 'page'
@@ -534,6 +566,7 @@ export class BrowserDebug {
     contents.on('page-title-updated', this.changed)
     contents.on('did-navigate', this.changed)
     contents.on('did-navigate-in-page', this.changed)
+    contents.on('did-navigate-in-page', () => this.dropAddressError(page))
     this.changed()
     contents.once('destroyed', () => this.removePage(id, storage))
     return page
@@ -542,10 +575,11 @@ export class BrowserDebug {
   /** The window for a page that asked for one: sized and placed as it asked, but kept on the screen its opener is on. */
   private popupWindow(options: BrowserWindowConstructorOptions, opener: BrowserPage): BaseWindow {
     const width = options.width ?? 800
-    const height = options.height ?? 600
+    // The page's viewport is the size it asked for, below the window's toolbar.
+    const height = (options.height ?? 600) + BROWSER_POPOUT_TOOLBAR_HEIGHT
     const window = new BaseWindow({ width, height, useContentSize: true, minWidth: 200, minHeight: 150, show: false, backgroundColor: '#ffffff' })
     window.setMenu(null)
-    // The page's viewport is the size it asked for; removing the menu bar can leave the frame a few pixels off.
+    // Removing the menu bar can leave the frame a few pixels off.
     window.setContentSize(width, height)
     // As Chrome does, the whole frame stays in the work area of the opener's display, wherever the page asked for it;
     // a window placed nowhere opens centred on its opener.
@@ -568,42 +602,62 @@ export class BrowserDebug {
     return window
   }
 
-  /** The page fills its window, which follows its title and closes with it. */
-  private showInWindow(page: BrowserPage, window: BaseWindow, returnToPanel = false): void {
+  /** The page fills its window below the window's toolbar, follows its title and closes with it. */
+  private showInWindow(page: BrowserPage, window: BaseWindow): void {
     const { contents, view } = page
-    const toolbar = returnToPanel ? createBrowserPopoutToolbar(() => {
-      if (page.window !== window || this.disposed) return
-      if (this.onReturnToPanel) void Promise.resolve(this.onReturnToPanel(contents.id)).catch(error => this.reportError(String(error)))
-      else {
-        this.selectPage(contents.id); this.returnPage(contents.id)
-        if (!this.owner.isDestroyed()) {
-          if (this.owner.isMinimized()) this.owner.restore()
-          this.owner.show(); this.owner.focus()
-        }
-      }
-    }, hard => {
-      // The same reloads as the panel's button, for the page in this window.
+    const toolbar = createBrowserPopoutToolbar(command => {
+      if (page.window === window && !this.disposed && !contents.isDestroyed()) this.windowCommand(page, command)
+    }, (event, input) => {
       if (page.window !== window || this.disposed || contents.isDestroyed()) return
-      page.error = null
-      if (hard) contents.reloadIgnoringCache(); else contents.reload()
-    }, this.reportError) : null
+      // Escape gives up the typed address, and with it the reason it was refused.
+      if (input.type === 'keyDown' && input.key === 'Escape') this.dropAddressError(page)
+      if (this.windowShortcut(page, input)) event.preventDefault()
+    }, this.reportError)
     const fit = (): void => {
       if (window.isDestroyed()) return
       const [width = 0, height = 0] = window.getContentSize()
-      const top = toolbar ? Math.min(BROWSER_POPOUT_TOOLBAR_HEIGHT, height) : 0
-      toolbar?.setBounds({ x: 0, y: 0, width, height: top })
-      view.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) })
+      const top = Math.min(BROWSER_POPOUT_TOOLBAR_HEIGHT, height)
+      const rest = Math.max(0, height - top)
+      toolbar.view.setBounds({ x: 0, y: 0, width, height: top })
+      // Docked DevTools takes the bottom of the window, so the page's viewport shrinks while it is open, as in Chrome.
+      const tools = page.toolsHost === 'window' ? page.tools : null
+      const toolsHeight = tools ? Math.round(rest * WINDOW_DEVTOOLS_SHARE) : 0
+      view.setBounds({ x: 0, y: top, width, height: rest - toolsHeight })
+      if (tools) { tools.setBounds({ x: 0, y: top + rest - toolsHeight, width, height: toolsHeight }); tools.setVisible(true) }
     }
-    window.contentView.addChildView(view)
-    if (toolbar) window.contentView.addChildView(toolbar)
-    window.on('focus', () => { if (page.window === window && !this.disposed) this.onPageFocus?.(contents.id) })
-    view.setVisible(true)
-    fit()
-    window.on('resize', fit)
     // Closing the window asks the page first, so a beforeunload guard can keep unsaved edits; the window goes once the page
     // has closed (removePage). Closing the browser closes its pages without asking.
     let closing = false
     let asking = false
+    // Electron keeps a guarded page open without telling anyone, so ask, as Chrome does, and close it on Leave.
+    const preventedUnload = (): void => {
+      if (this.projectMode || !closing || asking) return
+      closing = false
+      asking = true
+      void this.confirmLeave(window).catch(() => false).then(leave => {
+        asking = false
+        if (leave && !contents.isDestroyed()) contents.close()
+      })
+    }
+    const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
+    let disposed = false
+    const chrome: WindowChrome = { window, toolbar, addressError: null, fit, dispose: () => {
+      if (disposed) return
+      disposed = true
+      // The page outlives a window it returns from, so it keeps none of this window's listeners.
+      if (!contents.isDestroyed()) { contents.off('will-prevent-unload', preventedUnload); contents.off('page-title-updated', titled) }
+      if (!toolbar.view.webContents.isDestroyed()) toolbar.view.webContents.close()
+      if (page.chrome === chrome) page.chrome = null
+    } }
+    page.chrome = chrome
+    // Leaving the toolbar gives up a typed address (the field shows the page's again), and with it why it was refused.
+    toolbar.view.webContents.on('blur', () => this.dropAddressError(page))
+    window.contentView.addChildView(view)
+    window.contentView.addChildView(toolbar.view)
+    window.on('focus', () => { if (page.window === window && !this.disposed) this.onPageFocus?.(contents.id) })
+    view.setVisible(true)
+    fit()
+    window.on('resize', fit)
     window.on('close', event => {
       if (contents.isDestroyed() || this.disposed) return
       event.preventDefault()
@@ -612,22 +666,152 @@ export class BrowserDebug {
       closing = true
       contents.close({ waitForBeforeUnload: true })
     })
-    // Electron keeps a guarded page open without telling anyone, so ask, as Chrome does, and close it on Leave.
-    contents.on('will-prevent-unload', () => {
-      if (this.projectMode || !closing || asking) return
-      closing = false
-      asking = true
-      void this.confirmLeave(window).catch(() => false).then(leave => {
-        asking = false
-        if (leave && !contents.isDestroyed()) contents.close()
-      })
-    })
+    contents.on('will-prevent-unload', preventedUnload)
     window.on('closed', () => {
-      if (toolbar && !toolbar.webContents.isDestroyed()) toolbar.webContents.close()
+      chrome.dispose()
       if (page.window === window && !contents.isDestroyed()) contents.close()
     })
-    contents.on('page-title-updated', (_event, title) => { if (!window.isDestroyed()) window.setTitle(title) })
+    contents.on('page-title-updated', titled)
+    this.syncWindow(page)
     window.show()
+  }
+
+  /** A command from a page window's toolbar, acting on that page only: the panel and its selection stay as they are. */
+  private windowCommand(page: BrowserPage, command: ToolbarCommand): void {
+    const { contents } = page
+    if (command.type !== 'navigate') this.dropAddressError(page)
+    const history = contents.navigationHistory
+    switch (command.type) {
+      case 'return':
+        if (this.onReturnToPanel) void Promise.resolve(this.onReturnToPanel(contents.id)).catch(error => this.reportError(String(error)))
+        else {
+          this.selectPage(contents.id); this.returnPage(contents.id)
+          if (!this.owner.isDestroyed()) {
+            if (this.owner.isMinimized()) this.owner.restore()
+            this.owner.show(); this.owner.focus()
+          }
+        }
+        return
+      // The same reloads as the panel's button, for the page in this window.
+      case 'reload': page.error = null; if (command.hard) contents.reloadIgnoringCache(); else contents.reload(); return
+      case 'back': if (history.canGoBack()) history.goBack(); return
+      case 'forward': if (history.canGoForward()) history.goForward(); return
+      case 'devtools': this.toggleWindowDevtools(page); return
+      case 'navigate': this.navigateWindow(page, command.address); return
+    }
+  }
+
+  /** The address field: the panel's address rules and loading, with a refused address kept for correcting. */
+  private navigateWindow(page: BrowserPage, address: string): void {
+    const chrome = page.chrome
+    if (!chrome) return
+    try { parseBrowserAddress(address) } catch (error) {
+      chrome.addressError = sanitizedText(error instanceof Error ? error.message : String(error))
+      this.syncWindow(page, true)
+      return
+    }
+    this.dropAddressError(page)
+    chrome.toolbar.endEdit()
+    if (!page.contents.isDestroyed()) page.contents.focus()
+    void this.navigatePage(page.contents.id, address)
+      .catch(error => { if (!page.contents.isDestroyed()) page.error = page.loadFailure = sanitizedText(error instanceof Error ? error.message : String(error)) })
+      // Loading a never-loaded page drops its blank first entry only once the load settles, so Back is read again then.
+      .finally(() => { this.syncWindow(page); this.changed() })
+  }
+
+  /** Forget a refused address's reason once the typed address is given up or replaced. */
+  private dropAddressError(page: BrowserPage): void {
+    if (!page.chrome?.addressError) return
+    page.chrome.addressError = null
+    this.syncWindow(page)
+  }
+
+  /**
+   * Keys a page window takes wherever its focus is: in the page, its toolbar or its docked DevTools. Ctrl+L stays with
+   * DevTools (its Clear console), as in Chrome.
+   */
+  private windowShortcut(page: BrowserPage, input: Electron.Input, fromDevtools = false): boolean {
+    if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !page.window) return false
+    const key = input.key.toLowerCase()
+    const command = input.control || input.meta
+    if (key === 'f12' || (command && input.shift && key === 'i')) { this.toggleWindowDevtools(page); return true }
+    if (command && !input.shift && key === 'l' && !fromDevtools) { page.chrome?.toolbar.focusAddress(); return true }
+    if (command && !input.shift && key === 'w') { page.window.close(); return true }
+    return false
+  }
+
+  /** Show a page window's state in its toolbar. */
+  private syncWindow(page: BrowserPage, force = false): void {
+    const chrome = page.chrome
+    if (!chrome || page.contents.isDestroyed() || chrome.window.isDestroyed()) return
+    const history = page.contents.navigationHistory
+    const warning = page.certificateWarning
+    chrome.toolbar.update({ url: shownUrl(page), canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
+      loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
+      error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
+  }
+
+  /**
+   * Mount a page's DevTools view in one place: the browser's window, the page's own window, or nowhere. It leaves its old
+   * parent first, so the one view never has two.
+   */
+  private mountTools(page: BrowserPage, host: 'owner' | 'window' | null): void {
+    const tools = page.tools
+    if (!tools) { page.toolsHost = null; return }
+    if (page.toolsHost === host) return
+    if (page.toolsHost === 'owner' && !this.owner.isDestroyed()) this.owner.contentView.removeChildView(tools)
+    else if (page.toolsHost === 'window' && page.window && !page.window.isDestroyed()) page.window.contentView.removeChildView(tools)
+    page.toolsHost = null
+    if (host === 'owner' && !this.owner.isDestroyed()) { this.owner.contentView.addChildView(tools); page.toolsHost = host }
+    else if (host === 'window' && page.window && !page.window.isDestroyed()) { page.window.contentView.addChildView(tools); page.toolsHost = host }
+    if (host !== 'window') tools.setVisible(false)
+  }
+
+  /** The panel stops showing this page's DevTools; the panel's selection stays. */
+  private leavePanelTools(page: BrowserPage): void {
+    page.viewMode = 'page'
+    page.devtools = false
+    if (this.activePageId === page.contents.id && ['console', 'network', 'devtools'].includes(this.state.view)) this.state.view = 'page'
+  }
+
+  /** Open or hide DevTools docked in a page's own window. Hiding keeps DevTools running, so Local Overrides stays on. */
+  private toggleWindowDevtools(page: BrowserPage): void {
+    if (page.toolsHost === 'window') this.hideWindowDevtools(page)
+    else this.openWindowDevtools(page)
+  }
+
+  private hideWindowDevtools(page: BrowserPage): void {
+    if (page.toolsHost !== 'window') return
+    this.mountTools(page, null)
+    page.chrome?.fit()
+    this.syncWindow(page)
+    // Back in the browser's window, hidden, as for any page whose DevTools the panel is not showing.
+    this.layout()
+    this.changed()
+  }
+
+  /** Open DevTools in the page's window, and inspect the element at a point when one is given. */
+  private openWindowDevtools(page: BrowserPage, point?: { x: number; y: number }): void {
+    const { contents } = page
+    if (this.disposed || contents.isDestroyed() || !page.window || page.window.isDestroyed()) return
+    const reused = page.tools !== null
+    if (page.toolsHost !== 'window') {
+      this.leavePanelTools(page)
+      // The panel's last panel choice would otherwise be applied again over what the person picks in this window.
+      page.panel = null
+      const tools = this.ensureDevtools(page)
+      if (!page.tools || tools.isDestroyed()) return
+      this.mountTools(page, 'window')
+      page.chrome?.fit()
+      this.syncWindow(page)
+      this.layout()
+      this.changed()
+    }
+    if (!point) return
+    const tools = page.tools?.webContents
+    const inspect = (): void => { if (!this.disposed && !contents.isDestroyed() && page.toolsHost === 'window') contents.inspectElement(point.x, point.y) }
+    if (reused && tools && !tools.isLoading()) inspect()
+    else tools?.once('did-finish-load', () => setTimeout(inspect, 300))
   }
 
   /** Select a page. Only someone choosing it brings its popup window forward; the assistant selecting it does not. */
@@ -643,12 +827,10 @@ export class BrowserDebug {
     }
   }
 
-  /** Take a page's views out of the browser's window; a popup window keeps its page. */
+  /** Take a page's views out of the browser's window; a popup window keeps its page and the DevTools docked in it. */
   private detach(page: BrowserPage): void {
-    if (page.attached && !this.owner.isDestroyed()) {
-      if (!page.window) this.owner.contentView.removeChildView(page.view)
-      if (page.tools) this.owner.contentView.removeChildView(page.tools)
-    }
+    if (page.attached && !this.owner.isDestroyed() && !page.window) this.owner.contentView.removeChildView(page.view)
+    if (page.toolsHost === 'owner') this.mountTools(page, null)
     page.attached = false
   }
 
@@ -1164,10 +1346,8 @@ export class BrowserDebug {
 
   private async inspectPage(page: BrowserPage, point?: { x: number; y: number }): Promise<void> {
     const { contents } = page
-    if (this.projectMode && page.window) {
-      await this.onReturnToPanel?.(contents.id)
-      if (page.window || contents.isDestroyed() || this.activePageId !== contents.id) return
-    }
+    // A page in its own window is inspected there, whatever the panel shows.
+    if (page.window) { this.openWindowDevtools(page, point); return }
     if (this.disposed || contents.isDestroyed() || !this.panelAllowsPage(contents.id)) return
     const reused = page.tools !== null
     if (this.activePageId !== contents.id) this.selectPage(contents.id)
@@ -1276,6 +1456,12 @@ export class BrowserDebug {
     page.devtools = ['console', 'network', 'devtools'].includes(view)
     if (!page.devtools) { this.layout(); return }
     page.panel = view === 'devtools' ? 'sources' : view as 'console' | 'network'
+    // The panel asking for a page's DevTools takes them from its window: the last request wins.
+    if (page.toolsHost === 'window') {
+      this.mountTools(page, null)
+      page.chrome?.fit()
+      this.syncWindow(page)
+    }
     this.ensureDevtools(page)
     this.layout()
   }
@@ -1289,8 +1475,12 @@ export class BrowserDebug {
       page.tools = new WebContentsView({ webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false,
         ...(this.devtoolsPartition ? { partition: this.devtoolsPartition } : {}) } })
       page.tools.setVisible(false)
-      if (page.attached) this.owner.contentView.addChildView(page.tools)
+      if (page.attached) this.mountTools(page, 'owner')
       page.tools.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+      // Docked in the page's window, DevTools takes the window's keys too: F12 hides it there instead of closing it.
+      page.tools.webContents.on('before-input-event', (event, input) => {
+        if (page.toolsHost === 'window' && !this.disposed && !page.contents.isDestroyed() && this.windowShortcut(page, input, true)) event.preventDefault()
+      })
       page.tools.webContents.on('did-finish-load', () => this.selectDevtoolsPanel(page))
       page.contents.setDevToolsWebContents(page.tools.webContents)
       page.contents.openDevTools({ mode: 'detach', activate: false })
@@ -1332,15 +1522,16 @@ export class BrowserDebug {
     if (this.disposed || this.owner.isDestroyed()) return
     const b = this.preparingPreferences ? null : this.bounds
     for (const [id, page] of this.pages) {
-      // A popup window shows its page itself; only its DevTools shows in the browser.
+      // A page window shows its page itself; its DevTools shows in the browser unless it is docked in that window.
       if (!page.attached && b) {
         if (!page.window) this.owner.contentView.addChildView(page.view)
-        if (page.tools) this.owner.contentView.addChildView(page.tools)
         page.attached = true
       }
+      if (page.attached && page.tools && page.toolsHost === null) this.mountTools(page, 'owner')
       // A page with a certificate warning is hidden: the panel draws the warning in its place.
       if (!page.window) page.view.setVisible(Boolean(b && id === this.activePageId && this.state.view === 'page' && !page.certificateWarning))
-      page.tools?.setVisible(Boolean(b && id === this.activePageId && page.devtools && ['console', 'network', 'devtools'].includes(this.state.view)))
+      // DevTools in a page's window is sized and shown by that window alone.
+      if (page.toolsHost !== 'window') page.tools?.setVisible(Boolean(b && id === this.activePageId && page.devtools && ['console', 'network', 'devtools'].includes(this.state.view)))
     }
     if (!b) return
     const zoom = this.owner.webContents.getZoomFactor()
@@ -1352,7 +1543,7 @@ export class BrowserDebug {
     // Inspection replaces the visible surface while preserving the page's full
     // viewport, so opening Console/Network/DevTools doesn't resize the web app.
     if (!this.activePage.window) this.view.setBounds({ x, y, width, height })
-    this.activePage.tools?.setBounds({ x, y, width, height })
+    if (this.activePage.toolsHost !== 'window') this.activePage.tools?.setBounds({ x, y, width, height })
   }
 
   private removePage(id: number, storage: Session): void {
@@ -1360,6 +1551,8 @@ export class BrowserDebug {
     if (!page) return
     const primary = page === this.firstTab
     this.detach(page)
+    this.mountTools(page, null)
+    page.chrome?.dispose()
     this.pages.delete(id)
     if (page.window && !page.window.isDestroyed()) page.window.destroy()
     const tools = page.tools?.webContents

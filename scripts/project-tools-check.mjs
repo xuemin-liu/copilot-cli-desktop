@@ -303,24 +303,39 @@ if (!process.versions.electron) {
     assert.equal(popup.certificateWarning?.id, 91, 'a stale answer cannot change another owner’s warning')
     popup.certificateWarning = null
     popup.error = null
-    for (const inspect of [
-      () => scopedBrowser.runContextAction(popup, 'inspect', { x: 2, y: 2 }),
-      () => popup.contents.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' }),
-    ]) {
-      let release
-      const activation = new Promise(resolve => { release = resolve })
-      options.activateProject = async (_profileId, ownerId) => {
-        assert.equal(ownerId, linked.ownerId)
-        await activation
-        currentSession = 's2'; tools.refreshConnections()
-      }
-      inspect()
-      assert.equal(scopedBrowser.uiPageId, foregroundTab.pageId, 'inspection waits for the owner before switching native views')
-      release()
-      await until(() => state().activeId === linked.id && !state().tabs.find(tab => tab.id === linked.id).detached && scopedBrowser.snapshot.view === 'devtools', 'inspection in owning panel')
-      await action({ type: 'pop-out', id: linked.id })
-      currentSession = 's1'; tools.refreshConnections()
+    // A detached page is inspected in its own window, even while another session owns the panel: nothing is activated,
+    // the panel keeps its page and view, and the one DevTools view moves between the window and nowhere.
+    options.activateProject = async () => { throw new Error('inspecting a detached page must not activate its owner') }
+    const panelView = scopedBrowser.snapshot.view
+    const f12 = () => popup.contents.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
+    const inWindow = () => popup.toolsHost === 'window' && popup.window.contentView.children.includes(popup.tools) && !win.contentView.children.includes(popup.tools)
+    const unchangedPanel = () => {
+      assert.equal(scopedBrowser.uiPageId, foregroundTab.pageId, 'the panel keeps its page')
+      assert.equal(scopedBrowser.snapshot.view, panelView, 'the panel keeps its view')
+      assert.equal(state().tabs.find(tab => tab.id === linked.id).detached, true, 'the page stays in its window')
     }
+    scopedBrowser.runContextAction(popup, 'inspect', { x: 2, y: 2 })
+    await until(inWindow, 'Inspect opens DevTools in the page window')
+    const frontend = popup.tools.webContents
+    unchangedPanel()
+    scopedBrowser.runContextAction(popup, 'inspect', { x: 2, y: 2 })
+    assert.ok(inWindow(), 'Inspect only opens')
+    f12()
+    assert.equal(popup.toolsHost === 'window', false, 'F12 hides window DevTools')
+    assert.equal(popup.window.contentView.children.includes(popup.tools), false)
+    assert.equal(frontend.isDestroyed(), false, 'hiding keeps DevTools running')
+    f12()
+    assert.ok(inWindow(), 'F12 opens window DevTools again')
+    assert.equal(popup.tools.webContents, frontend, 'the same DevTools comes back')
+    unchangedPanel()
+    // Returning with DevTools open brings the page back to the panel showing the page, its DevTools hidden there.
+    currentSession = 's2'; tools.refreshConnections()
+    await action({ type: 'return', id: linked.id })
+    assert.equal(popup.toolsHost === 'window', false)
+    assert.equal(scopedBrowser.snapshot.view, 'page')
+    assert.equal(popup.tools.webContents, frontend)
+    await action({ type: 'pop-out', id: linked.id })
+    currentSession = 's1'; tools.refreshConnections()
     delete options.activateProject
     const confirmation = contents(reopened).executeJavaScript("confirm('owner confirmation')", true)
     await until(async () => (await s2('/status')).body.dialog?.pageId === reopened.pageId, 'owner receives confirmation')
