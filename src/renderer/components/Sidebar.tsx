@@ -18,6 +18,7 @@ import { WorkflowAutomations } from './WorkflowAutomations.js'
 import { DeliveryQueue } from './WorkflowDeliveries.js'
 import type { WorkflowDelivery } from '../../main/workflow-deliveries.js'
 import type { WorkflowTask } from '../../main/workflow-types.js'
+import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 
 /** Statuses of a tab with a process, which keeps the version it started with until it is restarted. */
 const LIVE_STATUSES: ReadonlySet<SessionLifecycleStatus> = new Set(['starting', 'running', 'approval-needed', 'stopping'])
@@ -125,7 +126,7 @@ export interface SidebarProps {
   onActivateTab: (tabId: string) => void
   onPopOutTab: (tabId: string) => void
   onRenameTab: (tabId: string, currentTitle: string) => void
-  onCloseTab: (tabId: string) => void
+  onCloseTab: (tabId: string, options?: SessionCloseOptions) => void
   onRestartTab: (tabId: string) => void
   onUnloadTab: (tabId: string) => void
   onCreateTab: (profileId: string) => void
@@ -480,8 +481,9 @@ export function Sidebar({
           aria-label={`Unload ${tab.title}`} title="Unload session: stop it to free its memory and keep the tab to resume later"
           onClick={() => { setOpenActionsTabId(null); onUnloadTab(tab.id) }}>☾</button>}
         <button type="button" className="icon-button session-close" aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
-          title={tab.sideChat ? 'Close side chat — keep the main session running' : 'Close session'}
-          onClick={() => { setOpenActionsTabId(null); onCloseTab(tab.id) }}>×</button>
+          title={sessionCloseButtonTitle(tab, tabs)}
+          onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
+          onClick={(event) => { setOpenActionsTabId(null); onCloseTab(tab.id, { skipConfirm: shouldSkipCloseConfirm(event), source: 'sidebar' }) }}>×</button>
       </div>
     )
     const tabQuotaSnapshot = quotaSnapshot
@@ -528,6 +530,7 @@ export function Sidebar({
         else actionsToggleButtons.current.delete(tab.id)
       }}
       className="icon-button sidebar-session-actions-toggle"
+      data-session-actions-toggle-id={tab.id}
       aria-label={`Actions for ${tab.title}`}
       title={`Actions for ${tab.title}`}
       aria-expanded={openActionsTabId === tab.id}

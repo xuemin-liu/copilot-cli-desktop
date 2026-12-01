@@ -8,6 +8,7 @@ import { SessionArrowIcon } from './components/Icons.js'
 import { SessionWorkspace } from './components/SessionWorkspace.js'
 import { SessionWindow } from './components/SessionWindow.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
+import { CloseSessionDialog } from './components/CloseSessionDialog.js'
 import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
 import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
 import { readToolDockPreferences } from './tool-dock-state.js'
@@ -24,6 +25,31 @@ import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-type
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
+import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
+
+interface CloseConfirmDialogState {
+  requestId: number
+  tabId: string
+  source: SessionCloseSource
+  pending: boolean
+  error: string | null
+}
+
+function restoreCloseDialogFocus(target: { tabId: string; source: SessionCloseSource }): void {
+  requestAnimationFrame(() => {
+    const escapedId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(target.tabId)
+      : target.tabId.replace(/["\\]/g, '\\$&')
+    const primary = target.source === 'header'
+      ? document.querySelector<HTMLElement>(`.session-pane-visible button[data-close-session-id="${escapedId}"]`)
+      : document.querySelector<HTMLElement>(`button[data-session-actions-toggle-id="${escapedId}"]`)
+    const fallback = document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')
+    const element = primary && !primary.hasAttribute('disabled') && primary.getClientRects().length > 0
+      ? primary
+      : fallback
+    element?.focus()
+  })
+}
 
 const EMPTY_STATE: DesktopState = {
   desktopVersion: 'unknown',
@@ -72,6 +98,12 @@ export function App(): JSX.Element {
   }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
   const [history, setHistory] = useState<{ entries: SessionHistoryEntry[] | null; loadError: string | null; pendingSessionId: string | null; openError: string | null } | null>(null)
+  const [closeConfirm, setCloseConfirm] = useState<CloseConfirmDialogState | null>(null)
+  const closeConfirmRef = useRef<CloseConfirmDialogState | null>(null)
+  closeConfirmRef.current = closeConfirm
+  const nextCloseRequestId = useRef(1)
+  const anyModalOpenRef = useRef(false)
+  anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null
   const [tools, setTools] = useState<ToolsState>({ projects: [], connections: [] })
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
   const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject) }
@@ -228,14 +260,66 @@ export function App(): JSX.Element {
   }
   /** Every way to start a fresh session asks for its name first; an open dialog is left as it is. */
   const openNewSession = (profileId: string | null = null, attachments = false): void => {
+    if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
     setInputDialog((current) => current ?? { kind: 'new-session', profileId, attachments, value: '', worktree: null, worktreePath: null, sharedOverrides: null, cli: 'copilot', pending: false, error: null })
   }
   const openAddWorkspace = (): void => {
+    if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
     setInputDialog((current) => current ?? { kind: 'add-workspace', general: false, value: '', pending: false, error: null })
   }
   const requestTabRename = (tabId: string, currentTitle: string): void => {
+    if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
     setInputDialog({ kind: 'rename', tabId, value: currentTitle, pending: false, error: null })
   }
+  const requestCloseTab = useCallback((tabId: string, options?: SessionCloseOptions): void => {
+    if (options?.skipConfirm) {
+      setOperationError(null)
+      void window.copilotDesktop.closeTab(tabId).catch((error: unknown) => setOperationError(errorMessage(error)))
+      return
+    }
+    if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
+    if (!tabsRef.current.some((tab) => tab.id === tabId)) return
+    const next: CloseConfirmDialogState = {
+      requestId: nextCloseRequestId.current++,
+      tabId,
+      source: options?.source ?? 'header',
+      pending: false,
+      error: null,
+    }
+    closeConfirmRef.current = next
+    setCloseConfirm(next)
+  }, [])
+  const cancelCloseConfirm = useCallback((): void => {
+    const current = closeConfirmRef.current
+    if (!current || current.pending) return
+    const target = { tabId: current.tabId, source: current.source }
+    closeConfirmRef.current = null
+    setCloseConfirm(null)
+    restoreCloseDialogFocus(target)
+  }, [])
+  const confirmCloseTab = useCallback((): void => {
+    const current = closeConfirmRef.current
+    if (!current || current.pending) return
+    const { requestId, tabId, source } = current
+    const pendingState: CloseConfirmDialogState = { ...current, pending: true, error: null }
+    closeConfirmRef.current = pendingState
+    setCloseConfirm(pendingState)
+    setOperationError(null)
+    void window.copilotDesktop.closeTab(tabId).then(
+      () => {
+        if (closeConfirmRef.current?.requestId !== requestId) return
+        closeConfirmRef.current = null
+        setCloseConfirm(null)
+        restoreCloseDialogFocus({ tabId, source })
+      },
+      (error: unknown) => {
+        if (closeConfirmRef.current?.requestId !== requestId) return
+        const failedState: CloseConfirmDialogState = { ...closeConfirmRef.current, pending: false, error: errorMessage(error) }
+        closeConfirmRef.current = failedState
+        setCloseConfirm(failedState)
+      },
+    )
+  }, [])
 
   /** Start the sessions (main does that one by one), then paste the task into each prompt box once the CLI shows its prompt.
    * Nothing is sent: the person presses Enter in each session. A session that never gets ready is left alone and named. */
@@ -366,6 +450,7 @@ export function App(): JSX.Element {
   useEffect(() => window.copilotDesktop.onNewSessionRequest((attachments) => openNewSession(null, attachments)), [])
 
   const openHistory = useCallback((): void => {
+    if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
     setHistory({ entries: null, loadError: null, pendingSessionId: null, openError: null })
     window.copilotDesktop.listSessionHistory().then(
       (entries) => setHistory((current) => current && { ...current, entries }),
@@ -395,7 +480,17 @@ export function App(): JSX.Element {
     return () => document.removeEventListener('keydown', handleKeyDown, true)
   }, [dialogOpen, dialogPending])
 
+  useEffect(() => {
+    if (!closeConfirm) return
+    if (state.tabs.some((tab) => tab.id === closeConfirm.tabId)) return
+    const target = { tabId: closeConfirm.tabId, source: closeConfirm.source }
+    closeConfirmRef.current = null
+    setCloseConfirm(null)
+    restoreCloseDialogFocus(target)
+  }, [closeConfirm, state.tabs])
+
   const sessionShortcut = useCallback((key: 'w' | 't'): void => {
+    if (closeConfirmRef.current !== null) return
     if (key === 't') { if (canOpenTab) openNewSession(); return }
     const action = resolveCloseShortcutAction({ activeWorkspaceTabId, effectiveFocusedPeekTabId })
     if (action.kind === 'hide-peek') {
@@ -408,6 +503,7 @@ export function App(): JSX.Element {
   }, [activeWorkspaceTabId, canOpenTab, effectiveFocusedPeekTabId, updatePeekReviewer])
   // The same keys as a menu accelerator, which reaches the page as a request, not a key event.
   useEffect(() => window.copilotDesktop.onTabShortcutRequest((key) => {
+    if (closeConfirmRef.current !== null) return
     if (tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
   }), [sessionShortcut])
 
@@ -424,6 +520,11 @@ export function App(): JSX.Element {
         return
       }
       const key = event.key.toLowerCase()
+      if (closeConfirmRef.current !== null && (key === 't' || key === 'w')) {
+        event.preventDefault()
+        event.stopPropagation()
+        return
+      }
       // The workspace tools answer these two keys themselves (ToolPanelWorkspace).
       if ((key === 't' || key === 'w') && tabShortcutOwner(event.target) !== 'session') return
       if (key === 't') {
@@ -541,7 +642,7 @@ export function App(): JSX.Element {
         onActivateTab={handleActivateTab}
         onPopOutTab={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}
         onRenameTab={requestTabRename}
-        onCloseTab={(tabId) => handleOperation(window.copilotDesktop.closeTab(tabId))}
+        onCloseTab={requestCloseTab}
         onRestartTab={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
         onUnloadTab={(tabId) => handleOperation(window.copilotDesktop.unloadTab(tabId))}
         onCreateTab={(profileId) => openNewSession(profileId)}
@@ -590,7 +691,7 @@ export function App(): JSX.Element {
             onError={setOperationError}
           />
           <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools}
-            obscured={inputDialog !== null || history !== null || sidebarProjectsOpen || fanOutNotice !== null}>
+            obscured={inputDialog !== null || history !== null || closeConfirm !== null || sidebarProjectsOpen || fanOutNotice !== null}>
           <SessionWorkspace tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
             peekTabId={activePeekTabId}
             focusedPeekTabId={effectiveFocusedPeekTabId}
@@ -609,7 +710,7 @@ export function App(): JSX.Element {
             desktopControl={state.desktopControl ?? {}}
             onPopOut={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}
             onActivate={handleActivateTab}
-            onClose={(tabId) => handleOperation(window.copilotDesktop.closeTab(tabId))}
+            onClose={requestCloseTab}
             onRestart={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
             onUseCliSettings={(tabId, keys) => handleOperation(window.copilotDesktop.useCliSettings(tabId, keys))}
             onShowLog={(tabId) => showLog(tabId)}
@@ -629,6 +730,20 @@ export function App(): JSX.Element {
         <SessionHistoryDialog entries={history.entries} loadError={history.loadError} pendingSessionId={history.pendingSessionId}
           openError={history.openError} onOpen={openFromHistory} onClose={() => setHistory(null)} />
       )}
+      {closeConfirm && (() => {
+        const closeConfirmTab = state.tabs.find((tab) => tab.id === closeConfirm.tabId)
+        if (!closeConfirmTab) return null
+        return (
+          <CloseSessionDialog
+            tab={closeConfirmTab}
+            context={buildSessionClosePromptContext(closeConfirmTab, state)}
+            pending={closeConfirm.pending}
+            error={closeConfirm.error}
+            onCancel={cancelCloseConfirm}
+            onConfirm={confirmCloseTab}
+          />
+        )
+      })()}
       {inputDialog && (
         <div className="dialog-backdrop" role="presentation">
           <form className="input-dialog" role="dialog" aria-modal="true" aria-labelledby="input-dialog-title" onSubmit={submitInputDialog}>
