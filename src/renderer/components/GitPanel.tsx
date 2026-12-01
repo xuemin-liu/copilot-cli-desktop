@@ -70,7 +70,10 @@ async function sendOrPaste(profileId: string, repoId: string, tabId: string, tex
 }
 
 /** A pull that failed in a way Copilot can finish, for the repository, branch and commit it was asked for. */
-interface PullFailure { repoId: string; branch: string; headOid: string; reason: 'diverged' | 'local-changes'; output: string }
+interface PullFailure {
+  profileId: string; relativePath: string
+  branch: string; headOid: string; reason: 'diverged' | 'local-changes'; output: string
+}
 
 type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
@@ -608,7 +611,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     setFeedbackByRepo(current => new Map(current).set(repoId, feedback))
   }, [])
   const [working, setWorking] = useState(false)
-  const [interruptedWrite, setInterruptedWrite] = useState<{ profileId: string; relativePath: string } | null>(null)
+  const [interruptedAction, setInterruptedAction] = useState<{ profileId: string; relativePath: string } | null>(null)
   // Writes: one at a time. `messages` keeps a draft per repository; `hooks` is set when a commit needs hook approval.
   const [messages, setMessages] = useState<Record<string, string>>({})
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
@@ -694,7 +697,6 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     setHeadCommit(null)
     setHooks(null)
     setPublish(null)
-    setPullFailure(null)
     setMarks(null)
     setCursor(null)
   }, [generation])
@@ -843,28 +845,30 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
   }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, requests]) // eslint-disable-line react-hooks/exhaustive-deps
-  const reportWriteError = (cause: unknown, owner: { id: string; key: string }, area: FeedbackArea): void => {
+  const interruptAction = (relativePath: string): void => { setInterruptedAction({ profileId, relativePath }) }
+  const reportActionError = (cause: unknown, owner: { id: string; key: string }, area: FeedbackArea): void => {
     const handled = requests.reportError(cause)
     if (matchesGitError(cause, GIT_SUBSCRIPTION_MISSING)) {
-      // This rejection happens before the write starts. Its repository can have a different ID after reopening.
-      setInterruptedWrite({ profileId, relativePath: owner.key })
+      // The action never started. The panel may assign a new repository ID on reopening.
+      interruptAction(owner.key)
     } else if (!handled) {
       updateFeedback(owner.id, { area, error: errorMessage(cause) })
     }
   }
   const trust = (): void => {
     if (!repo?.configHash) return
-    setInterruptedWrite(null)
+    setInterruptedAction(null)
     setWorking(true)
     updateFeedback(repo.id, { area: 'trust' })
     window.copilotDesktop.gitTrust(profileId, repo.id, repo.configHash).then(replace)
-      .catch((cause: unknown) => reportWriteError(cause, { id: repo.id, key: repo.relativePath }, 'trust')).finally(() => setWorking(false))
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'trust')).finally(() => setWorking(false))
   }
 
   const addToPrompt = (): void => {
     if (!repo || !selection || !selectedEntry || !diff || diff.key !== diffKey || !promptTarget) return
+    setInterruptedAction(null)
     const send = (value: GitDiff): void => {
-      if (!isCurrent()) return
+      if (!isCurrent()) { interruptAction(repo.relativePath); return }
       const target = currentPromptTarget.current
       if (!target) { updateFeedback(repo.id, { area: 'diff', error: 'Open or resume a session in this project to add Git context.' }); return }
       insert(target.id, composeDiffPrompt({ repoName: repo.name, path: selection.path, staged: selection.staged, diff: value }))
@@ -874,7 +878,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     // The whole file would crowd the change out of the prompt: send the change with its usual context instead.
     updateFeedback(repo.id, { area: 'diff' })
     window.copilotDesktop.gitDiff(profileId, repo.id, selectedEntry.id, selection.staged)
-      .then(send).catch((cause: unknown) => { if (!requests.reportError(cause)) updateFeedback(repo.id, { area: 'diff', error: errorMessage(cause) }) })
+      .then(send).catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'diff'))
   }
 
   const addCommentsToPrompt = (): void => {
@@ -889,6 +893,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
 
   const draftMessage = (): void => {
     if (!repo || !currentStatus || !promptTarget) return
+    setInterruptedAction(null)
     // Read a bounded number of diffs, but hand the composer the whole staged inventory so it can name and count the rest.
     const read = currentStatus.staged.slice(0, MAX_DRAFT_FILES)
     const omitted = currentStatus.staged.slice(MAX_DRAFT_FILES).map(entry => entry.path)
@@ -896,13 +901,13 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     updateFeedback(repo.id, { area: 'commit' })
     Promise.all(read.map(entry => window.copilotDesktop.gitDiff(profileId, repo.id, entry.id, true).then(value => ({ path: entry.path, diff: value }))))
       .then(parts => {
-        if (!isCurrent()) return
+        if (!isCurrent()) { interruptAction(repo.relativePath); return }
         const target = currentPromptTarget.current
         if (!target) { updateFeedback(repo.id, { area: 'commit', error: 'Open or resume a session in this project to add Git context.' }); return }
         insert(target.id, composeCommitMessagePrompt({ repoName: repo.name, branch: repo.branch, parts, omitted, listTruncated: currentStatus.truncated }))
         updateFeedback(repo.id, { area: 'commit', notice: `Asked “${target.title}” to draft a commit message. Review the prompt and press Enter to send.` })
       })
-      .catch((cause: unknown) => { if (!requests.reportError(cause)) updateFeedback(repo.id, { area: 'commit', error: errorMessage(cause) }) }).finally(() => setWorking(false))
+      .catch((cause: unknown) => reportActionError(cause, { id: repo.id, key: repo.relativePath }, 'commit')).finally(() => setWorking(false))
   }
 
   // What a running write prints (a commit hook's messages, say) appears as it arrives.
@@ -938,7 +943,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     indexMove?: { paths: readonly string[]; staged: boolean }
   } = {}): void => {
     if (operationRepo.current !== null || visibleRepo.current !== owner.id) return
-    setInterruptedWrite(null)
+    setInterruptedAction(null)
     operationRepo.current = owner.id
     setOperation({ kind, repoId: owner.id })
     setProgress('')
@@ -970,7 +975,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
         acceptStatus(next)
       }
       if (kind === 'pull' && seenBranch && (result.reason === 'diverged' || result.reason === 'local-changes')) {
-        setPullFailure({ repoId: owner.id, branch: seenBranch.branch, headOid: seenBranch.headOid, reason: result.reason, output: result.output })
+        setPullFailure({ profileId, relativePath: owner.key, branch: seenBranch.branch, headOid: seenBranch.headOid, reason: result.reason, output: result.output })
       }
       const output = readableOutput(result.output).trimEnd()
       if (result.ok) {
@@ -993,7 +998,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
       } else {
         updateFeedback(owner.id, { area, error: result.message, output })
       }
-    }).catch((cause: unknown) => reportWriteError(cause, owner, area)).finally(() => {
+    }).catch((cause: unknown) => reportActionError(cause, owner, area)).finally(() => {
       operationRepo.current = null
       setOperation(null)
       if (kind === 'branch') setBranchReload(count => count + 1)
@@ -1127,7 +1132,8 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
   const canInsert = promptTarget !== null
 
   // Resolve with Copilot: after a pull Copilot can finish, or while a merge is stopped on conflicts.
-  const failure = pullFailure && repo && pullFailure.repoId === repo.id && pullFailure.branch === repo.branch && pullFailure.headOid === repo.headOid ? pullFailure : null
+  const failure = pullFailure && repo && pullFailure.profileId === profileId && pullFailure.relativePath === repo.relativePath
+    && pullFailure.branch === repo.branch && pullFailure.headOid === repo.headOid ? pullFailure : null
   // Conflicts from a cherry-pick, revert or rebase are not a merge: the task's "finish and commit the merge" would leave that
   // operation half done, so nothing is offered for them.
   const conflicted = (currentStatus?.conflicted.length ?? 0) > 0
@@ -1163,16 +1169,17 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
     const deliver = sendTask ?? ((repoId: string, tabId: string, task: string) => sendOrPaste(profileId, repoId, tabId, task, insert, () => currentPromptTarget.current?.id))
     // One request at a time, until main's answer (and its claim) is in: a second click must not hand the task over twice.
     if (resolveInFlight.current) return
+    setInterruptedAction(null)
     resolveInFlight.current = true
     setResolveSending(true)
     updateFeedback(owner, { area: 'sync' })
     deliver(owner, target.id, text).finally(() => { resolveInFlight.current = false; setResolveSending(false) }).then(outcome => {
       if (outcome.result === 'refused') { updateFeedback(owner, { area: 'sync', error: outcome.message }); return }
-      setPullFailure(current => current?.repoId === owner ? null : current)
+      setPullFailure(current => current === failure ? null : current)
       updateFeedback(owner, { area: 'sync', notice: outcome.result === 'sent'
         ? `Asked “${target.title}” to pull and resolve the conflicts. Follow it in the session, and answer if it asks you something.`
         : `${outcome.message} The task is in the prompt box of “${target.title}”; press Enter there when it is ready.` })
-    }).catch((cause: unknown) => { if (!requests.reportError(cause)) updateFeedback(owner, { area: 'sync', error: errorMessage(cause) }) })
+    }).catch((cause: unknown) => reportActionError(cause, { id: owner, key: repo.relativePath }, 'sync'))
   }
 
   return <GitRequestContext.Provider value={requests}>
@@ -1190,7 +1197,7 @@ export function GitPanel({ profileId, selectionKey = profileId, promptTarget, ta
 
       {error && <p className="git-message git-message-error" role="alert">{error}</p>}
       {!view && !error && <p className="git-message" role="status">{reconnecting ? 'Reconnecting to Git repositories…' : 'Looking for repositories…'}</p>}
-      {repo && interruptedWrite?.profileId === profileId && interruptedWrite.relativePath === repo.relativePath &&
+      {repo && interruptedAction?.profileId === profileId && interruptedAction.relativePath === repo.relativePath &&
         <p className="git-message git-message-error" role="alert">The Git action was cancelled before it started. Try the action again.</p>}
       {view && !view.git.available && <p className="git-message git-message-error" role="alert">{view.git.error}</p>}
       {view && view.git.available && !view.git.supported && <p className="git-message git-message-error" role="alert">{view.git.error}</p>}

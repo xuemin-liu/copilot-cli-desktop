@@ -173,6 +173,12 @@ if (!process.versions.electron) {
       debounceMs: 20, fallbackMs: 120_000,
     })
     const terminalWrites = []
+    let resolveRequests = 0
+    ipcMain.handle('desktop:git-resolve', (event, profileId, repoId) => {
+      service.repoFolder(event.sender.id, profileId, repoId)
+      resolveRequests++
+      return { result: 'sent' }
+    })
     let releaseContext, contextWaiting = false, contextGate = null
     const holdContext = () => {
       contextWaiting = false
@@ -1346,6 +1352,36 @@ ${point.missing}`)
       await until('!!document.querySelector(\'button[aria-label="Unstage recovered.txt"]\')', 'the explicit retry succeeds')
       assert.equal(git(beta, 'diff', '--cached', '--name-only').trim(), 'recovered.txt')
       assert.equal(await ui('!!document.querySelector(".git-panel > [role=alert]")'), false, 'the retry clears the interrupted write message')
+      const draftsBefore = await ui('window.__inserted.length')
+      service.unsubscribeAll(window.webContents.id)
+      await clickByText('.git-commit-row button', 'Draft with Copilot')
+      await until('document.querySelector(".git-panel > [role=alert]")?.textContent.includes("Try the action again")', 'a lost draft request is reported')
+      assert.equal(await ui('window.__inserted.length'), draftsBefore, 'the draft was never sent to the prompt box')
+      await until('!!document.querySelector(".git-commit-row button:enabled")', 'the draft can be retried')
+      await clickByText('.git-commit-row button', 'Draft with Copilot')
+      await until('window.__inserted.length === ' + (draftsBefore + 1), 'retrying inserts the draft prompt')
+
+      // Create an actual stopped merge in the fixture. The task handler uses the real subscription lookup.
+      git(beta, 'commit', '-qm', 'Keep the staged test file')
+      git(beta, 'branch', 'recovery-conflict')
+      await writeFile(join(beta, 'a.txt'), 'ours\n')
+      git(beta, 'commit', '-qam', 'Our version')
+      git(beta, 'switch', '-q', 'recovery-conflict')
+      await writeFile(join(beta, 'a.txt'), 'theirs\n')
+      git(beta, 'commit', '-qam', 'Their version')
+      git(beta, 'switch', '-q', '-')
+      assert.throws(() => git(beta, 'merge', 'recovery-conflict'), { status: 1 })
+      service.requestRefresh(PROFILE)
+      await until('!!document.querySelector(".git-resolve button:enabled")', 'the stopped merge can be resolved')
+      service.unsubscribeAll(window.webContents.id)
+      await click('.git-resolve button')
+      await until('document.querySelector(".git-panel > [role=alert]")?.textContent.includes("Try the action again")', 'a lost resolve request is reported')
+      assert.equal(resolveRequests, 0, 'the task was never handed to the session')
+      await until('!!document.querySelector(".git-resolve button:enabled")', 'Resolve with Copilot can be retried')
+      await click('.git-resolve button')
+      await until('document.querySelector(".git-feedback[data-area=sync]")?.textContent.includes("Asked")', 'retrying hands the task to the session')
+      assert.equal(resolveRequests, 1)
+      git(beta, 'merge', '--abort')
       results.subscriptionRecovery = true
 
       // A reload releases the old runtime. Interrupt the next discovery, as minimizing does, so the panel has to reopen.
