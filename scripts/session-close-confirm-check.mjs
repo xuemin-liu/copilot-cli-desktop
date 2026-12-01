@@ -293,6 +293,30 @@ if (!process.versions.electron) {
     await until('!document.querySelector(".close-session-dialog")', 'external close auto-dismissed dialog')
     assert.equal((await getTabs()).length, 1, 'only Beta remains')
 
+    // 9. Long unbroken 120-character session title stays within an 820px viewport so action buttons stay clickable.
+    const beta = byTitle('Beta')
+    const longTitle = 'A'.repeat(120)
+    await ui(`window.copilotDesktop.renameTab(${JSON.stringify(beta.id)}, ${JSON.stringify(longTitle)})`)
+    win.setContentSize(820, 700)
+    await until(`window.innerWidth <= 820`, 'window resized to 820px')
+    await clickEl(`.session-pane-visible button[data-close-session-id="${beta.id}"]`)
+    await until('document.querySelector(".close-session-dialog")', 'dialog opens for 120-char title')
+    const layout = await ui(`(() => {
+      const dialog = document.querySelector('.close-session-dialog').getBoundingClientRect()
+      const confirmBtn = document.querySelector('.close-session-dialog button.danger-button').getBoundingClientRect()
+      return {
+        viewportWidth: window.innerWidth,
+        dialogLeft: dialog.left,
+        dialogRight: dialog.right,
+        confirmLeft: confirmBtn.left,
+        confirmRight: confirmBtn.right,
+      }
+    })()`)
+    assert.ok(layout.dialogLeft >= 0 && layout.dialogRight <= layout.viewportWidth, `dialog fits viewport: ${JSON.stringify(layout)}`)
+    assert.ok(layout.confirmLeft >= 0 && layout.confirmRight <= layout.viewportWidth, `confirm button fits viewport: ${JSON.stringify(layout)}`)
+    pressKey('Escape')
+    await until('!document.querySelector(".close-session-dialog")', 'Escape dismisses long-title dialog')
+
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.closeTab(tab.id)})()').catch(() => {})
     await delay(500)
     app.exit(0)

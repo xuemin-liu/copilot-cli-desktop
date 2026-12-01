@@ -129,6 +129,18 @@ export function describeSessionClosePrompt(
       confirmLabel: 'Close reviewer',
     }
   }
+  const appendMeetingAndReviewerWarnings = (sentences: string[]): void => {
+    if (context.hostsOpenMeeting) {
+      sentences.push(
+        context.hasOpenMeetingReviewers
+          ? 'Any open review meeting hosted by this session will end and its hidden reviewers will stop.'
+          : 'Any open review meeting hosted by this session will end.',
+      )
+    }
+    if (context.hasActiveTempReviewers) {
+      sentences.push('Active temporary reviewers hosted by this session will also stop.')
+    }
+  }
   if (tab.sideChat) {
     const sentences: string[] = [`Close side chat “${tab.title}”?`]
     if (LIVE_STATUSES.has(tab.status)) {
@@ -137,6 +149,7 @@ export function describeSessionClosePrompt(
     if (context.hasLiveMainSession) {
       sentences.push('The main session will keep running.')
     }
+    appendMeetingAndReviewerWarnings(sentences)
     return {
       title: 'Close side chat?',
       message: sentences.join(' '),
@@ -153,16 +166,7 @@ export function describeSessionClosePrompt(
   if (mayAutoRemoveSessionWorktree(tab)) {
     sentences.push('Depending on your worktree cleanup setting, its Desktop-created worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
   }
-  if (context.hostsOpenMeeting) {
-    sentences.push(
-      context.hasOpenMeetingReviewers
-        ? 'Any open review meeting hosted by this session will end and its hidden reviewers will stop.'
-        : 'Any open review meeting hosted by this session will end.',
-    )
-  }
-  if (context.hasActiveTempReviewers) {
-    sentences.push('Active temporary reviewers hosted by this session will also stop.')
-  }
+  appendMeetingAndReviewerWarnings(sentences)
   if (context.hasSideChat) {
     sentences.push('Its side chat will stay open.')
   }

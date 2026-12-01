@@ -225,6 +225,19 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
   assert.match(detachedSide.message, /running process will stop/i)
   assert.doesNotMatch(detachedSide.message, /main session will keep running/i)
 
+  const sideMeetingHost = describeSessionClosePrompt(
+    makeTab('t5-meeting', 'Side: Meeting host', { sideChat: true, sideParentTabId: 't4', status: 'running' }),
+    { hasLiveMainSession: true, hostsOpenMeeting: true, hasOpenMeetingReviewers: false },
+  )
+  assert.match(sideMeetingHost.message, /main session will keep running/i)
+  assert.match(sideMeetingHost.message, /open review meeting hosted by this session will end\./i)
+
+  const sideMeetingHostWithReviewers = describeSessionClosePrompt(
+    makeTab('t5-meeting-rev', 'Side: Meeting host', { sideChat: true, status: 'running' }),
+    { hasLiveMainSession: false, hostsOpenMeeting: true, hasOpenMeetingReviewers: true },
+  )
+  assert.match(sideMeetingHostWithReviewers.message, /open review meeting hosted by this session will end and its hidden reviewers will stop\./i)
+
   const tempRev = describeSessionClosePrompt(makeTab('t6', 'PR #9 · Codex', {
     tempReviewer: {
       groupId: 'g-1',

@@ -1033,6 +1033,11 @@ button:disabled {
   padding: 0 14px;
 }
 
+.close-session-dialog {
+  min-width: 0;
+  max-width: calc(100vw - 48px);
+}
+
 .close-session-dialog:focus {
   outline: none;
 }
@@ -1041,6 +1046,11 @@ button:disabled {
   margin: 0 0 10px;
   color: #d7dde6;
   line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.close-session-dialog .input-dialog-error {
+  overflow-wrap: anywhere;
 }
 
 .close-session-dialog .input-dialog-actions button:focus-visible {
