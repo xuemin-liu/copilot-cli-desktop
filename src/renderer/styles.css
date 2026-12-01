@@ -818,8 +818,23 @@ button:disabled {
 .session-stopped-bar .session-stopped-text { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-stopped-bar .session-stopped-actions { flex: none; margin-left: auto; }
 .session-terminal-with-bar > .terminal-pane { bottom: 44px; }
-/* The stopped terminal keeps its size, so its last screen stays whole; the rows the bar displaces scroll. */
+/* The stopped terminal keeps its grid. The outer scrollbars reveal any rows or columns clipped by the pane. */
 .session-terminal-with-bar .terminal-viewport { overflow: auto; }
+
+.session-terminal-with-bar .terminal-viewport-stopped {
+  scrollbar-width: thin;
+  scrollbar-color: #47536a #0b1020;
+}
+
+.session-terminal-with-bar .terminal-viewport-stopped > .xterm {
+  width: max-content;
+  min-width: 100%;
+}
+
+/* The overlay track is out of flow. Reserve xterm's default 14px track beside the frozen cells so it pans with them. */
+.session-terminal-with-bar .terminal-viewport-stopped > .xterm > .xterm-scrollable-element {
+  padding-inline-end: 14px;
+}
 
 .dialog-backdrop {
   position: fixed;
