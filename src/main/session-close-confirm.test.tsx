@@ -10,6 +10,7 @@ import { CloseSessionDialog } from '../renderer/components/CloseSessionDialog.js
 import { Sidebar } from '../renderer/components/Sidebar.js'
 import {
   CLOSE_SHORTCUT_HINT,
+  buildSessionClosePromptContext,
   describeSessionClosePrompt,
   hasLiveMainSession,
   mayAutoRemoveSessionWorktree,
@@ -57,8 +58,10 @@ test('shouldSkipCloseConfirm only bypasses for Shift+pointer clicks, not keyboar
 
 test('sessionCloseButtonTitle advertises Shift+click skip for every tab kind', () => {
   const mainRunning = makeTab('t1', 'Main', { status: 'running' })
+  const mainStopping = makeTab('t1-stopping', 'Stopping main', { status: 'stopping' })
   const mainDormant = makeTab('t1-dormant', 'Dormant main', { status: 'dormant' })
   const pairedLiveSide = makeTab('t2', 'Side', { sideChat: true, sideParentTabId: 't1' })
+  const pairedStoppingSide = makeTab('t2-stopping', 'Side stopping parent', { sideChat: true, sideParentTabId: 't1-stopping' })
   const pairedDormantSide = makeTab('t2-dormant', 'Side dormant parent', { sideChat: true, sideParentTabId: 't1-dormant' })
   const detachedSide = makeTab('t2-detached', 'Detached side', { sideChat: true })
 
@@ -66,6 +69,10 @@ test('sessionCloseButtonTitle advertises Shift+click skip for every tab kind', (
   assert.equal(
     sessionCloseButtonTitle(pairedLiveSide, [mainRunning, pairedLiveSide]),
     'Close side chat — keep the main session running (Shift+click to skip confirmation)',
+  )
+  assert.equal(
+    sessionCloseButtonTitle(pairedStoppingSide, [mainStopping, pairedStoppingSide]),
+    'Close side chat (Shift+click to skip confirmation)',
   )
   assert.equal(
     sessionCloseButtonTitle(pairedDormantSide, [mainDormant, pairedDormantSide]),
@@ -96,17 +103,48 @@ test('sessionCloseButtonTitle advertises Shift+click skip for every tab kind', (
   )
 })
 
-test('hasLiveMainSession and mayAutoRemoveSessionWorktree match runtime close eligibility', () => {
+test('hasLiveMainSession, mayAutoRemoveSessionWorktree, and buildSessionClosePromptContext match runtime close eligibility', () => {
   const liveParent = makeTab('p-live', 'Parent', { status: 'running' })
+  const stoppingParent = makeTab('p-stopping', 'Parent', { status: 'stopping' })
   const dormantParent = makeTab('p-dormant', 'Parent', { status: 'dormant' })
   const pairedLive = makeTab('s-1', 'Side', { sideChat: true, sideParentTabId: 'p-live' })
+  const pairedStopping = makeTab('s-stopping', 'Side', { sideChat: true, sideParentTabId: 'p-stopping' })
   const pairedDormant = makeTab('s-2', 'Side', { sideChat: true, sideParentTabId: 'p-dormant' })
   const detached = makeTab('s-3', 'Side', { sideChat: true })
 
   assert.equal(hasLiveMainSession(pairedLive, [liveParent, pairedLive]), true)
+  assert.equal(hasLiveMainSession(pairedStopping, [stoppingParent, pairedStopping]), false)
   assert.equal(hasLiveMainSession(pairedDormant, [dormantParent, pairedDormant]), false)
   assert.equal(hasLiveMainSession(detached, [liveParent, detached]), false)
   assert.equal(hasLiveMainSession(liveParent, [liveParent]), false)
+
+  const openMeetingNoReviewers = buildSessionClosePromptContext(liveParent, {
+    tabs: [liveParent],
+    meetings: [{ id: 'M1', stage: 'reviewing', hostTabId: 'p-live' }],
+    tempReviewerGroups: [],
+  })
+  assert.equal(openMeetingNoReviewers.hostsOpenMeeting, true)
+  assert.equal(openMeetingNoReviewers.hasOpenMeetingReviewers, false)
+
+  const openMeetingWithReviewers = buildSessionClosePromptContext(liveParent, {
+    tabs: [liveParent],
+    meetings: [{ id: 'M2', stage: 'paused', hostTabId: 'p-live' }],
+    tempReviewerGroups: [{ hostTabId: 'p-live', stage: 'active', meetingId: 'M2' }],
+  })
+  assert.equal(openMeetingWithReviewers.hostsOpenMeeting, true)
+  assert.equal(openMeetingWithReviewers.hasOpenMeetingReviewers, true)
+  assert.equal(openMeetingWithReviewers.hasActiveTempReviewers, false)
+
+  const closedAndForeignMeetings = buildSessionClosePromptContext(liveParent, {
+    tabs: [liveParent],
+    meetings: [
+      { id: 'M3', stage: 'closed', hostTabId: 'p-live' },
+      { id: 'M4', stage: 'reviewing', hostTabId: 'guest:abc' },
+    ],
+    tempReviewerGroups: [],
+  })
+  assert.equal(closedAndForeignMeetings.hostsOpenMeeting, false)
+  assert.equal(closedAndForeignMeetings.hasOpenMeetingReviewers, false)
 
   const worktree = { path: '/tmp/wt/desktop-feat-1', name: 'desktop-feat-1', branch: 'desktop-feat-1' }
   assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-1', 'WT', { worktree, launchWorktree: true })), true)
@@ -155,6 +193,19 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
   )
   assert.match(hostWithReviewersAndSide.message, /temporary reviewers hosted by this session will also stop/i)
   assert.match(hostWithReviewersAndSide.message, /side chat will stay open/i)
+
+  const meetingHostOnly = describeSessionClosePrompt(
+    makeTab('t4-meeting', 'Meeting host', { status: 'running' }),
+    { hostsOpenMeeting: true, hasOpenMeetingReviewers: false },
+  )
+  assert.match(meetingHostOnly.message, /open review meeting hosted by this session will end\./i)
+  assert.doesNotMatch(meetingHostOnly.message, /hidden reviewers/i)
+
+  const meetingHostWithReviewers = describeSessionClosePrompt(
+    makeTab('t4-meeting-rev', 'Meeting host', { status: 'running' }),
+    { hostsOpenMeeting: true, hasOpenMeetingReviewers: true },
+  )
+  assert.match(meetingHostWithReviewers.message, /open review meeting hosted by this session will end and its hidden reviewers will stop\./i)
 
   const pairedSide = describeSessionClosePrompt(
     makeTab('t5', 'Side: Host tab', { sideChat: true, sideParentTabId: 't4', status: 'running' }),
