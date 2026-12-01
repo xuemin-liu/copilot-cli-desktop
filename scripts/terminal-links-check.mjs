@@ -330,11 +330,13 @@ if (!process.versions.electron) {
         const area = track.getBoundingClientRect()
         const opening = terminal.getBoundingClientRect()
         const style = getComputedStyle(track)
+        const outerStyle = getComputedStyle(terminal)
         return {
           visible: style.opacity === '1' && style.pointerEvents !== 'none',
           nativeScrollbarWidth: getComputedStyle(viewport).scrollbarWidth,
-          outerScrollbarWidth: getComputedStyle(terminal).scrollbarWidth,
-          outerOverflow: getComputedStyle(terminal).overflow,
+          outerScrollbarWidth: outerStyle.scrollbarWidth,
+          outerScrollbarColor: outerStyle.scrollbarColor,
+          outerOverflow: outerStyle.overflow,
           outerOffset: [terminal.scrollLeft, terminal.scrollTop],
           outerScrollsX: terminal.scrollWidth > terminal.clientWidth,
           outerScrollsY: terminal.scrollHeight > terminal.clientHeight,
@@ -385,7 +387,11 @@ if (!process.versions.electron) {
       assert.equal(liveTrack.outerScrollsX || liveTrack.outerScrollsY, false, 'the live pane has one scroll surface')
 
       await ui('window.setStopped(true)')
-      await until(() => ui('!!document.querySelector(".session-terminal-with-bar")'), 'stopped layout is visible')
+      const stoppedAtLiveWidth = await until(async () => {
+        const state = await scrollbar()
+        return state.outerOverflow === 'auto' && state.outerScrollsY && state
+      }, 'the stopped notice displaces rows from the frozen grid')
+      assert.equal(stoppedAtLiveWidth.outerScrollsX, false, 'stopping at the same width does not scroll into trailing padding')
       window.setContentSize(420, 280)
       await until(async () => { const state = await scrollbar(); return state.outerScrollsX && state.outerScrollsY }, 'the stopped viewport can pan over the frozen screen')
       assert.equal(sizes.at(-1), liveSize, 'stopping and narrowing preserve the terminal grid')
@@ -396,6 +402,7 @@ if (!process.versions.electron) {
       })()`)
       const stoppedTrack = await scrollbar()
       assert.equal(stoppedTrack.outerScrollbarWidth, 'thin', 'the stopped scrollbars use unobtrusive chrome')
+      assert.notEqual(stoppedTrack.outerScrollbarColor, 'auto', 'the stopped scrollbars use the terminal palette')
       assert.equal(stoppedTrack.thumbFits && stoppedTrack.thumbEdgesReachable, true, 'both edges of the stopped thumb can be reached by scrolling')
       await writeFile(join(artifacts, 'stopped-scrollback.png'), (await window.webContents.capturePage()).toPNG())
 
