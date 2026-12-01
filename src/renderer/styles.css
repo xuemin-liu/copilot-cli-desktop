@@ -1034,8 +1034,11 @@ button:disabled {
 }
 
 .close-session-dialog {
+  box-sizing: border-box;
   min-width: 0;
   max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
 }
 
 .close-session-dialog:focus {

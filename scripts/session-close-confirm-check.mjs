@@ -293,12 +293,12 @@ if (!process.versions.electron) {
     await until('!document.querySelector(".close-session-dialog")', 'external close auto-dismissed dialog')
     assert.equal((await getTabs()).length, 1, 'only Beta remains')
 
-    // 9. Long unbroken 120-character session title stays within an 820px viewport so action buttons stay clickable.
+    // 9. Long unbroken 120-character session title stays within an 820px viewport and remains scrollable at 200% zoom.
     const beta = byTitle('Beta')
-    const longTitle = 'A'.repeat(120)
+    const longTitle = 'W'.repeat(120)
     await ui(`window.copilotDesktop.renameTab(${JSON.stringify(beta.id)}, ${JSON.stringify(longTitle)})`)
-    win.setContentSize(820, 700)
-    await until(`window.innerWidth <= 820`, 'window resized to 820px')
+    win.setContentSize(820, 560)
+    await until(`window.innerWidth <= 820`, 'window resized to 820x560')
     await clickEl(`.session-pane-visible button[data-close-session-id="${beta.id}"]`)
     await until('document.querySelector(".close-session-dialog")', 'dialog opens for 120-char title')
     const layout = await ui(`(() => {
@@ -306,14 +306,42 @@ if (!process.versions.electron) {
       const confirmBtn = document.querySelector('.close-session-dialog button.danger-button').getBoundingClientRect()
       return {
         viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
         dialogLeft: dialog.left,
         dialogRight: dialog.right,
+        dialogTop: dialog.top,
+        dialogBottom: dialog.bottom,
         confirmLeft: confirmBtn.left,
         confirmRight: confirmBtn.right,
       }
     })()`)
-    assert.ok(layout.dialogLeft >= 0 && layout.dialogRight <= layout.viewportWidth, `dialog fits viewport: ${JSON.stringify(layout)}`)
-    assert.ok(layout.confirmLeft >= 0 && layout.confirmRight <= layout.viewportWidth, `confirm button fits viewport: ${JSON.stringify(layout)}`)
+    assert.ok(layout.dialogLeft >= 0 && layout.dialogRight <= layout.viewportWidth, `dialog fits viewport width: ${JSON.stringify(layout)}`)
+    assert.ok(layout.confirmLeft >= 0 && layout.confirmRight <= layout.viewportWidth, `confirm button fits viewport width: ${JSON.stringify(layout)}`)
+
+    // At 200% zoom on the minimum 820x560 window, dialog height stays bounded and scrolling brings Close session into view.
+    win.webContents.setZoomFactor(2)
+    await until(`window.innerHeight <= 320`, '200% zoom applied')
+    const zoomedLayout = await ui(`(() => {
+      const dialogEl = document.querySelector('.close-session-dialog')
+      const confirmBtn = dialogEl.querySelector('button.danger-button')
+      confirmBtn.scrollIntoView({ block: 'end' })
+      const dialog = dialogEl.getBoundingClientRect()
+      const btn = confirmBtn.getBoundingClientRect()
+      return {
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+        dialogTop: dialog.top,
+        dialogBottom: dialog.bottom,
+        btnTop: btn.top,
+        btnBottom: btn.bottom,
+        btnLeft: btn.left,
+        btnRight: btn.right,
+      }
+    })()`)
+    assert.ok(zoomedLayout.dialogTop >= 0 && zoomedLayout.dialogBottom <= zoomedLayout.viewportHeight + 1, `zoomed dialog bounded to viewport height: ${JSON.stringify(zoomedLayout)}`)
+    assert.ok(zoomedLayout.btnTop >= 0 && zoomedLayout.btnBottom <= zoomedLayout.viewportHeight + 1, `confirm button reachable after scrolling at 200% zoom: ${JSON.stringify(zoomedLayout)}`)
+    assert.ok(zoomedLayout.btnLeft >= 0 && zoomedLayout.btnRight <= zoomedLayout.viewportWidth + 1, `confirm button fits width at 200% zoom: ${JSON.stringify(zoomedLayout)}`)
+    win.webContents.setZoomFactor(1)
     pressKey('Escape')
     await until('!document.querySelector(".close-session-dialog")', 'Escape dismisses long-title dialog')
 
