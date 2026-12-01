@@ -87,6 +87,8 @@ export interface SkillInsertState {
   picker: boolean
   /** Other CLIs: a startup trust screen may still be showing. */
   trustScreen: boolean
+  /** Other CLIs: the last thing sent was a bare `/command`, which may have opened a panel that has the keys. */
+  panel: boolean
   /** The prompt box may hold text the person typed. */
   draft: boolean
 }
@@ -105,6 +107,7 @@ export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSki
   if (state.typing) return { ok: false, reason: 'Desktop is typing into this session. Try again in a moment.' }
   if (!state.cli && (state.picker || state.dialog)) return { ok: false, reason: 'A dialog or picker is open in this session. Close it first.' }
   if (state.cli && state.trustScreen) return { ok: false, reason: `${label} is asking whether to trust this folder. Answer it in the terminal first.` }
+  if (state.cli && state.panel) return { ok: false, reason: `A /command may have opened a panel in ${label}. Press Esc in the terminal to close it, then try again.` }
   const invocation = skillInvocation(state.cli, name)
   if (state.draft && state.cli && SLASH_AT_START_CLIS.includes(state.cli)) {
     return { ok: false, reason: `Send or clear the text in this prompt first (Ctrl+C clears it): ${label} recognises ${invocation.trim()} only at the start of a prompt.` }
@@ -129,39 +132,60 @@ export function startupTrustPromptOnScreen(output: string): boolean {
 
 /**
  * Follows a CLI's "Do you trust this folder?" screen from its output and the person's keys, so a skill is never pasted into
- * it. Once the prompt shows, the screen counts as up until an Enter is followed by visible output without the prompt that
- * has had a moment to settle. An Enter alone proves nothing (the CLI may not have handled it yet), nor does a control-only
- * fragment, and a redraw split over several chunks is matched as one. Text from before the last Enter is never matched
- * again. With no prompt shown, an Enter that draws nothing blocks nothing.
+ * it. Once the prompt shows, the screen counts as up until an Enter is followed by output that has had a moment to settle
+ * and shows something the dialog did not: the composer, a banner, anything new. An Enter alone proves nothing (the CLI may
+ * not have handled it yet), nor does a control-only fragment or a redraw of the dialog, even one split over several
+ * chunks. A terminal that repaints the old dialog text above the new prompt (as ConPTY does) still shows the new prompt.
+ * With no prompt shown, an Enter that draws nothing blocks nothing.
+ *
+ * Only startup is watched: once that screen has been answered, or the person has sent anything without one showing, later
+ * output (an answer that talks about trusting a folder, say) is never taken for it.
  */
 export class TrustScreenTracker {
   private active = false
   private entered = false
-  /** Raw output since the prompt was last drawn, or since the last Enter after it; bounded. */
+  /** Raw output of the dialog as drawn before the Enter that answers it; bounded. */
+  private dialog = ''
+  /** Raw output before the prompt was found, or since the last Enter after it; bounded. */
   private tail = ''
   private lastOutputAt = 0
+  private startupOver = false
 
   constructor(private readonly settleMs = TRUST_SETTLE_MS) {}
 
   noteOutput(chunk: string, now = Date.now()): void {
-    // Output that settled without the prompt means the screen moved on: forget it, so its text is never matched again.
+    // Output that settled with something new means the screen moved on: forget it, and stop watching.
     if (this.active && !this.blocked(now)) this.reset()
+    if (this.startupOver) return
     this.lastOutputAt = now
+    if (this.active && !this.entered) {
+      this.dialog = `${this.dialog}${chunk}`.slice(-MAX_TAIL)
+      return
+    }
     this.tail = `${this.tail}${chunk}`.slice(-MAX_TAIL)
     if (!this.active && startupTrustPromptOnScreen(this.tail)) {
       this.active = true
+      this.dialog = this.tail
       this.tail = ''
     }
   }
 
   private reset(): void {
+    this.startupOver = true
     this.active = false
     this.entered = false
+    this.dialog = ''
     this.tail = ''
   }
 
   noteInput(data: string): void {
-    if (!this.active || !data.includes('\r')) return
+    if (!data.includes('\r')) return
+    if (!this.active) {
+      // Something was sent with no trust screen up: the session is past startup.
+      this.startupOver = true
+      this.tail = ''
+      return
+    }
     this.entered = true
     this.tail = ''
   }
@@ -170,8 +194,11 @@ export class TrustScreenTracker {
   blocked(now = Date.now()): boolean {
     if (!this.active) return false
     if (!this.entered) return true
-    const visible = visibleTerminalText(this.tail)
-    if (visible === '' || TRUST_PROMPT.test(visible)) return true
+    const words = visibleTerminalText(this.tail).split(' ').filter(Boolean)
+    if (words.length === 0) return true
+    const shown = new Set(visibleTerminalText(this.dialog).split(' '))
+    // Only the dialog drawn again: still up.
+    if (words.every(word => shown.has(word))) return true
     return now - this.lastOutputAt < this.settleMs
   }
 }

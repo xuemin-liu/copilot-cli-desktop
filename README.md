@@ -229,7 +229,9 @@ It is never sent: add your input and press Enter.
   and Antigravity CLI recognise a `/` skill only at the start of the prompt, so while their prompt may hold text the
   menu asks you to send or clear it first (Ctrl+C clears it).
 - Nothing is inserted into a session that is not running, is restarting, waits for an approval, shows a dialog or the
-  resume picker, or (another CLI) still asks whether to trust the folder. The menu says why. Restricted (read-only)
+  resume picker, or (another CLI) still asks whether to trust the folder at startup. The menu says why. Another CLI's
+  screens are not read, so after a bare `/command` (`/skills`, `/model`), which may have opened a panel, the menu asks you
+  to press Esc first. Restricted (read-only)
   Copilot sessions cannot run the skills, and side chats, remote sessions and reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 

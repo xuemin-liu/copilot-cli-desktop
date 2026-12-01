@@ -1254,7 +1254,7 @@ button:disabled {
 .bundled-skills { position: relative; flex: none; }
 .bundled-skills-toggle { white-space: nowrap; }
 .bundled-skills-toggle[aria-expanded="true"] { background: #1f3358; color: #9db9f5; }
-.bundled-skills-menu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 40; display: flex; flex-direction: column; gap: 2px; width: min(440px, 80vw); max-height: 70vh; overflow: auto; padding: 6px; border: 1px solid #343842; border-radius: 8px; background: #1a1e27; box-shadow: 0 10px 28px rgb(0 0 0 / 45%); }
+.bundled-skills-menu { position: fixed; z-index: 40; display: flex; flex-direction: column; gap: 2px; overflow: auto; padding: 6px; border: 1px solid #343842; border-radius: 8px; background: #1a1e27; box-shadow: 0 10px 28px rgb(0 0 0 / 45%); }
 .bundled-skills-intro { margin: 2px 6px 6px; color: #a9b3c4; line-height: 1.4; }
 .bundled-skills-notice { margin: 4px 6px; padding: 6px 8px; border-radius: 6px; background: #3a2c14; color: #f2d48a; line-height: 1.4; overflow-wrap: anywhere; }
 .session-pane-header .bundled-skills-item { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: transparent; color: inherit; text-align: left; line-height: 1.4; }

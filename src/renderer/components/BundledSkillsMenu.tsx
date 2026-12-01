@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX, KeyboardEvent } from 'react'
 import type { DesktopSessionTab } from '../../main/types.js'
 import {
@@ -11,6 +11,8 @@ import {
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { focusPrompt } from '../prompt-insert.js'
 
+const MENU_WIDTH = 440
+
 /**
  * The session header's list of Desktop's bundled skills. Choosing one puts its invocation in this session's own prompt box
  * through main, which checks the session again and never presses Enter; anything already typed stays.
@@ -19,6 +21,7 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
   const [open, setOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
+  const [placement, setPlacement] = useState<{ top: number; left: number; width: number; maxHeight: number } | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const menuId = useId()
@@ -32,6 +35,23 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
     }
     document.addEventListener('pointerdown', close, true)
     return () => document.removeEventListener('pointerdown', close, true)
+  }, [open])
+
+  // Placed against the window, not the pane: a narrow pop-out or a squeezed pane must not clip the labels.
+  useLayoutEffect(() => {
+    if (!open) return
+    const place = (): void => {
+      const button = buttonRef.current?.getBoundingClientRect()
+      if (!button) return
+      const margin = 8
+      const width = Math.max(0, Math.min(MENU_WIDTH, window.innerWidth - 2 * margin))
+      const left = Math.min(Math.max(margin, button.right - width), Math.max(margin, window.innerWidth - width - margin))
+      const top = button.bottom + 4
+      setPlacement({ top, left, width, maxHeight: Math.max(120, window.innerHeight - top - margin) })
+    }
+    place()
+    window.addEventListener('resize', place)
+    return () => window.removeEventListener('resize', place)
   }, [open])
 
   useEffect(() => {
@@ -73,7 +93,8 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
         aria-controls={open ? menuId : undefined} title="Desktop's bundled skills: insert one into this session's prompt"
         onClick={() => { setNotice(null); setOpen(value => !value) }}>Skills ▾</button>
       {open && (
-        <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} onKeyDown={onMenuKeyDown}>
+        <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} onKeyDown={onMenuKeyDown}
+          style={placement ? { top: placement.top, left: placement.left, width: placement.width, maxHeight: placement.maxHeight } : { visibility: 'hidden' }}>
           <p className="bundled-skills-intro">
             Inserts the skill into this {cliLabel} prompt without sending it. Add your input, then press Enter.
           </p>

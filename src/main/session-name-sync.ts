@@ -88,6 +88,8 @@ export class PromptDraft {
   private lastInputAt = 0
   private pickerShowing: boolean
   private commandSubmitted = false
+  /** That command was a bare `/name` (or its text is not known), the kind that opens a panel; one with arguments does not. */
+  private bareCommand = false
   /**
    * What each submission not yet recorded by the session said, oldest first; null where that is not known. The session records
    * prompts in the order they were sent, so a record belongs to the oldest of these that may have its text, and the ones before
@@ -154,6 +156,8 @@ export class PromptDraft {
       this.commandEntry = null
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
+      const sentText = before === null ? null : (before + prefix).replace(/\x1b\[20[01]~/g, '').trim()
+      this.bareCommand = this.commandSubmitted && (sentText === null || /^\/\S*$/.test(sentText))
       if (last === '\r' && !toDialog) {
         const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
         // An empty box sends nothing to record.
@@ -224,6 +228,10 @@ export class PromptDraft {
   /** A command went in last, which may have opened a dialog that takes the keys meant for the prompt. */
   get afterCommand(): boolean { return this.commandSubmitted }
 
+  /** The last thing sent was a bare `/name` command (or text not known), which may have opened a panel that has the keys,
+   * and no Esc has gone in since. */
+  get afterBareCommand(): boolean { return this.commandSubmitted && this.bareCommand }
+
   /** The desktop typed that command itself, and it is known to open no dialog. */
   commandOpensNoDialog(): void { this.clearCommand() }
 
@@ -250,6 +258,7 @@ export class PromptDraft {
 
   private clearCommand(): void {
     this.commandSubmitted = false
+    this.bareCommand = false
     this.commandEntry = null
     this.recallUnderHints = false
   }

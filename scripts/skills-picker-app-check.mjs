@@ -30,6 +30,21 @@ if (!process.versions.electron) {
     delete env.SHELL
     if (process.platform === 'win32') await copyFile(process.execPath, agy)
     else await symlink(process.execPath, agy)
+    // The fixture opens on a trust screen, as a CLI does in a folder it has not been told to trust; Enter answers it and
+    // starts the REPL. Node loads this module in place of its REPL; Electron itself starts none, so it never loads it there.
+    const startup = join(directory, 'trust-then-repl.cjs')
+    await writeFile(startup, [
+      "process.stdout.write('Do you trust the files in this folder?\\r\\n 1. Yes, proceed\\r\\n')",
+      'if (process.stdin.isTTY) process.stdin.setRawMode(true)',
+      'process.stdin.resume()',
+      "process.stdin.once('data', () => {",
+      '  if (process.stdin.isTTY) process.stdin.setRawMode(false)',
+      '  process.stdin.pause()',
+      "  require('node:repl').start('> ')",
+      '})',
+    ].join('\n'))
+    // Set for the fixture tabs only once Copilot is up: Copilot CLI's own binary refuses NODE_REPL_EXTERNAL_MODULE.
+    env.CLI_TRUST_MODULE = startup
     const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
     timer = setTimeout(() => child.kill(), 240_000)
     const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
@@ -114,6 +129,7 @@ if (!process.versions.electron) {
     const results = {}
 
     await until('!!document.querySelector(".xterm")', 'first session', 60_000)
+    process.env.NODE_REPL_EXTERNAL_MODULE = process.env.CLI_TRUST_MODULE
     // Two Antigravity (REPL fixture) tabs.
     const opened = []
     for (const title of ['Agy one', 'Agy two']) {
@@ -121,11 +137,20 @@ if (!process.versions.electron) {
       opened.push(await tabWhere(tab => tab.cli === 'antigravity' && tab.title === title && tab.status === 'running' && tab.processId, `${title} runs`, 60_000))
     }
     const [one, two] = opened
-    for (const tab of opened) {
+    const waitFor = async (tab, test, label) => {
       const end = Date.now() + 30_000
-      while (!(await snapshot(tab.id)).trimEnd().endsWith('>')) { if (Date.now() > end) throw new Error(`No REPL prompt in ${tab.title}: ${await snapshot(tab.id)}`); await delay(150) }
+      while (!test(await snapshot(tab.id))) { if (Date.now() > end) throw new Error(`${label} in ${tab.title}: ${await snapshot(tab.id)}`); await delay(150) }
     }
+    // A trust screen at startup: refused while it shows, allowed once an Enter brings the prompt.
+    for (const tab of opened) await waitFor(tab, text => /Do you trust/.test(text), 'No trust screen')
     await delay(500)
+    const trusted = await insert(one.id, 'review-pr')
+    assert.equal(trusted.ok, false)
+    assert.match(trusted.reason, /asking whether to trust this folder/)
+    results.trustRefused = trusted.reason
+    for (const tab of opened) await write(tab.id, '\r')
+    for (const tab of opened) await waitFor(tab, text => text.trimEnd().endsWith('>'), 'No REPL prompt')
+    await delay(800)
 
     // The menu, through the real renderer: shown, every skill listed with its example and input.
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(one.id)})`)
@@ -137,7 +162,9 @@ if (!process.versions.electron) {
       assert.ok(listed.some(text => text.startsWith(name) && text.includes('Example:') && text.includes('You supply:')), `${name} is listed with an example`)
     }
     await writeFile(join(out, 'menu.png'), (await main.webContents.capturePage()).toPNG())
-    await ui(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    // Escape in the menu closes it.
+    await ui(`document.querySelector('.bundled-skills-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    await until(`!document.querySelector('.bundled-skills-menu')`, 'Escape closes the menu')
 
     // Empty prompt: the invocation lands in tab one only, and nothing is sent.
     const beforeTwo = await snapshot(two.id)
@@ -165,18 +192,47 @@ if (!process.versions.electron) {
     await write(one.id, '\x03')
     await delay(600)
 
-    // A trust screen: refused while it shows, allowed once an Enter brings the prompt back.
+    // Past startup, output that talks about trusting a folder is ordinary text.
     await write(two.id, 'console.log("Do you trust " + "this folder?")\r')
     await delay(1000)
-    const trusted = await insert(two.id, 'review-pr')
-    assert.equal(trusted.ok, false)
-    assert.match(trusted.reason, /asking whether to trust this folder/)
-    await write(two.id, '\r')
-    await delay(1200)
     assert.deepEqual(await insert(two.id, 'review-pr'), { ok: true, text: '/review-pr ' })
     await delay(600)
     assert.match(await promptLine(two.id), /^\/review-pr\s*$/)
-    results.trustRefused = trusted.reason
+    await write(two.id, '\x03')
+    await delay(600)
+
+    // A bare /command may have opened a panel that takes the keys: refused until Esc.
+    await write(two.id, '/skills\r')
+    await delay(800)
+    const panel = await insert(two.id, 'fix-pr')
+    assert.equal(panel.ok, false)
+    assert.match(panel.reason, /may have opened a panel in Antigravity CLI\. Press Esc/)
+    results.panelRefused = panel.reason
+    await write(two.id, '\x03')
+    await delay(600)
+    await write(two.id, '\x1b')
+    // Past readline's escape timeout, so the REPL does not read Esc and the next "/" as Alt+/.
+    await delay(1000)
+    assert.deepEqual(await insert(two.id, 'fix-pr'), { ok: true, text: '/fix-pr ' })
+    await delay(600)
+    assert.match(await promptLine(two.id), /\/fix-pr\s*$/)
+
+    // A narrow window: the menu stays inside it.
+    // The main window has a minimum width; zoom takes the page down to about 500 CSS px, the narrow pop-out case.
+    main.setContentSize(800, 700)
+    main.webContents.setZoomFactor(1.6)
+    await delay(800)
+    await ui(`window.copilotDesktop.activateTab(${JSON.stringify(two.id)})`)
+    await delay(300)
+    await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
+    await until(`document.querySelectorAll('.bundled-skills-item').length === 5`, 'menu in a narrow window')
+    await delay(200)
+    const bounds = await ui(`(() => { const r = document.querySelector('.bundled-skills-menu').getBoundingClientRect(); return { left: r.left, right: r.right, width: innerWidth } })()`)
+    assert.ok(bounds.width <= 560, `the page is narrow: ${JSON.stringify(bounds)}`)
+    assert.ok(bounds.left >= 0 && bounds.right <= bounds.width, `menu inside the window: ${JSON.stringify(bounds)}`)
+    main.webContents.setZoomFactor(1)
+    await writeFile(join(out, 'menu-narrow.png'), (await main.webContents.capturePage()).toPNG())
+    results.narrowMenu = bounds
 
     // A stopped session gets nothing; its menu says why.
     await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(one.id)})`)

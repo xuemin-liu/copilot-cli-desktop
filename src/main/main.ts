@@ -10282,6 +10282,8 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
     dialog: !tab.cli && sessionDialogMayBeOpen(tabId),
     picker: !tab.cli && draft?.beforeFirstEnter === true,
     trustScreen: Boolean(tab.cli && !claudeTrusted && otherInput?.trust.blocked()),
+    // Another CLI's panels (`/skills`, `/model`) take typed keys; its screens are not read, so a bare command counts until Esc.
+    panel: Boolean(tab.cli && draft?.afterBareCommand),
     // No record of the prompt box (it was never set up) is treated as possibly holding text.
     draft: !draft || !draft.empty,
   }, skill)

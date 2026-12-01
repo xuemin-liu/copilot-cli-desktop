@@ -17,6 +17,7 @@ import {
 } from './bundled-skills.js'
 import { PR_WORKFLOW_SKILL_NAMES as INSTALLER_NAMES, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import { SESSION_CLIS } from './session-cli.js'
+import { PromptDraft } from './session-name-sync.js'
 
 const SKILLS_DIR = resolve('resources', 'pr-workflows', 'skills')
 
@@ -71,7 +72,7 @@ test('the picker is shown only for sessions that run the skills here', () => {
 
 const ready: SkillInsertState = {
   cli: undefined, remote: false, sideChat: false, reviewer: false, status: 'running', preset: 'default',
-  provisioningFailed: false, transitionPending: false, typing: false, dialog: false, picker: false, trustScreen: false, draft: false,
+  provisioningFailed: false, transitionPending: false, typing: false, dialog: false, picker: false, trustScreen: false, panel: false, draft: false,
 }
 
 test('the insert decision refuses every state where the prompt cannot take the invocation', () => {
@@ -119,6 +120,11 @@ test('other CLIs: Copilot-only signals are ignored, the trust screen is not', ()
   assert.equal(skillInsertDecision({ ...ready, cli: 'claude', transitionPending: true }, 'review-pr').ok, false)
   assert.equal(skillInsertDecision({ ...ready, cli: 'claude', typing: true }, 'review-pr').ok, false)
   assert.equal(skillInsertDecision({ ...ready, cli: 'claude', status: 'starting' }, 'review-pr').ok, false)
+  // A bare /command may have opened another CLI's panel; Copilot's dialogs are read from its screen instead.
+  const panel = skillInsertDecision({ ...ready, cli: 'antigravity', panel: true }, 'review-pr')
+  assert.equal(panel.ok, false)
+  if (!panel.ok) assert.match(panel.reason, /panel in Antigravity CLI. Press Esc/)
+  assert.equal(skillInsertDecision({ ...ready, panel: true }, 'review-pr').ok, true)
 })
 
 test('trust prompts are recognised through terminal control sequences', () => {
@@ -132,9 +138,9 @@ test('trust screen tracker: refuses while the prompt may be up, allows once the 
   let now = 1_000
   const tracker = new TrustScreenTracker(250)
   assert.equal(tracker.blocked(now), false, 'nothing seen yet')
-  // An Enter with no trust prompt shown and no output after it blocks nothing.
-  tracker.noteInput('\r')
-  assert.equal(tracker.blocked(now), false)
+  // Startup output with no trust prompt blocks nothing.
+  tracker.noteOutput('\x1b[HLoading', now)
+  assert.equal(tracker.blocked(now += 1_000), false)
 
   tracker.noteOutput('\x1b[2J\x1b[HDo you trust the files in this folder?\r\n 1. Yes, proceed', now)
   assert.equal(tracker.blocked(now += 1_000), true, 'prompt shown, no Enter')
@@ -154,9 +160,42 @@ test('trust screen tracker: refuses while the prompt may be up, allows once the 
   tracker.noteOutput('more output', now)
   assert.equal(tracker.blocked(now += 1_000), false)
 
-  // Old text is never matched again, but a new prompt is.
-  tracker.noteOutput('Do you trust this folder?', now)
-  assert.equal(tracker.blocked(now += 1_000), true, 'a later trust prompt')
+  // Startup is over once the screen was answered: trust wording in later output is ordinary text.
+  tracker.noteOutput('Assistant: Do you trust this folder? Claude asks that on first launch.', now)
+  assert.equal(tracker.blocked(now += 1_000), false, 'later output that mentions trust')
+})
+
+test('trust screen tracker: a sent prompt ends startup, so later trust wording blocks nothing', () => {
+  let now = 1_000
+  const tracker = new TrustScreenTracker(250)
+  // An Enter with no trust prompt shown, and no output after it, blocks nothing.
+  tracker.noteOutput('\x1b[H> Welcome. Ready.\r\n', now)
+  tracker.noteInput('\r')
+  assert.equal(tracker.blocked(now += 1_000), false)
+  tracker.noteInput('explain the setup\r')
+  tracker.noteOutput('Assistant: Do you trust the workspace configuration from that tutorial?\r\n> ', now += 100)
+  assert.equal(tracker.blocked(now += 60_000), false)
+})
+
+test('a bare /command marks a panel that may be open until Esc, Ctrl+C or a prompt; one with arguments does not', () => {
+  const draft = new PromptDraft()
+  draft.note('/skills\r')
+  assert.equal(draft.afterBareCommand, true)
+  draft.note('\x1b')
+  assert.equal(draft.afterBareCommand, false, 'Esc closes it')
+  draft.note('/model\r')
+  assert.equal(draft.afterBareCommand, true)
+  draft.note('\x03')
+  assert.equal(draft.afterBareCommand, false, 'Ctrl+C')
+  draft.note('/review-pr https://github.com/o/r/pull/1\r')
+  assert.equal(draft.afterBareCommand, false, 'a command with arguments')
+  draft.note('/help\r')
+  draft.note('fix the build\r')
+  assert.equal(draft.afterBareCommand, false, 'a prompt after it')
+  // A skill the picker pasted, then sent with its input.
+  draft.note('\x1b[200~/review-pr \x1b[201~')
+  draft.note('12\r')
+  assert.equal(draft.afterBareCommand, false)
 })
 
 test('a provisioning failure from a missing bundle rejects, so main can record it', async () => {
