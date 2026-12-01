@@ -14,6 +14,8 @@ export interface SessionClosePromptContext {
   hasActiveTempReviewers?: boolean
   /** Whether this tab currently has a paired side chat that stays open after this tab closes. */
   hasSideChat?: boolean
+  /** For a side chat tab, whether its paired main session tab is still open and live. */
+  hasLiveMainSession?: boolean
 }
 
 export interface SessionClosePromptCopy {
@@ -35,9 +37,30 @@ export function shouldSkipCloseConfirm(event: { shiftKey: boolean; detail: numbe
   return event.shiftKey && event.detail > 0
 }
 
-export function sessionCloseButtonTitle(tab: Pick<DesktopSessionTab, 'sideChat' | 'tempReviewer' | 'reviewer'>): string {
+/** Whether a side chat tab still has an open, live paired main session tab. */
+export function hasLiveMainSession(
+  tab: Pick<DesktopSessionTab, 'sideChat' | 'sideParentTabId'>,
+  tabs: readonly Pick<DesktopSessionTab, 'id' | 'status'>[],
+): boolean {
+  if (!tab.sideChat || !tab.sideParentTabId) return false
+  const parent = tabs.find((candidate) => candidate.id === tab.sideParentTabId)
+  return parent !== undefined && LIVE_STATUSES.has(parent.status)
+}
+
+/** Matches `cleanUpSessionWorktree` eligibility for Desktop-created worktrees that may be removed automatically. */
+export function mayAutoRemoveSessionWorktree(
+  tab: Pick<DesktopSessionTab, 'worktree' | 'launchWorktree' | 'launchWorktreePath' | 'sideChat' | 'remote'>,
+): boolean {
+  return Boolean(tab.worktree?.path && tab.launchWorktree === true && !tab.launchWorktreePath && !tab.sideChat && !tab.remote)
+}
+
+export function sessionCloseButtonTitle(
+  tab: Pick<DesktopSessionTab, 'sideChat' | 'sideParentTabId' | 'tempReviewer' | 'reviewer'>,
+  tabs?: readonly Pick<DesktopSessionTab, 'id' | 'status'>[],
+): string {
+  const keepMainRunning = tab.sideChat && (tabs ? hasLiveMainSession(tab, tabs) : Boolean(tab.sideParentTabId))
   const base = tab.sideChat
-    ? 'Close side chat — keep the main session running'
+    ? (keepMainRunning ? 'Close side chat — keep the main session running' : 'Close side chat')
     : tab.tempReviewer
       ? 'Close temporary reviewer'
       : tab.reviewer
@@ -47,7 +70,7 @@ export function sessionCloseButtonTitle(tab: Pick<DesktopSessionTab, 'sideChat' 
 }
 
 export function describeSessionClosePrompt(
-  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'remote' | 'tempReviewer' | 'reviewer'>,
+  tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'worktree' | 'launchWorktree' | 'launchWorktreePath'>,
   context: SessionClosePromptContext = {},
 ): SessionClosePromptCopy {
   if (tab.tempReviewer) {
@@ -67,9 +90,16 @@ export function describeSessionClosePrompt(
     }
   }
   if (tab.sideChat) {
+    const sentences: string[] = [`Close side chat “${tab.title}”?`]
+    if (LIVE_STATUSES.has(tab.status)) {
+      sentences.push('Its running process will stop.')
+    }
+    if (context.hasLiveMainSession) {
+      sentences.push('The main session will keep running.')
+    }
     return {
       title: 'Close side chat?',
-      message: `Close side chat “${tab.title}”? The main session will keep running.`,
+      message: sentences.join(' '),
       hint: CLOSE_SHORTCUT_HINT,
       confirmLabel: 'Close side chat',
     }
@@ -79,6 +109,9 @@ export function describeSessionClosePrompt(
     sentences.push('This disconnects from the remote session.')
   } else if (LIVE_STATUSES.has(tab.status)) {
     sentences.push('Its running process will stop.')
+  }
+  if (mayAutoRemoveSessionWorktree(tab)) {
+    sentences.push('Depending on your worktree cleanup setting, its Desktop-created worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
   }
   if (context.hasActiveTempReviewers) {
     sentences.push('Active temporary reviewers hosted by this session will also stop.')

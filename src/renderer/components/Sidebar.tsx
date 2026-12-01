@@ -481,7 +481,7 @@ export function Sidebar({
           aria-label={`Unload ${tab.title}`} title="Unload session: stop it to free its memory and keep the tab to resume later"
           onClick={() => { setOpenActionsTabId(null); onUnloadTab(tab.id) }}>☾</button>}
         <button type="button" className="icon-button session-close" aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
-          title={sessionCloseButtonTitle(tab)}
+          title={sessionCloseButtonTitle(tab, tabs)}
           onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
           onClick={(event) => { setOpenActionsTabId(null); onCloseTab(tab.id, { skipConfirm: shouldSkipCloseConfirm(event), source: 'sidebar' }) }}>×</button>
       </div>

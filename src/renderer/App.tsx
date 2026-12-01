@@ -25,7 +25,7 @@ import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-type
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
-import type { SessionCloseOptions, SessionCloseSource } from './session-close-confirm.js'
+import { hasLiveMainSession, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 
 interface CloseConfirmDialogState {
   requestId: number
@@ -739,10 +739,11 @@ export function App(): JSX.Element {
         const hasSideChat = state.tabs.some(
           (candidate) => candidate.sideParentTabId === closeConfirmTab.id && !candidate.tempReviewer,
         )
+        const liveMainSession = hasLiveMainSession(closeConfirmTab, state.tabs)
         return (
           <CloseSessionDialog
             tab={closeConfirmTab}
-            context={{ hasActiveTempReviewers, hasSideChat }}
+            context={{ hasActiveTempReviewers, hasSideChat, hasLiveMainSession: liveMainSession }}
             pending={closeConfirm.pending}
             error={closeConfirm.error}
             onCancel={cancelCloseConfirm}

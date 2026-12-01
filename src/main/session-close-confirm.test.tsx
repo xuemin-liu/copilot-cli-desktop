@@ -11,6 +11,8 @@ import { Sidebar } from '../renderer/components/Sidebar.js'
 import {
   CLOSE_SHORTCUT_HINT,
   describeSessionClosePrompt,
+  hasLiveMainSession,
+  mayAutoRemoveSessionWorktree,
   sessionCloseButtonTitle,
   shouldSkipCloseConfirm,
 } from '../renderer/session-close-confirm.js'
@@ -54,10 +56,24 @@ test('shouldSkipCloseConfirm only bypasses for Shift+pointer clicks, not keyboar
 })
 
 test('sessionCloseButtonTitle advertises Shift+click skip for every tab kind', () => {
-  assert.equal(sessionCloseButtonTitle(makeTab('t1', 'Main')), 'Close session (Shift+click to skip confirmation)')
+  const mainRunning = makeTab('t1', 'Main', { status: 'running' })
+  const mainDormant = makeTab('t1-dormant', 'Dormant main', { status: 'dormant' })
+  const pairedLiveSide = makeTab('t2', 'Side', { sideChat: true, sideParentTabId: 't1' })
+  const pairedDormantSide = makeTab('t2-dormant', 'Side dormant parent', { sideChat: true, sideParentTabId: 't1-dormant' })
+  const detachedSide = makeTab('t2-detached', 'Detached side', { sideChat: true })
+
+  assert.equal(sessionCloseButtonTitle(mainRunning), 'Close session (Shift+click to skip confirmation)')
   assert.equal(
-    sessionCloseButtonTitle(makeTab('t2', 'Side', { sideChat: true })),
+    sessionCloseButtonTitle(pairedLiveSide, [mainRunning, pairedLiveSide]),
     'Close side chat — keep the main session running (Shift+click to skip confirmation)',
+  )
+  assert.equal(
+    sessionCloseButtonTitle(pairedDormantSide, [mainDormant, pairedDormantSide]),
+    'Close side chat (Shift+click to skip confirmation)',
+  )
+  assert.equal(
+    sessionCloseButtonTitle(detachedSide, [detachedSide]),
+    'Close side chat (Shift+click to skip confirmation)',
   )
   assert.equal(
     sessionCloseButtonTitle(makeTab('t3', 'Reviewer', {
@@ -80,6 +96,26 @@ test('sessionCloseButtonTitle advertises Shift+click skip for every tab kind', (
   )
 })
 
+test('hasLiveMainSession and mayAutoRemoveSessionWorktree match runtime close eligibility', () => {
+  const liveParent = makeTab('p-live', 'Parent', { status: 'running' })
+  const dormantParent = makeTab('p-dormant', 'Parent', { status: 'dormant' })
+  const pairedLive = makeTab('s-1', 'Side', { sideChat: true, sideParentTabId: 'p-live' })
+  const pairedDormant = makeTab('s-2', 'Side', { sideChat: true, sideParentTabId: 'p-dormant' })
+  const detached = makeTab('s-3', 'Side', { sideChat: true })
+
+  assert.equal(hasLiveMainSession(pairedLive, [liveParent, pairedLive]), true)
+  assert.equal(hasLiveMainSession(pairedDormant, [dormantParent, pairedDormant]), false)
+  assert.equal(hasLiveMainSession(detached, [liveParent, detached]), false)
+  assert.equal(hasLiveMainSession(liveParent, [liveParent]), false)
+
+  const worktree = { path: '/tmp/wt/desktop-feat-1', name: 'desktop-feat-1', branch: 'desktop-feat-1' }
+  assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-1', 'WT', { worktree, launchWorktree: true })), true)
+  assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-2', 'Existing WT', { worktree, launchWorktree: true, launchWorktreePath: worktree.path })), false)
+  assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-3', 'No launch flag', { worktree, launchWorktree: false })), false)
+  assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-4', 'Side WT', { worktree, launchWorktree: true, sideChat: true })), false)
+  assert.equal(mayAutoRemoveSessionWorktree(makeTab('w-5', 'Remote WT', { worktree, launchWorktree: true, remote: true })), false)
+})
+
 test('describeSessionClosePrompt produces accurate copy for session kinds and consequences', () => {
   const running = describeSessionClosePrompt(makeTab('t1', 'API fix', { status: 'running' }))
   assert.equal(running.title, 'Close session?')
@@ -88,6 +124,23 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
   assert.match(running.message, /API fix/)
   assert.match(running.message, /running process will stop/i)
   assert.doesNotMatch(running.message, /worktree/i)
+
+  const desktopWorktree = describeSessionClosePrompt(makeTab('t1-wt', 'WT fix', {
+    status: 'running',
+    launchWorktree: true,
+    worktree: { path: '/tmp/wt/desktop-wt-fix', name: 'desktop-wt-fix', branch: 'desktop-wt-fix' },
+  }))
+  assert.match(desktopWorktree.message, /Desktop-created worktree/i)
+  assert.match(desktopWorktree.message, /ignored files/i)
+  assert.match(desktopWorktree.message, /removed automatically/i)
+
+  const existingWorktree = describeSessionClosePrompt(makeTab('t1-existing-wt', 'Existing WT', {
+    status: 'running',
+    launchWorktree: true,
+    launchWorktreePath: '/tmp/wt/existing',
+    worktree: { path: '/tmp/wt/existing', name: 'existing', branch: 'feat/existing' },
+  }))
+  assert.doesNotMatch(existingWorktree.message, /worktree/i)
 
   const dormant = describeSessionClosePrompt(makeTab('t2', 'Idle tab', { status: 'dormant' }))
   assert.match(dormant.message, /Idle tab/)
@@ -103,10 +156,23 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
   assert.match(hostWithReviewersAndSide.message, /temporary reviewers hosted by this session will also stop/i)
   assert.match(hostWithReviewersAndSide.message, /side chat will stay open/i)
 
-  const side = describeSessionClosePrompt(makeTab('t5', 'Side: Host tab', { sideChat: true }))
-  assert.equal(side.title, 'Close side chat?')
-  assert.equal(side.confirmLabel, 'Close side chat')
-  assert.match(side.message, /main session will keep running/i)
+  const pairedSide = describeSessionClosePrompt(
+    makeTab('t5', 'Side: Host tab', { sideChat: true, sideParentTabId: 't4', status: 'running' }),
+    { hasLiveMainSession: true },
+  )
+  assert.equal(pairedSide.title, 'Close side chat?')
+  assert.equal(pairedSide.confirmLabel, 'Close side chat')
+  assert.match(pairedSide.message, /running process will stop/i)
+  assert.match(pairedSide.message, /main session will keep running/i)
+
+  const detachedSide = describeSessionClosePrompt(
+    makeTab('t5-detached', 'Side: Closed host', { sideChat: true, status: 'running' }),
+    { hasLiveMainSession: false },
+  )
+  assert.equal(detachedSide.title, 'Close side chat?')
+  assert.equal(detachedSide.confirmLabel, 'Close side chat')
+  assert.match(detachedSide.message, /running process will stop/i)
+  assert.doesNotMatch(detachedSide.message, /main session will keep running/i)
 
   const tempRev = describeSessionClosePrompt(makeTab('t6', 'PR #9 · Codex', {
     tempReviewer: {

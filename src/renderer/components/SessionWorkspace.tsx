@@ -176,7 +176,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                 onMouseDown={(event) => { if (event.shiftKey) event.preventDefault() }}
                 onClick={(event) => onClose(tab.id, { skipConfirm: shouldSkipCloseConfirm(event), source: 'header' })}
                 aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
-                title={sessionCloseButtonTitle(tab)}>×</button>
+                title={sessionCloseButtonTitle(tab, tabs)}>×</button>
             </header>
             {tab.cli && tab.otherCliBlocked && tab.otherCliBlocked.length > 0 && (
               <div className="other-cli-blocked" role="alert">
