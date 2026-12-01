@@ -32,10 +32,13 @@ test('buildAgentCliArgs names a new Claude Code session and resumes a stored one
   assert.deepEqual(buildAgentCliArgs('claude', { id: null, stored: false }), [])
 })
 
-test('buildAgentCliArgs starts Codex bare and resumes only a stored session', () => {
+test('buildAgentCliArgs uses inline Codex when available and resumes only a stored session', () => {
   assert.deepEqual(buildAgentCliArgs('codex', { id: null, stored: false }), [])
   assert.deepEqual(buildAgentCliArgs('codex', { id: ID, stored: false }), [])
   assert.deepEqual(buildAgentCliArgs('codex', { id: ID, stored: true }), ['resume', ID])
+  assert.deepEqual(buildAgentCliArgs('codex', { id: null, stored: false, inlineCodex: true }), ['--no-alt-screen'])
+  assert.deepEqual(buildAgentCliArgs('codex', { id: ID, stored: false, inlineCodex: true }), ['--no-alt-screen'])
+  assert.deepEqual(buildAgentCliArgs('codex', { id: ID, stored: true, inlineCodex: true }), ['--no-alt-screen', 'resume', ID])
 })
 
 test('buildAgentCliArgs starts Antigravity bare and resumes only a stored conversation', () => {

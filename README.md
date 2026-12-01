@@ -203,6 +203,8 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
   permission presets, flags or helpers, so the sidebar shows "Access set in Claude Code" instead of a preset.
 - The desktop saves and restores the tab. Claude Code, Codex CLI and Antigravity CLI reopen the saved conversation when
   the desktop has its session ID and the CLI has stored it.
+- Codex CLI versions that support inline mode use it in new and restarted workspace tabs. The terminal's right-edge
+  scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.
 - Features built on Copilot's event log and flags are for Copilot tabs only: activity and approval badges, new
   worktrees made by the desktop, attachments, side chats, tasks and follow-ups, desktop control, History, usage and

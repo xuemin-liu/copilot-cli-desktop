@@ -3182,6 +3182,12 @@ function otherCliHelp(resolution: AgentCliResolution): Promise<string | null> {
   return help
 }
 
+async function supportsCodexInline(resolution: AgentCliResolution): Promise<boolean> {
+  if (resolution.cli !== 'codex') return false
+  const help = await otherCliHelp(resolution)
+  return help !== null && helpListsFlag(help, '--no-alt-screen')
+}
+
 /** Saved settings a launch could not apply; `fields` names each one so the user can clear just those. */
 class OtherCliSettingsError extends Error {
   constructor(message: string, readonly fields: IncompatibleField[]) { super(message) }
@@ -3348,17 +3354,21 @@ async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOthe
  * whether the CLI can resume it.
  */
 function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cwd: string, sessionId: string | null, stored: boolean,
-  configArgs: string[], dimensions?: { cols: number; rows: number }, extraEnv?: Record<string, string>,
-  side?: { forkFrom?: string }): PtySession {
+  configArgs: string[], terminal: {
+    inlineCodex: boolean
+    dimensions?: { cols: number; rows: number } | undefined
+    extraEnv?: Record<string, string> | undefined
+    side?: { forkFrom?: string } | undefined
+  }): PtySession {
+  const { inlineCodex, dimensions, extraEnv, side } = terminal
   const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
   return new PtySession({
     file: resolution.command,
-    // The descriptor's permission/model flags are global options; the resume/session-id args (a bare Codex `resume`
-    // subcommand, Claude's --session-id/--resume) follow them.
+    // Inline mode gives the embedded terminal scrollback. Keep it on the PTY's argv, outside shared Codex config args.
     args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, {
-      id: knownId, stored: resuming, ...(side?.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {}),
+      id: knownId, stored: resuming, inlineCodex, ...(side?.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {}),
     })],
     cwd,
     env,
@@ -3400,6 +3410,7 @@ async function startOtherCliTab(
   pendingSessionCreations++
   let resolution: AgentCliResolution
   let configArgs: string[]
+  let inlineCodex: boolean
   let quotaSpawn: PreparedStatusLineSpawn | null = null
   let quotaSkipReason: StatusLineBridgeSkipReason | null = null
   const meetingTag = newMeetingTabTag()
@@ -3415,6 +3426,7 @@ async function startOtherCliTab(
     // Before the checks below: they must hold after this wait too, or two launches could both pass the tab limit.
     configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
     }
+    inlineCodex = await supportsCodexInline(resolution)
     if (!side && (cli === 'claude' || cli === 'antigravity') && cliQuotaService) {
       if (!desktopConfig.showCliUsage) {
         quotaSkipReason = 'disabled'
@@ -3463,9 +3475,12 @@ async function startOtherCliTab(
   let session: PtySession
   try {
     session = side
-      ? createOtherCliSession(cli, resolution, cwd, side.sessionId, side.forkFrom === undefined, configArgs, undefined, undefined,
-        side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {})
-      : createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, undefined, quotaSpawn?.envAdditions)
+      ? createOtherCliSession(cli, resolution, cwd, side.sessionId, side.forkFrom === undefined, configArgs, {
+        inlineCodex, side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {},
+      })
+      : createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, {
+        inlineCodex, extraEnv: quotaSpawn?.envAdditions,
+      })
     tabsState = createTab(tabsState, {
       id,
       title: titleOverride?.trim().slice(0, 120) || label,
@@ -8096,6 +8111,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       }
       setOtherCliBlocked(tabId, null)
       if (!sideCli) configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
+      const inlineCodex = await supportsCodexInline(resolution)
       stopRequested = true
       cancelHeldInput(tabId)
       if (managed) await managed.session.stop()
@@ -8170,8 +8186,10 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       const dimensions = terminalSizes.get(tabId) ?? managed?.session.dimensions
       let replacement: PtySession
       try {
-        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, dimensions, quotaSpawn?.envAdditions,
-          sideCli ? (forkFrom !== undefined ? { forkFrom } : {}) : undefined)
+        replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, {
+          inlineCodex, dimensions, extraEnv: quotaSpawn?.envAdditions,
+          side: sideCli ? (forkFrom !== undefined ? { forkFrom } : {}) : undefined,
+        })
       } catch (error) {
         if (quotaSpawn) {
           quotaSpawn.retireToken()
