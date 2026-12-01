@@ -79,7 +79,7 @@ const show=()=>{
   document.body.classList.toggle('loading',state.loading)
   if(!editing)address.value=state.url
   error.textContent=state.error||'';error.title=state.error||'';error.hidden=!state.error
-  address.setAttribute('aria-invalid',state.error?'true':'false')
+  address.setAttribute('aria-invalid',state.error?'true':'false');address.title=state.error||''
 }
 address.addEventListener('focus',()=>{editing=true;address.select()})
 address.addEventListener('input',()=>{editing=true})

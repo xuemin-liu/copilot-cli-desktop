@@ -561,6 +561,7 @@ export class BrowserDebug {
     contents.on('page-title-updated', this.changed)
     contents.on('did-navigate', this.changed)
     contents.on('did-navigate-in-page', this.changed)
+    contents.on('did-navigate-in-page', () => this.dropAddressError(page))
     this.changed()
     contents.once('destroyed', () => this.removePage(id, storage))
     return page
@@ -604,7 +605,7 @@ export class BrowserDebug {
     }, (event, input) => {
       if (page.window !== window || this.disposed || contents.isDestroyed()) return
       // Escape gives up the typed address, and with it the reason it was refused.
-      if (input.type === 'keyDown' && input.key === 'Escape' && page.chrome?.addressError) { page.chrome.addressError = null; this.syncWindow(page) }
+      if (input.type === 'keyDown' && input.key === 'Escape') this.dropAddressError(page)
       if (this.windowShortcut(page, input)) event.preventDefault()
     }, this.reportError)
     const fit = (): void => {
@@ -644,6 +645,8 @@ export class BrowserDebug {
       if (page.chrome === chrome) page.chrome = null
     } }
     page.chrome = chrome
+    // Leaving the toolbar gives up a typed address (the field shows the page's again), and with it why it was refused.
+    toolbar.view.webContents.on('blur', () => this.dropAddressError(page))
     window.contentView.addChildView(view)
     window.contentView.addChildView(toolbar.view)
     window.on('focus', () => { if (page.window === window && !this.disposed) this.onPageFocus?.(contents.id) })
@@ -671,6 +674,7 @@ export class BrowserDebug {
   /** A command from a page window's toolbar, acting on that page only: the panel and its selection stay as they are. */
   private windowCommand(page: BrowserPage, command: ToolbarCommand): void {
     const { contents } = page
+    if (command.type !== 'navigate') this.dropAddressError(page)
     const history = contents.navigationHistory
     switch (command.type) {
       case 'return':
@@ -701,13 +705,20 @@ export class BrowserDebug {
       this.syncWindow(page)
       return
     }
-    chrome.addressError = null
+    this.dropAddressError(page)
     chrome.toolbar.endEdit()
     if (!page.contents.isDestroyed()) page.contents.focus()
     void this.navigatePage(page.contents.id, address)
       .catch(error => { if (!page.contents.isDestroyed()) page.error = sanitizedText(error instanceof Error ? error.message : String(error)) })
       // Loading a never-loaded page drops its blank first entry only once the load settles, so Back is read again then.
       .finally(() => { this.syncWindow(page); this.changed() })
+  }
+
+  /** Forget a refused address's reason once the typed address is given up or replaced. */
+  private dropAddressError(page: BrowserPage): void {
+    if (!page.chrome?.addressError) return
+    page.chrome.addressError = null
+    this.syncWindow(page)
   }
 
   /**

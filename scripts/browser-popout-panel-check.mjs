@@ -199,6 +199,12 @@ if (!process.versions.electron) {
       await bar(`document.querySelector('#address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`)
       assert.equal(await bar('document.querySelector("#address").value'), `${address}/second`, 'Escape shows the page address again')
       await settled(() => bar('document.querySelector("#error").hidden'), 'Escape clears the refused address error')
+      // Leaving the toolbar (the field shows the page address again) also drops the reason.
+      await bar(`document.querySelector('#address').value='file:///C:/again'; document.querySelector('#address').form.requestSubmit()`)
+      await settled(() => bar('!document.querySelector("#error").hidden && document.querySelector("#address").title.includes("HTTP")'), 'second refusal shows, also as the field tooltip')
+      closingToolbar.emit('blur')
+      await settled(() => bar('document.querySelector("#error").hidden && document.querySelector("#address").getAttribute("aria-invalid")==="false"'), 'leaving the toolbar clears the refused address error')
+      await bar(`document.querySelector('#address').blur()`)
       // DevTools docks in the window and the toolbar button toggles it; it stays the same running DevTools.
       const docked = () => closing.contentView.children.some(view => view.webContents?.id === page.devToolsWebContents?.id)
       await submit('#devtools')
