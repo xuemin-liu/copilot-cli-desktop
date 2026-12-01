@@ -2,6 +2,10 @@ import type { GitStatusCode, GitEntryKind, GitLogEntry } from './git-parse.js'
 
 /** Serializable shapes shared by the main process and the renderer. */
 
+// Electron invoke preserves the error message, so keep a stable marker in the message shared with the renderer.
+export const GIT_SUBSCRIPTION_MISSING = '[git-subscription-missing] Open the Git panel before asking for repository data'
+export const GIT_OPEN_CANCELLED = '[git-open-cancelled] The Git panel stopped opening'
+
 /** `worktree`: a linked worktree of one of the project's repositories, in which a Copilot session runs. */
 export type GitRepoKind = 'project' | 'nested' | 'parent' | 'worktree'
 

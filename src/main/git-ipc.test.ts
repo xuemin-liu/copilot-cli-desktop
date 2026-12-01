@@ -139,8 +139,11 @@ test('a reload, crash or close of the renderer releases its subscriptions, regis
   const event = sender(1)
   call('desktop:git-open', event, PROFILE)
   call('desktop:git-open', event, PROFILE)
-  assert.equal(listeners.get('did-start-loading')?.length, 1, 'listeners are attached once per renderer')
-  for (const name of ['did-start-loading', 'render-process-gone', 'destroyed'] as const) {
+  assert.equal(listeners.get('did-navigate')?.length, 1, 'listeners are attached once per renderer')
+  for (const name of ['did-start-loading', 'did-start-navigation', 'did-frame-navigate', 'did-navigate-in-page']) {
+    assert.equal(listeners.has(name), false, name + ' can fire without replacing the main document')
+  }
+  for (const name of ['did-navigate', 'render-process-gone', 'destroyed'] as const) {
     calls.length = 0
     listeners.get(name)?.[0]?.()
     assert.deepEqual(calls, [['unsubscribeAll', 1]], name)

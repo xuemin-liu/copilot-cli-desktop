@@ -19,6 +19,7 @@ import { isReviewable } from './git-review-format.js'
 import { GitTrustStore, configItemsHash, repoTrustKey, scanRepoConfig } from './git-trust.js'
 import type { RepoConfigScan } from './git-trust.js'
 import { readUntrackedFile } from './git-untracked.js'
+import { GIT_OPEN_CANCELLED, GIT_SUBSCRIPTION_MISSING } from './git-types.js'
 import type {
   GitBranchView, GitCommitDetails, GitCommitHead, GitConfirmRequest, GitDiffView, GitHeadCommitView, GitEntryView, GitLogEntry, GitLogPage, GitOperationResult, GitProgressEvent, GitProjectView, GitRepoState, GitRepoStatusView, GitRepoSummary, GitResolverView, GitWorktreeView,
 } from './git-types.js'
@@ -87,8 +88,8 @@ export class GitStaleError extends Error {
 
 /** The caller closed the panel (or its renderer went away) before the request finished. */
 export class GitCancelledError extends Error {
-  constructor() {
-    super('Cancelled')
+  constructor(message = 'Cancelled') {
+    super(message)
     this.name = 'GitCancelledError'
   }
 }
@@ -249,7 +250,7 @@ export class GitService {
     const cancelled = (): boolean => this.disposed || this.opening.get(openKey) !== token
     let canonical: string
     try { canonical = await realPathNative(folder) } catch { throw new Error('The workspace folder is not available') }
-    if (cancelled()) throw new GitCancelledError()
+    if (cancelled()) throw new GitCancelledError(GIT_OPEN_CANCELLED)
     const key = repoTrustKey(canonical)
     let project = this.projects.get(key)
     if (!project) {
@@ -266,9 +267,11 @@ export class GitService {
     if (previous && previous !== project) this.release(subscriberId, profileId)
     mine.set(profileId, project)
     await this.refreshProject(project, true)
-    if (cancelled()) throw new GitCancelledError()
+    if (cancelled()) throw new GitCancelledError(GIT_OPEN_CANCELLED)
     if (this.projects.get(key) === project) this.arm(project)
-    return this.viewOf(project)
+    // Minimizing can interrupt the first refresh after the subscriber is registered. Let the panel retry this open.
+    if (!project.view) throw new GitCancelledError(GIT_OPEN_CANCELLED)
+    return project.view
   }
 
   unsubscribe(subscriberId: number, profileId: string): void {
@@ -305,7 +308,7 @@ export class GitService {
 
   private projectFor(subscriberId: number, profileId: string): ProjectRuntime {
     const project = this.subscriptions.get(subscriberId)?.get(profileId)
-    if (!project) throw new Error('Open the Git panel before asking for repository data')
+    if (!project) throw new Error(GIT_SUBSCRIPTION_MISSING)
     return project
   }
 
