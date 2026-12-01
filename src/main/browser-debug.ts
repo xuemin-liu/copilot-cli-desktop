@@ -710,13 +710,16 @@ export class BrowserDebug {
       .finally(() => { this.syncWindow(page); this.changed() })
   }
 
-  /** Keys a page window takes wherever its focus is: in the page, its toolbar or its docked DevTools. */
-  private windowShortcut(page: BrowserPage, input: Electron.Input): boolean {
+  /**
+   * Keys a page window takes wherever its focus is: in the page, its toolbar or its docked DevTools. Ctrl+L stays with
+   * DevTools (its Clear console), as in Chrome.
+   */
+  private windowShortcut(page: BrowserPage, input: Electron.Input, fromDevtools = false): boolean {
     if (input.type !== 'keyDown' || input.isAutoRepeat || input.alt || !page.window) return false
     const key = input.key.toLowerCase()
     const command = input.control || input.meta
     if (key === 'f12' || (command && input.shift && key === 'i')) { this.toggleWindowDevtools(page); return true }
-    if (command && !input.shift && key === 'l') { page.chrome?.toolbar.focusAddress(); return true }
+    if (command && !input.shift && key === 'l' && !fromDevtools) { page.chrome?.toolbar.focusAddress(); return true }
     if (command && !input.shift && key === 'w') { page.window.close(); return true }
     return false
   }
@@ -1460,7 +1463,7 @@ export class BrowserDebug {
       page.tools.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       // Docked in the page's window, DevTools takes the window's keys too: F12 hides it there instead of closing it.
       page.tools.webContents.on('before-input-event', (event, input) => {
-        if (page.toolsHost === 'window' && !this.disposed && !page.contents.isDestroyed() && this.windowShortcut(page, input)) event.preventDefault()
+        if (page.toolsHost === 'window' && !this.disposed && !page.contents.isDestroyed() && this.windowShortcut(page, input, true)) event.preventDefault()
       })
       page.tools.webContents.on('did-finish-load', () => this.selectDevtoolsPanel(page))
       page.contents.setDevToolsWebContents(page.tools.webContents)

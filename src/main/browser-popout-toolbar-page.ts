@@ -33,8 +33,9 @@ export function parseToolbarCommand(raw: string): ToolbarCommand | null {
       return hard === '0' || hard === '1' ? { type: 'reload', hard: hard === '1' } : null
     }
     case 'navigate': {
+      // A blank address still goes on, so the shared address rules can say what is missing.
       const address = only('address')?.trim()
-      return address && address.length <= MAX_TOOLBAR_ADDRESS ? { type: 'navigate', address } : null
+      return address !== undefined && address.length <= MAX_TOOLBAR_ADDRESS ? { type: 'navigate', address } : null
     }
     default: return null
   }
@@ -109,7 +110,7 @@ button:disabled{opacity:.4;cursor:default}
 #error{flex:0 1 auto;min-width:0;max-width:40%;color:#f0883e;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #devtools::before{content:"{ }"}#return::before{content:"\\21E4"}
 .label{margin-left:6px}
-@media (max-width:560px){.label{display:none}#devtools,#return{width:28px;height:28px;padding:0}#error{display:none}}
+@media (max-width:560px){.label{display:none}#devtools,#return{width:28px;height:28px;padding:0}#error{max-width:45%;font-size:12px}}
 </style></head><body>
 <form action="${commandUrl('back')}"><button type="submit" id="back" class="icon" title="Back" aria-label="Back" disabled>&#8592;</button></form>
 <form action="${commandUrl('forward')}"><button type="submit" id="forward" class="icon" title="Forward" aria-label="Forward" disabled>&#8594;</button></form>

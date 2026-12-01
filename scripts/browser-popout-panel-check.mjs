@@ -217,6 +217,10 @@ if (!process.versions.electron) {
       assert.ok(!docked() && !frontend.isDestroyed(), 'F12 in DevTools hides it without closing it')
       closingToolbar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
       assert.ok(docked())
+      // Ctrl+L goes to the address field from the page, but stays with docked DevTools (its Clear console), as in Chrome.
+      const taken = target => { let prevented = false; target.emit('before-input-event', { preventDefault() { prevented = true } }, { type: 'keyDown', key: 'l', control: true }); return prevented }
+      assert.equal(taken(page), true, 'Ctrl+L in the page focuses the address field')
+      assert.equal(taken(frontend), false, 'Ctrl+L in docked DevTools is left to DevTools')
       await settled(() => bar('document.querySelector("#devtools").getAttribute("aria-pressed")==="true"'), 'toolbar shows DevTools open')
       await writeFile(join(directory, 'popup-toolbar-devtools.png'), (await closingToolbar.capturePage()).toPNG())
       // A window the detached page opens gets the same controls, and the size it asked for below them.
@@ -234,6 +238,14 @@ if (!process.versions.electron) {
       const viewport = await childPage.executeJavaScript('[innerWidth, innerHeight]')
       assert.ok(Math.abs(viewport[0] - 420) <= 2 && Math.abs(viewport[1] - 360) <= 2, `child viewport sized as asked below the toolbar: ${viewport}`)
       assert.deepEqual(await childBar.executeJavaScript('["back","forward","reload","address","devtools","return"].filter(id => !document.getElementById(id))'), [], 'child window has every control')
+      // In the narrow layout a refused address still says why, and a blank one says what is missing.
+      for (const [typed, reason] of [['file:///C:/secret', 'HTTP'], ['   ', 'Enter a web address']]) {
+        await childBar.executeJavaScript(`document.querySelector('#address').value=${JSON.stringify(typed)}; document.querySelector('#address').form.requestSubmit()`)
+        await settled(() => childBar.executeJavaScript(`(()=>{const e=document.querySelector('#error');return !e.hidden && e.textContent.includes(${JSON.stringify(reason)}) && e.getBoundingClientRect().width>0 && getComputedStyle(e).display!=='none'})()`), `narrow window shows why ${JSON.stringify(typed)} was refused`)
+        childBar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
+        await childBar.executeJavaScript(`document.querySelector('#address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`)
+      }
+      assert.equal(childPage.getURL(), `${address}/child`)
       childBar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'F12' })
       await settled(() => childPage.devToolsWebContents && child.contentView.children.some(view => view.webContents?.id === childPage.devToolsWebContents.id), 'child DevTools docks in the child window')
       await writeFile(join(directory, 'child-toolbar.png'), (await childBar.capturePage()).toPNG())

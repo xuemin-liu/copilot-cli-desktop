@@ -16,10 +16,13 @@ test('toolbar commands are parsed from its own forms only', () => {
   assert.deepEqual(parseToolbarCommand(`${base}/reload?hard=1`), { type: 'reload', hard: true })
   assert.deepEqual(parseToolbarCommand(`${base}/navigate?address=+localhost%3A3000%2Flogin+`), { type: 'navigate', address: 'localhost:3000/login' })
   for (const url of [
-    `${base}/reload`, `${base}/reload?hard=2`, `${base}/reload?hard=1&hard=0`, `${base}/navigate`, `${base}/navigate?address=`,
+    `${base}/reload`, `${base}/reload?hard=2`, `${base}/reload?hard=1&hard=0`, `${base}/navigate`,
     `${base}/navigate?address=a&other=b`, `${base}/navigate?url=example.com`, `${base}/unknown`, `${base}/back#x`,
     'https://example.com/back', 'http://browser-popout.invalid/back', 'https://user@browser-popout.invalid/back', 'not a url',
   ]) assert.equal(parseToolbarCommand(url), null, url)
+  // A blank address goes on to the address rules, which say what is missing.
+  assert.deepEqual(parseToolbarCommand(`${base}/navigate?address=`), { type: 'navigate', address: '' })
+  assert.deepEqual(parseToolbarCommand(`${base}/navigate?address=+++`), { type: 'navigate', address: '' })
   const long = 'a'.repeat(MAX_TOOLBAR_ADDRESS + 1)
   assert.equal(parseToolbarCommand(`${base}/navigate?address=${long}`), null, 'an over-long address is ignored')
   assert.deepEqual(parseToolbarCommand(`${base}/navigate?address=${long.slice(1)}`), { type: 'navigate', address: long.slice(1) })
