@@ -113,67 +113,66 @@ export function describeSessionClosePrompt(
   tab: Pick<DesktopSessionTab, 'title' | 'status' | 'sideChat' | 'sideParentTabId' | 'remote' | 'tempReviewer' | 'reviewer' | 'worktree' | 'launchWorktree' | 'launchWorktreePath'>,
   context: SessionClosePromptContext = {},
 ): SessionClosePromptCopy {
+  let title: string
+  let confirmLabel: string
+  const sentences: string[] = []
+
   if (tab.tempReviewer) {
-    return {
-      title: 'Close temporary reviewer?',
-      message: `Close temporary reviewer “${tab.title}”? Its review session will stop and its reviewer seat will be closed.`,
-      hint: CLOSE_SHORTCUT_HINT,
-      confirmLabel: 'Close reviewer',
+    title = 'Close temporary reviewer?'
+    confirmLabel = 'Close reviewer'
+    sentences.push(`Close temporary reviewer “${tab.title}”?`)
+    sentences.push('Its review session will stop and its reviewer seat will be closed.')
+    if (tab.tempReviewer.meetingId) {
+      sentences.push('Its review worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
     }
-  }
-  if (tab.reviewer) {
-    return {
-      title: 'Close PR reviewer?',
-      message: `Close PR reviewer “${tab.title}”? Its review session will stop.`,
-      hint: CLOSE_SHORTCUT_HINT,
-      confirmLabel: 'Close reviewer',
-    }
-  }
-  const appendMeetingAndReviewerWarnings = (sentences: string[]): void => {
-    if (context.hostsOpenMeeting) {
-      sentences.push(
-        context.hasOpenMeetingReviewers
-          ? 'Any open review meeting hosted by this session will end and its hidden reviewers will stop.'
-          : 'Any open review meeting hosted by this session will end.',
-      )
-    }
-    if (context.hasActiveTempReviewers) {
-      sentences.push('Active temporary reviewers hosted by this session will also stop.')
-    }
-  }
-  if (tab.sideChat) {
-    const sentences: string[] = [`Close side chat “${tab.title}”?`]
+  } else if (tab.reviewer) {
+    title = 'Close PR reviewer?'
+    confirmLabel = 'Close reviewer'
+    sentences.push(`Close PR reviewer “${tab.title}”?`)
+    sentences.push('Its review session will stop.')
+    sentences.push('Its review worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
+  } else if (tab.sideChat) {
+    title = 'Close side chat?'
+    confirmLabel = 'Close side chat'
+    sentences.push(`Close side chat “${tab.title}”?`)
     if (LIVE_STATUSES.has(tab.status)) {
       sentences.push('Its running process will stop.')
     }
     if (context.hasLiveMainSession) {
       sentences.push('The main session will keep running.')
     }
-    appendMeetingAndReviewerWarnings(sentences)
-    return {
-      title: 'Close side chat?',
-      message: sentences.join(' '),
-      hint: CLOSE_SHORTCUT_HINT,
-      confirmLabel: 'Close side chat',
+  } else {
+    title = 'Close session?'
+    confirmLabel = 'Close session'
+    sentences.push(`Close session “${tab.title}”?`)
+    if (tab.remote) {
+      sentences.push('This disconnects from the remote session.')
+    } else if (LIVE_STATUSES.has(tab.status)) {
+      sentences.push('Its running process will stop.')
+    }
+    if (mayAutoRemoveSessionWorktree(tab)) {
+      sentences.push('Depending on your worktree cleanup setting, its Desktop-created worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
     }
   }
-  const sentences: string[] = [`Close session “${tab.title}”?`]
-  if (tab.remote) {
-    sentences.push('This disconnects from the remote session.')
-  } else if (LIVE_STATUSES.has(tab.status)) {
-    sentences.push('Its running process will stop.')
+
+  if (context.hostsOpenMeeting) {
+    sentences.push(
+      context.hasOpenMeetingReviewers
+        ? 'Any open review meeting hosted by this session will end and its hidden reviewers will stop.'
+        : 'Any open review meeting hosted by this session will end.',
+    )
   }
-  if (mayAutoRemoveSessionWorktree(tab)) {
-    sentences.push('Depending on your worktree cleanup setting, its Desktop-created worktree (including ignored files such as .env) may be removed automatically if Git reports it clean.')
+  if (context.hasActiveTempReviewers) {
+    sentences.push('Active temporary reviewers hosted by this session will also stop.')
   }
-  appendMeetingAndReviewerWarnings(sentences)
   if (context.hasSideChat) {
     sentences.push('Its side chat will stay open.')
   }
+
   return {
-    title: 'Close session?',
+    title,
     message: sentences.join(' '),
     hint: CLOSE_SHORTCUT_HINT,
-    confirmLabel: 'Close session',
+    confirmLabel,
   }
 }

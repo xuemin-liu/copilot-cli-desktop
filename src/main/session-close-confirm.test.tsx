@@ -254,11 +254,37 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
   assert.equal(tempRev.confirmLabel, 'Close reviewer')
   assert.match(tempRev.message, /review session will stop/i)
   assert.match(tempRev.message, /reviewer seat/i)
+  assert.doesNotMatch(tempRev.message, /review worktree/i)
+
+  const meetingTempRev = describeSessionClosePrompt(makeTab('t6-meeting', 'Meeting M1 · Codex', {
+    tempReviewer: {
+      groupId: 'g-2',
+      hostTabId: 't4',
+      seatId: 'codex',
+      cli: 'codex',
+      repository: 'demo-repo',
+      prLabel: 'Meeting M1',
+      prNumber: null,
+      prUrl: null,
+      meetingId: 'M1',
+    },
+  }))
+  assert.match(meetingTempRev.message, /review worktree/i)
+  assert.match(meetingTempRev.message, /ignored files/i)
 
   const prRev = describeSessionClosePrompt(makeTab('t7', 'PR #9', { reviewer: true }))
   assert.equal(prRev.title, 'Close PR reviewer?')
   assert.equal(prRev.confirmLabel, 'Close reviewer')
   assert.match(prRev.message, /review session will stop/i)
+  assert.match(prRev.message, /review worktree/i)
+  assert.match(prRev.message, /ignored files/i)
+
+  const prRevMeetingHost = describeSessionClosePrompt(
+    makeTab('t7-meeting', 'PR #9', { reviewer: true }),
+    { hostsOpenMeeting: true, hasOpenMeetingReviewers: true },
+  )
+  assert.match(prRevMeetingHost.message, /review worktree/i)
+  assert.match(prRevMeetingHost.message, /open review meeting hosted by this session will end and its hidden reviewers will stop\./i)
 })
 
 test('CloseSessionDialog renders modal semantics, pending state, and inline errors', () => {
