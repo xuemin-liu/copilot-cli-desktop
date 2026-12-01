@@ -87,6 +87,8 @@ export interface SkillInsertState {
   picker: boolean
   /** Other CLIs: a startup trust screen may still be showing. */
   trustScreen: boolean
+  /** Other CLIs: Desktop has not seen the session reach its prompt (no trust screen answered, nothing confirmed). */
+  startupUnconfirmed: boolean
   /** Other CLIs: a `/command` went in that may have opened a panel that has the keys, with no Esc or Ctrl+C since. */
   panel: boolean
   /** The prompt box may hold text the person typed. */
@@ -116,6 +118,9 @@ export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSki
   const unseen = state.cli && !options.promptConfirmed
   if (unseen && state.trustScreen) {
     return { ok: false, overridable: true, reason: `${label} may be asking whether to trust this folder. Answer it in the terminal first, or, if its prompt is showing, choose Insert anyway.` }
+  }
+  if (unseen && state.startupUnconfirmed) {
+    return { ok: false, overridable: true, reason: `${label} may still be starting: Desktop has not seen its prompt yet. If its prompt is showing, choose Insert anyway.` }
   }
   if (unseen && state.panel) {
     // Esc is offered only for an open panel: in a session with a turn running, it would stop the turn.
@@ -187,6 +192,16 @@ export class TrustScreenTracker {
 
   /** The person confirmed the CLI's prompt is showing: past startup, so nothing more is watched. */
   promptConfirmed(): void { this.reset() }
+
+  /**
+   * Whether the CLI's prompt is known to have been reached: its trust screen was answered, or the person confirmed it. Until
+   * then the session may still be loading, where keys are dropped or go to a screen of its own.
+   */
+  startupConfirmed(now = Date.now()): boolean {
+    // An answered screen is forgotten only when output next comes: settled by now, it counts as answered.
+    if (this.active && !this.blocked(now)) this.reset()
+    return this.startupOver
+  }
 
   private reset(): void {
     this.startupOver = true

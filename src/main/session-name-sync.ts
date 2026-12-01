@@ -201,15 +201,29 @@ export class PromptDraft {
     if (last === '\r') this.pickerShowing = false
   }
 
+  /**
+   * The first key stays known only while nothing could have changed the start of the line: keys typed at its end, and
+   * Backspace there while the count of characters is known (deleting them all empties the box, which starts afresh). Once
+   * the caret moved, a "/" typed or anything deleted may have put one at the start or exposed one; so may Ctrl+U or Ctrl+W
+   * (which can clear the line), or Backspace when the count is lost.
+   */
   private noteLineStart(text: string): void {
-    if (/^\x1b+$/.test(text)) return
+    if (/^\x1b+$/.test(text) || this.lineStart === 'unknown') return
     if (RECALL_KEYS.test(text)) { if (this.lineStart === 'none') this.lineStart = 'unknown'; return }
     if (NO_TEXT_KEYS.test(text)) { if (this.lineStart !== 'none') this.caretMoved = true; return }
     const typed = text.replace(/\x1b\[20[01]~/g, '')
-    if (this.caretMoved && typed.includes('/')) { this.lineStart = 'unknown'; return }
-    if (this.lineStart !== 'none') return
-    const first = /[^\s\x00-\x1f\x7f]/.exec(typed)?.[0]
-    if (first) this.lineStart = first === '/' ? 'slash' : 'other'
+    if (this.lineStart === 'none') {
+      const first = /[^\s\x00-\x1f\x7f]/.exec(typed.replace(/\x1b\[[\d;]*[~A-Za-z]/g, ''))?.[0]
+      if (!first) return
+      this.lineStart = first === '/' ? 'slash' : 'other'
+    }
+    const deletes = /[\x7f\b]|\x1b\[3~/.test(typed)
+    if (/[\x15\x17]/.test(typed) || (deletes && (this.caretMoved || this.typedChars === null)) || (this.caretMoved && typed.includes('/'))) {
+      this.lineStart = 'unknown'
+      return
+    }
+    // Other control keys (Ctrl+A, Ctrl+B, an arrow in a paste) may move the caret.
+    if (/[\x01-\x07\x0b-\x1f]|\x1b/.test(typed.replace(/\x1b\[3~/g, ''))) this.caretMoved = true
   }
 
   private noteContent(text: string, dialogShown: boolean): void {

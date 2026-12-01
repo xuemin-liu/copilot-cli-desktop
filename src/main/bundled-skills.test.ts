@@ -72,7 +72,7 @@ test('the picker is shown only for sessions that run the skills here', () => {
 
 const ready: SkillInsertState = {
   cli: undefined, remote: false, sideChat: false, reviewer: false, status: 'running', preset: 'default',
-  provisioningFailed: false, transitionPending: false, typing: false, dialog: false, picker: false, trustScreen: false, panel: false, draft: false,
+  provisioningFailed: false, transitionPending: false, typing: false, dialog: false, picker: false, trustScreen: false, startupUnconfirmed: false, panel: false, draft: false,
 }
 
 test('the insert decision refuses every state where the prompt cannot take the invocation', () => {
@@ -277,4 +277,49 @@ test('a provisioning failure from a missing bundle rejects, so main can record i
   await assert.rejects(provisionPrWorkflowSkillsForCli('claude', resolve('does-not-exist-pr-tools'), {
     CLAUDE_CONFIG_DIR: resolve('test-results', 'bundled-skills-missing-claude'),
   }), { code: 'ENOENT' })
+})
+
+test('other CLIs: before their prompt was seen, an insert is refused but may be confirmed', () => {
+  const starting = skillInsertDecision({ ...ready, cli: 'antigravity', startupUnconfirmed: true }, 'review-pr')
+  assert.equal(starting.ok, false)
+  if (!starting.ok) {
+    assert.match(starting.reason, /Antigravity CLI may still be starting/)
+    assert.equal(starting.overridable, true)
+  }
+  assert.equal(skillInsertDecision({ ...ready, cli: 'antigravity', startupUnconfirmed: true }, 'review-pr', { promptConfirmed: true }).ok, true)
+  // Copilot's own startup is read from its screen.
+  assert.equal(skillInsertDecision({ ...ready, startupUnconfirmed: true }, 'review-pr').ok, true)
+  const tracker = new TrustScreenTracker(250)
+  tracker.noteOutput('Loading the workspace...\r\n', 1_000)
+  assert.equal(tracker.startupConfirmed(1_050), false, 'loading')
+  tracker.noteOutput('Do you trust this folder?', 1_100)
+  tracker.noteInput('\r')
+  tracker.noteOutput('\x1b[H> ', 1_200)
+  assert.equal(tracker.startupConfirmed(2_000), true, 'trust screen answered')
+  const confirmed = new TrustScreenTracker(250)
+  confirmed.promptConfirmed()
+  assert.equal(confirmed.startupConfirmed(), true, 'the person confirmed')
+})
+
+test('an edit that may change the start of the line leaves its first key unknown', () => {
+  const draft = new PromptDraft()
+  // Typed "x/panel components", Home, Delete: the "x" is gone and the line opens with "/".
+  for (const key of ['x', '/', 'p', 'a', 'n', 'e', 'l', ' ', 'c', '\x1b[H', '\x1b[3~', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, true, 'Home then Delete')
+  draft.note('\x1b')
+  for (const key of ['x', '/', 'p', '\x1b[D', '\x1b[D', '\x7f', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, true, 'Left then Backspace')
+  draft.note('\x1b')
+  for (const key of ['x', '/', 'p', '\x01', '\x1b[3~', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, true, 'Ctrl+A then Delete')
+  draft.note('\x1b')
+  for (const key of ['n', 'o', 't', 'e', '\x15', '/', 'p', '\x1b[D', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, true, 'Ctrl+U cleared the line')
+  draft.note('\x1b')
+  for (const key of ['e', 'x', '\t', '\x7f', '\x7f', '/', 'p', '\x1b[D', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, true, 'Backspace after Tab lost the count')
+  draft.note('\x1b')
+  // Backspace at the end of known text changes nothing at its start.
+  for (const key of ['f', 'i', 'x', 'x', '\x7f', '\x1b[D', 'e', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, false, 'a plain prompt with an ordinary typo fix')
 })

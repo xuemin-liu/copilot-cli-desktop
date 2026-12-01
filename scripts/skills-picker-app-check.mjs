@@ -164,6 +164,13 @@ setTimeout(() => {
       if (opened.length === 1) {
         for (const keys of ['\r', 'hello\r']) await write(opened[0].id, keys)
         assert.doesNotMatch(await snapshot(opened[0].id), /Do you trust/, 'the early keys went in while loading')
+        // Its prompt not seen yet: an insert now would be dropped by the loading screen.
+        const early = await insert(opened[0].id, 'review-pr')
+        assert.equal(early.ok, false)
+        assert.equal(early.overridable, true)
+        assert.match(early.reason, /may still be starting/)
+        results.startingRefused = early.reason
+        assert.doesNotMatch(await snapshot(opened[0].id), /Do you trust/, 'refused while still loading')
       }
     }
     const [one, two] = opened

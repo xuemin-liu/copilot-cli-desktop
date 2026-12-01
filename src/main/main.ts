@@ -10282,6 +10282,8 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
     dialog: !tab.cli && sessionDialogMayBeOpen(tabId),
     picker: !tab.cli && draft?.beforeFirstEnter === true,
     trustScreen: Boolean(tab.cli && !claudeTrusted && otherInput?.trust.blocked()),
+    // Its prompt not yet seen: it may still be loading, where the keys are dropped. Seen once, or confirmed, it stays seen.
+    startupUnconfirmed: Boolean(tab.cli && !otherInput?.trust.startupConfirmed()),
     // Another CLI's panels (`/skills`, `/codesearch x`) take typed keys; its screens are not read, so a command counts until Esc.
     panel: Boolean(tab.cli && draft?.panelMayBeOpen),
     // No record of the prompt box (it was never set up) is treated as possibly holding text.
