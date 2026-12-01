@@ -208,7 +208,7 @@ import { isValidSessionId } from './session-id.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen } from './session-task.js'
-import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision } from './bundled-skills.js'
+import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
@@ -10249,7 +10249,7 @@ function noteOtherCliInput(tabId: string, data: string): void {
  * Put a bundled skill's invocation in one session's prompt box, never submitting it. Everything is checked again here, after
  * the only asynchronous read, right before the bytes go to that session's own process.
  */
-async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skill: PrWorkflowSkillName): Promise<SkillInsertDecision> {
+async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skill: PrWorkflowSkillName, options: SkillInsertOptions): Promise<SkillInsertDecision> {
   const before = tabsState.tabs.find(candidate => candidate.id === tabId)
   const beforeSession = managedTabs.get(tabId)?.session
   if (!before || !beforeSession) return { ok: false, reason: 'This session is not running. Start or resume it to insert a skill.' }
@@ -10282,22 +10282,29 @@ async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skil
     dialog: !tab.cli && sessionDialogMayBeOpen(tabId),
     picker: !tab.cli && draft?.beforeFirstEnter === true,
     trustScreen: Boolean(tab.cli && !claudeTrusted && otherInput?.trust.blocked()),
-    // Another CLI's panels (`/skills`, `/model`) take typed keys; its screens are not read, so a bare command counts until Esc.
+    // Another CLI's panels (`/skills`, `/codesearch x`) take typed keys; its screens are not read, so a command counts until Esc.
     panel: Boolean(tab.cli && draft?.panelMayBeOpen),
     // No record of the prompt box (it was never set up) is treated as possibly holding text.
     draft: !draft || !draft.empty,
-  }, skill)
+  }, skill, options)
   if (!decision.ok) return decision
+  // The person saw the prompt showing: the guesses that it might not be are dropped.
+  if (options.promptConfirmed && otherInput) {
+    otherInput.trust.promptConfirmed()
+    otherInput.draft.promptConfirmed()
+  }
   const data = session.bracketedPaste ? taskPasteSequence(decision.text) : decision.text
   draft?.note(data, Date.now(), false)
   session.write(data)
   return decision
 }
 
-ipcMain.handle('desktop:insert-skill', (event, tabId: unknown, skill: unknown) => {
+ipcMain.handle('desktop:insert-skill', (event, tabId: unknown, skill: unknown, promptConfirmed: unknown) => {
   assertTrustedIpcSender(event)
-  if (typeof tabId !== 'string' || !isPrWorkflowSkillName(skill)) throw new Error('Invalid skill insert')
-  return insertBundledSkill(event, tabId, skill)
+  if (typeof tabId !== 'string' || !isPrWorkflowSkillName(skill) || (promptConfirmed !== undefined && typeof promptConfirmed !== 'boolean')) {
+    throw new Error('Invalid skill insert')
+  }
+  return insertBundledSkill(event, tabId, skill, { promptConfirmed: promptConfirmed === true })
 })
 ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown): void => {
   assertTrustedIpcSender(event)

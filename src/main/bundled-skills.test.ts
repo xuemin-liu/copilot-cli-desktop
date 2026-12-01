@@ -115,15 +115,27 @@ test('other CLIs: Copilot-only signals are ignored, the trust screen is not', ()
   assert.equal(skillInsertDecision({ ...ready, cli: 'claude', dialog: true, picker: true, preset: 'read-only' }, 'review-pr').ok, true)
   const trust = skillInsertDecision({ ...ready, cli: 'claude', trustScreen: true }, 'review-pr')
   assert.equal(trust.ok, false)
-  if (!trust.ok) assert.match(trust.reason, /Claude Code is asking whether to trust this folder/)
+  if (!trust.ok) {
+    assert.match(trust.reason, /Claude Code may be asking whether to trust this folder/)
+    assert.equal(trust.overridable, true)
+  }
+  assert.deepEqual(skillInsertDecision({ ...ready, cli: 'claude', trustScreen: true }, 'review-pr', { promptConfirmed: true }), { ok: true, text: '/review-pr ' })
   assert.equal(skillInsertDecision({ ...ready, cli: 'codex', trustScreen: true }, 'review-pr').ok, false)
   assert.equal(skillInsertDecision({ ...ready, cli: 'claude', transitionPending: true }, 'review-pr').ok, false)
   assert.equal(skillInsertDecision({ ...ready, cli: 'claude', typing: true }, 'review-pr').ok, false)
   assert.equal(skillInsertDecision({ ...ready, cli: 'claude', status: 'starting' }, 'review-pr').ok, false)
-  // A bare /command may have opened another CLI's panel; Copilot's dialogs are read from its screen instead.
+  // A /command may have opened another CLI's panel; Copilot's dialogs are read from its screen instead.
   const panel = skillInsertDecision({ ...ready, cli: 'antigravity', panel: true }, 'review-pr')
   assert.equal(panel.ok, false)
-  if (!panel.ok) assert.match(panel.reason, /panel in Antigravity CLI. Press Esc/)
+  if (!panel.ok) {
+    assert.match(panel.reason, /panel in Antigravity CLI\. If one is open, close it with Esc/)
+    assert.equal(panel.overridable, true)
+  }
+  assert.equal(skillInsertDecision({ ...ready, cli: 'antigravity', panel: true }, 'review-pr', { promptConfirmed: true }).ok, true)
+  // Confirming sets aside only what Desktop cannot see: a draft in a slash-at-start CLI still refuses, and is not overridable.
+  const draft = skillInsertDecision({ ...ready, cli: 'antigravity', panel: true, draft: true }, 'review-pr', { promptConfirmed: true })
+  assert.equal(draft.ok, false)
+  if (!draft.ok) assert.equal(draft.overridable, undefined)
   assert.equal(skillInsertDecision({ ...ready, panel: true }, 'review-pr').ok, true)
 })
 
@@ -165,44 +177,49 @@ test('trust screen tracker: refuses while the prompt may be up, allows once the 
   assert.equal(tracker.blocked(now += 1_000), false, 'later output that mentions trust')
 })
 
-test('trust screen tracker: a sent prompt ends startup, so later trust wording blocks nothing', () => {
+test('trust screen tracker: trust wording before any trust screen was answered blocks until the next Enter settles', () => {
   let now = 1_000
   const tracker = new TrustScreenTracker(250)
-  // An Enter with no trust prompt shown, and no output after it, blocks nothing.
   tracker.noteOutput('\x1b[H> Welcome. Ready.\r\n', now)
-  tracker.noteInput('\r')
-  assert.equal(tracker.blocked(now += 1_000), false)
   tracker.noteInput('explain the setup\r')
-  tracker.noteOutput('Assistant: Do you trust the workspace configuration from that tutorial?\r\n> ', now += 100)
-  assert.equal(tracker.blocked(now += 60_000), false)
+  // Desktop cannot tell this from a trust screen: refused (the person may insert anyway), until an Enter shows something new.
+  tracker.noteOutput('Assistant: Do you trust the workspace configuration from that tutorial?\r\n', now += 100)
+  assert.equal(tracker.blocked(now += 60_000), true)
+  tracker.noteInput('thanks\r')
+  tracker.noteOutput('Assistant: You are welcome.\r\n> ', now)
+  assert.equal(tracker.blocked(now += 1_000), false)
+  // Answered once, the watch is over.
+  tracker.noteOutput('Do you trust this folder?', now)
+  assert.equal(tracker.blocked(now += 1_000), false)
 })
 
-test('trust screen tracker: a bare Enter while loading keeps watching for a trust screen drawn after it', () => {
+test('trust screen tracker: keys sent while loading, text or a bare Enter, never end the watch', () => {
   let now = 1_000
   const tracker = new TrustScreenTracker(250)
   tracker.noteOutput('Loading the workspace...\r\n', now)
   tracker.noteInput('\r')
-  // Keys that type nothing (arrows, a paste of nothing, typed then deleted) prove no composer either.
+  tracker.noteInput('hello\r')
   tracker.noteInput('\x1b[A\x1b[200~\x1b[201~a\x7f\r')
   assert.equal(tracker.blocked(now += 1_000), false)
   tracker.noteOutput('\x1b[2J\x1b[HDo you trust the files in this folder?\r\n 1. Yes, proceed', now)
-  assert.equal(tracker.blocked(now += 1_000), true, 'the trust screen after an early Enter')
+  assert.equal(tracker.blocked(now += 1_000), true, 'the trust screen after keys sent while loading')
   tracker.noteInput('\r')
   tracker.noteOutput('\x1b[H> ', now)
   assert.equal(tracker.blocked(now += 1_000), false, 'answered')
 })
 
-test('trust screen tracker: a prompt typed and sent with no trust screen ends startup', () => {
+test('trust screen tracker: the person confirming the prompt ends the watch', () => {
   let now = 1_000
   const tracker = new TrustScreenTracker(250)
-  tracker.noteOutput('\x1b[H> ', now)
-  tracker.noteInput('h')
-  tracker.noteInput('i\r')
-  tracker.noteOutput('Assistant: Do you trust this folder?', now += 100)
+  tracker.noteOutput('Do you trust this folder?', now)
+  assert.equal(tracker.blocked(now += 1_000), true)
+  tracker.promptConfirmed()
+  assert.equal(tracker.blocked(now += 1_000), false)
+  tracker.noteOutput('Do you trust this folder?', now)
   assert.equal(tracker.blocked(now += 1_000), false)
 })
 
-test('a /command marks a panel that may be open until Esc, Ctrl+C or a plain prompt, whatever its arguments', () => {
+test('a /command marks a panel that may be open until Esc, Ctrl+C or a confirmed prompt, whatever its arguments', () => {
   const draft = new PromptDraft()
   draft.note('/skills\r')
   assert.equal(draft.panelMayBeOpen, true)
@@ -215,6 +232,9 @@ test('a /command marks a panel that may be open until Esc, Ctrl+C or a plain pro
   // Some commands open a panel with arguments too (Antigravity's /codesearch).
   draft.note('/codesearch components\r')
   assert.equal(draft.panelMayBeOpen, true, 'a command with arguments')
+  // Text and an Enter may have gone to the panel (a search, a note saved in a viewer): it stays guarded.
+  draft.note('widget\r')
+  assert.equal(draft.panelMayBeOpen, true, 'text and an Enter inside the panel')
   draft.note('\x1b')
   // An Enter inside the panel toggles a setting or opens an item, and the panel stays up.
   draft.note('/config\r')
@@ -223,16 +243,34 @@ test('a /command marks a panel that may be open until Esc, Ctrl+C or a plain pro
   draft.note('\x1b[B')
   draft.note('\r')
   assert.equal(draft.panelMayBeOpen, true, 'an Enter after moving through the panel')
-  draft.note('\x1b')
-  draft.note('/help\r')
-  draft.note('fix the build\r')
-  assert.equal(draft.panelMayBeOpen, false, 'a prompt after it')
+  draft.promptConfirmed()
+  assert.equal(draft.panelMayBeOpen, false, 'the person confirmed the prompt is showing')
   // A bundled skill opens no panel, with or without its input.
   draft.note('/review-pr https://github.com/o/r/pull/1\r')
   assert.equal(draft.panelMayBeOpen, false, 'a bundled skill')
   draft.note('\x1b[200~/review-pr \x1b[201~')
   draft.note('12\r')
   assert.equal(draft.panelMayBeOpen, false, 'a skill the picker pasted, sent with its input')
+})
+
+test('a plain prompt edited with the caret or Tab is not taken for a command; an edited or recalled one may be', () => {
+  const draft = new PromptDraft()
+  for (const key of ['f', 'i', 'x', ' ', 't', 'p', 'y', 'o', '\x1b[D', '\x1b[D', 'x', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, false, 'arrow-key edit of a plain prompt')
+  for (const key of ['e', 'x', 'p', '\t', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, false, 'Tab completion in a plain prompt')
+  // A command edited the same way may still open a panel.
+  for (const key of ['/', 'm', 'd', '\x1b[D', 'o', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, true, 'an edited /command')
+  draft.note('\x1b')
+  // A "/" typed after the caret moved may have gone to the start.
+  for (const key of ['m', 'o', 'd', 'e', 'l', '\x1b[H', '/', '\r']) draft.note(key)
+  assert.equal(draft.panelMayBeOpen, true, 'a "/" typed after a caret move')
+  draft.note('\x1b')
+  // A recalled prompt may have been a command.
+  draft.note('\x1b[A')
+  draft.note('\r')
+  assert.equal(draft.panelMayBeOpen, true, 'a recalled prompt')
 })
 
 test('a provisioning failure from a missing bundle rejects, so main can record it', async () => {

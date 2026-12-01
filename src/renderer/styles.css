@@ -1260,6 +1260,7 @@ button:disabled {
 .session-pane-header .bundled-skills-item { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; padding: 7px 8px; border: 0; border-radius: 6px; background: transparent; color: inherit; text-align: left; line-height: 1.4; }
 .bundled-skills-item:hover:not(:disabled), .bundled-skills-item:focus-visible { background: #24304a; outline: none; }
 .bundled-skills-item:disabled { opacity: 0.55; cursor: default; }
+.bundled-skills-menu .bundled-skills-override { align-self: flex-start; margin: 0 6px 4px; white-space: normal; text-align: left; }
 .bundled-skills-name { font-weight: 600; color: #eef2f8; }
 .bundled-skills-summary { color: #c8d0dc; }
 .bundled-skills-example, .bundled-skills-input { color: #97a3b6; font-size: 11px; overflow-wrap: anywhere; }

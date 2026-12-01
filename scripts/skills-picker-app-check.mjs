@@ -155,15 +155,15 @@ setTimeout(() => {
     await until('!!document.querySelector(".xterm")', 'first session', 60_000)
     process.env.NODE_REPL_EXTERNAL_MODULE = process.env.CLI_TRUST_MODULE
     process.env.CLI_LOADING_MS = '5000'
-    // Two Antigravity (REPL fixture) tabs. Tab one gets an Enter while it is still loading: that proves no composer, so the
-    // trust screen drawn after it must still be caught.
+    // Two Antigravity (REPL fixture) tabs. Tab one gets an Enter, and text with an Enter, while it is still loading: neither
+    // proves a composer, so the trust screen drawn after them must still be caught.
     const opened = []
     for (const title of ['Agy one', 'Agy two']) {
       await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, ${JSON.stringify(title)}, { cli: 'antigravity' })`)
       opened.push(await tabWhere(tab => tab.cli === 'antigravity' && tab.title === title && tab.status === 'running' && tab.processId, `${title} runs`, 60_000))
       if (opened.length === 1) {
-        await ui(`window.copilotDesktop.writeTab(${JSON.stringify(opened[0].id)}, '\\r')`)
-        assert.doesNotMatch(await snapshot(opened[0].id), /Do you trust/, 'the early Enter went in while loading')
+        for (const keys of ['\r', 'hello\r']) await write(opened[0].id, keys)
+        assert.doesNotMatch(await snapshot(opened[0].id), /Do you trust/, 'the early keys went in while loading')
       }
     }
     const [one, two] = opened
@@ -176,7 +176,8 @@ setTimeout(() => {
     await delay(500)
     const trusted = await insert(one.id, 'review-pr')
     assert.equal(trusted.ok, false)
-    assert.match(trusted.reason, /asking whether to trust this folder/)
+    assert.match(trusted.reason, /may be asking whether to trust this folder/)
+    assert.equal(trusted.overridable, true)
     results.trustRefused = trusted.reason
     for (const tab of opened) await write(tab.id, '\r')
     for (const tab of opened) await waitFor(tab, text => text.trimEnd().endsWith('>'), 'No REPL prompt')
@@ -252,20 +253,25 @@ setTimeout(() => {
     await delay(600)
 
     // A /command, even one with arguments, may have opened a panel that takes the keys: refused until Esc, also after an
-    // Enter inside the panel. The fixture's panel records every key it gets, so it shows none of the skill reached it.
+    // Enter, or text and an Enter, inside the panel. The fixture's panel records every key it gets, so it shows none of the
+    // skill reached it.
     await write(two.id, '/panel components\r')
     await waitFor(two, text => /Search panel open/.test(text), 'No panel')
     const panel = await insert(two.id, 'fix-pr')
     assert.equal(panel.ok, false)
-    assert.match(panel.reason, /may have opened a panel in Antigravity CLI\. Press Esc/)
+    assert.equal(panel.overridable, true)
+    assert.match(panel.reason, /may have opened a panel in Antigravity CLI\. If one is open, close it with Esc/)
     results.panelRefused = panel.reason
     await write(two.id, '\r')
     await delay(600)
     assert.equal((await insert(two.id, 'fix-pr')).ok, false, 'an Enter inside the panel leaves it guarded')
+    for (const key of 'widget\r') await write(two.id, key)
+    await delay(600)
+    assert.equal((await insert(two.id, 'fix-pr')).ok, false, 'text and an Enter inside the panel leave it guarded')
     const panelLogs = (await readdir(dirname(process.env.CLI_TRUST_MODULE))).filter(name => /^panel-\d+\.log$/.test(name))
     assert.equal(panelLogs.length, 1, 'the panel kept a log')
     const panelLog = join(dirname(process.env.CLI_TRUST_MODULE), panelLogs[0])
-    assert.equal(await readFile(panelLog, 'utf8'), '\r', 'the panel got only the Enter typed into it')
+    assert.equal(await readFile(panelLog, 'utf8'), '\rwidget\r', 'the panel got only the keys typed into it')
     await write(two.id, '\x1b')
     await waitFor(two, text => /panel closed/.test(text), 'Esc did not close the panel')
     // Past readline's escape timeout, so the REPL does not read Esc and the next "/" as Alt+/.
@@ -274,6 +280,25 @@ setTimeout(() => {
     await delay(600)
     assert.match(await promptLine(two.id), /\/fix-pr\s*$/)
     assert.doesNotMatch(await readFile(panelLog, 'utf8'), /fix-pr|review-pr/, 'no skill reached the panel')
+    await write(two.id, '\x03')
+    await delay(600)
+
+    // A /command that opened no panel: the person sees the prompt and inserts anyway, through the menu.
+    await write(two.id, '/nopanel\r')
+    await delay(800)
+    await ui(`window.copilotDesktop.activateTab(${JSON.stringify(two.id)})`)
+    await delay(300)
+    await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
+    await until(`document.querySelectorAll('.bundled-skills-item').length === 5`, 'menu for the override')
+    await ui(`[...document.querySelectorAll('.bundled-skills-item')].find(item => item.querySelector('.bundled-skills-name').textContent === 'review-pr').click()`)
+    await until(`!!document.querySelector('.bundled-skills-override')`, 'Insert anyway offered')
+    results.override = await ui(`document.querySelector('.bundled-skills-override').textContent`)
+    await ui(`document.querySelector('.bundled-skills-override').click()`)
+    await until(`!document.querySelector('.bundled-skills-menu')`, 'the menu closes after inserting anyway')
+    await delay(600)
+    assert.match(await promptLine(two.id), /^\/review-pr\s*$/, 'inserted anyway')
+    await write(two.id, '\x03')
+    await delay(600)
 
     // A narrow window: the menu stays inside it.
     // The main window has a minimum width; zoom takes the page down to about 500 CSS px, the narrow pop-out case.

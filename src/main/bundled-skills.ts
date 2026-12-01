@@ -87,16 +87,23 @@ export interface SkillInsertState {
   picker: boolean
   /** Other CLIs: a startup trust screen may still be showing. */
   trustScreen: boolean
-  /** Other CLIs: the last thing sent was a bare `/command`, which may have opened a panel that has the keys. */
+  /** Other CLIs: a `/command` went in that may have opened a panel that has the keys, with no Esc or Ctrl+C since. */
   panel: boolean
   /** The prompt box may hold text the person typed. */
   draft: boolean
 }
 
-export type SkillInsertDecision = { ok: true; text: string } | { ok: false; reason: string }
+/**
+ * `overridable`: the refusal rests only on what Desktop cannot see on another CLI's screen (a trust screen or a panel that
+ * may be up). The person can see it: they may confirm that the prompt is showing and insert anyway.
+ */
+export type SkillInsertDecision = { ok: true; text: string } | { ok: false; reason: string; overridable?: true }
+
+/** The person looked at the terminal and confirmed its prompt is showing: the guesses about its screen are set aside. */
+export interface SkillInsertOptions { promptConfirmed?: boolean }
 
 /** Whether a skill can be put in the session's prompt now, and the exact text to put there. Never submits. */
-export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSkillName): SkillInsertDecision {
+export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSkillName, options: SkillInsertOptions = {}): SkillInsertDecision {
   const label = sessionCliLabel(state.cli)
   if (state.remote || state.sideChat || state.reviewer) return { ok: false, reason: 'This session cannot run Desktop’s bundled skills.' }
   if (!state.cli && state.preset === 'read-only') return { ok: false, reason: 'This session is read-only (Restricted), so it cannot run skills.' }
@@ -106,8 +113,14 @@ export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSki
   if (state.transitionPending) return { ok: false, reason: 'This session is changing. Wait for it to finish.' }
   if (state.typing) return { ok: false, reason: 'Desktop is typing into this session. Try again in a moment.' }
   if (!state.cli && (state.picker || state.dialog)) return { ok: false, reason: 'A dialog or picker is open in this session. Close it first.' }
-  if (state.cli && state.trustScreen) return { ok: false, reason: `${label} is asking whether to trust this folder. Answer it in the terminal first.` }
-  if (state.cli && state.panel) return { ok: false, reason: `A /command may have opened a panel in ${label}. Press Esc in the terminal to close it, then try again.` }
+  const unseen = state.cli && !options.promptConfirmed
+  if (unseen && state.trustScreen) {
+    return { ok: false, overridable: true, reason: `${label} may be asking whether to trust this folder. Answer it in the terminal first, or, if its prompt is showing, choose Insert anyway.` }
+  }
+  if (unseen && state.panel) {
+    // Esc is offered only for an open panel: in a session with a turn running, it would stop the turn.
+    return { ok: false, overridable: true, reason: `A /command may have opened a panel in ${label}. If one is open, close it with Esc and try again; if its prompt is showing, choose Insert anyway.` }
+  }
   const invocation = skillInvocation(state.cli, name)
   if (state.draft && state.cli && SLASH_AT_START_CLIS.includes(state.cli)) {
     return { ok: false, reason: `Send or clear the text in this prompt first (Ctrl+C clears it): ${label} recognises ${invocation.trim()} only at the start of a prompt.` }
@@ -138,9 +151,10 @@ export function startupTrustPromptOnScreen(output: string): boolean {
  * chunks. A terminal that repaints the old dialog text above the new prompt (as ConPTY does) still shows the new prompt.
  * With no prompt shown, an Enter that draws nothing blocks nothing.
  *
- * Only startup is watched: once that screen has been answered, or the person has typed and sent a prompt without one showing,
- * later output (an answer that talks about trusting a folder, say) is never taken for it. A bare Enter proves no composer: it
- * may have gone to a loading screen, with the trust screen still to come.
+ * Keys alone never end the watch: whatever was typed may have gone to a loading screen, with the trust screen still to come.
+ * Once a trust screen has been answered, later output (an answer that talks about trusting a folder, say) is never taken
+ * for it. Until then such output is: it blocks only until the next Enter is followed by settled new output, and the person,
+ * who can see the screen, may insert anyway (the refusal is overridable).
  */
 export class TrustScreenTracker {
   private active = false
@@ -151,8 +165,6 @@ export class TrustScreenTracker {
   private tail = ''
   private lastOutputAt = 0
   private startupOver = false
-  /** Characters typed since the last Enter; Backspace takes one off, so this can only undercount. */
-  private typedChars = 0
 
   constructor(private readonly settleMs = TRUST_SETTLE_MS) {}
 
@@ -173,6 +185,9 @@ export class TrustScreenTracker {
     }
   }
 
+  /** The person confirmed the CLI's prompt is showing: past startup, so nothing more is watched. */
+  promptConfirmed(): void { this.reset() }
+
   private reset(): void {
     this.startupOver = true
     this.active = false
@@ -182,30 +197,11 @@ export class TrustScreenTracker {
   }
 
   noteInput(data: string): void {
-    // Keys only: escape sequences (arrows, paste brackets, focus reports) type nothing.
-    const keys = data.replace(/\x1b(?:\[[0-9;?<>]*[ -/]*[@-~]|O.|.)?/gs, '')
-    for (const key of keys) {
-      if (key === '\r') this.noteEnter()
-      else if (key === '\x7f' || key === '\b') this.typedChars = Math.max(0, this.typedChars - 1)
-      else if (key === '\x03' || key === '\x15') this.typedChars = 0
-      else if (key > ' ') this.typedChars++
-    }
-  }
-
-  private noteEnter(): void {
-    const typed = this.typedChars > 0
-    this.typedChars = 0
-    if (this.active) {
-      this.entered = true
-      this.tail = ''
-      return
-    }
-    // A prompt typed and sent with no trust screen up: the composer had it, so the session is past startup. A bare Enter may
-    // have gone to a loading screen, with the trust screen still to come: keep watching.
-    if (typed && !this.startupOver) {
-      this.startupOver = true
-      this.tail = ''
-    }
+    // Keys alone prove nothing about the screen: text and Enter may have gone to a loading screen that ignores them, with the
+    // trust screen still to come. Only an Enter on the trust screen counts, as its possible answer.
+    if (!this.active || !data.includes('\r')) return
+    this.entered = true
+    this.tail = ''
   }
 
   /** Whether the trust screen may still be up at `now`. */

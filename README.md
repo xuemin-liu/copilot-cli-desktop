@@ -229,11 +229,11 @@ It is never sent: add your input and press Enter.
   and Antigravity CLI recognise a `/` skill only at the start of the prompt, so while their prompt may hold text the
   menu asks you to send or clear it first (Ctrl+C clears it).
 - Nothing is inserted into a session that is not running, is restarting, waits for an approval, shows a dialog or the
-  resume picker, or (another CLI) still asks whether to trust the folder at startup. The menu says why. Another CLI's
-  screens are not read, so after a `/command` (`/skills`, `/config`, `/codesearch components`), which may have opened a
-  panel, the menu asks you to press Esc first, also after an Enter inside that panel. Sending an ordinary prompt or
-  pressing Ctrl+C clears that too. At startup, a bare Enter while the CLI loads does not end the trust check; sending a
-  prompt you typed does. Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions
+  resume picker, or (another CLI) may be asking whether to trust the folder. The menu says why. Another CLI's screens are
+  not read, so after a `/command` (`/skills`, `/config`, `/codesearch components`), which may have opened a panel, the menu
+  asks you to close it with Esc first, even after an Enter or text typed inside that panel. Esc or Ctrl+C clears it. For
+  these two cases, which rest only on what Desktop cannot see, the menu also offers **Insert anyway** for when you can see
+  the CLI's prompt showing. Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions
   and reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 

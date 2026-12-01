@@ -20,6 +20,8 @@ const MENU_WIDTH = 440
 export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Element {
   const [open, setOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  // A refusal that rests only on what Desktop cannot see: the skill the person may insert anyway once they have looked.
+  const [overridable, setOverridable] = useState<PrWorkflowSkillName | null>(null)
   const [pending, setPending] = useState(false)
   const [placement, setPlacement] = useState<{ top: number; left: number; width: number; maxHeight: number } | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -68,12 +70,17 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
     target?.focus()
   }, [open, placed])
 
-  const choose = (name: PrWorkflowSkillName): void => {
+  const choose = (name: PrWorkflowSkillName, promptConfirmed = false): void => {
     if (pending) return
     setPending(true)
     setNotice(null)
-    void window.copilotDesktop.insertSkill(tab.id, name).then((result) => {
-      if (!result.ok) { setNotice(result.reason); return }
+    setOverridable(null)
+    void window.copilotDesktop.insertSkill(tab.id, name, promptConfirmed).then((result) => {
+      if (!result.ok) {
+        setNotice(result.reason)
+        if (result.overridable) setOverridable(name)
+        return
+      }
       setOpen(false)
       focusPrompt(tab.id)
     }, (error: unknown) => setNotice(`Could not insert the skill: ${String(error)}`)).finally(() => setPending(false))
@@ -102,7 +109,7 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
     <div className="bundled-skills" ref={rootRef} onKeyDown={onMenuKeyDown}>
       <button type="button" ref={buttonRef} className="bundled-skills-toggle" aria-haspopup="menu" aria-expanded={open}
         aria-controls={open ? menuId : undefined} title="Desktop's bundled skills: insert one into this session's prompt"
-        onClick={() => { setNotice(null); setOpen(value => !value) }}>Skills ▾</button>
+        onClick={() => { setNotice(null); setOverridable(null); setOpen(value => !value) }}>Skills ▾</button>
       {open && (
         <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} tabIndex={-1}
           style={placement ? { top: placement.top, left: placement.left, width: placement.width, maxHeight: placement.maxHeight } : { visibility: 'hidden' }}>
@@ -123,6 +130,11 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
             )
           })}
           {notice && <p className="bundled-skills-notice" role="alert">{notice}</p>}
+          {notice && overridable && (
+            <button type="button" className="bundled-skills-override" disabled={pending} onClick={() => choose(overridable, true)}>
+              Insert anyway: the {cliLabel} prompt is showing
+            </button>
+          )}
         </div>
       )}
     </div>

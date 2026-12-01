@@ -134,7 +134,8 @@ export interface CopilotDesktopBridge {
   unloadTab(tabId: string): Promise<DesktopState>
   writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean }>
   /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */
-  insertSkill(tabId: string, skill: PrWorkflowSkillName): Promise<SkillInsertDecision>
+  /** `promptConfirmed`: the person saw the CLI's prompt showing, so a refusal that is `overridable` is set aside. */
+  insertSkill(tabId: string, skill: PrWorkflowSkillName, promptConfirmed?: boolean): Promise<SkillInsertDecision>
   /** Give the session the task of resolving a pull in the repository, and claim the repository for it until it has finished.
    * Typed and sent when that is safe; otherwise `busy`, and the caller pastes it. */
   gitResolve(profileId: string, repoId: string, tabId: string, text: string): Promise<SessionTaskSend>
