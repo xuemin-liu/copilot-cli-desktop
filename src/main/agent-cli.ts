@@ -219,7 +219,7 @@ export async function codexAcceptsMcpOverride(
  * name their own sessions, so a new one gets no id (it is read from the CLI's session store later) and a stored one is
  * resumed by id.
  */
-export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; stored: boolean; forkFrom?: string }): string[] {
+export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; stored: boolean; forkFrom?: string; inlineCodex?: boolean }): string[] {
   if (session.id !== null && !UUID.test(session.id)) throw new Error('Invalid session id')
   if (session.forkFrom !== undefined) {
     // Only Claude Code forks at launch, into the new id it is given. A Codex side chat is forked before it starts.
@@ -230,8 +230,13 @@ export function buildAgentCliArgs(cli: OtherCli, session: { id: string | null; s
     if (session.id === null) return []
     return session.stored ? ['--resume', session.id] : ['--session-id', session.id]
   }
+  if (cli === 'codex') {
+    // Older Codex versions only carry the root option through to the resumed TUI.
+    const args = session.inlineCodex ? ['--no-alt-screen'] : []
+    if (session.id !== null && session.stored) args.push('resume', session.id)
+    return args
+  }
   if (session.id === null || !session.stored) return []
-  if (cli === 'codex') return ['resume', session.id]
   return ['--conversation', session.id]
 }
 

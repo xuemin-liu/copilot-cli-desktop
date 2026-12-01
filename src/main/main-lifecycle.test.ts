@@ -80,9 +80,9 @@ interface Harness {
   recheckFinds(capabilities: CopilotCapabilities): { count: number }
   blockSessionStop(tabId:string,work:Promise<void>,started:()=>void):void
   mockOtherCliForQuotaRestart(options: { holdQuotaSetup: Promise<void>; onQuotaSetupEntered: () => void }): void
-  /** Claude Code and Codex resolve to an inert PTY whose help lists every side-chat flag. `folders` says where a session
+  /** Claude Code and Codex resolve to an inert PTY. `folders` says where a session
    * ran (`claude:<id>` or `codex:<id>`); `codex` records the Codex probe and fork and answers the fork's id. */
-  mockOtherCliSideChat(): {
+  mockOtherCliSideChat(inlineHelp?: 'supported' | 'missing' | 'unavailable'): {
     folders: Map<string, string | null>
     codex: { calls: { kind: 'probe' | 'fork'; configArgs?: string[]; rootArgs?: string[]; cwd: string; source?: string; prTools?: string }[]; fork: (source: string) => Promise<string> }
   }
@@ -505,9 +505,14 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               stop: async () => {},
             };
           },
-          mockOtherCliSideChat() {
+          mockOtherCliSideChat(inlineHelp = 'supported') {
             otherCliLaunchResolution = async (cli) => ({ cli, command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '9.9.9', error: null, pathAdditions: [] });
-            otherCliHelp = async () => 'Commands:\\n  mcp\\n  resume\\n  app-server\\nOptions:\\n  --model --effort --config --permission-mode --dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --settings --mcp-config\\n  --tools --strict-mcp-config --resume --fork-session --session-id\\n  --no-daemon --sandbox --ask-for-approval --disable';
+            otherCliHelp = async (resolution) => {
+              const help = 'Commands:\\n  mcp\\n  resume\\n  app-server\\nOptions:\\n  --model --effort --config --permission-mode --dangerously-skip-permissions --dangerously-bypass-approvals-and-sandbox --settings --mcp-config\\n  --tools --strict-mcp-config --resume --fork-session --session-id\\n  --no-daemon --sandbox --ask-for-approval --disable';
+              if (resolution.cli !== 'codex') return help;
+              if (inlineHelp === 'unavailable') return null;
+              return inlineHelp === 'supported' ? help + '\\n  --no-alt-screen' : help;
+            };
             cliQuotaService = null;
             return { folders: sessionFolders, codex: codexSideChatFixture };
           },
@@ -6867,7 +6872,20 @@ test('a Claude Code tab forks a side chat that keeps its restrictions, its fork 
   assert.equal(h.spawns.length, spawned)
 }))
 
-test('a Codex side chat is forked before it starts, gets the probed flags, and always resumes that fork', async () => fixture(async (h, directory) => {
+for (const inlineHelp of ['supported', 'missing', 'unavailable'] as const) {
+  test(`a fresh or resumed Codex tab launches with ${inlineHelp} inline-mode help`, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat(inlineHelp)
+    profile.tabs = [{ title: 'Saved Codex', lastSessionId: SOURCE, cli: 'codex' }]
+    await h.restore()
+    const inlineArgs = inlineHelp === 'supported' ? ['--no-alt-screen'] : []
+    assert.deepEqual(h.spawns.at(-1)!.args, [...inlineArgs, 'resume', SOURCE])
+    await h.request('desktop:create-tab', 'new', profile.id, null, { cli: 'codex' })
+    assert.deepEqual(h.spawns.at(-1)!.args, inlineArgs)
+  }))
+}
+
+test('a Codex side chat forks without the TUI flag and always resumes the fork inline', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   const { folders, codex } = h.mockOtherCliSideChat()
   profile.tabs = [{ title: 'Codex', lastSessionId: SOURCE, cli: 'codex', otherCliConfig: { approval: 'allow-all', model: 'gpt-x' } }]
@@ -6898,14 +6916,14 @@ test('a Codex side chat is forked before it starts, gets the probed flags, and a
   assert.equal(forked!.cwd, directory)
   assert.ok(!probe!.prTools)
   assert.ok(!forked!.prTools)
-  // The terminal runs with exactly the flags the fork ran with.
-  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, 'resume', CODEX_FORK])
+  assert.ok(!forked!.rootArgs!.includes('--no-alt-screen'))
+  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, '--no-alt-screen', 'resume', CODEX_FORK])
   assertSideChatEnvironment(h.spawns.at(-1)!.env)
 
   codex.calls.length = 0
   await h.request('desktop:restart-tab', side.id)
   assert.deepEqual(codex.calls.map((call) => call.kind), ['probe'], 'a restart checks the MCP servers again and never forks again')
-  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, 'resume', CODEX_FORK])
+  assert.deepEqual(h.spawns.at(-1)!.args, [...forked!.rootArgs!, '--no-alt-screen', 'resume', CODEX_FORK])
 }))
 
 test('a restored Claude Code side chat keeps its restrictions and pairing, and Antigravity cannot fork one', async () => fixture(async (h, directory) => {
