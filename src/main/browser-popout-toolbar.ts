@@ -6,8 +6,11 @@ export { BROWSER_POPOUT_TOOLBAR_HEIGHT, type ToolbarCommand, type ToolbarState }
 
 export interface BrowserPopoutToolbar {
   readonly view: WebContentsView
-  /** Show the page's state; the latest one is kept and shown once the toolbar has loaded. */
-  update(state: ToolbarState): void
+  /**
+   * Show the page's state; the latest one is kept and shown once the toolbar has loaded. An unchanged state is not sent
+   * again unless forced (a refusal repeated for a new submit).
+   */
+  update(state: ToolbarState, force?: boolean): void
   focusAddress(): void
   /** After an accepted address: stop editing so the address the page reaches shows. */
   endEdit(): void
@@ -50,7 +53,7 @@ export function createBrowserPopoutToolbar(onCommand: (command: ToolbarCommand) 
   })
   return {
     view,
-    update(state) { latest = state; flush() },
+    update(state, force = false) { latest = state; if (force) shown = ''; flush() },
     focusAddress() { if (!contents.isDestroyed()) { contents.focus(); run(TOOLBAR_FOCUS_ADDRESS_SCRIPT) } },
     endEdit() { run(TOOLBAR_END_EDIT_SCRIPT); shown = ''; flush() },
   }

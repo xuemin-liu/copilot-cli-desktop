@@ -30,7 +30,7 @@ test('toolbar commands are parsed from its own forms only', () => {
 
 test('toolbar update runs one fixed function with the state as JSON', () => {
   const state: ToolbarState = { url: 'https://example.com/"</script><img src=x onerror=alert(1)>', canGoBack: true, canGoForward: false,
-    loading: true, devtools: false, error: '<b>boom</b>' }
+    loading: true, devtools: false, error: '<b>boom</b>', addressError: '<i>refused</i>' }
   const script = toolbarUpdateScript(state)
   assert.match(script, /^globalThis\.toolbarUpdate\(\{.*\}\)$/s)
   assert.deepEqual(JSON.parse(script.slice('globalThis.toolbarUpdate('.length, -1)), state)
@@ -38,6 +38,7 @@ test('toolbar update runs one fixed function with the state as JSON', () => {
   const parsed = JSON.parse(capped.slice('globalThis.toolbarUpdate('.length, -1)) as ToolbarState
   assert.equal(parsed.url.length, MAX_TOOLBAR_ADDRESS)
   assert.equal(parsed.error?.length, 500)
+  assert.equal(toolbarUpdateScript({ ...state, addressError: null }).includes('"addressError":null'), true)
 })
 
 /** A minimal document for the toolbar's script: enough elements to see what it writes, and markup writes refused. */
@@ -73,10 +74,11 @@ test('toolbar shows page state as text and keeps an address being edited', () =>
   const { address, error, back, forward, devtools } = toolbar.elements as Record<string, { value: string; textContent: string; hidden: boolean; disabled: boolean; getAttribute(name: string): string | null }>
   assert.equal(back!.disabled, true)
   const hostile = 'https://example.com/<img src=x onerror=alert(1)>'
-  toolbar.update({ url: hostile, canGoBack: true, canGoForward: false, loading: true, devtools: true, error: '<b>failed</b>' })
+  toolbar.update({ url: hostile, canGoBack: true, canGoForward: false, loading: true, devtools: true, error: '<b>failed</b>', addressError: null })
   assert.equal(address!.value, hostile)
   assert.equal(error!.textContent, '<b>failed</b>')
   assert.equal(error!.hidden, false)
+  assert.equal(address!.getAttribute('aria-invalid'), 'false', 'a page error does not mark the address invalid')
   assert.equal(back!.disabled, false)
   assert.equal(forward!.disabled, true)
   assert.equal(devtools!.getAttribute('aria-pressed'), 'true')
@@ -85,16 +87,30 @@ test('toolbar shows page state as text and keeps an address being edited', () =>
   toolbar.fire('address:focus')
   address!.value = 'typed'
   toolbar.fire('address:input')
-  toolbar.update({ url: 'https://example.com/next', canGoBack: true, canGoForward: false, loading: false, devtools: false, error: null })
+  toolbar.update({ url: 'https://example.com/next', canGoBack: true, canGoForward: false, loading: false, devtools: false, error: null, addressError: null })
   assert.equal(address!.value, 'typed')
   assert.equal(error!.hidden, true)
   toolbar.fire('address:keydown', { key: 'Escape' })
   assert.equal(address!.value, 'https://example.com/next', 'Escape restores the page address')
   // A submitted address is the person's even without input events; a refusal keeps it for correcting.
+  const refusedState: ToolbarState = { url: 'https://example.com/next', canGoBack: true, canGoForward: false, loading: false, devtools: false, error: 'Load failed', addressError: 'URL must use HTTP or HTTPS' }
   address!.value = 'file:///refused'
   toolbar.fire('address:form-submit')
-  toolbar.update({ url: 'https://example.com/next', canGoBack: true, canGoForward: false, loading: false, devtools: false, error: 'Enter an HTTP or HTTPS address' })
+  toolbar.update(refusedState)
   assert.equal(address!.value, 'file:///refused')
+  assert.equal(error!.textContent, 'URL must use HTTP or HTTPS', 'the refusal shows over the page error while it is being corrected')
+  assert.equal(address!.getAttribute('aria-invalid'), 'true')
+  // Leaving the field, even to another toolbar control, gives up the typed address and its refusal; the page error stays.
+  toolbar.fire('address:blur')
+  assert.equal(address!.value, 'https://example.com/next')
+  assert.equal(error!.textContent, 'Load failed')
+  assert.equal(address!.getAttribute('aria-invalid'), 'false')
+  toolbar.update(refusedState)
+  assert.equal(error!.textContent, 'Load failed', 'a refusal given up stays hidden')
+  address!.value = 'file:///again'
+  toolbar.fire('address:form-submit')
+  toolbar.update({ ...refusedState })
+  assert.equal(error!.textContent, 'URL must use HTTP or HTTPS', 'the same refusal shows again for a new submit')
   runInNewContext('globalThis.toolbarEndEdit()', toolbar.context)
   assert.equal(address!.value, 'https://example.com/next', 'an accepted address ends editing')
 })

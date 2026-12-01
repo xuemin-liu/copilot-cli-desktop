@@ -32,7 +32,7 @@ if (!process.versions.electron) {
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     const requests = []
-    const server = createServer((request, response) => { requests.push({ url: request.url, cacheControl: request.headers['cache-control'] ?? '' }); response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`) })
+    const server = createServer((request, response) => { if (request.url === '/broken') { request.socket.destroy(); return } requests.push({ url: request.url, cacheControl: request.headers['cache-control'] ?? '' }); response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`) })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
     await import('../dist/src/main/main.js')
@@ -205,6 +205,18 @@ if (!process.versions.electron) {
       closingToolbar.emit('blur')
       await settled(() => bar('document.querySelector("#error").hidden && document.querySelector("#address").getAttribute("aria-invalid")==="false"'), 'leaving the toolbar clears the refused address error')
       await bar(`document.querySelector('#address').blur()`)
+      // Focus moving to another toolbar control (the toolbar keeps focus) also gives up the refusal.
+      await bar(`document.querySelector('#address').value='file:///C:/third'; document.querySelector('#address').form.requestSubmit()`)
+      await settled(() => bar('!document.querySelector("#error").hidden && document.querySelector("#address").getAttribute("aria-invalid")==="true"'), 'third refusal shows')
+      await bar(`document.querySelector('#address').dispatchEvent(new FocusEvent('blur'))`)
+      assert.equal(await bar('document.querySelector("#error").hidden && document.querySelector("#address").getAttribute("aria-invalid")==="false"'), true, 'leaving the field within the toolbar clears the refusal')
+      // A failed load shows in the window, and going Back to a working page clears it.
+      await bar(`document.querySelector('#address').value=${JSON.stringify(`${address}/broken`)}; document.querySelector('#address').form.requestSubmit()`)
+      await settled(() => bar('!document.querySelector("#error").hidden && document.querySelector("#address").getAttribute("aria-invalid")==="false"'), 'the failed load shows its error')
+      await settled(() => bar('!document.querySelector("#back").disabled'), 'back after the failed load')
+      await submit('#back')
+      await pageAt('/second')
+      await settled(() => bar('document.querySelector("#error").hidden'), 'going back to a working page clears the old load error')
       // DevTools docks in the window and the toolbar button toggles it; it stays the same running DevTools.
       const docked = () => closing.contentView.children.some(view => view.webContents?.id === page.devToolsWebContents?.id)
       await submit('#devtools')

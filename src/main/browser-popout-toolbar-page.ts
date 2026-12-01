@@ -48,7 +48,10 @@ export interface ToolbarState {
   canGoForward: boolean
   loading: boolean
   devtools: boolean
+  /** Why the page failed to load, or something else about the page. */
   error: string | null
+  /** Why the address last submitted was refused; shown only until the person leaves the field. */
+  addressError: string | null
 }
 
 /**
@@ -58,7 +61,8 @@ export interface ToolbarState {
 export function toolbarUpdateScript(state: ToolbarState): string {
   const value: ToolbarState = { url: String(state.url).slice(0, MAX_TOOLBAR_ADDRESS), canGoBack: Boolean(state.canGoBack),
     canGoForward: Boolean(state.canGoForward), loading: Boolean(state.loading), devtools: Boolean(state.devtools),
-    error: state.error === null ? null : String(state.error).slice(0, 500) }
+    error: state.error === null ? null : String(state.error).slice(0, 500),
+    addressError: state.addressError === null ? null : String(state.addressError).slice(0, 500) }
   return `globalThis.toolbarUpdate(${JSON.stringify(value)})`
 }
 
@@ -67,28 +71,30 @@ export const TOOLBAR_END_EDIT_SCRIPT = 'globalThis.toolbarEndEdit()'
 
 /**
  * The toolbar's own script. Shift/Ctrl/Cmd+click on reload asks for a hard reload, as in the panel. While the person edits
- * the address, updates leave the field alone; Escape and leaving the field show the page's address again.
+ * the address, updates leave the field alone; Escape and leaving the field show the page's address again, and drop the
+ * reason a submitted address was refused (the page's own error stays).
  */
 export const TOOLBAR_SCRIPT = `(()=>{
 const $=id=>document.getElementById(id),address=$('address'),error=$('error')
-let state={url:'',canGoBack:false,canGoForward:false,loading:false,devtools:false,error:null},editing=false
+let state={url:'',canGoBack:false,canGoForward:false,loading:false,devtools:false,error:null,addressError:null},editing=false,refused=false
 $('reload').addEventListener('click',e=>{$('hard').value=e.shiftKey||e.ctrlKey||e.metaKey?'1':'0'})
 const show=()=>{
   $('back').disabled=!state.canGoBack;$('forward').disabled=!state.canGoForward
   $('devtools').setAttribute('aria-pressed',state.devtools?'true':'false')
   document.body.classList.toggle('loading',state.loading)
   if(!editing)address.value=state.url
-  error.textContent=state.error||'';error.title=state.error||'';error.hidden=!state.error
-  address.setAttribute('aria-invalid',state.error?'true':'false');address.title=state.error||''
+  const invalid=refused&&state.addressError,message=invalid||state.error||''
+  error.textContent=message;error.title=message;error.hidden=!message
+  address.setAttribute('aria-invalid',invalid?'true':'false');address.title=message
 }
 address.addEventListener('focus',()=>{editing=true;address.select()})
 address.addEventListener('input',()=>{editing=true})
-address.form.addEventListener('submit',()=>{editing=true})
-address.addEventListener('blur',()=>{editing=false;show()})
-address.addEventListener('keydown',e=>{if(e.key==='Escape'){editing=false;show();address.blur()}})
+address.form.addEventListener('submit',()=>{editing=true;refused=true})
+address.addEventListener('blur',()=>{editing=false;refused=false;show()})
+address.addEventListener('keydown',e=>{if(e.key==='Escape'){editing=false;refused=false;show();address.blur()}})
 globalThis.toolbarUpdate=next=>{state=next;show()}
 globalThis.toolbarFocusAddress=()=>{address.focus();address.select()}
-globalThis.toolbarEndEdit=()=>{editing=false;address.blur();show()}
+globalThis.toolbarEndEdit=()=>{editing=false;refused=false;address.blur();show()}
 show()
 })()`
 const SCRIPT_HASH = createHash('sha256').update(TOOLBAR_SCRIPT).digest('base64')

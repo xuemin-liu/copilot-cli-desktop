@@ -96,6 +96,8 @@ interface BrowserPage {
   certificateFailure: CertificateFailure | null
   /** The refused certificate the user is being asked about; the panel shows this warning in place of the page. */
   certificateWarning: CertificateFailure | null
+  /** The error of the last failed load, which the next navigation to another document replaces. */
+  loadFailure: string | null
 }
 
 /** A page window's toolbar and layout: the page fills it below the toolbar, with its DevTools docked below the page. */
@@ -393,7 +395,7 @@ export class BrowserDebug {
   private addPage(view: WebContentsView, activate: boolean, window: BaseWindow | null = null, opener: number | null = null): BrowserPage {
     const contents = view.webContents
     const storage = contents.session
-    const page: BrowserPage = { contents, view, tools: null, toolsHost: null, attached: false, loading: false, error: null, lastUrl: '', priming: false, devtools: false, panel: null, overrides: null, window, chrome: null, opener, activatedAt: 0, certificateFailure: null, certificateWarning: null }
+    const page: BrowserPage = { contents, view, tools: null, toolsHost: null, attached: false, loading: false, error: null, lastUrl: '', priming: false, devtools: false, panel: null, overrides: null, window, chrome: null, opener, activatedAt: 0, certificateFailure: null, certificateWarning: null, loadFailure: null }
     this.pages.set(contents.id, page)
     if (opener !== null) this.onPopup?.(contents.id, opener)
     this.reader.add(contents)
@@ -496,6 +498,9 @@ export class BrowserDebug {
     contents.on('did-start-navigation', details => {
       if (!details.isMainFrame || details.isSameDocument) return
       if (page.chrome) page.chrome.addressError = null
+      // A failed load's error belongs to that load: the new document reports its own failure, if any.
+      if (page.loadFailure !== null && page.error === page.loadFailure) page.error = null
+      page.loadFailure = null
       page.certificateFailure = null
       if (page.certificateWarning) { page.certificateWarning = null; this.layout() }
       if (this.findQuery && this.activePageId === contents.id) { this.stopFind(); this.notifyShortcut('find-close') }
@@ -509,7 +514,7 @@ export class BrowserDebug {
     contents.on('did-stop-loading', () => { page.loading = false })
     contents.on('did-fail-load', (_event, code, description, _url, main) => {
       if (!main || code === -3) return
-      page.error = sanitizedText(description)
+      page.error = page.loadFailure = sanitizedText(description)
       if (page.certificateFailure) {
         page.certificateWarning = page.certificateFailure
         page.certificateFailure = null
@@ -702,14 +707,14 @@ export class BrowserDebug {
     if (!chrome) return
     try { parseBrowserAddress(address) } catch (error) {
       chrome.addressError = sanitizedText(error instanceof Error ? error.message : String(error))
-      this.syncWindow(page)
+      this.syncWindow(page, true)
       return
     }
     this.dropAddressError(page)
     chrome.toolbar.endEdit()
     if (!page.contents.isDestroyed()) page.contents.focus()
     void this.navigatePage(page.contents.id, address)
-      .catch(error => { if (!page.contents.isDestroyed()) page.error = sanitizedText(error instanceof Error ? error.message : String(error)) })
+      .catch(error => { if (!page.contents.isDestroyed()) page.error = page.loadFailure = sanitizedText(error instanceof Error ? error.message : String(error)) })
       // Loading a never-loaded page drops its blank first entry only once the load settles, so Back is read again then.
       .finally(() => { this.syncWindow(page); this.changed() })
   }
@@ -736,14 +741,14 @@ export class BrowserDebug {
   }
 
   /** Show a page window's state in its toolbar. */
-  private syncWindow(page: BrowserPage): void {
+  private syncWindow(page: BrowserPage, force = false): void {
     const chrome = page.chrome
     if (!chrome || page.contents.isDestroyed() || chrome.window.isDestroyed()) return
     const history = page.contents.navigationHistory
     const warning = page.certificateWarning
     chrome.toolbar.update({ url: shownUrl(page), canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
-      loading: page.loading, devtools: page.toolsHost === 'window',
-      error: chrome.addressError ?? page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) })
+      loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
+      error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
   }
 
   /**
