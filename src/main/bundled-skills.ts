@@ -138,8 +138,9 @@ export function startupTrustPromptOnScreen(output: string): boolean {
  * chunks. A terminal that repaints the old dialog text above the new prompt (as ConPTY does) still shows the new prompt.
  * With no prompt shown, an Enter that draws nothing blocks nothing.
  *
- * Only startup is watched: once that screen has been answered, or the person has sent anything without one showing, later
- * output (an answer that talks about trusting a folder, say) is never taken for it.
+ * Only startup is watched: once that screen has been answered, or the person has typed and sent a prompt without one showing,
+ * later output (an answer that talks about trusting a folder, say) is never taken for it. A bare Enter proves no composer: it
+ * may have gone to a loading screen, with the trust screen still to come.
  */
 export class TrustScreenTracker {
   private active = false
@@ -150,6 +151,8 @@ export class TrustScreenTracker {
   private tail = ''
   private lastOutputAt = 0
   private startupOver = false
+  /** Characters typed since the last Enter; Backspace takes one off, so this can only undercount. */
+  private typedChars = 0
 
   constructor(private readonly settleMs = TRUST_SETTLE_MS) {}
 
@@ -179,15 +182,30 @@ export class TrustScreenTracker {
   }
 
   noteInput(data: string): void {
-    if (!data.includes('\r')) return
-    if (!this.active) {
-      // Something was sent with no trust screen up: the session is past startup.
-      this.startupOver = true
+    // Keys only: escape sequences (arrows, paste brackets, focus reports) type nothing.
+    const keys = data.replace(/\x1b(?:\[[0-9;?<>]*[ -/]*[@-~]|O.|.)?/gs, '')
+    for (const key of keys) {
+      if (key === '\r') this.noteEnter()
+      else if (key === '\x7f' || key === '\b') this.typedChars = Math.max(0, this.typedChars - 1)
+      else if (key === '\x03' || key === '\x15') this.typedChars = 0
+      else if (key > ' ') this.typedChars++
+    }
+  }
+
+  private noteEnter(): void {
+    const typed = this.typedChars > 0
+    this.typedChars = 0
+    if (this.active) {
+      this.entered = true
       this.tail = ''
       return
     }
-    this.entered = true
-    this.tail = ''
+    // A prompt typed and sent with no trust screen up: the composer had it, so the session is past startup. A bare Enter may
+    // have gone to a loading screen, with the trust screen still to come: keep watching.
+    if (typed && !this.startupOver) {
+      this.startupOver = true
+      this.tail = ''
+    }
   }
 
   /** Whether the trust screen may still be up at `now`. */

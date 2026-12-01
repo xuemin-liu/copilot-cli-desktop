@@ -177,25 +177,62 @@ test('trust screen tracker: a sent prompt ends startup, so later trust wording b
   assert.equal(tracker.blocked(now += 60_000), false)
 })
 
-test('a bare /command marks a panel that may be open until Esc, Ctrl+C or a prompt; one with arguments does not', () => {
+test('trust screen tracker: a bare Enter while loading keeps watching for a trust screen drawn after it', () => {
+  let now = 1_000
+  const tracker = new TrustScreenTracker(250)
+  tracker.noteOutput('Loading the workspace...\r\n', now)
+  tracker.noteInput('\r')
+  // Keys that type nothing (arrows, a paste of nothing, typed then deleted) prove no composer either.
+  tracker.noteInput('\x1b[A\x1b[200~\x1b[201~a\x7f\r')
+  assert.equal(tracker.blocked(now += 1_000), false)
+  tracker.noteOutput('\x1b[2J\x1b[HDo you trust the files in this folder?\r\n 1. Yes, proceed', now)
+  assert.equal(tracker.blocked(now += 1_000), true, 'the trust screen after an early Enter')
+  tracker.noteInput('\r')
+  tracker.noteOutput('\x1b[H> ', now)
+  assert.equal(tracker.blocked(now += 1_000), false, 'answered')
+})
+
+test('trust screen tracker: a prompt typed and sent with no trust screen ends startup', () => {
+  let now = 1_000
+  const tracker = new TrustScreenTracker(250)
+  tracker.noteOutput('\x1b[H> ', now)
+  tracker.noteInput('h')
+  tracker.noteInput('i\r')
+  tracker.noteOutput('Assistant: Do you trust this folder?', now += 100)
+  assert.equal(tracker.blocked(now += 1_000), false)
+})
+
+test('a /command marks a panel that may be open until Esc, Ctrl+C or a plain prompt, whatever its arguments', () => {
   const draft = new PromptDraft()
   draft.note('/skills\r')
-  assert.equal(draft.afterBareCommand, true)
+  assert.equal(draft.panelMayBeOpen, true)
   draft.note('\x1b')
-  assert.equal(draft.afterBareCommand, false, 'Esc closes it')
+  assert.equal(draft.panelMayBeOpen, false, 'Esc closes it')
   draft.note('/model\r')
-  assert.equal(draft.afterBareCommand, true)
+  assert.equal(draft.panelMayBeOpen, true)
   draft.note('\x03')
-  assert.equal(draft.afterBareCommand, false, 'Ctrl+C')
-  draft.note('/review-pr https://github.com/o/r/pull/1\r')
-  assert.equal(draft.afterBareCommand, false, 'a command with arguments')
+  assert.equal(draft.panelMayBeOpen, false, 'Ctrl+C')
+  // Some commands open a panel with arguments too (Antigravity's /codesearch).
+  draft.note('/codesearch components\r')
+  assert.equal(draft.panelMayBeOpen, true, 'a command with arguments')
+  draft.note('\x1b')
+  // An Enter inside the panel toggles a setting or opens an item, and the panel stays up.
+  draft.note('/config\r')
+  draft.note('\r')
+  assert.equal(draft.panelMayBeOpen, true, 'an empty Enter in the panel')
+  draft.note('\x1b[B')
+  draft.note('\r')
+  assert.equal(draft.panelMayBeOpen, true, 'an Enter after moving through the panel')
+  draft.note('\x1b')
   draft.note('/help\r')
   draft.note('fix the build\r')
-  assert.equal(draft.afterBareCommand, false, 'a prompt after it')
-  // A skill the picker pasted, then sent with its input.
+  assert.equal(draft.panelMayBeOpen, false, 'a prompt after it')
+  // A bundled skill opens no panel, with or without its input.
+  draft.note('/review-pr https://github.com/o/r/pull/1\r')
+  assert.equal(draft.panelMayBeOpen, false, 'a bundled skill')
   draft.note('\x1b[200~/review-pr \x1b[201~')
   draft.note('12\r')
-  assert.equal(draft.afterBareCommand, false)
+  assert.equal(draft.panelMayBeOpen, false, 'a skill the picker pasted, sent with its input')
 })
 
 test('a provisioning failure from a missing bundle rejects, so main can record it', async () => {

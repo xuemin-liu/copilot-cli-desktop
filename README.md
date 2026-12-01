@@ -230,9 +230,11 @@ It is never sent: add your input and press Enter.
   menu asks you to send or clear it first (Ctrl+C clears it).
 - Nothing is inserted into a session that is not running, is restarting, waits for an approval, shows a dialog or the
   resume picker, or (another CLI) still asks whether to trust the folder at startup. The menu says why. Another CLI's
-  screens are not read, so after a bare `/command` (`/skills`, `/model`), which may have opened a panel, the menu asks you
-  to press Esc first. Restricted (read-only)
-  Copilot sessions cannot run the skills, and side chats, remote sessions and reviewer tabs have no menu.
+  screens are not read, so after a `/command` (`/skills`, `/config`, `/codesearch components`), which may have opened a
+  panel, the menu asks you to press Esc first, also after an Enter inside that panel. Sending an ordinary prompt or
+  pressing Ctrl+C clears that too. At startup, a bare Enter while the CLI loads does not end the trust check; sending a
+  prompt you typed does. Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions
+  and reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 
 ## Session windows

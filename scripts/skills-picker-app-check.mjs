@@ -4,9 +4,9 @@
 // Every CLI home is an empty one of its own, so nothing of the person's settings is read or changed.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { delimiter, join, resolve } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const artifacts = resolve('test-results/skills-picker')
@@ -30,19 +30,43 @@ if (!process.versions.electron) {
     delete env.SHELL
     if (process.platform === 'win32') await copyFile(process.execPath, agy)
     else await symlink(process.execPath, agy)
-    // The fixture opens on a trust screen, as a CLI does in a folder it has not been told to trust; Enter answers it and
-    // starts the REPL. Node loads this module in place of its REPL; Electron itself starts none, so it never loads it there.
+    // The fixture loads for a few seconds (keys pressed then go nowhere), then shows a trust screen, as a CLI does in a folder
+    // it has not been told to trust; Enter answers it and starts the REPL. In the REPL, `/panel <words>` opens a panel that
+    // takes every key, records them, and closes on Esc, as an interactive CLI panel does. Node loads this module in place of
+    // its REPL; Electron itself starts none, so it never loads it there.
     const startup = join(directory, 'trust-then-repl.cjs')
-    await writeFile(startup, [
-      "process.stdout.write('Do you trust the files in this folder?\\r\\n 1. Yes, proceed\\r\\n')",
-      'if (process.stdin.isTTY) process.stdin.setRawMode(true)',
-      'process.stdin.resume()',
-      "process.stdin.once('data', () => {",
-      '  if (process.stdin.isTTY) process.stdin.setRawMode(false)',
-      '  process.stdin.pause()',
-      "  require('node:repl').start('> ')",
-      '})',
-    ].join('\n'))
+    await writeFile(startup, String.raw`
+const fs = require('node:fs')
+const path = require('node:path')
+const log = path.join(__dirname, 'panel-' + process.pid + '.log')
+process.stdout.write('Loading the workspace...\r\n')
+if (process.stdin.isTTY) process.stdin.setRawMode(true)
+const ignore = () => {}
+process.stdin.on('data', ignore)
+process.stdin.resume()
+setTimeout(() => {
+  process.stdin.off('data', ignore)
+  process.stdout.write('Do you trust the files in this folder?\r\n 1. Yes, proceed\r\n')
+  process.stdin.once('data', () => {
+    if (process.stdin.isTTY) process.stdin.setRawMode(false)
+    process.stdin.pause()
+    const repl = require('node:repl').start('> ')
+    const evaluate = repl.eval
+    repl.eval = function (command, context, file, done) {
+      if (!/^\s*\/panel\b/.test(command)) return evaluate.call(this, command, context, file, done)
+      fs.writeFileSync(log, '')
+      process.stdout.write('Search panel open; Esc closes it\r\n')
+      const take = data => {
+        fs.appendFileSync(log, String(data))
+        if (!String(data).includes('\x1b')) return
+        process.stdin.off('data', take)
+        done(null, 'panel closed')
+      }
+      process.stdin.on('data', take)
+    }
+  })
+}, Number(process.env.CLI_LOADING_MS || 0))
+`)
     // Set for the fixture tabs only once Copilot is up: Copilot CLI's own binary refuses NODE_REPL_EXTERNAL_MODULE.
     env.CLI_TRUST_MODULE = startup
     const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
@@ -130,11 +154,17 @@ if (!process.versions.electron) {
 
     await until('!!document.querySelector(".xterm")', 'first session', 60_000)
     process.env.NODE_REPL_EXTERNAL_MODULE = process.env.CLI_TRUST_MODULE
-    // Two Antigravity (REPL fixture) tabs.
+    process.env.CLI_LOADING_MS = '5000'
+    // Two Antigravity (REPL fixture) tabs. Tab one gets an Enter while it is still loading: that proves no composer, so the
+    // trust screen drawn after it must still be caught.
     const opened = []
     for (const title of ['Agy one', 'Agy two']) {
       await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, ${JSON.stringify(title)}, { cli: 'antigravity' })`)
       opened.push(await tabWhere(tab => tab.cli === 'antigravity' && tab.title === title && tab.status === 'running' && tab.processId, `${title} runs`, 60_000))
+      if (opened.length === 1) {
+        await ui(`window.copilotDesktop.writeTab(${JSON.stringify(opened[0].id)}, '\\r')`)
+        assert.doesNotMatch(await snapshot(opened[0].id), /Do you trust/, 'the early Enter went in while loading')
+      }
     }
     const [one, two] = opened
     const waitFor = async (tab, test, label) => {
@@ -162,9 +192,29 @@ if (!process.versions.electron) {
       assert.ok(listed.some(text => text.startsWith(name) && text.includes('Example:') && text.includes('You supply:')), `${name} is listed with an example`)
     }
     await writeFile(join(out, 'menu.png'), (await main.webContents.capturePage()).toPNG())
-    // Escape in the menu closes it.
-    await ui(`document.querySelector('.bundled-skills-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`)
+    // The keyboard, as a person uses it: focus moves into the menu once it shows, and real key presses go to whatever has it.
+    const press = keyCode => {
+      main.webContents.sendInputEvent({ type: 'keyDown', keyCode })
+      // A button acts on Enter's character, as a real key press sends one.
+      if (keyCode === 'Enter') main.webContents.sendInputEvent({ type: 'char', keyCode: '\r' })
+      main.webContents.sendInputEvent({ type: 'keyUp', keyCode })
+    }
+    const focused = () => ui(`document.activeElement?.querySelector?.('.bundled-skills-name')?.textContent ?? document.activeElement?.className ?? ''`)
+    await until(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'focus moves into the open menu')
+    assert.equal(await focused(), 'review-pr')
+    main.webContents.focus()
+    press('Down')
+    await delay(200)
+    assert.equal(await focused(), 'fix-pr', 'ArrowDown moves to the next skill')
+    press('Escape')
     await until(`!document.querySelector('.bundled-skills-menu')`, 'Escape closes the menu')
+    assert.match(await focused(), /bundled-skills-toggle/, 'focus returns to the Skills button')
+    // Opened again from the keyboard, focus moves in again.
+    press('Enter')
+    await until(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'focus moves into the menu opened again')
+    press('Escape')
+    await until(`!document.querySelector('.bundled-skills-menu')`, 'Escape closes the menu again')
+    results.keyboard = 'focus in on open, ArrowDown, Escape back to the button'
 
     // Empty prompt: the invocation lands in tab one only, and nothing is sent.
     const beforeTwo = await snapshot(two.id)
@@ -201,21 +251,29 @@ if (!process.versions.electron) {
     await write(two.id, '\x03')
     await delay(600)
 
-    // A bare /command may have opened a panel that takes the keys: refused until Esc.
-    await write(two.id, '/skills\r')
-    await delay(800)
+    // A /command, even one with arguments, may have opened a panel that takes the keys: refused until Esc, also after an
+    // Enter inside the panel. The fixture's panel records every key it gets, so it shows none of the skill reached it.
+    await write(two.id, '/panel components\r')
+    await waitFor(two, text => /Search panel open/.test(text), 'No panel')
     const panel = await insert(two.id, 'fix-pr')
     assert.equal(panel.ok, false)
     assert.match(panel.reason, /may have opened a panel in Antigravity CLI\. Press Esc/)
     results.panelRefused = panel.reason
-    await write(two.id, '\x03')
+    await write(two.id, '\r')
     await delay(600)
+    assert.equal((await insert(two.id, 'fix-pr')).ok, false, 'an Enter inside the panel leaves it guarded')
+    const panelLogs = (await readdir(dirname(process.env.CLI_TRUST_MODULE))).filter(name => /^panel-\d+\.log$/.test(name))
+    assert.equal(panelLogs.length, 1, 'the panel kept a log')
+    const panelLog = join(dirname(process.env.CLI_TRUST_MODULE), panelLogs[0])
+    assert.equal(await readFile(panelLog, 'utf8'), '\r', 'the panel got only the Enter typed into it')
     await write(two.id, '\x1b')
+    await waitFor(two, text => /panel closed/.test(text), 'Esc did not close the panel')
     // Past readline's escape timeout, so the REPL does not read Esc and the next "/" as Alt+/.
     await delay(1000)
     assert.deepEqual(await insert(two.id, 'fix-pr'), { ok: true, text: '/fix-pr ' })
     await delay(600)
     assert.match(await promptLine(two.id), /\/fix-pr\s*$/)
+    assert.doesNotMatch(await readFile(panelLog, 'utf8'), /fix-pr|review-pr/, 'no skill reached the panel')
 
     // A narrow window: the menu stays inside it.
     // The main window has a minimum width; zoom takes the page down to about 500 CSS px, the narrow pop-out case.

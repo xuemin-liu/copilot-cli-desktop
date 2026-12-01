@@ -51,13 +51,22 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
     }
     place()
     window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
+    return () => {
+      window.removeEventListener('resize', place)
+      // Opened again, the menu stays hidden until it is placed afresh, and takes focus only then.
+      setPlacement(null)
+    }
   }, [open])
 
+  // A hidden element cannot take focus: wait for the placement that shows the menu.
+  const placed = placement !== null
   useEffect(() => {
-    if (!open) return
-    rootRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')?.focus()
-  }, [open])
+    if (!open || !placed) return
+    const root = rootRef.current
+    const target = root?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+      ?? root?.querySelector<HTMLDivElement>('[role="menu"]')
+    target?.focus()
+  }, [open, placed])
 
   const choose = (name: PrWorkflowSkillName): void => {
     if (pending) return
@@ -70,7 +79,9 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
     }, (error: unknown) => setNotice(`Could not insert the skill: ${String(error)}`)).finally(() => setPending(false))
   }
 
+  // On the wrapper, so the keys work from the Skills button too while the menu is open.
   const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (!open) return
     if (event.key === 'Escape') {
       event.preventDefault()
       setOpen(false)
@@ -88,12 +99,12 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
   }
 
   return (
-    <div className="bundled-skills" ref={rootRef}>
+    <div className="bundled-skills" ref={rootRef} onKeyDown={onMenuKeyDown}>
       <button type="button" ref={buttonRef} className="bundled-skills-toggle" aria-haspopup="menu" aria-expanded={open}
         aria-controls={open ? menuId : undefined} title="Desktop's bundled skills: insert one into this session's prompt"
         onClick={() => { setNotice(null); setOpen(value => !value) }}>Skills ▾</button>
       {open && (
-        <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} onKeyDown={onMenuKeyDown}
+        <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} tabIndex={-1}
           style={placement ? { top: placement.top, left: placement.left, width: placement.width, maxHeight: placement.maxHeight } : { visibility: 'hidden' }}>
           <p className="bundled-skills-intro">
             Inserts the skill into this {cliLabel} prompt without sending it. Add your input, then press Enter.

@@ -1,6 +1,7 @@
 import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isValidSessionId } from './session-id.js'
+import { isPrWorkflowSkillName } from './bundled-skills.js'
 
 /**
  * Keeps a tab's title and its Copilot session's name in step. Copilot keeps the name only in
@@ -88,8 +89,13 @@ export class PromptDraft {
   private lastInputAt = 0
   private pickerShowing: boolean
   private commandSubmitted = false
-  /** That command was a bare `/name` (or its text is not known), the kind that opens a panel; one with arguments does not. */
-  private bareCommand = false
+  /**
+   * A `/command` other than a bundled skill went in (or text not known), which may have opened a panel that has the keys, with
+   * or without arguments. Kept apart from `commandSubmitted`: an Enter inside the panel (a setting toggled, an item opened) or
+   * text typed into its search box leaves it up, so only Esc, Ctrl+C, or an Enter that sends known text other than a command
+   * clears it.
+   */
+  private panelOpen = false
   /**
    * What each submission not yet recorded by the session said, oldest first; null where that is not known. The session records
    * prompts in the order they were sent, so a record belongs to the oldest of these that may have its text, and the ones before
@@ -156,8 +162,12 @@ export class PromptDraft {
       this.commandEntry = null
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
-      const sentText = before === null ? null : (before + prefix).replace(/\x1b\[20[01]~/g, '').trim()
-      this.bareCommand = this.commandSubmitted && (sentText === null || /^\/\S*$/.test(sentText))
+      const sentText = sentNothing ? '' : before === null ? null : (before + prefix).replace(/\x1b\[20[01]~/g, '').trim()
+      if (last === '\x03') this.panelOpen = false
+      else if (sentText === null) this.panelOpen = true
+      else if (sentText.startsWith('/')) this.panelOpen ||= !isPrWorkflowSkillName(sentText.slice(1).split(/\s/)[0] ?? '')
+      // An empty Enter leaves a panel as it was; known text other than a command went to the prompt.
+      else if (sentText !== '') this.panelOpen = false
       if (last === '\r' && !toDialog) {
         const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
         // An empty box sends nothing to record.
@@ -228,9 +238,9 @@ export class PromptDraft {
   /** A command went in last, which may have opened a dialog that takes the keys meant for the prompt. */
   get afterCommand(): boolean { return this.commandSubmitted }
 
-  /** The last thing sent was a bare `/name` command (or text not known), which may have opened a panel that has the keys,
-   * and no Esc has gone in since. */
-  get afterBareCommand(): boolean { return this.commandSubmitted && this.bareCommand }
+  /** A `/command` (or text not known) went in that may have opened a panel that has the keys, and no Esc, Ctrl+C or plain prompt
+   * has gone in since. */
+  get panelMayBeOpen(): boolean { return this.panelOpen }
 
   /** The desktop typed that command itself, and it is known to open no dialog. */
   commandOpensNoDialog(): void { this.clearCommand() }
@@ -258,7 +268,7 @@ export class PromptDraft {
 
   private clearCommand(): void {
     this.commandSubmitted = false
-    this.bareCommand = false
+    this.panelOpen = false
     this.commandEntry = null
     this.recallUnderHints = false
   }
