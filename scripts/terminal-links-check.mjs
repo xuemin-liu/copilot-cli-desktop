@@ -19,16 +19,20 @@ if (!process.versions.electron) {
       import { StrictMode, useState } from 'react';
       import { TerminalPane } from './src/renderer/components/TerminalPane';
       import { SessionStoppedNotice } from './src/renderer/components/SessionStoppedNotice';
-      import './src/renderer/styles.css';
       import '@xterm/xterm/css/xterm.css';
+      import './src/renderer/styles.css';
       window.unhandled = [];
       window.addEventListener('unhandledrejection', event => window.unhandled.push(String(event.reason)));
       function Fixture() {
         const [active, setActive] = useState(true);
+        // The link checks show the restart notice alongside the terminal. The geometry checks toggle the real stopped state.
+        const [stopped, setStopped] = useState(null);
         window.setActive = setActive;
-        return <div className="session-terminal session-terminal-with-bar" style={{ height: '100vh' }}>
-          <TerminalPane tabId="tab-1" active={active} sessionProcessId={1} />
-          <SessionStoppedNotice tab={{ status: 'crashed', remote: false }} hasText focused={false} onRestart={() => { window.restarted = true; }} onShowLog={() => {}} />
+        window.setStopped = setStopped;
+        const showBar = stopped !== false;
+        return <div className={showBar ? 'session-terminal session-terminal-with-bar' : 'session-terminal'} style={{ height: '100vh' }}>
+          <TerminalPane tabId="tab-1" active={active} stopped={stopped === true} sessionProcessId={1} />
+          {showBar && <SessionStoppedNotice tab={{ status: 'crashed', remote: false }} hasText focused={false} onRestart={() => { window.restarted = true; }} onShowLog={() => {}} />}
         </div>;
       }
       createRoot(document.getElementById('root')).render(<StrictMode><Fixture /></StrictMode>);
@@ -135,6 +139,8 @@ if (!process.versions.electron) {
     try {
       window.showInactive()
       await window.loadFile(join(artifacts, 'index.html'))
+      // Electron persists zoom for the fixture's origin. Link input uses its unzoomed coordinates.
+      window.webContents.setZoomFactor(1)
       await until(() => ui('document.querySelector(".xterm-rows")?.textContent.includes("folder with spaces")'), 'terminal output')
       await delay(300)
       // From here on nothing changes the window, so nothing may change the terminal's size: not a click, not a notice.
@@ -318,15 +324,29 @@ if (!process.versions.electron) {
         const terminal = document.querySelector('.terminal-viewport')
         const viewport = terminal.querySelector('.xterm-viewport')
         const track = terminal.querySelector('.xterm-scrollable-element > .scrollbar.vertical')
-        const slider = track.querySelector('.slider').getBoundingClientRect()
+        const thumb = track.querySelector('.slider')
+        const slider = thumb.getBoundingClientRect()
         const screen = terminal.querySelector('.xterm-screen').getBoundingClientRect()
         const area = track.getBoundingClientRect()
+        const opening = terminal.getBoundingClientRect()
         const style = getComputedStyle(track)
+        const outerStyle = getComputedStyle(terminal)
         return {
           visible: style.opacity === '1' && style.pointerEvents !== 'none',
           nativeScrollbarWidth: getComputedStyle(viewport).scrollbarWidth,
+          outerScrollbarWidth: outerStyle.scrollbarWidth,
+          outerScrollbarColor: outerStyle.scrollbarColor,
+          outerOverflow: outerStyle.overflow,
+          outerOffset: [terminal.scrollLeft, terminal.scrollTop],
+          outerScrollsX: terminal.scrollWidth > terminal.clientWidth,
+          outerScrollsY: terminal.scrollHeight > terminal.clientHeight,
           aligned: Math.abs(area.top - screen.top) < 1 && Math.abs(area.bottom - screen.bottom) < 1
-            && area.right <= terminal.getBoundingClientRect().right,
+            && area.right <= opening.right,
+          clearOfText: area.left >= screen.right - 0.5,
+          thumbFits: slider.left >= opening.left - 0.5 && slider.right <= opening.left + terminal.clientWidth + 0.5
+            && slider.top >= opening.top - 0.5 && slider.bottom <= opening.top + terminal.clientHeight + 0.5,
+          thumbEdgesReachable: [slider.left + 1, slider.right - 1].every(x =>
+            thumb.contains(document.elementFromPoint(x, slider.top + slider.height / 2))),
           x: Math.round(slider.x + slider.width / 2),
           y: Math.round(slider.y + slider.height / 2),
           top: Math.ceil(area.top),
@@ -351,8 +371,50 @@ if (!process.versions.electron) {
       window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 2, data: '\u001b[3J' })
       await until(async () => !(await scrollbar()).visible, 'scrollbar disappears after clearing scrollback')
 
+      await ui('window.setStopped(false)')
+      window.webContents.setZoomFactor(1.25)
+      window.setContentSize(640, 400)
+      const liveSize = await until(() => sizes.at(-1) !== size && sizes.at(-1), 'live terminal refits at fractional zoom')
+      const cols = Number(liveSize.split('x')[0])
+      const colorRow = '\u001b[48;2;225;220;235m' + ' '.repeat(cols - 1) + '│\u001b[0m'
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 3,
+        // Begin with a fresh viewport after the earlier drag to the top of scrollback.
+        data: '\u001bc' + Array.from({ length: 100 }, (_, index) => index % 2 ? colorRow : `Narrow history ${index}`).join('\r\n') + '\r\nNarrow history end',
+      })
+      await until(() => ui('document.querySelector(".xterm-rows").textContent.includes("Narrow history end")'), 'full-width rows reach scrollback')
+      const liveTrack = await scrollbar()
+      assert.equal(liveTrack.visible && liveTrack.clearOfText && liveTrack.thumbFits && liveTrack.thumbEdgesReachable, true, 'the live thumb has its full width beside the final cell')
+      assert.equal(liveTrack.outerScrollsX || liveTrack.outerScrollsY, false, 'the live pane has one scroll surface')
+
+      await ui('window.setStopped(true)')
+      const stoppedAtLiveWidth = await until(async () => {
+        const state = await scrollbar()
+        return state.outerOverflow === 'auto' && state.outerScrollsY && state
+      }, 'the stopped notice displaces rows from the frozen grid')
+      assert.equal(stoppedAtLiveWidth.outerScrollsX, false, 'stopping at the same width does not scroll into trailing padding')
+      window.setContentSize(420, 280)
+      await until(async () => { const state = await scrollbar(); return state.outerScrollsX && state.outerScrollsY }, 'the stopped viewport can pan over the frozen screen')
+      assert.equal(sizes.at(-1), liveSize, 'stopping and narrowing preserve the terminal grid')
+      assert.equal((await scrollbar()).clearOfText, true, 'the stopped thumb does not overlap the preserved terminal cells')
+      await ui(`(() => {
+        const viewport = document.querySelector('.terminal-viewport');
+        viewport.scrollTo(viewport.scrollWidth, viewport.scrollHeight);
+      })()`)
+      const stoppedTrack = await scrollbar()
+      assert.equal(stoppedTrack.outerScrollbarWidth, 'thin', 'the stopped scrollbars use unobtrusive chrome')
+      assert.notEqual(stoppedTrack.outerScrollbarColor, 'auto', 'the stopped scrollbars use the terminal palette')
+      assert.equal(stoppedTrack.thumbFits && stoppedTrack.thumbEdgesReachable, true, 'both edges of the stopped thumb can be reached by scrolling')
+      await writeFile(join(artifacts, 'stopped-scrollback.png'), (await window.webContents.capturePage()).toPNG())
+
+      await ui('window.setStopped(false)')
+      await until(() => sizes.at(-1) !== liveSize, 'resuming refits at the new size')
+      const resumedTrack = await scrollbar()
+      assert.equal(resumedTrack.clearOfText && resumedTrack.thumbFits, true, 'after resuming the thumb fits again')
+      assert.equal(resumedTrack.outerOverflow, 'hidden', 'resuming removes the outer native scrollbars')
+      assert.deepEqual(resumedTrack.outerOffset, [0, 0], 'resuming resets both scroll offsets from the frozen view')
+
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb'] }, null, 2))
-      console.log('PASS: Electron terminal links, feedback, and scrollback scrollbar')
+      console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')
     } catch (error) {
       console.error(error)
       console.error(JSON.stringify({ mode, calls, notice: await notice() }))

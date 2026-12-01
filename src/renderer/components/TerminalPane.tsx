@@ -534,6 +534,6 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     {active && linkNotice && <OperationError message={linkNotice.message} tone={linkNotice.tone} className="terminal-link-error"
       onDismiss={() => { linkRequestRef.current++; setLinkNotice(null) }} />}
     {active && linkPreview && <div className="terminal-link-preview" role="status">{linkPreview}</div>}
-    <div ref={containerRef} className="terminal-viewport" />
+    <div ref={containerRef} className={`terminal-viewport${stopped ? ' terminal-viewport-stopped' : ''}`} />
   </div>
 }
