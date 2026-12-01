@@ -1,0 +1,98 @@
+import { useEffect, useId, useRef, useState } from 'react'
+import type { JSX, KeyboardEvent } from 'react'
+import type { DesktopSessionTab } from '../../main/types.js'
+import {
+  BUNDLED_SKILL_INFO,
+  PR_WORKFLOW_SKILL_NAMES,
+  bundledSkillsUnavailableReason,
+  skillUsageExample,
+  type PrWorkflowSkillName,
+} from '../../main/bundled-skills.js'
+import { sessionCliLabel } from '../../main/session-cli.js'
+import { focusPrompt } from '../prompt-insert.js'
+
+/**
+ * The session header's list of Desktop's bundled skills. Choosing one puts its invocation in this session's own prompt box
+ * through main, which checks the session again and never presses Enter; anything already typed stays.
+ */
+export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Element {
+  const [open, setOpen] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const menuId = useId()
+  const unavailable = bundledSkillsUnavailableReason(tab)
+  const cliLabel = sessionCliLabel(tab.cli)
+
+  useEffect(() => {
+    if (!open) return
+    const close = (event: PointerEvent): void => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', close, true)
+    return () => document.removeEventListener('pointerdown', close, true)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    rootRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not([disabled])')?.focus()
+  }, [open])
+
+  const choose = (name: PrWorkflowSkillName): void => {
+    if (pending) return
+    setPending(true)
+    setNotice(null)
+    void window.copilotDesktop.insertSkill(tab.id, name).then((result) => {
+      if (!result.ok) { setNotice(result.reason); return }
+      setOpen(false)
+      focusPrompt(tab.id)
+    }, (error: unknown) => setNotice(`Could not insert the skill: ${String(error)}`)).finally(() => setPending(false))
+  }
+
+  const onMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      setOpen(false)
+      buttonRef.current?.focus()
+      return
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return
+    const items = [...(rootRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ?? [])]
+    if (items.length === 0) return
+    event.preventDefault()
+    const at = items.indexOf(document.activeElement as HTMLButtonElement)
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+      : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+    items[next]?.focus()
+  }
+
+  return (
+    <div className="bundled-skills" ref={rootRef}>
+      <button type="button" ref={buttonRef} className="bundled-skills-toggle" aria-haspopup="menu" aria-expanded={open}
+        aria-controls={open ? menuId : undefined} title="Desktop's bundled skills: insert one into this session's prompt"
+        onClick={() => { setNotice(null); setOpen(value => !value) }}>Skills ▾</button>
+      {open && (
+        <div className="bundled-skills-menu" id={menuId} role="menu" aria-label={`Bundled skills for ${tab.title}`} onKeyDown={onMenuKeyDown}>
+          <p className="bundled-skills-intro">
+            Inserts the skill into this {cliLabel} prompt without sending it. Add your input, then press Enter.
+          </p>
+          {unavailable && <p className="bundled-skills-notice" role="note">{unavailable}</p>}
+          {PR_WORKFLOW_SKILL_NAMES.map((name) => {
+            const info = BUNDLED_SKILL_INFO[name]
+            return (
+              <button type="button" role="menuitem" key={name} className="bundled-skills-item" disabled={unavailable !== null || pending}
+                onClick={() => choose(name)}>
+                <span className="bundled-skills-name">{name}</span>
+                <span className="bundled-skills-summary">{info.summary}</span>
+                <span className="bundled-skills-example">Example: <code>{skillUsageExample(tab.cli, name)}</code></span>
+                <span className="bundled-skills-input">You supply: {info.argument.hint}</span>
+              </button>
+            )
+          })}
+          {notice && <p className="bundled-skills-notice" role="alert">{notice}</p>}
+        </div>
+      )}
+    </div>
+  )
+}

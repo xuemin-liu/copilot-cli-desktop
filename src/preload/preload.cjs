@@ -172,6 +172,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   unloadTab: (tabId) => ipcRenderer.invoke('desktop:unload-tab', tabId),
   forkSideChat: (tabId, sourceSessionId, title) => ipcRenderer.invoke('desktop:fork-side-chat', tabId, sourceSessionId, title),
   writeTab: (tabId, data, gitCursorContext) => ipcRenderer.invoke('desktop:write-tab', tabId, data, gitCursorContext),
+  insertSkill: (tabId, skill) => ipcRenderer.invoke('desktop:insert-skill', tabId, skill),
   gitResolve: (profileId, repoId, tabId, text) => ipcRenderer.invoke('desktop:git-resolve', profileId, repoId, tabId, text),
   meetingAction: (meetingId, action, tabId, role) => ipcRenderer.invoke('desktop:meeting-action', meetingId, action, tabId, role),
   meetingInvite: (meetingId, name, role, short) => ipcRenderer.invoke('desktop:meeting-invite', meetingId, name, role, short),

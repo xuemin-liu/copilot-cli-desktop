@@ -5,9 +5,10 @@ import { join, resolve } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 
-/** The pull request and review meeting skills the desktop installs for every CLI. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'deliver-pr'] as const
-export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
+import { PR_WORKFLOW_SKILL_NAMES, type PrWorkflowSkillName } from './bundled-skills.js'
+
+/** The pull request and review meeting skills the desktop installs for every CLI; the session skills picker lists the same. */
+export { PR_WORKFLOW_SKILL_NAMES, type PrWorkflowSkillName }
 
 export const MANAGED_SKILL_MARKER_FILE = '.copilot-desktop-managed.json'
 const MANAGED_BY = 'copilot-cli-desktop'
@@ -219,8 +220,8 @@ const inFlightBySkillsDir = new Map<string, Promise<void>>()
 
 /**
  * Ensures every skill in `PR_WORKFLOW_SKILL_NAMES` from `prToolsDir/skills` is provisioned in `cli`'s global
- * user skills directory so slash commands and `Skill(...)` invocations work across Copilot CLI, Claude Code, Codex CLI,
- * and Antigravity CLI.
+ * user skills directory so `/name` invocations work in Copilot CLI, Claude Code and Antigravity CLI, and `$name` mentions
+ * in Codex CLI.
  */
 export function provisionPrWorkflowSkillsForCli(
   cli: SessionCli,

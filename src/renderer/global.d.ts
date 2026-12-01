@@ -5,6 +5,7 @@ import type { ResumeMode } from '../main/resume-args.js'
 import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
 import type { SessionCli, SessionCliChoice } from '../main/session-cli.js'
+import type { PrWorkflowSkillName, SkillInsertDecision } from '../main/bundled-skills.js'
 import type { CliModelOption } from '../main/cli-model-catalog.js'
 import type { CredentialName } from '../main/secure-credentials.js'
 import type { AccessStatus } from '../main/access-status.js'
@@ -132,6 +133,8 @@ export interface CopilotDesktopBridge {
   useCliSettings(tabId: string, keys: string[]): Promise<DesktopState>
   unloadTab(tabId: string): Promise<DesktopState>
   writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean }>
+  /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */
+  insertSkill(tabId: string, skill: PrWorkflowSkillName): Promise<SkillInsertDecision>
   /** Give the session the task of resolving a pull in the repository, and claim the repository for it until it has finished.
    * Typed and sent when that is safe; otherwise `busy`, and the caller pastes it. */
   gitResolve(profileId: string, repoId: string, tabId: string, text: string): Promise<SessionTaskSend>

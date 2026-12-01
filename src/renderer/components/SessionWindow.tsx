@@ -4,6 +4,8 @@ import type { DesktopControlTabView, DesktopSessionTab } from '../../main/types.
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { OperationError } from './OperationError.js'
+import { BundledSkillsMenu } from './BundledSkillsMenu.js'
+import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 
 export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onDismissError, desktopControl }: {
   tab: DesktopSessionTab
@@ -22,6 +24,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onDi
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setBrowserError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
+      {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} />}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       <span role="status">{status}</span>
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>Read/search only</span>}

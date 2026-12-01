@@ -217,6 +217,22 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 `pnpm other-cli:check` checks how the desktop launches and restarts these tabs. It uses Claude Code and Codex CLI
 with isolated homes, and a local executable fixture for `agy`.
 
+## Bundled skills picker
+
+Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting` and `deliver-pr`. For each skill it shows what the skill
+does, an example and the input you add, such as a pull request URL. Choosing one puts the skill's invocation in that
+session's own prompt box: `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
+It is never sent: add your input and press Enter.
+
+- Text you already typed stays. Copilot CLI and Codex CLI take the invocation at the cursor, after a space. Claude Code
+  and Antigravity CLI recognise a `/` skill only at the start of the prompt, so while their prompt may hold text the
+  menu asks you to send or clear it first (Ctrl+C clears it).
+- Nothing is inserted into a session that is not running, is restarting, waits for an approval, shows a dialog or the
+  resume picker, or (another CLI) still asks whether to trust the folder. The menu says why. Restricted (read-only)
+  Copilot sessions cannot run the skills, and side chats, remote sessions and reviewer tabs have no menu.
+- If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
+
 ## Session windows
 
 The main window has three areas: projects and sessions on the left, the CLI in the center, and an optional resizable tools panel on the right. **New tab** opens a launcher; choose **Browser** or **Git**. **+** adds another tab, including another independent browser page. Every tab has a close button; closing the last one removes the panel. **Hide tabs** returns the space to the CLI while preserving all tabs, and **Show tabs** restores them.
