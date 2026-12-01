@@ -192,6 +192,7 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
     { hasActiveTempReviewers: true, hasSideChat: true },
   )
   assert.match(hostWithReviewersAndSide.message, /temporary reviewers hosted by this session will also stop/i)
+  assert.match(hostWithReviewersAndSide.message, /clean review worktrees \(including ignored files such as \.env\) may be removed automatically/i)
   assert.match(hostWithReviewersAndSide.message, /side chat will stay open/i)
 
   const meetingHostOnly = describeSessionClosePrompt(
@@ -205,7 +206,7 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
     makeTab('t4-meeting-rev', 'Meeting host', { status: 'running' }),
     { hostsOpenMeeting: true, hasOpenMeetingReviewers: true },
   )
-  assert.match(meetingHostWithReviewers.message, /open review meeting hosted by this session will end and its hidden reviewers will stop\./i)
+  assert.match(meetingHostWithReviewers.message, /open review meeting hosted by this session will end, its hidden reviewers will stop, and their clean review worktrees \(including ignored files such as \.env\) may be removed automatically\./i)
 
   const pairedSide = describeSessionClosePrompt(
     makeTab('t5', 'Side: Host tab', { sideChat: true, sideParentTabId: 't4', status: 'running' }),
@@ -236,7 +237,7 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
     makeTab('t5-meeting-rev', 'Side: Meeting host', { sideChat: true, status: 'running' }),
     { hasLiveMainSession: false, hostsOpenMeeting: true, hasOpenMeetingReviewers: true },
   )
-  assert.match(sideMeetingHostWithReviewers.message, /open review meeting hosted by this session will end and its hidden reviewers will stop\./i)
+  assert.match(sideMeetingHostWithReviewers.message, /open review meeting hosted by this session will end, its hidden reviewers will stop, and their clean review worktrees \(including ignored files such as \.env\) may be removed automatically\./i)
 
   const tempRev = describeSessionClosePrompt(makeTab('t6', 'PR #9 · Codex', {
     tempReviewer: {
@@ -284,7 +285,7 @@ test('describeSessionClosePrompt produces accurate copy for session kinds and co
     { hostsOpenMeeting: true, hasOpenMeetingReviewers: true },
   )
   assert.match(prRevMeetingHost.message, /review worktree/i)
-  assert.match(prRevMeetingHost.message, /open review meeting hosted by this session will end and its hidden reviewers will stop\./i)
+  assert.match(prRevMeetingHost.message, /open review meeting hosted by this session will end, its hidden reviewers will stop, and their clean review worktrees \(including ignored files such as \.env\) may be removed automatically\./i)
 })
 
 test('CloseSessionDialog renders modal semantics, pending state, and inline errors', () => {

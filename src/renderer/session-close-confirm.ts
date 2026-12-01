@@ -158,12 +158,12 @@ export function describeSessionClosePrompt(
   if (context.hostsOpenMeeting) {
     sentences.push(
       context.hasOpenMeetingReviewers
-        ? 'Any open review meeting hosted by this session will end and its hidden reviewers will stop.'
+        ? 'Any open review meeting hosted by this session will end, its hidden reviewers will stop, and their clean review worktrees (including ignored files such as .env) may be removed automatically.'
         : 'Any open review meeting hosted by this session will end.',
     )
   }
   if (context.hasActiveTempReviewers) {
-    sentences.push('Active temporary reviewers hosted by this session will also stop.')
+    sentences.push('Active temporary reviewers hosted by this session will also stop, and their clean review worktrees (including ignored files such as .env) may be removed automatically.')
   }
   if (context.hasSideChat) {
     sentences.push('Its side chat will stay open.')
