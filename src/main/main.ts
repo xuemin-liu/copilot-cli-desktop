@@ -150,6 +150,8 @@ import { cliHasExplicitEnvOverride, provisionExistingCliPrWorkflowSkills, provis
 import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
+  emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
+  reviewersCheckedOnSave,
   type ResolvedReviewer, type ReviewerEntry, type ReviewerModelCatalogs,
 } from './reviewer-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, isReviewerCli, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli, type SessionCliChoice } from './session-cli.js'
@@ -5378,6 +5380,10 @@ async function startTempReviewersFlow(options: {
   if (!runner || options.profile.general) {
     return { ok: false, message: 'Start temporary PR reviewers in a Git workspace project.' }
   }
+  // A workspace whose own list is empty starts no reviewers, never the global ones; refuse before any host work. A
+  // review already running for this tab still answers with its status below.
+  const emptyOverride = emptyReviewerOverrideError(options.profile)
+  if (emptyOverride && !(options.hostTabId && tempReviewers.activeForHost(options.hostTabId))) return { ok: false, message: emptyOverride }
   let parsedPr: ReturnType<typeof parseAnyPullRequestInput> | null = null
   const rawPr = options.prInput?.trim() || options.prUrlInput?.trim() || options.askedFromPrompt?.prUrl || (options.askedFromPrompt?.number !== null && options.askedFromPrompt?.number !== undefined ? String(options.askedFromPrompt.number) : '')
   if (rawPr) {
@@ -5462,7 +5468,10 @@ async function startTempReviewersFlow(options: {
   if (busyMeeting) {
     return { ok: false, message: `${options.profile.name} is already running hidden reviewers for meeting ${busyMeeting.meetingId}. Stop them first.` }
   }
-  const entries = options.profile.reviewerEntries ?? desktopConfig.reviewerEntries
+  // Checked again with the list it guards: Settings can have changed while the revisions above were looked up.
+  const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
+  if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
+  const { entries } = workspaceReviewerList(options.profile, desktopConfig.reviewerEntries)
   const clis = entries.map((entry) => entry.cli)
   const allowAll = desktopConfig.reviewerAllowAll
   if (!allowAll && clis.includes('copilot') && options.profile.permissionPreset === 'read-only') {
@@ -6268,7 +6277,9 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
   if (!resolved.ok) return refuse(`${resolved.message.replace(/ when calling pr_reviewers_start\.?$/, '.').replace(/, then call pr_reviewers_start\.?$/, '.')}`)
   if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
   const { profile } = resolved
-  const entries = profile.reviewerEntries ?? desktopConfig.reviewerEntries
+  const emptyOverride = emptyReviewerOverrideError(profile)
+  if (emptyOverride) return refuse(emptyOverride)
+  const { entries } = workspaceReviewerList(profile, desktopConfig.reviewerEntries)
   const allowAll = desktopConfig.reviewerAllowAll
   let reviewers: ResolvedReviewer[]
   try {
@@ -8920,6 +8931,8 @@ async function removeWorkspace(profileId: string): Promise<void> {
   refreshMenus()
 }
 
+type SavedWorkspaceReviewers = { [K in 'reviewerOverride' | 'reviewerEntries' | 'inactiveReviewerEntries']: WorkspaceProfile[K] | undefined }
+
 async function updateWorkspaceProfile(
   profileId: string,
   name: string,
@@ -8928,6 +8941,7 @@ async function updateWorkspaceProfile(
   launch: SessionLaunchConfig,
   otherCli: unknown,
   reviewerEntries?: unknown,
+  reviewerOverride?: unknown,
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
@@ -8935,35 +8949,46 @@ async function updateWorkspaceProfile(
   if (!normalizedName || normalizedName.length > 100) throw new Error('Workspace name must contain 1–100 characters')
   if (!isPermissionPreset(permissionPreset)) throw new Error('Invalid permission preset')
   if (!isResumeMode(defaultResumeMode)) throw new Error('Invalid resume mode')
+  // With the switch, the list is the workspace's own (0 or more rows, or omitted to keep the saved one). Without it, as
+  // before: a list of 1 or more turns the override on, and null turns it off and clears the workspace's own list.
+  if (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean') throw new Error('Invalid workspace reviewers')
+  if (typeof reviewerOverride === 'boolean' && reviewerEntries === null) throw new Error('Invalid workspace reviewers')
   // Check the submitted settings before changing anything, so a malformed value fails the save instead of being dropped.
   const validatedOtherCli = validateOtherCliConfig(otherCli, profile.otherCli)
   const validatedLaunch = normalizeSessionLaunchConfig(launch)
-  const submittedReviewers = reviewerEntries == null ? undefined : validateReviewerEntries(reviewerEntries)
+  const submittedReviewers = reviewerEntries == null ? undefined
+    : reviewerOverride === undefined ? validateReviewerEntries(reviewerEntries) : validateWorkspaceReviewerEntries(reviewerEntries)
   const workspaceModels = reviewerWorkspaceModels(validatedLaunch, validatedOtherCli)
-  const workspaceReviewers = () => reviewerEntries === undefined ? profile.reviewerEntries : submittedReviewers
-  const desktopReviewers = () => profile.general ? [] : desktopConfig.reviewerEntries
-  const requiredClis = () => reviewerCatalogClis(workspaceReviewers() ?? desktopReviewers(), [workspaceModels])
+  // Read when this save's turn comes, so a field it leaves out keeps what earlier saves wrote.
+  const nextReviewers = (): { override: boolean; own: ReviewerEntry[] | undefined } | 'clear' | null => {
+    if (reviewerOverride === undefined) return reviewerEntries === undefined ? null : reviewerEntries === null ? 'clear' : { override: true, own: submittedReviewers }
+    return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
+  }
+  const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
+  const requiredClis = () => reviewerCatalogClis(usedReviewers().entries, [workspaceModels])
   // Taken when this save's turn comes, right before the change, so undoing a failed save keeps what earlier saves wrote.
   let before: Pick<WorkspaceProfile, 'name' | 'permissionPreset' | 'defaultResumeMode' | 'launch'> & {
     otherCli: WorkspaceProfile['otherCli'] | undefined
-    reviewerEntries: WorkspaceProfile['reviewerEntries'] | undefined
+    reviewers: SavedWorkspaceReviewers
   } | null = null
+  const restoreReviewers = (saved: Partial<SavedWorkspaceReviewers>): void => {
+    for (const key of ['reviewerOverride', 'reviewerEntries', 'inactiveReviewerEntries'] as const) {
+      if (saved[key] === undefined) delete profile[key]
+      else (profile as unknown as Record<string, unknown>)[key] = saved[key]
+    }
+  }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
-    const validatedReviewerEntries = workspaceReviewers()
-    validateReviewerModelOverrides(
-      validatedReviewerEntries ?? desktopReviewers(),
-      catalogs,
-      workspaceModels,
-      validatedReviewerEntries ? undefined : 'the Desktop list',
-    )
+    const used = usedReviewers()
+    validateReviewerModelOverrides(used.entries, catalogs, workspaceModels, used.label)
+    const next = nextReviewers()
     before = {
       name: profile.name,
       permissionPreset: profile.permissionPreset,
       defaultResumeMode: profile.defaultResumeMode,
       launch: profile.launch,
       otherCli: profile.otherCli,
-      reviewerEntries: profile.reviewerEntries,
+      reviewers: { reviewerOverride: profile.reviewerOverride, reviewerEntries: profile.reviewerEntries, inactiveReviewerEntries: profile.inactiveReviewerEntries },
     }
     profile.name = normalizedName
     profile.permissionPreset = permissionPreset
@@ -8971,8 +8996,8 @@ async function updateWorkspaceProfile(
     profile.launch = validatedLaunch
     if (Object.keys(validatedOtherCli).length > 0) profile.otherCli = validatedOtherCli
     else delete profile.otherCli
-    if (validatedReviewerEntries) profile.reviewerEntries = validatedReviewerEntries
-    else delete profile.reviewerEntries
+    if (next === 'clear') restoreReviewers({})
+    else if (next) setWorkspaceReviewers(profile, next.override, next.own)
     syncWorkspaceState()
   }, () => {
     // The settings were not saved: they must neither stay in effect nor be written by the next save.
@@ -8984,8 +9009,7 @@ async function updateWorkspaceProfile(
     profile.launch = saved.launch
     if (saved.otherCli !== undefined) profile.otherCli = saved.otherCli
     else delete profile.otherCli
-    if (saved.reviewerEntries !== undefined) profile.reviewerEntries = saved.reviewerEntries
-    else delete profile.reviewerEntries
+    restoreReviewers(saved.reviewers)
     syncWorkspaceState()
     // A window sent state while the write was pending holds the unsaved profile until told again.
     broadcastState()
@@ -11147,6 +11171,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
   launch: unknown,
   otherCli: unknown,
   reviewerEntries?: unknown,
+  reviewerOverride?: unknown,
 ) => {
   assertTrustedSettingsSender(event)
   if (
@@ -11159,6 +11184,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
     || Array.isArray(launch)
     || (otherCli !== undefined && (typeof otherCli !== 'object' || otherCli === null || Array.isArray(otherCli)))
     || (reviewerEntries !== undefined && reviewerEntries !== null && !Array.isArray(reviewerEntries))
+    || (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean')
   ) {
     throw new Error('Invalid workspace profile')
   }
@@ -11170,6 +11196,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
     launch as SessionLaunchConfig,
     otherCli,
     reviewerEntries,
+    reviewerOverride,
   )
   return settingsSnapshot()
 })

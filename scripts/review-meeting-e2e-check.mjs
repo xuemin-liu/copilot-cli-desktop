@@ -154,12 +154,16 @@ class AgyStub {
     }
     delete env.ELECTRON_RUN_AS_NODE
     delete env.SHELL
-    const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
-    timer = setTimeout(() => child.kill(), 300_000)
-    const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
-    assert.equal(code, 0, 'review meeting Electron check failed')
-    assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
-    console.log('Hidden meeting reviewers verified end to end: consent, held first round, seat failures, vote roster, Retry, teardown.')
+    // The second phase is a new Desktop process on the same profile: what the first saved must come back after a restart.
+    for (const phase of ['main', 'restart']) {
+      const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env: { ...env, E2E_PHASE: phase }, stdio: 'inherit', windowsHide: true })
+      clearTimeout(timer)
+      timer = setTimeout(() => child.kill(), 300_000)
+      const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
+      assert.equal(code, 0, `review meeting Electron check failed (${phase} phase)`)
+      assert.equal(JSON.parse(await readFile(join(artifacts, phase === 'main' ? 'result.json' : 'result-restart.json'), 'utf8')).passed, true)
+    }
+    console.log('Hidden meeting reviewers verified end to end: consent, held first round, seat failures, vote roster, Retry, teardown, workspace reviewer override across a restart.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
@@ -182,9 +186,10 @@ class AgyStub {
     return { response: consentAnswer, checkboxChecked: false }
   }
 
-  void run().catch(async (error) => {
+  const restartPhase = process.env.E2E_PHASE === 'restart'
+  void (restartPhase ? runAfterRestart() : run()).catch(async (error) => {
     console.error(error)
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: false, error: String(error?.stack ?? error) })).catch(() => {})
+    await writeFile(join(out, restartPhase ? 'result-restart.json' : 'result.json'), JSON.stringify({ passed: false, error: String(error?.stack ?? error) })).catch(() => {})
     app.exit(1)
   })
 
@@ -474,19 +479,73 @@ class AgyStub {
     assert.deepEqual(saved.map(({ cli, model }) => [cli, model]), [['antigravity', undefined], ['antigravity', 'custom-reviewer-model']])
     await until('the saved list to reach Settings', () => sui(`![...document.querySelectorAll('button')].some((button) => button.textContent === 'Save reviewers')`))
 
-    // Set a workspace override and return to the Desktop list through the same form.
-    const workspaceList = 'label.settings-row'
-    const toggleInheritance = () => sui(`[...document.querySelectorAll('${workspaceList}')].find(label => label.textContent.includes('Use Desktop reviewer list')).querySelector('input').click()`)
-    await toggleInheritance()
-    await until('the workspace to show two reviewer rows', () => sui(`document.querySelectorAll('.settings-card .reviewer-settings-list li').length === 2`))
+    // Give the workspace its own list, distinct from the global one: the first global row, then a new row with its own
+    // model moved to the front. Turned on for the first time, the override starts from a copy of the global list.
+    const toggleOverride = () => sui(`[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list')).querySelector('input').click()`)
+    const own = '.settings-card .reviewer-settings-list'
+    // Trying the switch and turning it back off leaves no list behind, even when the profile is then saved.
+    await toggleOverride()
+    await until('the override to show the global list', () => sui(`document.querySelectorAll('${own} li').length === 2`))
+    await toggleOverride()
+    await until('the editor to collapse with nothing kept', () => sui(`!document.querySelector('${own}') && !document.body.textContent.includes('is kept for when')`))
     await clickSetting('Save profile')
-    await until('the workspace override to persist', async () => (await readDesktopConfig(configPath)).profiles[0].reviewerEntries?.length === 2)
+    await until('the untouched override to save as off with no list', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === false && profile.inactiveReviewerEntries === undefined && profile.reviewerEntries === undefined
+    })
     await until('profile save to finish', () => sui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
-    await toggleInheritance()
-    await until('the workspace to use the Desktop list', () => sui(`!document.querySelector('.settings-card .reviewer-settings-list')`))
+    await toggleOverride()
+    await until('the workspace to show its own two reviewer rows', () => sui(`document.querySelectorAll('${own} li').length === 2`))
+    await clickSetting('Remove reviewer', `document.querySelector('${own} li:nth-child(2)')`)
+    await clickSetting('Add reviewer', `document.querySelector('${own}').parentElement`)
+    await choose(`${own} li:nth-child(2) select`, 'antigravity')
+    await choose(`${own} li:nth-child(2) label:nth-of-type(2) select`, '--custom-model')
+    await sui(`(() => {
+      const input = document.querySelector('${own} li:nth-child(2) input')
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'workspace-own-model')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })()`)
+    await clickSetting('Move up', `document.querySelector('${own} li:nth-child(2)')`)
     await clickSetting('Save profile')
-    await until('the workspace override to clear', async () => !(await readDesktopConfig(configPath)).profiles[0].reviewerEntries)
+    const ownList = await until('the workspace override to persist', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === true && profile.reviewerEntries?.length === 2 && profile.reviewerEntries[0].model === 'workspace-own-model' ? profile.reviewerEntries : null
+    })
+    assert.equal(ownList[1].id, saved[0].id)
+    assert.notEqual(ownList[0].id, saved[1].id)
+    await until('profile save to finish', () => sui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
     settings.close()
+
+    // With the override on, a meeting starts only the workspace's own list, in its order.
+    const hostK = await client('claude-code')
+    const startK = await hostK('meeting_start', { topic: 'own list', post: 'Plan K.', folder: repo, reviewers: true })
+    const meetingK = meetingIdOf(startK.text)
+    assert.ok(meetingK, startK.text)
+    const ownSeats = await until('the workspace reviewers to join', async () => {
+      const group = await groupOf(meetingK)
+      return group?.seats.length === 2 && group.seats.every((seat) => seat.verdict === 'reviewing') ? group : null
+    }, 30_000)
+    assert.deepEqual(ownSeats.seats.map((seat) => seat.id), ownList.map((row) => row.id), 'only the workspace list, in its order')
+    const ownTabs = (await getState()).tabs.filter((tab) => tab.tempReviewer?.groupId === ownSeats.id)
+    const ownDumps = (await dumps()).filter((dump) => ownTabs.some((tab) => tab.processId === dump.pid))
+    assert.deepEqual(ownDumps.map(({ args }) => args[args.indexOf('--model') + 1]).sort(), ['workspace-model', 'workspace-own-model'])
+    await hostK('meeting_end')
+    await until('the workspace reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
+
+    // Turned off, the editor collapses and the list is kept apart, where an older build would not run it.
+    await ui('window.copilotDesktop.openSettings()')
+    const settingsOff = await until('Settings to open again', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
+    const soui = (code) => settingsOff.webContents.executeJavaScript(code)
+    await until('the workspace override to render', () => soui(`document.querySelectorAll('${own} li').length === 2`))
+    await soui(`[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list')).querySelector('input').click()`)
+    await until('the workspace editor to collapse', () => soui(`!document.querySelector('${own}') && document.body.textContent.includes('Its own list (2) is kept')`))
+    await soui(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Save profile').click()`)
+    await until('the override to turn off with its list kept', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === false && profile.reviewerEntries === undefined && JSON.stringify(profile.inactiveReviewerEntries) === JSON.stringify(ownList)
+    })
+    await until('profile save to finish', () => soui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
+    settingsOff.close()
 
     const hostJ = await client('claude-code')
     const startJ = await hostJ('meeting_start', { topic: 'same CLI', post: 'Plan J.', folder: repo, reviewers: true })
@@ -496,7 +555,7 @@ class AgyStub {
       const group = await groupOf(meetingJ)
       return group?.seats.length === 2 && group.seats.every((seat) => seat.verdict === 'reviewing') ? group : null
     }, 30_000)
-    assert.deepEqual(pair.seats.map((seat) => seat.id), saved.map((row) => row.id))
+    assert.deepEqual(pair.seats.map((seat) => seat.id), saved.map((row) => row.id), 'with the override off, only the global list')
     assert.equal(new Set(pair.seats.map((seat) => seat.label)).size, 2)
     const pairTabs = (await getState()).tabs.filter((tab) => tab.tempReviewer?.groupId === pair.id)
     const pairDumps = (await dumps()).filter((dump) => pairTabs.some((tab) => tab.processId === dump.pid))
@@ -514,7 +573,110 @@ class AgyStub {
     await hostJ('meeting_end')
     await until('both reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
 
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingD, meetingE, meetingF, meetingH, meetingI, meetingJ] }, null, 2))
+    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingD, meetingE, meetingF, meetingH, meetingI, meetingK, meetingJ] }, null, 2))
+    app.exit(0)
+  }
+
+  // A new Desktop process on the profile the first phase left: the workspace override off, its own list kept.
+  async function runAfterRestart() {
+    process.env.GIT_CONFIG_NOSYSTEM = '1'
+    process.env.GIT_CONFIG_GLOBAL = join(directory, 'gitconfig')
+    process.env.COPILOT_HOME = join(directory, 'copilot-home')
+    process.env.COPILOT_DISABLE_KEYTAR = '1'
+    process.env.CLAUDE_CONFIG_DIR = join(directory, 'claude-home')
+    process.env.CODEX_HOME = join(directory, 'codex-home')
+    const repo = join(directory, 'project')
+    const { readDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+    const configPath = join(userData, 'desktop.json')
+    const before = (await readDesktopConfig(configPath)).profiles[0]
+    assert.equal(before.reviewerOverride, false)
+    const ownList = before.inactiveReviewerEntries
+    assert.equal(ownList?.length, 2)
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub review after restart.' }))
+
+    await import('../dist/src/main/main.js')
+    await app.whenReady()
+    let main
+    for (let attempt = 0; attempt < 150 && !main; attempt++) {
+      main = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().endsWith('index.html'))
+      if (!main) await delay(100)
+    }
+    assert.ok(main, 'main window loaded after the restart')
+    const ui = (code) => main.webContents.executeJavaScript(code)
+    for (let i = 0; i < 150; i++) { if (await ui('typeof window.copilotDesktop?.getState === "function"').catch(() => false)) break; await delay(100) }
+    const getState = () => ui('window.copilotDesktop.getState()')
+    const until = async (what, probe, ms = 20_000) => {
+      const end = Date.now() + ms
+      for (;;) {
+        const value = await probe()
+        if (value) return value
+        if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`)
+        await delay(150)
+      }
+    }
+    const mcpUrl = await until('the meeting tools', async () => (await getState())?.meetingToolsUrl)
+    const client = async (name) => {
+      const init = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '1.0' } } })
+      let id = 2
+      return async (tool, args = {}) => {
+        const res = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: id++, method: 'tools/call', params: { name: tool, arguments: args } }, init.sessionId)
+        return { text: res.json.result.content.map((part) => part.text).join('\n'), isError: res.json.result.isError === true }
+      }
+    }
+    const groupOf = async (meetingId) => (await getState()).tempReviewerGroups?.find((group) => group.meetingId === meetingId) ?? null
+    const meetingIdOf = (text) => /Meeting ([0-9A-Z]{4}) is open/.exec(text)?.[1]
+    const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
+
+    // Settings after the restart: the override is off and collapsed, and turning it on brings back the same list.
+    await ui('window.copilotDesktop.openSettings()')
+    const settings = await until('Settings to open', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
+    const sui = (code) => settings.webContents.executeJavaScript(code)
+    const own = '.settings-card .reviewer-settings-list'
+    const overrideBox = `[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list'))?.querySelector('input')`
+    await until('the workspace settings to render', () => sui(`Boolean(${overrideBox})`))
+    assert.equal(await sui(`${overrideBox}.checked`), false, 'the override stays off after the restart')
+    assert.equal(await sui(`Boolean(document.querySelector('${own}'))`), false, 'its editor stays collapsed')
+    await sui(`${overrideBox}.click()`)
+    await until('the kept list to show', () => sui(`document.querySelectorAll('${own} li').length === 2`))
+    const shown = await sui(`[...document.querySelectorAll('${own} li')].map(li => [li.querySelectorAll('select')[0].value, li.querySelectorAll('select')[1].value])`)
+    assert.deepEqual(shown, ownList.map((row) => [row.cli, row.model ?? '']), 'the same entries, order and models come back')
+    const save = () => sui(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Save profile').click()`)
+    await save()
+    await until('the override to turn on with the same list', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === true && profile.inactiveReviewerEntries === undefined && JSON.stringify(profile.reviewerEntries) === JSON.stringify(ownList)
+    })
+    await until('profile save to finish', () => sui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
+
+    // An empty override is shown as such, and a meeting from this workspace starts no reviewers rather than the global ones.
+    for (let index = 0; index < ownList.length; index++) await sui(`[...document.querySelector('${own} li').querySelectorAll('button')].find(button => button.textContent.trim() === 'Remove reviewer').click()`)
+    await until('the empty override notice', () => sui(`document.querySelectorAll('${own} li').length === 0 && Boolean(document.querySelector('.reviewer-settings-empty')?.textContent.includes('No reviewers'))`))
+    await save()
+    await until('the empty override to persist', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === true && Array.isArray(profile.reviewerEntries) && profile.reviewerEntries.length === 0
+    })
+    settings.close()
+    const host = await client('claude-code')
+    const started = await until('the desktop to answer a start', async () => {
+      const answer = await host('meeting_start', { topic: 'empty override', post: 'Plan E.', folder: repo, reviewers: true })
+      return /The desktop is starting/.test(answer.text) ? null : answer
+    }, 60_000)
+    const meeting = meetingIdOf(started.text)
+    assert.ok(meeting, started.text)
+    const refusal = await until('the reviewers to be refused', async () => {
+      const text = (await host('meeting_status')).text
+      return /overrides the global reviewer list with no reviewers/.test(started.text + text) ? started.text + text : null
+    })
+    assert.match(refusal, /not started/i)
+    assert.equal(await groupOf(meeting), null, 'no reviewer run, global or otherwise')
+    assert.equal((await getState()).tabs.some((tab) => tab.tempReviewer), false)
+    // The first round is not held: someone joining by id gets it.
+    const outsider = await client('codex-cli')
+    assert.equal((await outsider('meeting_join', { meeting })).isError, false)
+    assert.match(await nextMessage(outsider), /round 1/)
+    await host('meeting_end')
+    await writeFile(join(out, 'result-restart.json'), JSON.stringify({ passed: true, meeting }, null, 2))
     app.exit(0)
   }
 }

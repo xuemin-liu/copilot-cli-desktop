@@ -6,7 +6,7 @@ import { writeFileAtomic, writeFileExclusive } from './atomic-file.js'
 import { isPermissionPreset, type PermissionPreset } from './permission-presets.js'
 import { isSessionPermissionMode } from './permission-modes.js'
 import { isOtherCli, DEFAULT_REVIEWER_CLIS, type OtherCli } from './session-cli.js'
-import { normalizeReviewerEntries, type ReviewerEntry } from './reviewer-settings.js'
+import { normalizeReviewerEntries, workspaceReviewerFields, type ReviewerEntry } from './reviewer-settings.js'
 import { normalizeOtherCliConfig, normalizePerCliConfig, otherCliModelSelection } from './agent-cli-settings.js'
 import { isSideChatOtherCli } from './side-chat.js'
 import { isResumeMode, type ResumeMode } from './resume-args.js'
@@ -293,10 +293,6 @@ function otherCliProfileField(value: unknown): Pick<WorkspaceProfile, 'otherCli'
   return Object.keys(otherCli).length > 0 ? { otherCli } : {}
 }
 
-function reviewerEntriesProfileField(value: unknown, legacy: unknown): Pick<WorkspaceProfile, 'reviewerEntries'> {
-  const entries = normalizeReviewerEntries(value, legacy, [])
-  return entries.length > 0 ? { reviewerEntries: entries } : {}
-}
 
 /** A restored non-Copilot tab keeps its CLI and, when it had a saved permission/model snapshot, that snapshot. */
 function otherCliTabFields(cli: OtherCli, config: unknown): Pick<RestoredTab, 'cli' | 'otherCliConfig'> {
@@ -433,7 +429,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
         defaultResumeMode,
         launch: normalizeSessionLaunchConfig(profile.launch),
         ...otherCliProfileField(profile.otherCli),
-        ...reviewerEntriesProfileField(profile.reviewerEntries, profile.reviewerClis),
+        ...workspaceReviewerFields(profile),
         tabs: readRestoredTabs(profile.tabs),
         ...(profile.manualSessionStart === true ? { manualSessionStart: true } : {}),
         ...(profile.general === true ? { general: true as const } : {}),
