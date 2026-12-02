@@ -389,11 +389,11 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     const handlePaste = (event: ClipboardEvent): void => handleTerminalPaste(event, terminal)
     container.addEventListener('paste', handlePaste, true)
     const handleInsertPrompt = (event: Event): void => {
-      const detail = (event as CustomEvent<{ tabId?: unknown; text?: unknown; image?: unknown }>).detail
+      const detail = (event as CustomEvent<{ tabId?: unknown; text?: unknown; image?: unknown; focus?: unknown }>).detail
       if (detail?.tabId !== tabId) return
       if (detail.image === true) terminal.input('\u001bv', true)
       else if (typeof detail.text === 'string') terminal.paste(promptInsertText(detail.text, terminal.modes.bracketedPasteMode))
-      else return
+      else if (detail.focus !== true) return
       // Acknowledge: the sender learns that a pane in this window took the insert.
       event.preventDefault()
       terminal.focus()

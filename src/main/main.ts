@@ -210,6 +210,7 @@ import { isValidSessionId } from './session-id.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen } from './session-task.js'
+import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
@@ -2333,7 +2334,10 @@ async function buildSessionSpawnPlan(
     resolution.pathAdditions,
   )
   if (!connectSessionId && shouldProvisionCliSkills('copilot', environment as NodeJS.ProcessEnv)) {
-    await provisionPrWorkflowSkillsForCli('copilot', bundledPrWorkflows().tools, environment as NodeJS.ProcessEnv).catch(async (error) => {
+    await provisionPrWorkflowSkillsForCli('copilot', bundledPrWorkflows().tools, environment as NodeJS.ProcessEnv).then(() => {
+      skillProvisioningFailed.delete('copilot')
+    }, async (error) => {
+      skillProvisioningFailed.set('copilot', String(error))
       await writeAppLog(`Could not provision PR workflow skills for Copilot CLI: ${String(error)}`).catch(() => {})
     })
   }
@@ -2532,6 +2536,9 @@ function wireSessionEvents(id: string, session: PtySession): void {
   if (wiredTab && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
     cliQuotaService?.noteRegularTabOpened(wiredTab.cli ?? 'copilot')
   }
+  // Each new process of another CLI starts with an empty prompt and no trust screen seen yet.
+  if (wiredTab?.cli) otherCliInput.set(id, { session, draft: new PromptDraft(), trust: new TrustScreenTracker() })
+  else otherCliInput.delete(id)
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
     deliveryGrants.delete(id)
@@ -2628,6 +2635,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
   })
   session.on('log', (chunk: string) => {
     sessionLastOutputAt.set(id, Date.now())
+    const otherInput = otherCliInput.get(id)
+    if (otherInput?.session === session) otherInput.trust.noteOutput(chunk)
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
     sessionOutputSequences.set(id, sequence)
     tabsState = touchTab(tabsState, id)
@@ -3093,7 +3102,10 @@ async function otherCliLaunchResolution(cli: OtherCli): Promise<AgentCliResoluti
     const prWorkflows = bundledPrWorkflows()
     await mkdir(prWorkflows.state, { recursive: true, mode: 0o700 }).catch(() => {})
     if (shouldProvisionCliSkills(cli, process.env)) {
-      await provisionPrWorkflowSkillsForCli(cli, prWorkflows.tools, process.env).catch(async (error) => {
+      await provisionPrWorkflowSkillsForCli(cli, prWorkflows.tools, process.env).then(() => {
+        skillProvisioningFailed.delete(cli)
+      }, async (error) => {
+        skillProvisioningFailed.set(cli, String(error))
         await writeAppLog(`Could not provision PR workflow skills for ${sessionCliLabel(cli)}: ${String(error)}`).catch(() => {})
       })
     }
@@ -3742,6 +3754,13 @@ const terminalSizes = new Map<string, { cols: number; rows: number }>()
 /** Where each tab's session keeps its name, the prompt-draft state of its terminal, and the name last read from it. */
 const sessionNameRoots = new Map<string, string>()
 const promptDrafts = new Map<string, PromptDraft>()
+/**
+ * Another CLI's prompt box and startup trust screen, for the skills picker only. Kept apart from `promptDrafts` so nothing
+ * that acts on Copilot drafts (the Git cursor context, tasks, renames) starts acting on these tabs.
+ */
+const otherCliInput = new Map<string, { session: PtySession; draft: PromptDraft; trust: TrustScreenTracker }>()
+/** CLIs whose last skills provisioning failed; a later success clears the entry. */
+const skillProvisioningFailed = new Map<SessionCli, string>()
 const copilotNames = new Map<string, { sessionId: string; mtimeMs: number; value: CopilotSessionName | null }>()
 const renamesSent = new Map<string, { title: string; at: number }>()
 /**
@@ -3810,6 +3829,7 @@ function forgetSessionName(tabId: string): void {
   cancelHeldInput(tabId)
   sessionNameRoots.delete(tabId)
   promptDrafts.delete(tabId)
+  otherCliInput.delete(tabId)
   copilotNames.delete(tabId)
   renamesSent.delete(tabId)
 }
@@ -10235,8 +10255,82 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
     return { gitCursorContextAttached: true }
   }
   promptDrafts.get(tabId)?.note(data, Date.now(), sessionDialogMayBeOpen(tabId))
+  noteOtherCliInput(tabId, data)
   managedTabs.get(tabId)?.session.write(data)
   return { gitCursorContextAttached: false }
+})
+
+/** Keys for another CLI's tab, for the skills picker's view of its prompt box and trust screen. Copilot's dialog hints mean
+ * nothing there. */
+function noteOtherCliInput(tabId: string, data: string): void {
+  const input = otherCliInput.get(tabId)
+  if (!input || managedTabs.get(tabId)?.session !== input.session) return
+  input.draft.note(data, Date.now(), false)
+  input.trust.noteInput(data)
+}
+
+/**
+ * Put a bundled skill's invocation in one session's prompt box, never submitting it. Everything is checked again here, after
+ * the only asynchronous read, right before the bytes go to that session's own process.
+ */
+async function insertBundledSkill(event: IpcMainInvokeEvent, tabId: string, skill: PrWorkflowSkillName, options: SkillInsertOptions): Promise<SkillInsertDecision> {
+  const before = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const beforeSession = managedTabs.get(tabId)?.session
+  if (!before || !beforeSession) return { ok: false, reason: 'This session is not running. Start or resume it to insert a skill.' }
+  // Claude records the folders it trusts: a trusted one shows no trust screen, so the screen check is skipped. A folder not
+  // found there may still be trusted (a parent of it, say), so this never refuses by itself.
+  let claudeTrusted = false
+  if (before.cli === 'claude') {
+    const profilePath = desktopConfig.profiles.find(profile => profile.id === before.workspaceProfileId)?.path
+    claudeTrusted = await claudeProjectTrusted([before.sessionCwd, before.launchWorktreePath, profilePath]).catch(() => false)
+  }
+  const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  if (!tab || !session || session !== beforeSession || tab.lastSessionId !== before.lastSessionId || session.lastSessionId !== tab.lastSessionId) {
+    return { ok: false, reason: 'This session changed. Try again.' }
+  }
+  if (!ownsSessionTerminal(event, tabId)) return { ok: false, reason: 'This session’s terminal is not in this window.' }
+  const otherInput = tab.cli ? otherCliInput.get(tabId) : undefined
+  if (tab.cli && otherInput?.session !== session) return { ok: false, reason: 'This session is starting. Wait for its prompt.' }
+  const draft = tab.cli ? otherInput?.draft : promptDrafts.get(tabId)
+  const decision = skillInsertDecision({
+    cli: tab.cli,
+    remote: tab.remote,
+    sideChat: tab.sideChat === true,
+    reviewer: Boolean(tab.tempReviewer || tab.reviewer),
+    status: tab.status,
+    preset: tab.sessionPermissionPreset,
+    provisioningFailed: skillProvisioningFailed.has(tab.cli ?? 'copilot'),
+    transitionPending: inputTransitionPending(tabId),
+    typing: heldInput.has(tabId),
+    dialog: !tab.cli && sessionDialogMayBeOpen(tabId),
+    picker: !tab.cli && draft?.beforeFirstEnter === true,
+    trustScreen: Boolean(tab.cli && !claudeTrusted && otherInput?.trust.blocked()),
+    // Its prompt not confirmed by the person: it may still be loading, where the keys are dropped. Asked once per process.
+    startupUnconfirmed: Boolean(tab.cli && !otherInput?.trust.startupConfirmed),
+    // Another CLI's panels (`/skills`, `/codesearch x`) take typed keys; its screens are not read, so a command counts until Esc.
+    panel: Boolean(tab.cli && draft?.panelMayBeOpen),
+    // No record of the prompt box (it was never set up) is treated as possibly holding text.
+    draft: !draft || !draft.empty,
+  }, skill, options)
+  if (!decision.ok) return decision
+  // The person saw the prompt showing: the guesses that it might not be are dropped.
+  if (options.promptConfirmed && otherInput) {
+    otherInput.trust.promptConfirmed()
+    otherInput.draft.promptConfirmed()
+  }
+  const data = session.bracketedPaste ? taskPasteSequence(decision.text) : decision.text
+  draft?.note(data, Date.now(), false)
+  session.write(data)
+  return decision
+}
+
+ipcMain.handle('desktop:insert-skill', (event, tabId: unknown, skill: unknown, promptConfirmed: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string' || !isPrWorkflowSkillName(skill) || (promptConfirmed !== undefined && typeof promptConfirmed !== 'boolean')) {
+    throw new Error('Invalid skill insert')
+  }
+  return insertBundledSkill(event, tabId, skill, { promptConfirmed: promptConfirmed === true })
 })
 ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown): void => {
   assertTrustedIpcSender(event)

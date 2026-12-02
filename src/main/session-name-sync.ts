@@ -1,6 +1,7 @@
 import { readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isValidSessionId } from './session-id.js'
+import { isPrWorkflowSkillName } from './bundled-skills.js'
 
 /**
  * Keeps a tab's title and its Copilot session's name in step. Copilot keeps the name only in
@@ -89,6 +90,17 @@ export class PromptDraft {
   private pickerShowing: boolean
   private commandSubmitted = false
   /**
+   * A `/command` other than a bundled skill went in (or text not known that may have been one), which may have opened a panel
+   * that has the keys, with or without arguments. Kept apart from `commandSubmitted`: an Enter inside the panel (a setting
+   * toggled, an item opened), or text and an Enter (a search, a note), leaves it up, so only Esc or Ctrl+C clears it, or the
+   * person confirming that the prompt is showing.
+   */
+  private panelOpen = false
+  /** The first key typed into the empty box since the last Enter: `/` or something else; `unknown` after a recall, or a `/`
+   * typed after the caret moved (it may have gone to the start). Survives caret moves, which leave `contextText` unknown. */
+  private lineStart: 'none' | 'slash' | 'other' | 'unknown' = 'none'
+  private caretMoved = false
+  /**
    * What each submission not yet recorded by the session said, oldest first; null where that is not known. The session records
    * prompts in the order they were sent, so a record belongs to the oldest of these that may have its text, and the ones before
    * it got none (a command that opened a dialog, say). A command still waiting here behind an identical one, or behind one whose
@@ -154,6 +166,16 @@ export class PromptDraft {
       this.commandEntry = null
       // What it submitted is not known when the caret moved: that may have been a command too.
       this.commandSubmitted = last === '\r' && !text.startsWith('\x1b[200~[meeting ') && (before === null || (before + text).trimStart().startsWith('/'))
+      const sentText = sentNothing ? '' : before === null ? null : (before + prefix).replace(/\x1b\[20[01]~/g, '').trim()
+      // Text whose caret moved is not known, but its first key is: it was a command only if that was "/" (or a recall).
+      const mayBeCommand = sentText === null
+        ? this.lineStart !== 'other'
+        : sentText.startsWith('/') && !isPrWorkflowSkillName(sentText.slice(1).split(/\s/)[0] ?? '')
+      if (last === '\x03') this.panelOpen = false
+      else if (mayBeCommand) this.panelOpen = true
+      // Anything else leaves a panel as it was: an Enter, or text and an Enter, may have gone to the panel itself.
+      this.lineStart = 'none'
+      this.caretMoved = false
       if (last === '\r' && !toDialog) {
         const submitted = sentNothing ? '' : before !== null && !/[\x00-\x1f\x7f]/.test(prefix) ? recordedText(before + prefix) : null
         // An empty box sends nothing to record.
@@ -172,9 +194,38 @@ export class PromptDraft {
       this.recallUnderHints = false
     } else {
       if (!NO_TEXT_KEYS.test(text) && !RECALL_KEYS.test(text)) this.typedSinceEnter = true
+      this.noteLineStart(text)
       this.noteContent(text, dialogShown)
+      if (this.content === 'empty') { this.lineStart = 'none'; this.caretMoved = false }
     }
     if (last === '\r') this.pickerShowing = false
+  }
+
+  /**
+   * The first key stays known only while nothing could have changed the start of the line: keys typed at its end, and
+   * Backspace there while the count of characters is known (deleting them all empties the box, which starts afresh). Once
+   * the caret moved, a "/" typed or anything deleted may have put one at the start or exposed one; so may Ctrl+U or Ctrl+W
+   * (which can clear the line), or Backspace when the count is lost.
+   */
+  private noteLineStart(text: string): void {
+    if (/^\x1b+$/.test(text) || this.lineStart === 'unknown') return
+    if (RECALL_KEYS.test(text)) { if (this.lineStart === 'none') this.lineStart = 'unknown'; return }
+    if (NO_TEXT_KEYS.test(text)) { if (this.lineStart !== 'none') this.caretMoved = true; return }
+    const typed = text.replace(/\x1b\[20[01]~/g, '')
+    if (this.lineStart === 'none') {
+      const first = /[^\s\x00-\x1f\x7f]/.exec(typed.replace(/\x1b\[[\d;]*[~A-Za-z]/g, ''))?.[0]
+      if (!first) return
+      this.lineStart = first === '/' ? 'slash' : 'other'
+    }
+    const deletes = /[\x7f\b]|\x1b\[3~/.test(typed)
+    // Any control key (Ctrl+A, Ctrl+D, Ctrl+U, Ctrl+W...) may move the caret or delete at the start: the start is unknown.
+    const controlKey = /[\x00-\x07\x0b-\x1a\x1c-\x1f]/.test(typed)
+    if (controlKey || (deletes && (this.caretMoved || this.typedChars === null)) || (this.caretMoved && typed.includes('/'))) {
+      this.lineStart = 'unknown'
+      return
+    }
+    // An escape sequence other than Delete (an arrow in a paste, say) may move the caret.
+    if (/\x1b/.test(typed.replace(/\x1b\[3~/g, ''))) this.caretMoved = true
   }
 
   private noteContent(text: string, dialogShown: boolean): void {
@@ -224,6 +275,13 @@ export class PromptDraft {
   /** A command went in last, which may have opened a dialog that takes the keys meant for the prompt. */
   get afterCommand(): boolean { return this.commandSubmitted }
 
+  /** A `/command` (or text not known that may have been one) went in that may have opened a panel that has the keys, and no
+   * Esc or Ctrl+C has gone in since. */
+  get panelMayBeOpen(): boolean { return this.panelOpen }
+
+  /** The person confirmed the CLI's prompt is showing, so no panel is open. */
+  promptConfirmed(): void { this.panelOpen = false }
+
   /** The desktop typed that command itself, and it is known to open no dialog. */
   commandOpensNoDialog(): void { this.clearCommand() }
 
@@ -250,6 +308,7 @@ export class PromptDraft {
 
   private clearCommand(): void {
     this.commandSubmitted = false
+    this.panelOpen = false
     this.commandEntry = null
     this.recallUnderHints = false
   }
