@@ -76,7 +76,14 @@ const ready: SkillInsertState = {
 }
 
 test('the insert decision refuses every state where the prompt cannot take the invocation', () => {
-  assert.deepEqual(skillInsertDecision(ready, 'review-pr'), { ok: true, text: '/review-pr ' })
+  assert.deepEqual(skillInsertDecision(ready, 'review-pr', { promptConfirmed: true }), { ok: true, text: '/review-pr ' })
+  // Copilot's startup folder-trust screen is not read: every insert waits for the person to confirm, Copilot included.
+  const copilot = skillInsertDecision(ready, 'review-pr')
+  assert.equal(copilot.ok, false)
+  if (!copilot.ok) {
+    assert.match(copilot.reason, /Check that the Copilot CLI prompt is showing \(not a trust screen/)
+    assert.equal(copilot.overridable, true)
+  }
   const refusals: Array<[Partial<SkillInsertState>, RegExp]> = [
     [{ remote: true }, /cannot run/],
     [{ sideChat: true }, /cannot run/],
@@ -99,8 +106,8 @@ test('the insert decision refuses every state where the prompt cannot take the i
 })
 
 test('drafts: Copilot and Codex insert after a space, Claude and Antigravity refuse and keep the text', () => {
-  assert.deepEqual(skillInsertDecision({ ...ready, draft: true }, 'fix-pr'), { ok: true, text: ' /fix-pr ' })
   const seen = { promptConfirmed: true }
+  assert.deepEqual(skillInsertDecision({ ...ready, draft: true }, 'fix-pr', seen), { ok: true, text: ' /fix-pr ' })
   assert.deepEqual(skillInsertDecision({ ...ready, cli: 'codex', draft: true }, 'fix-pr', seen), { ok: true, text: ' $fix-pr ' })
   assert.deepEqual(skillInsertDecision({ ...ready, cli: 'codex' }, 'fix-pr', seen), { ok: true, text: '$fix-pr ' })
   for (const cli of ['claude', 'antigravity'] as const) {
@@ -119,7 +126,7 @@ test('other CLIs: Copilot-only signals are ignored, the trust screen is not', ()
   const unseen = skillInsertDecision({ ...ready, cli: 'codex' }, 'review-pr')
   assert.equal(unseen.ok, false)
   if (!unseen.ok) {
-    assert.match(unseen.reason, /Desktop cannot see Codex CLI's screen\. Check that its prompt is showing \(not an approval/)
+    assert.match(unseen.reason, /Check that the Codex CLI prompt is showing \(not a trust screen, an approval/)
     assert.equal(unseen.overridable, true)
   }
   // Hard refusals stay hard, confirmed or not.
@@ -147,7 +154,7 @@ test('other CLIs: Copilot-only signals are ignored, the trust screen is not', ()
   const draft = skillInsertDecision({ ...ready, cli: 'antigravity', panel: true, draft: true }, 'review-pr', { promptConfirmed: true })
   assert.equal(draft.ok, false)
   if (!draft.ok) assert.equal(draft.overridable, undefined)
-  assert.equal(skillInsertDecision({ ...ready, panel: true }, 'review-pr').ok, true)
+  assert.equal(skillInsertDecision({ ...ready, panel: true }, 'review-pr', { promptConfirmed: true }).ok, true)
 })
 
 test('trust prompts are recognised through terminal control sequences', () => {
@@ -298,8 +305,8 @@ test('other CLIs: before their prompt was seen, an insert is refused but may be 
     assert.equal(starting.overridable, true)
   }
   assert.equal(skillInsertDecision({ ...ready, cli: 'antigravity', startupUnconfirmed: true }, 'review-pr', { promptConfirmed: true }).ok, true)
-  // Copilot's own startup is read from its screen.
-  assert.equal(skillInsertDecision({ ...ready, startupUnconfirmed: true }, 'review-pr').ok, true)
+  // Copilot asks too, but its reason does not claim a startup Desktop does not track for it.
+  assert.equal(skillInsertDecision({ ...ready, startupUnconfirmed: true }, 'review-pr', { promptConfirmed: true }).ok, true)
   const tracker = new TrustScreenTracker(250)
   tracker.noteOutput('Loading the workspace...\r\n', 1_000)
   assert.equal(tracker.startupConfirmed, false, 'loading')

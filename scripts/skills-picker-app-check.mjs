@@ -161,6 +161,14 @@ function startRepl() {
     const results = {}
 
     await until('!!document.querySelector(".xterm")', 'first session', 60_000)
+    // Copilot CLI asks too: its startup folder-trust screen is not read, so nothing goes in until the person confirms.
+    const copilotTab = await tabWhere(tab => !tab.cli && tab.status === 'running' && tab.processId, 'Copilot runs', 60_000)
+    await delay(1000)
+    const copilot = await insert(copilotTab.id, 'review-pr')
+    assert.equal(copilot.ok, false)
+    assert.equal(copilot.overridable, true, copilot.reason)
+    assert.match(copilot.reason, /Check that the Copilot CLI prompt is showing/)
+    results.copilotAsks = copilot.reason
     process.env.NODE_REPL_EXTERNAL_MODULE = process.env.CLI_TRUST_MODULE
     process.env.CLI_LOADING_MS = '5000'
     // Two Antigravity (REPL fixture) tabs. Tab one gets an Enter, and text with an Enter, while it is still loading: neither

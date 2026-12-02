@@ -120,9 +120,10 @@ export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSki
   if (state.draft && state.cli && SLASH_AT_START_CLIS.includes(state.cli)) {
     return { ok: false, reason: `Send or clear the text in this prompt first (Ctrl+C clears it): ${label} recognises ${invocation.trim()} only at the start of a prompt.` }
   }
-  // Desktop cannot see another CLI's screen: a trust screen, a panel, an approval or a loading screen may have the keys.
-  // So every insert there waits for the person to confirm its prompt is showing; the reason names what may be in the way.
-  if (state.cli && !options.promptConfirmed) {
+  // Desktop cannot fully see a session's screen: a trust screen, a panel, an approval or a loading screen may have the keys.
+  // So every insert waits for the person to confirm the prompt is showing; the reason names what may be in the way.
+  // Copilot's screen is read only in part (its startup folder-trust screen is not), so it asks too.
+  if (!options.promptConfirmed) {
     const reason = state.trustScreen
       ? `${label} may be asking whether to trust this folder. Answer it in the terminal first, or, if its prompt is showing, choose Insert.`
       : state.startupUnconfirmed
@@ -130,7 +131,7 @@ export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSki
         // Esc is offered only for an open panel: in a session with a turn running, it would stop the turn.
         : state.panel
           ? `A /command may have opened a panel in ${label}. If one is open, close it with Esc first; if its prompt is showing, choose Insert.`
-          : `Desktop cannot see ${label}'s screen. Check that its prompt is showing (not an approval, a panel or a dialog), then choose Insert.`
+          : `Check that the ${label} prompt is showing (not a trust screen, an approval, a panel or a dialog), then choose Insert.`
     return { ok: false, overridable: true, reason }
   }
   return { ok: true, text: state.draft ? ` ${invocation}` : invocation }

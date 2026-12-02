@@ -229,11 +229,11 @@ It is never sent: add your input and press Enter.
   and Antigravity CLI recognise a `/` skill only at the start of the prompt, so while their prompt may hold text the
   menu asks you to send or clear it first (Ctrl+C clears it).
 - Nothing is inserted into a session that is not running, is restarting, waits for an approval, or shows a dialog or
-  the resume picker. Desktop reads Copilot CLI's screen, but not another CLI's: there a trust screen, a panel, an
-  approval or a loading screen could take the keys. So for Claude Code, Codex CLI and Antigravity CLI every insert asks
-  you to confirm that the prompt is showing (**Insert**), naming what may be in the way when Desktop has a reason to
-  think so, such as a `/command` that may have opened a panel (close it with Esc). Restricted (read-only) Copilot
-  sessions cannot run the skills, and side chats, remote sessions and reviewer tabs have no menu.
+  the resume picker. Desktop cannot see everything on a CLI's screen (a startup trust screen, a panel, an approval or a
+  loading screen could take the keys), so every insert asks you to confirm that the prompt is showing (**Insert**),
+  naming what may be in the way when Desktop has a reason to think so, such as a `/command` that may have opened a panel
+  (close it with Esc). Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions and
+  reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 
 ## Session windows
