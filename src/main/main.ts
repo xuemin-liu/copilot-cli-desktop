@@ -7069,6 +7069,8 @@ async function advanceGroupTempReviewers(
                 if (!seatReceiptPath) return 'relaunch'
                 const seatStateDir = join(area.helper, 'pr-state')
                 // A brief that could not be written would leave the tab reading the previous round's: relaunch instead.
+                // One reading of the deferral setting, so the prompt below says what the brief it points at says.
+                const deferralRounds = minorDeferralRounds(desktopConfig)
                 const briefWritten = await writeFile(join(area.helper, 'reviewer-brief.md'), buildReviewerBrief({
                   tag: seat.tag,
                   repository: group.repository,
@@ -7086,7 +7088,7 @@ async function advanceGroupTempReviewers(
                   roundHistory: group.roundHistory,
                   forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
                   seatReceiptConfigPath: seatReceiptPath,
-                  minorDeferralRounds: minorDeferralRounds(desktopConfig),
+                  minorDeferralRounds: deferralRounds,
                 }), { encoding: 'utf8', mode: 0o600 }).then(() => true, () => false)
                 if (!briefWritten) return owned() ? 'relaunch' : 'stale'
                 if (!owned() || seat.area !== area || !seat.tabId) return owned() ? 'relaunch' : 'stale'
@@ -7100,8 +7102,8 @@ async function advanceGroupTempReviewers(
                 startTempSeatRoundTimer(group, seat)
                 // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
                 // the minor-finding deferral it describes now applies.
-                const deferralNote = minorDeferralActive(minorDeferralRounds(desktopConfig), targetRound)
-                  ? ' Deferring minor findings is active from this round: follow its section in the brief.'
+                const deferralNote = minorDeferralActive(deferralRounds, targetRound)
+                  ? ' Deferring minor findings is active in this round: follow its section in the brief.'
                   : ''
                 const sent = sendSessionTask(
                   seat.tabId,
@@ -7688,7 +7690,7 @@ function meetingStatus(partyId: string): string {
   const view = current ? meetingHub.views().find((meeting) => meeting.id === current.id) : undefined
   if (!view) return 'You are not in an open meeting.'
   const rounds = view.round > view.maxRounds
-    ? `round ${view.round}, a close vote past the limit of ${view.maxRounds}`
+    ? `round ${view.round}, ${view.vote ? 'a close vote ' : ''}past the limit of ${view.maxRounds}`
     : `round ${view.round} of at most ${view.maxRounds}`
   return `Meeting ${view.id}: you are the ${current!.role}; ${rounds}, ${view.stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} reviewer(s). ${meetingWaitingOn(view, partyId)}`
 }

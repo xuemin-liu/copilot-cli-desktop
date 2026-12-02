@@ -579,10 +579,11 @@ class AgyStub {
     await ui('window.copilotDesktop.openSettings()')
     const deferralSettings = await until('Settings to open for deferral', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
     const dui = (code) => deferralSettings.webContents.executeJavaScript(code)
-    const deferralBox = `[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Allow minor findings to be deferred after'))`
+    const deferralBox = `[...document.querySelectorAll('.settings-row')].find(row => row.textContent.includes('Allow minor findings to be deferred after'))`
     await until('the deferral setting to render', () => dui(`Boolean(${deferralBox})`))
     assert.equal(await dui(`${deferralBox}.querySelector('input[type=checkbox]').checked`), false, 'off by default')
     assert.equal(await dui(`${deferralBox}.querySelector('input[type=number]').disabled`), true, 'its round field waits for the box')
+    assert.equal(await dui(`Boolean(${deferralBox}.querySelector('input[type=number]').closest('label'))`), false, 'the round field is not part of the checkbox label')
     await dui(`window.copilotDesktopSettings.updatePreferences({ meetingMaxRounds: 2, minorFindingDeferral: true, minorFindingDeferralRounds: 2 })`)
     await until('the deferral setting to persist', async () => {
       const config = await readDesktopConfig(configPath)

@@ -1481,6 +1481,12 @@ button:disabled {
   width: 64px;
 }
 
+.settings-row-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .profile-row {
   display: flex;
   align-items: center;

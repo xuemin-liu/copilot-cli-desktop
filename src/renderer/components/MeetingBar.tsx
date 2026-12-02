@@ -57,11 +57,13 @@ function GuestQuietNote({ contact, now }: { contact: GuestContact; now: number }
 }
 
 /** Where the meeting stands, in a few words. */
-/** "round 3 of 6"; a close vote let past the round limit (minor-finding deferral) says so instead of "round 7 of 6". */
-export function meetingRoundLabel(meeting: Pick<MeetingView, 'round' | 'maxRounds'>): string {
-  return meeting.round > meeting.maxRounds
-    ? `round ${meeting.round}, a close vote past the ${meeting.maxRounds}-round limit`
-    : `round ${meeting.round} of ${meeting.maxRounds}`
+/**
+ * "round 3 of 6". Past the round limit (a close vote let through by minor-finding deferral, or rounds the person allowed
+ * beyond the highest limit) it says so instead of "round 7 of 6", and calls it a close vote only when it is one.
+ */
+export function meetingRoundLabel(meeting: Pick<MeetingView, 'round' | 'maxRounds' | 'vote'>): string {
+  if (meeting.round <= meeting.maxRounds) return `round ${meeting.round} of ${meeting.maxRounds}`
+  return `round ${meeting.round}, ${meeting.vote ? 'a close vote ' : ''}past the ${meeting.maxRounds}-round limit`
 }
 
 export function meetingStageLabel(meeting: MeetingView, titleOf: (tabId: string) => string): string {

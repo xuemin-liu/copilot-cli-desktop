@@ -1234,13 +1234,16 @@ export function SettingsApp(): JSX.Element | null {
           as opened by your GitHub account, for a repository that has repo-local CLI or MCP configuration (hooks among it),
           and when the desktop could not read what the pull request changes.
         </p>
-        <label className="settings-row">
-          <input
-            type="checkbox"
-            checked={snapshot.minorFindingDeferral}
-            onChange={(event) => updatePreference({ minorFindingDeferral: event.target.checked })}
-          />
-          Allow minor findings to be deferred after
+        {/* Only the checkbox and its text are its label: a click by the round field must not toggle the setting. */}
+        <div className="settings-row settings-deferral-row">
+          <label className="settings-row-label">
+            <input
+              type="checkbox"
+              checked={snapshot.minorFindingDeferral}
+              onChange={(event) => updatePreference({ minorFindingDeferral: event.target.checked })}
+            />
+            Allow minor findings to be deferred after
+          </label>
           <input
             key={snapshot.minorFindingDeferralRounds}
             className="settings-inline-number"
@@ -1259,8 +1262,8 @@ export function SettingsApp(): JSX.Element | null {
               if (rounds !== snapshot.minorFindingDeferralRounds) updatePreference({ minorFindingDeferralRounds: rounds })
             }}
           />
-          rounds
-        </label>
+          <span>rounds</span>
+        </div>
         <p className="settings-disclaimer">
           Off by default. When on, from that review round of a pull request review or a review meeting, reviewers may record
           minor points (cosmetic, naming, readability, small cleanups) as follow-ups instead of holding the review open for
