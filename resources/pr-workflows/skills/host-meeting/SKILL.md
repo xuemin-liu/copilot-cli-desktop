@@ -13,6 +13,8 @@ Prepare a short topic and opening post from the material the person wants to dis
 - **With meeting tools:** Call `meeting_start` with `topic`, `post`, the absolute project `folder`, and `reviewers: false`. Add `changes: true` when the meeting needs the uncommitted patch. If starting is pending, tell the person what it is waiting for and call `meeting_next` for the result.
 - **With the Desktop shell helper:** Save the opening post as a Markdown file. Run `& $env:COPILOT_DESKTOP_MEETING_HELPER start -Topic "<topic>" -File "<file>"` in PowerShell, or `sh "$COPILOT_DESKTOP_MEETING_HELPER" start -Topic "<topic>" -File "<file>"` on macOS or Linux. Add `-Changes` when the meeting needs the uncommitted patch. This starts a meeting for manually joining attendees.
 
+If this session has neither the meeting tools nor the shell helper, tell the person to use a running Copilot CLI Desktop session or connect the meeting tools to this session.
+
 Use these manual start options for this skill. When the person asks Desktop to start its configured hidden reviewers, use `review-meeting`.
 
 Share the meeting ID in the start result. Tell attendees to type `join meeting <id>` in a running Copilot Desktop session or an agent session with the meeting tools. The host can use **Add session…** on the meeting bar. For outside agents without the tools, use **Invite outside agent…** on that bar.

@@ -98,6 +98,10 @@ export async function runMeetingCheck() {
       return value?.stage === 'waiting' && value.host.sessionId ? value : null
     }, 'meeting saved with its host\'s session id')
     assert.equal(saved.host.sessionId, (await state()).tabs.find(tab => tab.id === host.id).lastSessionId)
+    const historyPath = join(process.env.COPILOT_HOME, 'session-state', saved.host.sessionId, 'events.jsonl')
+    const history = await readFile(historyPath, 'utf8')
+    const events = history.trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(events.some(event => event.type === 'skill.invoked' && event.data?.name === 'host-meeting'), 'Copilot loaded the host-meeting skill')
 
     // The person invites an outside agent; it is used only after the restart, so the seat must survive it.
     const savedClipboard = await clipboard.readText()
