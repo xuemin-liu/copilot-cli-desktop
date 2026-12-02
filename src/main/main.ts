@@ -8966,6 +8966,8 @@ async function updateWorkspaceProfile(
   const desktopReviewers = () => profile.general ? [] : desktopConfig.reviewerEntries
   // The list this workspace will start: its own while the override is on (even empty), else the global one.
   const usedReviewers = (): { entries: readonly ReviewerEntry[]; label?: string } => {
+    // The General workspace never starts hidden reviewers, so no list of its own or the global one is checked for it.
+    if (profile.general) return { entries: [] }
     const next = nextReviewers()
     const override = next === null ? profile.reviewerOverride === true : next !== 'clear' && next.override
     if (!override) return { entries: desktopReviewers(), label: 'the Desktop list' }

@@ -541,8 +541,9 @@ function WorkspaceProfileEditor({
                 defaultResumeMode,
                 nextLaunch,
                 Object.keys(nextOtherCli).length > 0 ? nextOtherCli : undefined,
-                savedOwnReviewers ?? undefined,
-                reviewerOverride,
+                // General has no reviewer controls, so its saved reviewer fields are left as they are.
+                profile.general ? undefined : savedOwnReviewers ?? undefined,
+                profile.general ? undefined : reviewerOverride,
               ).then((next) => {
                 if (savedOwnReviewers) setOwnReviewers((current) => current ?? savedOwnReviewers)
                 if (nextLaunch !== launch) {

@@ -236,6 +236,7 @@ if (!process.versions.electron) {
       const state = ${JSON.stringify(fixtureState)}
       const unsubscribe = () => () => {}
       let saved
+      let savedReviewerFields
       let delaySave = false
       let releaseSave
       contextBridge.exposeInMainWorld('copilotDesktopSettings', {
@@ -245,8 +246,9 @@ if (!process.versions.electron) {
         onMigrationProgress: unsubscribe,
         migrationStatus: async () => ({ recoveryIssues: [], recoveryJournals: [], backups: [], warnings: [], lastImport: null, busy: false, progress: null }),
         usageReport: async () => { throw new Error('Usage is unavailable in this fixture') },
-        updateWorkspaceProfile: async (_id, name, _permission, _resume, launch) => {
+        updateWorkspaceProfile: async (_id, name, _permission, _resume, launch, _otherCli, reviewerEntries, reviewerOverride) => {
           if (!name.trim()) throw new Error('Profile name is required')
+          savedReviewerFields = { id: _id, entriesSent: reviewerEntries !== undefined, overrideSent: reviewerOverride !== undefined }
           if (delaySave) {
             delaySave = false
             await new Promise(resolve => { releaseSave = resolve })
@@ -256,6 +258,7 @@ if (!process.versions.electron) {
           return state
         },
         lastSavedLaunch: () => saved,
+        lastSavedReviewerFields: () => savedReviewerFields,
         delayNextSave: () => { delaySave = true },
         isSavePending: () => Boolean(releaseSave),
         finishSave: () => releaseSave(),
@@ -282,6 +285,10 @@ if (!process.versions.electron) {
       { general: false, overrideSwitch: true, usesGlobal: true },
       { general: true, overrideSwitch: false, usesGlobal: false },
     ], 'the General workspace says hidden reviewers start from project workspaces instead of offering a list')
+    // Saving General's other settings sends no reviewer fields, so nothing hidden is checked or written for it.
+    await fixtureUi(`[...[...document.querySelectorAll('.settings-card')].find(card => card.querySelector('.reviewer-settings-general')).querySelectorAll('button')].find(button => button.textContent.trim() === 'Save profile').click()`)
+    for (let attempt = 0; attempt < 100 && (await fixtureUi('window.copilotDesktopSettings.lastSavedReviewerFields()'))?.id !== 'general-fixture'; attempt++) await delay(50)
+    assert.deepEqual(await fixtureUi('window.copilotDesktopSettings.lastSavedReviewerFields()'), { id: 'general-fixture', entriesSent: false, overrideSent: false })
     await selectOption(`${copilotGrid} option[value="high"]`, fixtureUi)
     await selectOption(`${copilotGrid} option[value="--custom-model"]`, fixtureUi)
     const customInput = `${copilotGrid} input[maxlength="200"]`
