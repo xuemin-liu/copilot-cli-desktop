@@ -237,11 +237,11 @@ outcomes of a `confirm`.
 **Attach screenshot** and **Add console errors** in **More browser controls** put context into the session's prompt box. Nothing is
 sent: review the prompt, then press Enter.
 
-- **Camera**: captures the selected page's viewport, masked exactly like an assistant screenshot
+- **Attach screenshot** captures the selected page's viewport, masked exactly like an assistant screenshot
   (form controls, credential-marked elements, frames and canvases are covered), puts the PNG on the
   system clipboard, and attaches it with Copilot's Alt+V shortcut. The clipboard is replaced by the
   image. The Page view must be showing and the window visible.
-- **Console**: adds the page's console errors and warnings (or its latest messages when there are
+- **Add console errors** adds the page's console errors and warnings (or its latest messages when there are
   none) and failed requests (HTTP 400 and above, or a network error) as text. Entries are the
   filtered ones the browser already captured, limited to 25 console lines and 10 requests.
 
