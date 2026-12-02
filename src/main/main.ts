@@ -5467,7 +5467,9 @@ async function startTempReviewersFlow(options: {
   if (busyMeeting) {
     return { ok: false, message: `${options.profile.name} is already running hidden reviewers for meeting ${busyMeeting.meetingId}. Stop them first.` }
   }
-  if (emptyOverride) return { ok: false, message: emptyOverride }
+  // Checked again with the list it guards: Settings can have changed while the revisions above were looked up.
+  const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
+  if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
   const { entries } = workspaceReviewerList(options.profile, desktopConfig.reviewerEntries)
   const clis = entries.map((entry) => entry.cli)
   const allowAll = desktopConfig.reviewerAllowAll
