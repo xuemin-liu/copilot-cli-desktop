@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
-import type { BrowserCertificateWarning, BrowserDebugState } from '../../main/browser-debug-types.js'
+import { flushSync } from 'react-dom'
+import type { BrowserCertificateWarning, BrowserDebugState, BrowserViewMode } from '../../main/browser-debug-types.js'
 import { certificateCanProceed, certificateProblem } from '../../main/browser-certificates.js'
 import { errorMessage } from '../errors.js'
 import { BrowserActivity } from './BrowserActivity.js'
@@ -17,6 +18,10 @@ const EMPTY_BROWSER: BrowserDebugState = {
   url: '', loading: false, canGoBack: false, canGoForward: false,
   devtools: false, error: null, console: [], network: [], sitePermissions: [], history: [],
 }
+const BROWSER_VIEWS = {
+  page: 'Page', console: 'Console', network: 'Network', devtools: 'DevTools / Overrides', activity: 'Activity',
+} satisfies Record<BrowserViewMode, string>
+const BROWSER_VIEW_NAMES = Object.keys(BROWSER_VIEWS) as BrowserViewMode[]
 
 /** A popup window's error, named after its page here: the main process keeps titles out of the error itself. */
 function shownError(state: BrowserDebugState): string | null {
@@ -69,7 +74,12 @@ export function deliverBrowserPrompt(options: {
   return { ok: true, notice: options.done }
 }
 
-export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null }: { tabId: string; obscured: boolean; active: boolean; unloaded?: boolean; sessionTitle?: string; independent?: boolean; promptTargetId?: string | null }): JSX.Element {
+export function BrowserPanel({
+  tabId, obscured, active, unloaded = false, sessionTitle = 'Browser', independent = false, promptTargetId = null, dock,
+}: {
+  tabId: string; obscured: boolean; active: boolean; unloaded?: boolean; sessionTitle?: string; independent?: boolean
+  promptTargetId?: string | null; dock?: { openInWindow: () => void; settings: JSX.Element }
+}): JSX.Element {
   const [state, setState] = useState(EMPTY_BROWSER)
   const [url, setUrl] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -81,11 +91,16 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const findInput = useRef<HTMLInputElement>(null)
+  const [controlsOpen, setControlsOpen] = useState(false)
+  const controlsButton = useRef<HTMLButtonElement>(null)
+  const controls = useRef<HTMLDivElement>(null)
+  const controlsId = `browser-controls-${tabId}`
   const [notice, setNotice] = useState<string | null>(null)
   const [hiddenNotice, setHiddenNotice] = useState<string | null>(null)
   const initialized = useRef<Promise<BrowserDebugState> | null>(null)
   const [ready, setReady] = useState(false)
   const lastBounds = useRef<string>('null')
+  const fitViewport = useRef<(() => Promise<void>) | null>(null)
   const surfaceVisible = active && !obscured
   const wasVisible = useRef(false)
   const latest = useRef({ state, picking, sessionTitle })
@@ -140,6 +155,7 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
       .catch(error => { if (!disposed) setError(errorMessage(error)) })
     return () => { disposed = true; clearTimeout(timer) }
   }, [tabId, active, unloaded])
+  useEffect(() => { if (!active) setControlsOpen(false) }, [active])
   useLayoutEffect(() => {
     if (wasVisible.current && !surfaceVisible) {
       const current = latest.current
@@ -152,22 +168,25 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
     const element = viewport.current
     if (!element) return
     let disposed = false
-    const resize = (): void => {
-      if (disposed) return
+    const updateBounds = async (force = false): Promise<void> => {
       const b = element.getBoundingClientRect()
       const bounds = ready && surfaceVisible && b.width > 0 && b.height > 0 ? { x: b.x, y: b.y, width: b.width, height: b.height } : null
       const signature = JSON.stringify(bounds)
-      if (signature === lastBounds.current) return
+      if (disposed || (!force && signature === lastBounds.current)) return
       lastBounds.current = signature
-      void window.copilotDesktop.browserBounds(tabId, bounds).catch(error => {
+      try { await window.copilotDesktop.browserBounds(tabId, bounds) }
+      catch (error) {
         if (!disposed && surfaceVisible) { lastBounds.current = ''; setError(errorMessage(error)) }
-      })
+        if (force) throw error
+      }
     }
+    fitViewport.current = () => updateBounds(true)
+    const resize = (): void => { void updateBounds() }
     const observer = new ResizeObserver(resize)
     observer.observe(element)
     window.addEventListener('resize', resize)
     resize()
-    return () => { disposed = true; observer.disconnect(); window.removeEventListener('resize', resize) }
+    return () => { disposed = true; fitViewport.current = null; observer.disconnect(); window.removeEventListener('resize', resize) }
   }, [tabId, surfaceVisible, ready, error, state.error, state.certificateWarning?.id])
   useLayoutEffect(() => () => {
     if (lastBounds.current !== 'null') {
@@ -214,9 +233,25 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
       if (text) toPrompt({ text }, 'Element added to the prompt box. Review it and press Enter to send.')
     }).catch(error => setError(errorMessage(error))).finally(() => setPicking(false))
   }
+  const closeControls = (): void => {
+    if (controls.current?.contains(document.activeElement)) controlsButton.current?.focus()
+    setControlsOpen(false)
+  }
+  const showView = (view: BrowserViewMode): void => {
+    closeControls()
+    run(window.copilotDesktop.browserAction(tabId, `view:${view}`))
+  }
   const addScreenshot = (): void => {
     setError(null); setNotice(null); setCapturing(true)
-    void window.copilotDesktop.browserScreenshot(tabId).then(result => {
+    const capture = async (): Promise<{ redacted: boolean }> => {
+      if (controlsOpen) {
+        // The disclosure temporarily takes up page space. Capture the restored viewport.
+        flushSync(closeControls)
+        await fitViewport.current?.()
+      }
+      return window.copilotDesktop.browserScreenshot(tabId)
+    }
+    void capture().then(result => {
       toPrompt({ image: true }, `Screenshot placed on the clipboard and attached with Alt+V${result.redacted ? ' (form fields, credential-marked elements, frames and canvases are masked)' : ''}. Review the prompt, then press Enter.`)
     }).catch(error => setError(errorMessage(error))).finally(() => setCapturing(false))
   }
@@ -255,27 +290,53 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
     answer={kind => run(window.copilotDesktop.browserAction(tabId, `certificate-${kind}:${certificate.id}`))} />
   const pageError = certificate?.pageId === (state.errorPageId ?? state.activePageId) ? null : state.error && shownError(state)
   const testingMessage = state.testing?.running ? `Step ${state.testing.step}/${state.testing.total}: ${state.testing.label}` : ''
+  const showingPage = state.view === 'page'
   return <aside className="browser-panel" aria-label="Debug browser" style={{ display: active ? undefined : 'none' }}
-    onKeyDown={event => { if (isShortcutModifier(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f') { event.preventDefault(); openFind() } }}>
+    onKeyDown={event => {
+      if (isShortcutModifier(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f') { event.preventDefault(); openFind() }
+      if (controlsOpen && !picking && event.key === 'Escape' && (controls.current?.contains(event.target as Node) || event.target === controlsButton.current)) {
+        event.preventDefault()
+        closeControls()
+      }
+    }}>
     {hiddenNotice && <p className="browser-notice" role="status">{hiddenNotice} <button type="button" aria-label="Dismiss browser interruption notice" onClick={() => setHiddenNotice(null)}>Dismiss</button></p>}
-    <form className="browser-toolbar" onSubmit={event => { event.preventDefault(); run(window.copilotDesktop.browserNavigate(tabId, url.trim())) }}>
+    <form className="browser-toolbar" onSubmit={event => { event.preventDefault(); closeControls(); run(window.copilotDesktop.browserNavigate(tabId, url.trim())) }}>
       <button type="button" title="Back" aria-label="Browser back" disabled={!state.canGoBack} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'back'))}>←</button>
       <button type="button" title="Forward" aria-label="Browser forward" disabled={!state.canGoForward} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'forward'))}>→</button>
       <button type="button" title="Reload (Shift+click or Ctrl+Shift+R: hard reload that bypasses the cache)" aria-label="Reload browser" aria-keyshortcuts="Control+Shift+R" disabled={!state.url}
         onClick={event => run(window.copilotDesktop.browserAction(tabId, event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload'))}>↻</button>
-      {state.certificateBypass && <span className="browser-not-secure" title="You proceeded past a certificate warning for this site. The warning comes back when the app restarts.">⚠ Not secure</span>}
+      {state.certificateBypass && <span className="browser-not-secure" role="img" aria-label="Not secure"
+        title="Not secure. You proceeded past a certificate warning for this site. The warning comes back when the app restarts.">
+        <span aria-hidden="true">⚠</span><span className="browser-not-secure-text" aria-hidden="true"> Not secure</span>
+      </span>}
       <input ref={urlInput} aria-label="Web app URL" list={`browser-history-${tabId}`} type="text" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} required maxLength={8192} placeholder="localhost:3000 or example.com" value={url} onChange={event => setUrl(event.target.value)} />
-      <button type="submit">Go</button>
+      <button type="submit" aria-label="Go" title="Go to address">↵</button>
       <datalist id={`browser-history-${tabId}`}>{state.history.slice(0, 50).map(address => <option key={address} value={address} />)}</datalist>
-      <button type="button" className="browser-pick" title="Select an element on the page and add it to the prompt (Esc cancels). Shift+click to select several elements and add a comment." aria-label="Select element to add to the prompt"
-        aria-pressed={picking} disabled={!state.url || (state.view !== 'page' && !picking)} onClick={event => pickElement(event.shiftKey)}><PickElementIcon /></button>
-      <button type="button" className="browser-pick" title="Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)" aria-label="Attach screenshot to the prompt"
-        disabled={!state.url || state.view !== 'page' || capturing} onClick={addScreenshot}><ScreenshotIcon /></button>
-      <button type="button" className="browser-pick" title="Add this page's console errors and failed requests to the prompt" aria-label="Add console errors to the prompt"
-        disabled={!state.url} onClick={addConsole}><ConsoleErrorsIcon /></button>
-      <button type="button" className="browser-zoom" aria-label={`Browser zoom ${Math.round(state.zoomFactor * 100)}%, select to reset`} title="Page zoom: Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 or this button resets"
-        onClick={() => run(window.copilotDesktop.browserAction(tabId, 'zoom-reset'))}>{Math.round(state.zoomFactor * 100)}%</button>
+      <button type="button" className="browser-tools-toggle" aria-label={showingPage ? BROWSER_VIEWS.devtools : 'Return to Page'} data-active={!showingPage}
+        title={showingPage ? 'DevTools / Overrides (F12)' : `Return to Page from ${BROWSER_VIEWS[state.view]}`}
+        onClick={() => showView(showingPage ? 'devtools' : 'page')}>{showingPage ? '{ }' : '▣'}</button>
+      {dock && <button type="button" aria-label="Open in window" title="Open in window" onClick={dock.openInWindow}>↗</button>}
+      <button type="button" ref={controlsButton} aria-label="More browser controls" title="More browser controls"
+        aria-expanded={controlsOpen} aria-controls={controlsId} onClick={() => setControlsOpen(open => !open)}>⋯</button>
     </form>
+    <div id={controlsId} ref={controls} className="browser-controls" hidden={!controlsOpen}>
+      <div className="browser-tabs" role="group" aria-label="Browser views">
+        {BROWSER_VIEW_NAMES.map(name => <button type="button" key={name} aria-pressed={state.view === name} onClick={() => showView(name)}>
+          {BROWSER_VIEWS[name]}{name === 'activity' && ` (${state.console.length + state.network.length})`}
+        </button>)}
+      </div>
+      <div className="browser-context-actions" role="group" aria-label="Browser prompt context and zoom">
+        <button type="button" className="browser-pick" title="Select an element on the page and add it to the prompt (Esc cancels). Shift+click to select several elements and add a comment." aria-label="Select element to add to the prompt"
+          aria-pressed={picking} disabled={!state.url || (!showingPage && !picking)} onClick={event => { closeControls(); pickElement(event.shiftKey) }}><PickElementIcon /> Select element</button>
+        <button type="button" className="browser-pick" title="Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)" aria-label="Attach screenshot to the prompt"
+          disabled={!state.url || !showingPage || capturing} onClick={addScreenshot}><ScreenshotIcon /> Attach screenshot</button>
+        <button type="button" className="browser-pick" title="Add this page's console errors and failed requests to the prompt" aria-label="Add console errors to the prompt"
+          disabled={!state.url} onClick={() => { closeControls(); addConsole() }}><ConsoleErrorsIcon /> Add console errors</button>
+        <button type="button" className="browser-zoom" aria-label={`Browser zoom ${Math.round(state.zoomFactor * 100)}%, select to reset`} title="Page zoom: Ctrl+= zooms in, Ctrl+- zooms out, Ctrl+0 or this button resets"
+          onClick={() => run(window.copilotDesktop.browserAction(tabId, 'zoom-reset'))}>Zoom {Math.round(state.zoomFactor * 100)}%</button>
+      </div>
+      {dock?.settings}
+    </div>
     {!independent && <div className="browser-pages" role="tablist" aria-label="Browser pages">
       {state.pages.map(page => <div className="browser-page" key={page.id}>
         <button type="button" role="tab" aria-selected={state.activePageId === page.id} title={[page.url, page.window && 'Open in its own window', page.error].filter(Boolean).join('\n')}
@@ -287,12 +348,6 @@ export function BrowserPanel({ tabId, obscured, active, unloaded = false, sessio
         onClick={() => run(window.copilotDesktop.browserAction(tabId, 'new-page'), true)}>+</button>
     </div>}
     {independent && state.view !== 'page' && <p className="browser-capture-scope">Showing this page. Capture, preserve and clear controls affect all project browser pages.</p>}
-    <div className="browser-tabs" role="tablist" aria-label="Browser views">
-      {(['page', 'console', 'network', 'devtools', 'activity'] as const).map(name => <button type="button" key={name} className={name === 'devtools' ? 'browser-tools-toggle' : undefined} role="tab" aria-selected={state.view === name}
-        onClick={() => run(window.copilotDesktop.browserAction(tabId, `view:${name}`))}>
-        {name === 'page' ? 'Page' : name === 'console' ? 'Console' : name === 'network' ? 'Network' : name === 'devtools' ? 'DevTools / Overrides' : `Activity (${state.console.length + state.network.length})`}
-      </button>)}
-    </div>
     {state.dialog && <div className="browser-dialog" role="alertdialog" aria-label="Page dialog">
       <p><strong>{state.dialog.type === 'beforeunload' ? 'Leave this page?' : state.dialog.pageId === state.activePageId ? 'This page says'
         : `“${state.pages.find(page => page.id === state.dialog?.pageId)?.title ?? 'Another page'}” says`}</strong> {state.dialog.message || (state.dialog.type === 'beforeunload' ? 'Changes you made may not be saved.' : '')}</p>

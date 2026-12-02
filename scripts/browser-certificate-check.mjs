@@ -25,7 +25,9 @@ if (!process.versions.electron) {
     import { createRoot } from 'react-dom/client';
     import { BrowserPanel } from './src/renderer/components/BrowserPanel';
     import './src/renderer/styles.css';
-    createRoot(document.getElementById('root')).render(<BrowserPanel tabId="tab-1" active obscured={false} />);
+    createRoot(document.getElementById('root')).render(<div className="tool-browser-host">
+      <BrowserPanel tabId="tab-1" active obscured={false} dock={{ openInWindow: () => {}, settings: <div /> }} />
+    </div>);
   `, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, outfile: join(artifacts, 'fixture.js'), platform: 'browser', jsx: 'automatic' })
   await writeFile(join(artifacts, 'index.html'), '<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="fixture.css"></head><body><div id="root" style="display:flex;height:100vh"><script src="fixture.js"></script></div></body></html>')
   const env = { ...process.env, COPILOT_DESKTOP_BROWSER_STATE: join(artifacts, 'control.json') }
@@ -168,6 +170,22 @@ if (!process.versions.electron) {
     assert.deepEqual(requests.bad, ['/', '/api.json'])
     await until(() => ui('document.querySelector(".browser-not-secure") !== null'), 'not secure indicator')
     await shot('proceeded')
+    await ui('document.getElementById("root").style.width = "320px"')
+    const narrowLayout = await ui(`(() => {
+      const row = document.querySelector('.browser-toolbar'), bounds = row.getBoundingClientRect();
+      const warning = row.querySelector('[aria-label="Not secure"]'), badge = warning.getBoundingClientRect();
+      const input = row.querySelector('[aria-label="Web app URL"]').getBoundingClientRect();
+      return { width: bounds.width, overflow: row.scrollWidth > row.clientWidth, warningVisible: warning.checkVisibility() && badge.right <= bounds.right,
+        iconOnly: !warning.querySelector('.browser-not-secure-text').checkVisibility(), address: input.width,
+        controlsFit: Array.from(row.querySelectorAll('button')).every(button => {
+          const box = button.getBoundingClientRect();
+          return box.right <= bounds.right && box.top >= bounds.top && box.bottom <= bounds.bottom;
+        }) };
+    })()`)
+    assert.equal(narrowLayout.width, 320)
+    assert.ok(!narrowLayout.overflow && narrowLayout.warningVisible && narrowLayout.iconOnly && narrowLayout.address >= 64 && narrowLayout.controlsFit, JSON.stringify(narrowLayout))
+    await shot('proceeded-narrow')
+    await ui('document.getElementById("root").style.width = ""')
 
     // The accepted certificate keeps working: a reload and a new page on the same host do not warn.
     const seen = requests.bad.length

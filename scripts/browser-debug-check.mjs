@@ -160,6 +160,12 @@ if (!process.versions.electron) {
     ipcMain.handle('desktop:browser-export', (event, tabId, kind) => { trusted(event); assert.ok(['console', 'network'].includes(kind)); return writeFile(join(artifacts, `export-${kind}.json`), JSON.stringify(forTab(tabId).snapshot[kind])) })
     ipcMain.handle('desktop:browser-bounds', (event, tabId, bounds) => { trusted(event); forTab(tabId).setBounds(bounds) })
     const ui = code => window.webContents.executeJavaScript(code).catch(error => { throw new Error(`${error}\nScript: ${code}`) })
+    const chooseView = async label => {
+      const more = '.browser-panel:not([style*="none"]) [aria-label="More browser controls"]'
+      await ui(`document.querySelector(${JSON.stringify(more)}).click()`)
+      await until(() => ui(`document.querySelector(${JSON.stringify(more)}).getAttribute('aria-expanded') === 'true'`), 'more browser controls')
+      await ui(`[...document.querySelectorAll('.browser-controls:not([hidden]) .browser-tabs button')].find(button => button.textContent === ${JSON.stringify(label)} || button.textContent.startsWith(${JSON.stringify(label + ' (')})).click()`)
+    }
     try {
       window.showInactive()
       await window.loadFile(join(artifacts, 'index.html'))
@@ -190,9 +196,9 @@ if (!process.versions.electron) {
       assert.equal(browser.snapshot.zoomFactor, 1)
       browser.view.webContents.setZoomFactor(1.25)
       assert.equal(browser.snapshot.zoomFactor, 1.25)
-      await until(() => ui('document.querySelector(".browser-zoom").textContent === "125%"'), 'actual page zoom in toolbar')
+      await until(() => ui('document.querySelector(".browser-zoom").textContent === "Zoom 125%"'), 'actual page zoom in browser controls')
       browser.view.webContents.setZoomFactor(1)
-      await until(() => ui('document.querySelector(".browser-zoom").textContent === "100%"'), 'reset page zoom in toolbar')
+      await until(() => ui('document.querySelector(".browser-zoom").textContent === "Zoom 100%"'), 'reset page zoom in browser controls')
       // A normal reload trusts the HTTP cache; hard reload (toolbar Shift+click, Ctrl+Shift+R, Ctrl+F5) must fetch fresh files.
       {
         const title = () => browser.view.webContents.executeJavaScript('document.title')
@@ -533,7 +539,7 @@ if (!process.versions.electron) {
       assert.deepEqual(toolsSurface.getBounds(), fullPageBounds, 'DevTools fills the viewport')
       assert.equal(browser.view.getVisible(), false, 'tools replace the visible page')
       assert.ok(fullPageBounds.height > 400, 'page is not reduced to a bottom-docked split')
-      await ui('Array.from(document.querySelectorAll(".browser-tabs [role=tab]")).find(button => button.textContent === "Console").click()')
+      await chooseView('Console')
       await until(async () => await selectedPanel() === 'console', 'native console selected')
       assert.deepEqual(browser.view.getBounds(), fullPageBounds, 'console keeps full page dimensions')
       await until(() => tools.executeJavaScript(`(async () => {
@@ -551,7 +557,7 @@ if (!process.versions.electron) {
       })()`)
       assert.deepEqual(nativeEvaluation, { meaning: 42, page: url, bridge: 'undefined' }, 'native console evaluates in the inspected page')
       await writeFile(join(artifacts, 'native-console.png'), (await capture(tools, 'native console')).toPNG())
-      await ui('Array.from(document.querySelectorAll(".browser-tabs [role=tab]")).find(button => button.textContent === "Network").click()')
+      await chooseView('Network')
       await until(async () => await selectedPanel() === 'network', 'native network selected')
       assert.deepEqual(browser.view.getBounds(), fullPageBounds, 'network keeps full page dimensions')
       assert.equal(browser.view.webContents.devToolsWebContents.id, tools.id, 'panel switches reuse the inspection session')
@@ -565,7 +571,7 @@ if (!process.versions.electron) {
       })()`), 'native network captures readable response body')
       await tools.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
       await writeFile(join(artifacts, 'native-network.png'), (await capture(tools, 'native network')).toPNG())
-      await ui('document.querySelector(".browser-tools-toggle").click()')
+      await chooseView('DevTools / Overrides')
       await until(async () => await selectedPanel() === 'sources', 'native sources selected')
       // Register a disposable native filesystem, then mark the frontend event as
       // overrides. Production uses Chromium's Sources > Overrides folder picker.
@@ -627,7 +633,7 @@ if (!process.versions.electron) {
       await delay(300)
       assert.equal(browser.view.getVisible(), false)
       assert.equal(toolsView.getVisible(), true, 'unobscured native tools restored')
-      await ui('Array.from(document.querySelectorAll(".browser-tabs [role=tab]")).find(button => button.textContent.startsWith("Activity")).click()')
+      await chooseView('Activity')
       await delay(1100)
       assert.equal(browser.view.getVisible(), false)
       assert.ok(await ui('document.querySelector(".browser-activity").textContent.includes("capture with DevTools open")'))
