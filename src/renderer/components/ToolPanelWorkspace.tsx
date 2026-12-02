@@ -118,19 +118,19 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
     {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} tabId={tab.id}
       profileId={project.profileId} general={Boolean(profile?.general)} recent={tools.recent ?? []}
       shown={shown && selected?.id === tab.id} action={action} />)}
-    {selected?.kind === 'browser' && <div className="tool-context">
-        <button type="button" onClick={() => action({ type: 'pop-out', id: selected.id })}>Open in window</button>
-        <details><summary>Browser settings</summary>
-          <p>{selected.ownerId ? 'This browser tab belongs to its session.' : 'The active session can use this workspace tab.'}</p>
-          <label>Local Overrides for this project <select aria-label="Project Local Overrides" value={project.overrides} onChange={event => action({ type: 'overrides', mode: event.target.value as 'shared' | 'private' })}>
-            <option value="shared">Shared settings</option><option value="private">Private project settings</option>
-          </select></label><p>Applies after all project browser tabs close and a browser is opened again.</p>
-        </details>
-    </div>}
     {selected?.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
     {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent promptTargetId={prompt?.id ?? null}
-        active={shown && selected?.id === tab.id} obscured={obscured || tabMenuOpen} />
+        active={shown && selected?.id === tab.id} obscured={obscured || tabMenuOpen} dock={{
+          openInWindow: () => action({ type: 'pop-out', id: tab.id }),
+          settings: <details className="browser-settings"><summary>Browser settings</summary>
+            <p>{tab.ownerId ? 'This browser tab belongs to its session.' : 'The active session can use this workspace tab.'}</p>
+            <label>Local Overrides for this project <select aria-label="Project Local Overrides" value={project.overrides}
+              onChange={event => action({ type: 'overrides', mode: event.target.value as 'shared' | 'private' })}>
+              <option value="shared">Shared settings</option><option value="private">Private project settings</option>
+            </select></label><p>Applies after all project browser tabs close and a browser is opened again.</p>
+          </details>,
+        }} />
     </div>)}
     {nextViews.map(view => {
       const owner = sessions.find(session => view.ownerId && session.browserProfileId === view.ownerId)

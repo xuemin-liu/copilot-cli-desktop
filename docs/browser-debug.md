@@ -10,7 +10,7 @@ Bare public domains use HTTPS; development, private and loopback hosts use HTTP.
 
 A page in its own window stays under the agent's control. The session's browser follows the page you last selected or clicked into, in the panel or in its own window, and moving the panel to another tab does not move it. A session window's **Show browser** brings that page forward. Screenshots and test interactions need its window shown, not minimized; text snapshots still work while it is minimized.
 
-The address toolbar shows the selected page's actual browser zoom percentage.
+The docked browser toolbar keeps navigation, DevTools, and **Open in window** on one line. **More browser controls** opens the view choices, prompt tools, zoom percentage, and Browser settings.
 Zoom is remembered per site (host name, as in Chrome) for every project's browser and
 kept across restarts; returning a site to 100% forgets it.
 Opening a child page preserves the source page, POST data and opener callbacks.
@@ -29,7 +29,7 @@ project that uses shared settings (the default): a browser opened later starts w
 settings the others saved (Chromium saves them a few seconds after a change), and they
 are kept after its pages close. Console history is shared too.
 
-Choose **Browser settings → Local Overrides for this project** for private or shared settings. New projects use the default in **Settings → Project browsers**. Private DevTools folders stay in the project's own partition. A changed choice applies after all its browser pages close and a new Browser opens. With shared cookies, the overrides switch is also shared; private folders remain separate.
+Choose **More browser controls → Browser settings → Local Overrides for this project** for private or shared settings. New projects use the default in **Settings → Project browsers**. Private DevTools folders stay in the project's own partition. A changed choice applies after all its browser pages close and a new Browser opens. With shared cookies, the overrides switch is also shared; private folders remain separate.
 
 The browser footer shows whether Local Overrides applies to the selected page: **on** with the overrides
 folder (green), **off**, or a warning when it is enabled but no folder is selected, or when the page's
@@ -63,7 +63,7 @@ inspection, stack traces, grouping, copy/save and live expressions. Network
 includes filters, request payloads, response previews/bodies, cookies, initiators,
 waterfalls/timing, recording and preserve-log controls, disable cache, network
 throttling/offline, replay XHR, copy as cURL and HAR exports. These panels and
-**DevTools / Overrides** fill the browser viewport. **Page** returns to the web app
+**DevTools / Overrides** fill the browser viewport. **Return to Page** in the toolbar returns to the web app
 without shrinking it; the same DevTools session and overrides remain alive when
 switching views. Native Network starts collecting when that page's DevTools opens;
 reload to capture requests that happened before inspection started.
@@ -97,9 +97,9 @@ With the page focused (or the address toolbar, for find):
 
 | Action | How |
 |---|---|
-| Zoom in, out, reset | **Ctrl+=**, **Ctrl+-**, **Ctrl+0**, or select the zoom percentage in the toolbar to reset. Steps follow Chrome (25% to 500%). |
+| Zoom in, out, reset | **Ctrl+=**, **Ctrl+-**, **Ctrl+0**, or select the zoom percentage in **More browser controls** to reset. Steps follow Chrome (25% to 500%). |
 | Find in page | **Ctrl+F** opens a find bar above the page with a match count; **Enter** / **Shift+Enter** (or **F3** / **Shift+F3**) step through matches; **Esc** closes it. Navigating to another page ends the search. |
-| DevTools | **F12** or **Ctrl+Shift+I** toggles DevTools, like the DevTools / Overrides tab. |
+| DevTools | **F12** or **Ctrl+Shift+I** toggles DevTools. The toolbar offers **DevTools / Overrides** and **Return to Page**. |
 | Address suggestions | The address field suggests pages you visited in this session, newest first (up to 200; nothing with a query string secret or a fragment, and not saved across restarts). |
 | Right-click menu | Back, Forward, Reload, Hard reload, Select all, and **Inspect element** (opens DevTools on that element). On a link: **Open link in new page** and **Copy link address**; on an image: **Copy image address**; on selected text: **Copy**; in a field: **Cut / Copy / Paste**. Only HTTP(S) addresses are offered. |
 
@@ -107,7 +107,7 @@ The assistant's browser status does not include the address suggestions or the f
 
 ## Adding a page element to the prompt
 
-Select the crosshair button in the address toolbar, then click an element in the page.
+Choose **More browser controls → Select element**, then click an element in the page.
 Chromium highlights what is under the pointer, and the click is consumed by the picker, so
 it never reaches the web app. **Esc**, the same button, switching pages or leaving the Page
 view cancels the selection, and it ends by itself after two minutes.
@@ -121,7 +121,7 @@ characters; text that is hidden, `aria-hidden`, `display:none`, `visibility:hidd
 parents. Without bracketed paste the block is joined onto one line with ` | `, so a line
 break cannot press Enter for you.
 
-**Several elements and a comment:** Shift+click the crosshair button. The picker stays on, each click
+**Several elements and a comment:** Shift+click **Select element**. The picker stays on, each click
 adds a chip above the page (up to ten; **×** removes one), and **Esc** ends the selecting. Type an
 optional comment, then **Add to prompt** pastes the comment and every element block, numbered
 "Element 1 of N", into the prompt box. Nothing is sent. Selecting several elements stops by itself after ten, or two
@@ -234,14 +234,14 @@ outcomes of a `confirm`.
 
 ## Adding a screenshot or console errors to the prompt
 
-Two more buttons in the address toolbar put context into the session's prompt box. Nothing is
+**Attach screenshot** and **Add console errors** in **More browser controls** put context into the session's prompt box. Nothing is
 sent: review the prompt, then press Enter.
 
-- **Camera**: captures the selected page's viewport, masked exactly like an assistant screenshot
+- **Attach screenshot** captures the selected page's viewport, masked exactly like an assistant screenshot
   (form controls, credential-marked elements, frames and canvases are covered), puts the PNG on the
   system clipboard, and attaches it with Copilot's Alt+V shortcut. The clipboard is replaced by the
   image. The Page view must be showing and the window visible.
-- **Console**: adds the page's console errors and warnings (or its latest messages when there are
+- **Add console errors** adds the page's console errors and warnings (or its latest messages when there are
   none) and failed requests (HTTP 400 and above, or a network error) as text. Entries are the
   filtered ones the browser already captured, limited to 25 console lines and 10 requests.
 

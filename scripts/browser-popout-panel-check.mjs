@@ -31,8 +31,13 @@ if (!process.versions.electron) {
     const p1 = createWorkspaceProfile(workspace), p2 = createWorkspaceProfile(directory)
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
-    const requests = []
-    const server = createServer((request, response) => { if (request.url === '/broken') { request.socket.destroy(); return } requests.push({ url: request.url, cacheControl: request.headers['cache-control'] ?? '' }); response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`) })
+    const pageRequests = []
+    const server = createServer((request, response) => {
+      if (request.url === '/broken') { request.socket.destroy(); return }
+      if (request.url === '/popout') pageRequests.push(request.headers['cache-control'] ?? '')
+      response.setHeader('content-type', 'text/html')
+      response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`)
+    })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
     await import('../dist/src/main/main.js')
@@ -49,20 +54,110 @@ if (!process.versions.electron) {
       throw new Error(`Timed out: ${label}\n${await ui('document.body.innerText')}`)
     }
     const click = selector => ui(`document.querySelector(${JSON.stringify(selector)}).click()`)
+    const dockedPanel = '.tool-browser-host:not([hidden]) .browser-panel'
+    const openInWindow = `${dockedPanel} [aria-label="Open in window"]`
+    const more = `${dockedPanel} [aria-label="More browser controls"]`
+    const press = keyCode => {
+      win.webContents.sendInputEvent({ type: 'keyDown', keyCode })
+      if (keyCode === 'Return') win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' })
+      win.webContents.sendInputEvent({ type: 'keyUp', keyCode })
+    }
+    const pointerClick = async selector => {
+      const point = await ui(`(() => {
+        const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+        return {x:Math.round(box.x + box.width / 2), y:Math.round(box.y + box.height / 2)};
+      })()`)
+      win.focus()
+      win.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
+      win.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+    }
     const state = () => ui('window.copilotDesktop.toolsState()')
     await until('document.querySelector(".session-pane")', 'initial CLI tab')
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const current = async () => (await state()).projects.find(project => project.profileId === p1.id)
     try {
       await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, {type:'add',kind:'browser',url:${JSON.stringify(address+'/popout')}})`)
-      await until('document.querySelector(".tool-context button")?.textContent==="Open in window"', 'initial open button')
+      await until(`document.querySelector(${JSON.stringify(openInWindow)}) !== null`, 'initial open button')
       const tab=(await current()).tabs.find(t=>t.kind==='browser')
       const page=webContents.fromId(tab.pageId)
       const loaded = Date.now() + 20_000
       while(page.isLoading() || !page.getURL().endsWith('/popout')) { assert.ok(Date.now() < loaded); await delay(30) }
+      const dockedPage = win.contentView.children.find(view => view.webContents?.id === page.id)
+      assert.ok(dockedPage)
+      const toolbarLayout = () => ui(`(() => {
+        const bar = document.querySelector(${JSON.stringify(`${dockedPanel} .browser-toolbar`)});
+        return { width: bar.clientWidth, scrollWidth: bar.scrollWidth, height: bar.getBoundingClientRect().height,
+          address: bar.querySelector('input').getBoundingClientRect().width,
+          rows: new Set(Array.from(bar.querySelectorAll('button'), button => button.offsetTop)).size };
+      })()`)
+      const checkRow = async width => {
+        const layout = await toolbarLayout()
+        assert.equal(layout.width, width, 'docked width')
+        assert.equal(layout.rows, 1, 'toolbar buttons share one row')
+        assert.ok(layout.height <= 40, 'toolbar fits within the detached row height')
+        assert.ok(layout.address >= 64, 'address is usable')
+        assert.ok(layout.scrollWidth <= layout.width, 'toolbar fits without horizontal overflow')
+      }
+      await checkRow(420)
+      await writeFile(join(directory, 'docked-toolbar.png'), (await win.webContents.capturePage()).toPNG())
+      await ui('document.querySelector(\'[aria-label="Resize tools panel"]\').focus()')
+      press('Home')
+      await until('document.querySelector(\'[aria-label="Resize tools panel"]\')?.getAttribute("aria-valuenow") === "320"', 'minimum width')
+      await checkRow(320)
+      win.setContentSize(1500, 480)
+      await writeFile(join(directory, 'docked-toolbar-narrow.png'), (await win.webContents.capturePage()).toPNG())
+
+      const controlsOpen = `document.querySelector(${JSON.stringify(more)})?.getAttribute('aria-expanded') === 'true'`
+      await pointerClick(more)
+      await until(controlsOpen, 'More opens via pointer')
+      const openControls = `${dockedPanel} .browser-controls:not([hidden])`
+      await pointerClick(`${openControls} .browser-settings summary`)
+      await until(`Boolean(document.querySelector(${JSON.stringify(`${openControls} .browser-settings[open] select`)}))`, 'Browser settings stays accessible')
+      const resized = Date.now() + 5000
+      const zoom = win.webContents.getZoomFactor()
+      while (true) {
+        const layout = await ui(`(() => {
+          const menu = document.querySelector(${JSON.stringify(openControls)}).getBoundingClientRect();
+          const viewport = document.querySelector('.browser-viewport').getBoundingClientRect();
+          return {menuBottom: menu.bottom, viewportTop: viewport.top, viewportHeight: viewport.height};
+        })()`)
+        const bounds = dockedPage.getBounds()
+        if (dockedPage.getVisible() && bounds.height > 0 && bounds.y === Math.round(layout.viewportTop * zoom)
+          && bounds.y >= Math.round(layout.menuBottom * zoom)) break
+        assert.ok(Date.now() < resized, `native page stays visible below the controls: ${JSON.stringify({layout, bounds, zoom})}`)
+        await delay(30)
+      }
+      await pointerClick(`${openControls} [aria-label="Select element to add to the prompt"]`)
+      await until('document.body.innerText.includes("Click an element in the page")', 'picker started from More')
+      await pointerClick(more)
+      await until(controlsOpen, 'More opens during a pick')
+      await pointerClick(more)
+      await until(`!(${controlsOpen}) && document.body.innerText.includes("Click an element in the page")`, 'disclosure does not cancel picking')
+      await pointerClick(more)
+      await until(controlsOpen, 'More reopens during a pick')
+      await until('document.activeElement.getAttribute("aria-label") === "More browser controls"', 'More has focus during picking')
+      press('Escape')
+      await until(`!(${controlsOpen}) && !document.body.innerText.includes("Click an element in the page")`, 'Escape dismisses More and cancels the active pick')
+
+      win.webContents.focus()
+      await ui(`document.querySelector(${JSON.stringify(more)}).focus()`)
+      assert.equal(await ui('document.activeElement.getAttribute("aria-label")'), 'More browser controls')
+      press('Return')
+      await until(controlsOpen, 'keyboard opens More')
+      press('Tab')
+      await until('document.activeElement.textContent === "Page"', 'keyboard reaches Page choice')
+      press('Tab')
+      await until('document.activeElement.textContent === "Console"', 'keyboard reaches Console choice')
+      press('Return')
+      const returnToPage = `${dockedPanel} [aria-label="Return to Page"]`
+      await until(`!(${controlsOpen}) && document.querySelector(${JSON.stringify(returnToPage)})`, 'keyboard switches views and closes More')
+      assert.equal(await ui('document.activeElement.getAttribute("aria-label")'), 'More browser controls', 'focus returns to More')
+      await pointerClick(returnToPage)
+      await until(`document.querySelector(${JSON.stringify(`${dockedPanel} [aria-label="DevTools / Overrides"]`)}) !== null`, 'one click returns from Console to the page')
+      win.setContentSize(1500, 900)
       await page.executeJavaScript(`document.querySelector('#note').value='Preserve my page'`)
       for(let cycle=0;cycle<4;cycle++) {
-        await click('.tool-context button')
+        await pointerClick(openInWindow)
         // Chrome model: the page leaves the strip and the panel moves to a docked tab, or stays open and blank.
         await until('!document.querySelector(".workspace-tabbar-host").innerText.includes("/popout")', 'popped-out page leaves the strip')
         await delay(150)
@@ -70,7 +165,7 @@ if (!process.versions.electron) {
         assert.equal((await current()).tabs.find(t=>t.id===tab.id).detached, true)
         if (cycle === 3) await until('document.querySelector(".tool-git-host:not([hidden])")', 'panel moves to the Git tab')
         else await until('document.querySelector(".workspace-tools:not([hidden]) .tool-empty-panel")?.innerText.includes("No tabs")', 'nothing docked leaves a blank panel')
-        assert.equal(await ui('Boolean(document.querySelector(".tool-context"))'), false, 'no dead browser placeholder')
+        assert.equal(await ui(`Boolean(document.querySelector(${JSON.stringify(dockedPanel)}))`), false, 'no dead browser placeholder')
         assert.equal(await page.executeJavaScript(`document.querySelector('#note').value`),'Preserve my page')
         const popup = BaseWindow.getAllWindows().find(window => window.id !== win.id && window.contentView.children.some(view => view.webContents?.id === page.id))
         assert.ok(popup, 'page is in its own window')
@@ -125,7 +220,7 @@ if (!process.versions.electron) {
         popup.focus(); toolbar.focus()
         toolbar.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
         toolbar.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
-        await until('document.querySelector(".tool-context button")?.textContent==="Open in window" && document.querySelector(".workspace-tabbar-host").innerText.includes("/popout")', 'popup return button restores the tab and panel')
+        await until(`document.querySelector(${JSON.stringify(openInWindow)}) && document.querySelector(".workspace-tabbar-host").innerText.includes("/popout")`, 'popup return button restores the tab and panel')
         assert.equal((await ui('window.copilotDesktop.getState()')).activeProfileId, p1.id)
         assert.equal((await current()).activeId, tab.id)
         assert.equal((await current()).visible, true)
@@ -156,15 +251,14 @@ if (!process.versions.electron) {
       assert.ok(reloadButton.width <= 32 && reloadButton.sameRow, 'reload is a small button on the existing toolbar row')
       for (const hard of [false, true]) {
         await page.executeJavaScript(`document.querySelector('#note').value='Reload clears me'`)
-        const before = requests.length
+        const before = pageRequests.length
         closing.focus(); closingToolbar.focus()
         const modifiers = hard ? ['shift'] : []
         closingToolbar.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, x: reloadButton.x, y: reloadButton.y, modifiers })
         closingToolbar.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, x: reloadButton.x, y: reloadButton.y, modifiers })
         const reloaded = Date.now() + 20_000
-        while (requests.length === before || page.isLoading()) { assert.ok(Date.now() < reloaded, `${hard ? 'hard ' : ''}reload from the window toolbar`); await delay(30) }
-        assert.equal(requests.at(-1).url, '/popout')
-        assert.equal(/no-cache/.test(requests.at(-1).cacheControl), hard, `${hard ? 'Shift+click bypasses' : 'a click keeps'} the cache: ${requests.at(-1).cacheControl}`)
+        while (pageRequests.length === before || page.isLoading()) { assert.ok(Date.now() < reloaded, `${hard ? 'hard ' : ''}reload from the window toolbar`); await delay(30) }
+        assert.equal(/no-cache/.test(pageRequests.at(-1)), hard, `${hard ? 'Shift+click bypasses' : 'a click keeps'} the cache: ${pageRequests.at(-1)}`)
         assert.equal(await page.executeJavaScript(`document.querySelector('#note').value`), '', 'the page was reloaded')
         assert.equal(closing.isDestroyed(), false, 'reload keeps the page in its window')
       }
