@@ -189,6 +189,11 @@ interface Meeting {
    * deferral counts these, so an early vote does not bring it on.
    */
   reviewRounds: number
+  /**
+   * The round under way is the close vote minor-finding deferral let past the round limit. Anything posted in its place
+   * is past the limit without the person having allowed it, so it waits for them. Rounds the person allowed are not this.
+   */
+  overCapVote: boolean
   maxRounds: number
   vote: boolean
   post: string
@@ -258,6 +263,7 @@ interface SavedMeeting {
   round: number
   /** Absent in meetings saved before it existed: those count from 0 again, so deferral can only come later, never early. */
   reviewRounds?: number
+  overCapVote?: true
   maxRounds: number
   vote: boolean
   post: string
@@ -350,6 +356,7 @@ export class MeetingHub {
       stage: 'waiting',
       round: 1,
       reviewRounds: 1,
+      overCapVote: false,
       maxRounds: this.settings().maxRounds,
       vote: false,
       post,
@@ -447,9 +454,10 @@ export class MeetingHub {
     if (meeting.stage === 'paused') throw new MeetingError('The meeting is paused; the person decides whether it continues.')
     if (meeting.stage === 'waiting') {
       if (kind === 'propose-close') throw new MeetingError('Nobody has joined yet, so there is nobody to agree.')
-      // A close vote let past the round limit, that everyone left: a review post in its place would be a review round
-      // past the limit, so the person decides first, as for any round past it.
-      if (meeting.round > meeting.maxRounds) return this.holdAtLimit(meeting, kind, post, changes)
+      // The close vote deferral let past the round limit, that everyone left: a review post in its place would be a
+      // review round past the limit the person never allowed, so they decide first. A round past the limit the person
+      // allowed with More rounds is revised in place as before.
+      if (meeting.overCapVote) return this.holdAtLimit(meeting, kind, post, changes)
       meeting.post = post
       // A proposal to close that everyone left is waiting here too. What replaces it is a post to review: without this,
       // the next reviewer would be asked to vote on it, and one AGREE would close the meeting. That review is a review
@@ -473,7 +481,7 @@ export class MeetingHub {
       return `Nobody is in meeting ${meeting.id} now. Your post is kept as round ${meeting.round} and is the first thing the next reviewer sees. End your turn.`
     }
     this.clearHostDigest(meeting)
-    this.nextRound(meeting, kind, post, changes)
+    this.nextRound(meeting, kind, post, changes, closeAtCap)
     return `Sent round ${meeting.round} to ${meeting.participants.size} reviewer${meeting.participants.size === 1 ? '' : 's'}. Their replies arrive as your next message; end your turn now.`
   }
 
@@ -504,6 +512,8 @@ export class MeetingHub {
     const reason = meeting.pauseReason
     meeting.pauseReason = null
     if (reason === 'round-limit') {
+      // The person decided: what follows is allowed, wherever it is.
+      meeting.overCapVote = false
       // A close vote let past the cap already used a round beyond it: the extra rounds count from where the meeting is.
       meeting.maxRounds = Math.min(MAX_MEETING_MAX_ROUNDS, Math.max(meeting.maxRounds, meeting.round) + MEETING_EXTRA_ROUNDS)
       const held = meeting.held
@@ -778,6 +788,7 @@ export class MeetingHub {
       stage: state.stage,
       round: state.round,
       reviewRounds: state.reviewRounds ?? 0,
+      overCapVote: state.overCapVote === true,
       maxRounds: state.maxRounds,
       vote: state.vote,
       post: state.post,
@@ -882,6 +893,7 @@ export class MeetingHub {
       stage: meeting.stage,
       round: meeting.round,
       reviewRounds: meeting.reviewRounds,
+      ...(meeting.overCapVote ? { overCapVote: true as const } : {}),
       maxRounds: meeting.maxRounds,
       vote: meeting.vote,
       post: meeting.post,
@@ -928,7 +940,8 @@ export class MeetingHub {
     this.changed(meeting)
   }
 
-  private nextRound(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null): void {
+  private nextRound(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null, overCapVote = false): void {
+    meeting.overCapVote = overCapVote
     meeting.round++
     if (kind === 'round') meeting.reviewRounds++
     meeting.vote = kind === 'propose-close'
@@ -941,6 +954,7 @@ export class MeetingHub {
 
   /** The host's next post when nobody is in the meeting: it becomes the next round, opened when someone joins. */
   private keepForNextReviewer(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null): void {
+    meeting.overCapVote = false
     meeting.round++
     if (kind === 'round') meeting.reviewRounds++
     meeting.vote = kind === 'propose-close'
@@ -1253,6 +1267,7 @@ function readSavedMeeting(value: unknown): SavedMeeting | null {
     round,
     ...(typeof value.reviewRounds === 'number' && Number.isInteger(value.reviewRounds) && value.reviewRounds >= 0 && value.reviewRounds <= round
       ? { reviewRounds: value.reviewRounds } : {}),
+    ...(value.overCapVote === true ? { overCapVote: true as const } : {}),
     maxRounds,
     vote: value.vote === true,
     post,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingSettings, type MeetingTimers } from './meeting.js'
+import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { deliveryGrantMatches, isDeliverPrRequest, readDeliveryTarget } from './deliver-pr.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 
@@ -1284,4 +1285,25 @@ test('minor-finding deferral: a review posted in place of a close vote everyone 
   after.hub.resume('K7QF')
   assert.match(after.last('tab-c').text, /v3/)
   assert.equal(JSON.parse(after.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 3, 'the review after the vote counts')
+})
+
+test('a post the person already allowed past the highest round limit is revised in place while it waits', () => {
+  const h = harness({ maxRounds: MAX_MEETING_MAX_ROUNDS, roundTimeoutMinutes: 10, minorDeferralRounds: null })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  for (let round = 2; round <= MAX_MEETING_MAX_ROUNDS; round++) {
+    h.hub.post('tab-host', 'round', `v${round}`, null)
+    h.hub.turnCompleted('tab-b', h.last('tab-b'), `r${round}`)
+  }
+  assert.match(h.hub.post('tab-host', 'round', 'v31', null), /reached its limit of 30 rounds/)
+  h.hub.leave('tab-b')
+  h.hub.resume('K7QF')
+  assert.equal(h.hub.views()[0]!.stage, 'waiting')
+  assert.equal(h.hub.views()[0]!.round, 31)
+  // The person allowed round 31: revising it before anyone joins does not ask them again.
+  assert.match(h.hub.post('tab-host', 'round', 'v31 revised', null), /revised post will be the first thing they see/)
+  h.hub.join(reviewerC, 'K7QF')
+  assert.match(h.last('tab-c').text, /v31 revised/)
+  assert.equal(h.hub.views()[0]!.round, 31)
 })
