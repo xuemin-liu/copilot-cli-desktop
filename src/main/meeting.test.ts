@@ -1261,3 +1261,27 @@ test('minor-finding deferral: follow-ups in an agreeing vote are pointed out eve
   plain.hub.turnCompleted('tab-b', plain.last('tab-b'), 'AGREE')
   assert.doesNotMatch(plain.last('tab-host').text, /Follow-up/)
 })
+
+test('minor-finding deferral: a review posted in place of a close vote everyone left past the cap waits for the person', () => {
+  const h = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r2')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /^Sent round 3/)
+  // Leaving a live vote fails it (the host is asked again, and a post past the cap pauses). A vote restored after a restart
+  // without its voters is different: it waits for whoever joins next, past the cap.
+  const saved = JSON.parse(h.files.get(at('K7QF', 'meeting.json'))!)
+  const after = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  after.hub.restore(saved, '', (sessionId) => sessionId === SESSIONS['tab-host'] ? { tabId: 'h2', title: 't', folder: null } : null)
+  assert.equal(after.hub.views()[0]!.stage, 'waiting')
+  assert.equal(after.hub.views()[0]!.round, 3)
+  assert.match(after.hub.post('h2', 'round', 'v3', null), /reached its limit of 2 rounds/, 'a review in place of the vote is past the limit too')
+  assert.equal(after.hub.views()[0]!.stage, 'paused')
+  after.hub.join(reviewerC, 'K7QF')
+  assert.ok(after.to('tab-c').every((delivery) => !/v3/.test(delivery.text)), 'no review past the limit goes out without the person')
+  after.hub.resume('K7QF')
+  assert.match(after.last('tab-c').text, /v3/)
+  assert.equal(JSON.parse(after.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 3, 'the review after the vote counts')
+})

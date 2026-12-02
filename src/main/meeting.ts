@@ -447,6 +447,9 @@ export class MeetingHub {
     if (meeting.stage === 'paused') throw new MeetingError('The meeting is paused; the person decides whether it continues.')
     if (meeting.stage === 'waiting') {
       if (kind === 'propose-close') throw new MeetingError('Nobody has joined yet, so there is nobody to agree.')
+      // A close vote let past the round limit, that everyone left: a review post in its place would be a review round
+      // past the limit, so the person decides first, as for any round past it.
+      if (meeting.round > meeting.maxRounds) return this.holdAtLimit(meeting, kind, post, changes)
       meeting.post = post
       // A proposal to close that everyone left is waiting here too. What replaces it is a post to review: without this,
       // the next reviewer would be asked to vote on it, and one AGREE would close the meeting. That review is a review
@@ -461,13 +464,7 @@ export class MeetingHub {
     // deferral needs no extra review round. Only after a review round at the cap, so only once per cap: a review round,
     // or another proposal after a failed vote (even one held at the cap itself), still pauses here.
     const closeAtCap = kind === 'propose-close' && !meeting.vote && meeting.round === meeting.maxRounds && this.deferralActive(meeting)
-    if (meeting.round >= meeting.maxRounds && !closeAtCap) {
-      // Saved with the meeting, in the folder every reviewer can read: filtered like any shared patch before it is kept.
-      meeting.held = { kind, text: post, changes: changes === null ? null : sharedChanges(changes) }
-      this.clearHostDigest(meeting)
-      this.pause(meeting, 'round-limit')
-      return `Meeting ${meeting.id} reached its limit of ${meeting.maxRounds} rounds. The person decides whether it continues; end your turn.`
-    }
+    if (meeting.round >= meeting.maxRounds && !closeAtCap) return this.holdAtLimit(meeting, kind, post, changes)
     if (meeting.participants.size === 0) {
       // The last reviewer left after its round ended. A round opened now would wait its whole timeout for nobody.
       if (kind === 'propose-close') throw new MeetingError('Nobody is in the meeting now, so there is nobody to agree. Post a round; whoever joins next reviews it.')
@@ -478,6 +475,15 @@ export class MeetingHub {
     this.clearHostDigest(meeting)
     this.nextRound(meeting, kind, post, changes)
     return `Sent round ${meeting.round} to ${meeting.participants.size} reviewer${meeting.participants.size === 1 ? '' : 's'}. Their replies arrive as your next message; end your turn now.`
+  }
+
+  /** The host's post past the round limit waits for the person's "More rounds". */
+  private holdAtLimit(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null): string {
+    // Saved with the meeting, in the folder every reviewer can read: filtered like any shared patch before it is kept.
+    meeting.held = { kind, text: post, changes: changes === null ? null : sharedChanges(changes) }
+    this.clearHostDigest(meeting)
+    this.pause(meeting, 'round-limit')
+    return `Meeting ${meeting.id} reached its limit of ${meeting.maxRounds} rounds. The person decides whether it continues; end your turn.`
   }
 
   /** The host closes the meeting without a vote. */

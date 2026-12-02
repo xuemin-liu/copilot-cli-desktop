@@ -56,7 +56,6 @@ function GuestQuietNote({ contact, now }: { contact: GuestContact; now: number }
   return <span className="meeting-bar-quiet"> · {guestStalled(contact, now) ? `no contact since ${time}` : `last contact ${time}, message delivered`}</span>
 }
 
-/** Where the meeting stands, in a few words. */
 /**
  * "round 3 of 6". Past the round limit (a close vote let through by minor-finding deferral, or rounds the person allowed
  * beyond the highest limit) it says so instead of "round 7 of 6", and calls it a close vote only when it is one.
@@ -66,6 +65,7 @@ export function meetingRoundLabel(meeting: Pick<MeetingView, 'round' | 'maxRound
   return `round ${meeting.round}, ${meeting.vote ? 'a close vote ' : ''}past the ${meeting.maxRounds}-round limit`
 }
 
+/** Where the meeting stands, in a few words. */
 export function meetingStageLabel(meeting: MeetingView, titleOf: (tabId: string) => string): string {
   switch (meeting.stage) {
     case 'waiting': return meeting.participants.length ? 'Waiting for the host' : 'Waiting for someone to join'
