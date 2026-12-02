@@ -267,7 +267,10 @@ export interface CopilotDesktopSettingsBridge {
     defaultResumeMode: ResumeMode,
     launch: SessionLaunchConfig,
     otherCli: OtherCliConfig | undefined,
+    /** The workspace's own list (empty allowed with the switch); undefined keeps the saved one. */
     reviewerEntries?: ReviewerEntry[] | null,
+    /** Whether the workspace uses its own list instead of the global one. */
+    reviewerOverride?: boolean,
   ): Promise<DesktopSettingsSnapshot>
   removeWorkspaceProfile(profileId: string): Promise<DesktopSettingsSnapshot>
   updateProvider(provider: CopilotProviderConfig): Promise<DesktopSettingsSnapshot>

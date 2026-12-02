@@ -65,8 +65,16 @@ export interface WorkspaceProfile {
   launch: SessionLaunchConfig
   /** Per-CLI permission/model settings for non-Copilot sessions. Absent = each other CLI uses its own defaults. */
   otherCli?: OtherCliConfig
-  /** Optional per-workspace override of the hidden reviewer list; absent inherits the global setting. */
+  /**
+   * Whether this workspace uses its own hidden reviewer list instead of the global one. Absent (never set) inherits.
+   * Exactly one of the two lists below holds the workspace's own list, so an older build that knows only
+   * `reviewerEntries` never runs a list that is turned off.
+   */
+  reviewerOverride?: boolean
+  /** The workspace's own reviewer list while the override is on. May be empty: then no hidden reviewers start. */
   reviewerEntries?: ReviewerEntry[]
+  /** The workspace's own reviewer list kept while the override is off. Absent: it never had one. */
+  inactiveReviewerEntries?: ReviewerEntry[]
   tabs: RestoredTab[]
   /** An empty workspace waits for an explicit session start, including after the last tab closes. Saved. */
   manualSessionStart?: true

@@ -410,8 +410,11 @@ class AgyStub {
     giteaBase = baseSha
     giteaHead = head1Sha
 
-    const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+    const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const project = createWorkspaceProfile(repo)
+    // A second workspace with its own override, which nothing below may change.
+    const otherWorkspace = createWorkspaceProfile(join(directory, 'other-workspace'))
+    Object.assign(otherWorkspace, { reviewerOverride: true, reviewerEntries: [{ id: 'other-only', cli: 'antigravity', model: 'other-model' }] })
     project.defaultResumeMode = 'new'
     project.reviewerEntries = [
       { id: 'pr-first', cli: 'antigravity', model: 'review-model-one' },
@@ -419,7 +422,7 @@ class AgyStub {
     ]
     await writeDesktopConfig(join(userData, 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG,
-      profiles: [project],
+      profiles: [project, otherWorkspace],
       activeProfileId: project.id,
       reviewerAllowAll: true,
       reviewerStartPrompt: true,
@@ -769,7 +772,63 @@ class AgyStub {
       'zero leftover git worktrees in project repository',
     )
 
-    for (const tab of finalState.tabs) {
+    // 3e. The workspace reviewer override decides which list a PR review starts, with no fallback either way.
+    await ui('window.copilotDesktop.openSettings()')
+    let overrideSettings
+    for (let attempt = 0; attempt < 120 && !overrideSettings; attempt++) {
+      overrideSettings = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html'))
+      if (!overrideSettings) await delay(100)
+    }
+    assert.ok(overrideSettings)
+    const saveWorkspaceReviewers = (entries, override) => overrideSettings.webContents.executeJavaScript(`(async () => {
+      const api = window.copilotDesktopSettings
+      const profile = (await api.get()).profiles.find((candidate) => candidate.id === ${JSON.stringify(project.id)})
+      await api.updateWorkspaceProfile(profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode,
+        profile.launch, profile.otherCli, ${JSON.stringify(entries) ?? 'undefined'}, ${JSON.stringify(override)})
+    })()`)
+    const globalOnly = [{ id: 'global-only', cli: 'antigravity', model: 'global-model' }]
+    await overrideSettings.webContents.executeJavaScript(`window.copilotDesktopSettings.updatePreferences({ reviewerEntries: ${JSON.stringify(globalOnly)} })`)
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'silent', giteaOrigin }))
+    const startOverrideCase = () => callReviewerTool('pr_reviewers_start', { folder: repo, pr: 12, pr_url: prUrl, head: head3Sha, base: baseSha })
+    const stopOverrideCase = async () => {
+      const stopped = await callReviewerTool('pr_reviewers_finish', { outcome: 'stopped' })
+      assert.equal(stopped.isError, undefined, stopped.content[0].text)
+      for (let i = 0; i < 150 && (await getState()).tabs.some((t) => t.tempReviewer); i++) await delay(100)
+      assert.equal((await getState()).tabs.some((t) => t.tempReviewer), false)
+    }
+    // Off: only the global list starts; the workspace's own list is kept for later.
+    await saveWorkspaceReviewers(undefined, false)
+    const offStart = await startOverrideCase()
+    assert.equal(offStart.isError, undefined, offStart.content[0].text)
+    const offPayload = JSON.parse(offStart.content[0].text)
+    assert.deepEqual(offPayload.group.seats.map((seat) => seat.id), ['global-only'], 'override off: only the global reviewers')
+    assert.equal(offPayload.expectedReviewerTags.length, 1)
+    await stopOverrideCase()
+    let config = await readDesktopConfig(join(userData, 'desktop.json'))
+    const kept = config.profiles.find((profile) => profile.id === project.id)
+    assert.equal(kept.reviewerOverride, false)
+    assert.deepEqual(kept.inactiveReviewerEntries?.map((entry) => entry.id), ['changed'], 'the workspace list is kept while off')
+    // On: only the workspace's own list starts again.
+    await saveWorkspaceReviewers(undefined, true)
+    const onStart = await startOverrideCase()
+    assert.equal(onStart.isError, undefined, onStart.content[0].text)
+    assert.deepEqual(JSON.parse(onStart.content[0].text).group.seats.map((seat) => seat.id), ['changed'], 'override on: only the workspace reviewers')
+    await stopOverrideCase()
+    // On and empty: refused, and no reviewers start, global or otherwise.
+    await saveWorkspaceReviewers([], true)
+    const emptyStart = await startOverrideCase()
+    assert.equal(emptyStart.isError, true)
+    assert.match(emptyStart.content[0].text, /overrides the global reviewer list with no reviewers/)
+    assert.equal((await getState()).tabs.some((t) => t.tempReviewer), false, 'nothing started for an empty override')
+    // Neither the global list nor the other workspace changed.
+    config = await readDesktopConfig(join(userData, 'desktop.json'))
+    assert.deepEqual(config.reviewerEntries, globalOnly)
+    const other = config.profiles.find((profile) => profile.id === otherWorkspace.id)
+    assert.equal(other.reviewerOverride, true)
+    assert.deepEqual(other.reviewerEntries, otherWorkspace.reviewerEntries, 'another workspace is unaffected')
+    overrideSettings.close()
+
+    for (const tab of (await getState()).tabs) {
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`).catch(() => {})
     }
     await new Promise((r) => giteaServer.close(() => r()))

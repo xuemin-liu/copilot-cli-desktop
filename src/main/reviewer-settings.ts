@@ -45,6 +45,74 @@ export function normalizeReviewerEntries(value: unknown, legacy: unknown, fallba
   return normalizeReviewerClis(legacy, fallback).map((cli) => ({ id: `legacy-${cli}`, cli }))
 }
 
+/** A workspace's own list as saved: valid, unique rows, possibly none. No legacy or global fallback. */
+export function normalizeWorkspaceReviewerList(value: unknown): ReviewerEntry[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const rows = new Map<string, ReviewerEntry>()
+  for (const item of value) {
+    const row = validReviewerEntry(item)
+    if (row && !rows.has(row.id)) rows.set(row.id, row)
+    if (rows.size >= MAX_REVIEWER_ENTRIES) break
+  }
+  return [...rows.values()]
+}
+
+type WorkspaceReviewerFields = Pick<WorkspaceProfile, 'reviewerOverride' | 'reviewerEntries' | 'inactiveReviewerEntries'>
+
+/**
+ * A saved workspace's reviewer fields. A saved switch is kept as is: on with no valid rows stays an empty override, so
+ * no reviewers start rather than the global ones. A config from before the switch existed is on exactly when it has a
+ * list of its own (legacy `reviewerClis` included), as that build used it.
+ */
+export function workspaceReviewerFields(value: Record<string, unknown>): WorkspaceReviewerFields {
+  const { reviewerOverride } = value
+  if (reviewerOverride === true) return { reviewerOverride, reviewerEntries: normalizeWorkspaceReviewerList(value.reviewerEntries) ?? [] }
+  if (reviewerOverride === false) {
+    const inactive = normalizeWorkspaceReviewerList(value.inactiveReviewerEntries)
+    return { reviewerOverride, ...(inactive === undefined ? {} : { inactiveReviewerEntries: inactive }) }
+  }
+  const legacy = normalizeReviewerEntries(value.reviewerEntries, value.reviewerClis, [])
+  return legacy.length > 0 ? { reviewerOverride: true, reviewerEntries: legacy } : {}
+}
+
+/** The workspace's own list, wherever the switch keeps it; undefined when it never had one. */
+export function workspaceOwnReviewers(profile: WorkspaceReviewerFields): ReviewerEntry[] | undefined {
+  return profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
+}
+
+/** Store a workspace's switch and own list, keeping exactly one list field. */
+export function setWorkspaceReviewers(profile: WorkspaceReviewerFields, override: boolean, own: readonly ReviewerEntry[] | undefined): void {
+  delete profile.reviewerEntries
+  delete profile.inactiveReviewerEntries
+  profile.reviewerOverride = override
+  if (override) profile.reviewerEntries = (own ?? []).map((entry) => ({ ...entry }))
+  else if (own !== undefined) profile.inactiveReviewerEntries = own.map((entry) => ({ ...entry }))
+}
+
+/**
+ * The reviewers a workspace starts: only its own list while its override is on, even an empty one (then none start),
+ * and otherwise the global list. The two are never merged.
+ */
+export function workspaceReviewerList(
+  profile: WorkspaceReviewerFields,
+  global: readonly ReviewerEntry[],
+): { entries: readonly ReviewerEntry[]; source: 'workspace' | 'global' } {
+  return profile.reviewerOverride ? { entries: profile.reviewerEntries ?? [], source: 'workspace' } : { entries: global, source: 'global' }
+}
+
+/** Why a workspace's reviewers cannot start: its override is on with no reviewers. Null when they can. */
+export function emptyReviewerOverrideError(profile: WorkspaceReviewerFields & Pick<WorkspaceProfile, 'name'>): string | null {
+  return profile.reviewerOverride && !profile.reviewerEntries?.length
+    ? `${profile.name} overrides the global reviewer list with no reviewers. Add reviewers to its own list, or turn off "Override the global reviewer list", in the workspace's settings.`
+    : null
+}
+
+/** A workspace's own list from Settings: 0 to the maximum valid, unique rows. */
+export function validateWorkspaceReviewerEntries(value: unknown): ReviewerEntry[] {
+  if (Array.isArray(value) && value.length === 0) return []
+  return validateReviewerEntries(value)
+}
+
 export function validateReviewerEntries(value: unknown): ReviewerEntry[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_REVIEWER_ENTRIES) {
     throw new Error(`Choose between 1 and ${MAX_REVIEWER_ENTRIES} reviewers.`)
@@ -83,9 +151,9 @@ export function reviewerWorkspaceModels(
 export type ReviewerModelCatalogs = Partial<Record<ReviewerCli, readonly CliModelOption[]>>
 
 export function desktopReviewerWorkspaces(
-  profiles: readonly Pick<WorkspaceProfile, 'name' | 'launch' | 'otherCli' | 'reviewerEntries' | 'general'>[],
+  profiles: readonly Pick<WorkspaceProfile, 'name' | 'launch' | 'otherCli' | 'reviewerOverride' | 'general'>[],
 ): { name: string; models: Record<ReviewerCli, string> }[] {
-  return profiles.filter((profile) => !profile.general && !profile.reviewerEntries).map((profile) => ({
+  return profiles.filter((profile) => !profile.general && !profile.reviewerOverride).map((profile) => ({
     name: profile.name,
     models: reviewerWorkspaceModels(profile.launch, profile.otherCli),
   }))
@@ -162,7 +230,7 @@ export function validateReviewerModelOverrides(
 
 export function validateDesktopReviewerModels(
   entries: readonly ReviewerEntry[],
-  profiles: readonly Pick<WorkspaceProfile, 'name' | 'launch' | 'otherCli' | 'reviewerEntries' | 'general'>[],
+  profiles: readonly Pick<WorkspaceProfile, 'name' | 'launch' | 'otherCli' | 'reviewerOverride' | 'general'>[],
   catalogs: ReviewerModelCatalogs,
 ): void {
   validateReviewerModelOverrides(entries, catalogs)

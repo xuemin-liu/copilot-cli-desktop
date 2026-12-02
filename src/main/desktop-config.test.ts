@@ -93,6 +93,45 @@ test('reviewer entries migrate legacy CLIs and round-trip global and workspace o
   })
 })
 
+test('the workspace reviewer override is its own setting: upgraded, kept off with its list, and fail-closed', async () => {
+  const own = [{ id: 'own-2', cli: 'codex', model: 'm', reasoningEffort: 'high' }, { id: 'own-1', cli: 'claude' }]
+  const fields = (profile: Record<string, unknown>) => {
+    const loaded = normalizeDesktopConfig({ profiles: [{ path: 'C:\work\a', ...profile }] }).profiles[0]!
+    return { reviewerOverride: loaded.reviewerOverride, reviewerEntries: loaded.reviewerEntries, inactiveReviewerEntries: loaded.inactiveReviewerEntries }
+  }
+  const none = { reviewerOverride: undefined, reviewerEntries: undefined, inactiveReviewerEntries: undefined }
+  // Before the switch existed, a workspace with its own list used it (legacy reviewerClis too), and one without inherited.
+  assert.deepEqual(fields({ reviewerEntries: own }), { ...none, reviewerOverride: true, reviewerEntries: own })
+  assert.deepEqual(fields({ reviewerClis: ['codex'] }), { ...none, reviewerOverride: true, reviewerEntries: [{ id: 'legacy-codex', cli: 'codex' }] })
+  assert.deepEqual(fields({}), none)
+  assert.deepEqual(fields({ reviewerEntries: [] }), none)
+  assert.deepEqual(fields({ reviewerEntries: [{ id: 'bad', cli: 'unknown' }] }), none)
+  // A saved switch is kept: on with nothing valid stays an empty override, never the global list.
+  assert.deepEqual(fields({ reviewerOverride: true, reviewerEntries: [{ id: 'bad', cli: 'unknown' }] }), { ...none, reviewerOverride: true, reviewerEntries: [] })
+  assert.deepEqual(fields({ reviewerOverride: true }), { ...none, reviewerOverride: true, reviewerEntries: [] })
+  assert.deepEqual(fields({ reviewerOverride: true, reviewerEntries: own, inactiveReviewerEntries: [{ id: 'x', cli: 'copilot' }] }), { ...none, reviewerOverride: true, reviewerEntries: own })
+  // Off keeps the list under its own key, an emptied list included; never having one stays absent.
+  assert.deepEqual(fields({ reviewerOverride: false, inactiveReviewerEntries: own }), { ...none, reviewerOverride: false, inactiveReviewerEntries: own })
+  assert.deepEqual(fields({ reviewerOverride: false, inactiveReviewerEntries: [] }), { ...none, reviewerOverride: false, inactiveReviewerEntries: [] })
+  assert.deepEqual(fields({ reviewerOverride: false }), { ...none, reviewerOverride: false })
+  assert.deepEqual(fields({ reviewerOverride: false, reviewerEntries: own }), { ...none, reviewerOverride: false }, 'an off switch never runs a list')
+  await withTempFile(async filename => {
+    const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
+    const off = activateWorkspaceProfile(config, 'C:\work\off')
+    Object.assign(off, { reviewerOverride: false, inactiveReviewerEntries: own })
+    const empty = activateWorkspaceProfile(config, 'C:\work\empty')
+    Object.assign(empty, { reviewerOverride: true, reviewerEntries: [] })
+    await writeDesktopConfig(filename, config)
+    const loaded = await readDesktopConfig(filename)
+    const byPath = (path: string) => loaded.profiles.find((profile) => profile.path.endsWith(path))!
+    assert.equal(byPath('off').reviewerOverride, false)
+    assert.deepEqual(byPath('off').inactiveReviewerEntries, own, 'the same entries, order, models and efforts come back')
+    assert.equal(byPath('off').reviewerEntries, undefined, 'an older build sees no list to run')
+    assert.equal(byPath('empty').reviewerOverride, true)
+    assert.deepEqual(byPath('empty').reviewerEntries, [])
+  })
+})
+
 test('opening files outside the workspace is off by default and turns on only for an explicit true', () => {
   assert.equal(DEFAULT_DESKTOP_CONFIG.openFilesOutsideWorkspace, false)
   assert.equal(normalizeDesktopConfig({}).openFilesOutsideWorkspace, false)

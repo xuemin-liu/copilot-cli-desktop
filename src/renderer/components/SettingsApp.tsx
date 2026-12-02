@@ -163,14 +163,23 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
   </>
 }
 
-function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, onChange }: {
+function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntries = 1, onChange }: {
   entries: readonly ReviewerEntry[]
   catalogs: ModelCatalogs
   workspaceModels?: Readonly<Record<ReviewerCli, string>>
   disabled?: boolean
+  /** The global list keeps at least one reviewer; a workspace's own list may be emptied. */
+  minEntries?: number
   onChange: (entries: ReviewerEntry[]) => void
 }): JSX.Element {
   const update = (entry: ReviewerEntry): void => onChange(entries.map((other) => other.id === entry.id ? entry : other))
+  // Moving keeps each reviewer as it is (its id, model and effort); only the order changes.
+  const move = (index: number, by: -1 | 1): void => {
+    const next = [...entries]
+    const [entry] = next.splice(index, 1)
+    next.splice(index + by, 0, entry!)
+    onChange(next)
+  }
   return <>
     <ul className="reviewer-settings-list" aria-label="Reviewers">
       {entries.map(({ id, cli, model, reasoningEffort }, index) => {
@@ -200,7 +209,9 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, onChange
               />
               {effortError && <p className="settings-grid-wide reviewer-settings-error" role="alert">{effortError}</p>}
               <div className="reviewer-settings-remove">
-                <button type="button" disabled={entries.length <= 1} onClick={() => onChange(entries.filter((entry) => entry.id !== id))}>Remove reviewer</button>
+                <button type="button" disabled={index === 0} aria-label={`Move reviewer ${index + 1} up`} onClick={() => move(index, -1)}>Move up</button>
+                <button type="button" disabled={index === entries.length - 1} aria-label={`Move reviewer ${index + 1} down`} onClick={() => move(index, 1)}>Move down</button>
+                <button type="button" disabled={entries.length <= minEntries} onClick={() => onChange(entries.filter((entry) => entry.id !== id))}>Remove reviewer</button>
               </div>
             </fieldset>
           </li>
@@ -232,7 +243,13 @@ function WorkspaceProfileEditor({
   const [defaultResumeMode, setDefaultResumeMode] = useState(profile.defaultResumeMode)
   const [launch, setLaunch] = useState<SessionLaunchConfig>(profile.launch)
   const [otherCli, setOtherCli] = useState<OtherCliConfig>(profile.otherCli ?? {})
-  const [reviewerOverride, setReviewerOverride] = useState<ReviewerEntry[] | null>(profile.reviewerEntries ? [...profile.reviewerEntries] : null)
+  // The switch and the workspace's own list are separate: turning the override off keeps the list for later, and null
+  // means the workspace never had one (only then does turning it on start from a copy of the global list).
+  const [reviewerOverride, setReviewerOverride] = useState(profile.reviewerOverride === true)
+  const [ownReviewers, setOwnReviewers] = useState<ReviewerEntry[] | null>(() => {
+    const own = profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
+    return own ? [...own] : null
+  })
   const [activeCli, setActiveCli] = useState<OtherCli>(OTHER_CLIS[0])
 
   const nullableNumber = (value: string): number | null => value === '' ? null : Number(value)
@@ -461,23 +478,38 @@ function WorkspaceProfileEditor({
         <label className="settings-row">
           <input
             type="checkbox"
-            checked={reviewerOverride === null}
-            onChange={(event) => setReviewerOverride(event.target.checked ? null : [...defaultReviewers])}
+            checked={reviewerOverride}
+            onChange={(event) => {
+              const on = event.target.checked
+              setReviewerOverride(on)
+              if (on && ownReviewers === null) setOwnReviewers([...defaultReviewers])
+            }}
           />
-          Use Desktop reviewer list
+          Override the global reviewer list
         </label>
-        {reviewerOverride === null ? !profile.general && defaultReviewers.map(({ id, cli, model, reasoningEffort }, index) => {
-          const error = reviewerModelEffortError(model ?? workspaceModels[cli], reasoningEffort, modelCatalogs[cli])
-          return error && <p key={id} className="reviewer-settings-error" role="alert">Desktop reviewer {index + 1} ({sessionCliLabel(cli)}). {error}</p>
-        }) : (
+        {!reviewerOverride ? <>
+          <p className="settings-disclaimer">
+            This workspace uses the global list in Settings → Reviewers.
+            {ownReviewers?.length ? ` Its own list (${ownReviewers.length}) is kept for when the override is on again.` : ''}
+          </p>
+          {!profile.general && defaultReviewers.map(({ id, cli, model, reasoningEffort }, index) => {
+            const error = reviewerModelEffortError(model ?? workspaceModels[cli], reasoningEffort, modelCatalogs[cli])
+            return error && <p key={id} className="reviewer-settings-error" role="alert">Desktop reviewer {index + 1} ({sessionCliLabel(cli)}). {error}</p>
+          })}
+        </> : <>
+          {!ownReviewers?.length && <p className="reviewer-settings-error reviewer-settings-empty" role="status">
+            No reviewers: hidden reviewers will not start for pull request reviews or review meetings from this workspace. The
+            global list is not used while the override is on.
+          </p>}
           <ReviewerEditor
-            entries={reviewerOverride}
+            entries={ownReviewers ?? []}
             catalogs={modelCatalogs}
             workspaceModels={workspaceModels}
             disabled={saving}
-            onChange={setReviewerOverride}
+            minEntries={0}
+            onChange={setOwnReviewers}
           />
-        )}
+        </>}
       </div>
       <div className="settings-actions">
         <button
@@ -505,6 +537,7 @@ function WorkspaceProfileEditor({
                 defaultResumeMode,
                 nextLaunch,
                 Object.keys(nextOtherCli).length > 0 ? nextOtherCli : undefined,
+                ownReviewers ?? undefined,
                 reviewerOverride,
               ).then((next) => {
                 if (nextLaunch !== launch) {

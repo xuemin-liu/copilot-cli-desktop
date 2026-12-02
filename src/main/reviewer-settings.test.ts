@@ -5,6 +5,7 @@ import { queueConfigWrite } from './desktop-config.js'
 import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides, type ReviewerEntry,
+  emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
 } from './reviewer-settings.js'
 import { buildSessionLaunchArgs, DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 
@@ -159,5 +160,48 @@ test('workspace model edits are checked against reviewers with an effort-only ov
   )
   const workspace = { name: 'Docs', launch: DEFAULT_SESSION_LAUNCH_CONFIG, otherCli: { codex: { model: 'small' } } }
   assert.throws(() => validateDesktopReviewerModels(entries, [workspace], catalogs), /Desktop list for workspace "Docs"/)
-  validateDesktopReviewerModels(entries, [{ ...workspace, reviewerEntries: [{ id: 'local', cli: 'codex' }] }], catalogs)
+  // Only workspaces that start the Desktop list are checked against it: an override (even an empty one) is not, a
+  // turned-off override is, and the General workspace never starts reviewers.
+  validateDesktopReviewerModels(entries, [{ ...workspace, reviewerOverride: true }], catalogs)
+  assert.throws(() => validateDesktopReviewerModels(entries, [{ ...workspace, reviewerOverride: false }], catalogs), /workspace "Docs"/)
+  validateDesktopReviewerModels(entries, [{ ...workspace, general: true }], catalogs)
+})
+
+test('a workspace starts only its own list while its override is on, even an empty one', () => {
+  const global: ReviewerEntry[] = [{ id: 'global', cli: 'copilot' }]
+  const own: ReviewerEntry[] = [{ id: 'own-2', cli: 'codex', model: 'm', reasoningEffort: 'high' }, { id: 'own-1', cli: 'claude' }]
+  assert.deepEqual(workspaceReviewerList({}, global), { entries: global, source: 'global' })
+  assert.deepEqual(workspaceReviewerList({ reviewerOverride: false, inactiveReviewerEntries: own }, global), { entries: global, source: 'global' })
+  assert.deepEqual(workspaceReviewerList({ reviewerOverride: true, reviewerEntries: own }, global), { entries: own, source: 'workspace' })
+  assert.deepEqual(workspaceReviewerList({ reviewerOverride: true, reviewerEntries: [] }, global), { entries: [], source: 'workspace' })
+  assert.deepEqual(workspaceReviewerList({ reviewerOverride: true }, global), { entries: [], source: 'workspace' })
+  assert.match(emptyReviewerOverrideError({ name: 'Docs', reviewerOverride: true, reviewerEntries: [] }) ?? '', /Docs overrides the global reviewer list with no reviewers/)
+  assert.equal(emptyReviewerOverrideError({ name: 'Docs', reviewerOverride: true, reviewerEntries: own }), null)
+  assert.equal(emptyReviewerOverrideError({ name: 'Docs', reviewerOverride: false }), null)
+  assert.equal(emptyReviewerOverrideError({ name: 'Docs' }), null)
+})
+
+test('switching a workspace override keeps its own list in exactly one field', () => {
+  const own: ReviewerEntry[] = [{ id: 'b', cli: 'codex', model: 'm', reasoningEffort: 'high' }, { id: 'a', cli: 'claude' }]
+  const profile: Parameters<typeof setWorkspaceReviewers>[0] = {}
+  assert.equal(workspaceOwnReviewers(profile), undefined, 'never had a list')
+  setWorkspaceReviewers(profile, true, own)
+  assert.deepEqual(profile, { reviewerOverride: true, reviewerEntries: own })
+  setWorkspaceReviewers(profile, false, workspaceOwnReviewers(profile))
+  assert.deepEqual(profile, { reviewerOverride: false, inactiveReviewerEntries: own }, 'off keeps the same entries, order, models and efforts')
+  setWorkspaceReviewers(profile, true, workspaceOwnReviewers(profile))
+  assert.deepEqual(profile, { reviewerOverride: true, reviewerEntries: own })
+  setWorkspaceReviewers(profile, true, [])
+  assert.deepEqual(profile, { reviewerOverride: true, reviewerEntries: [] })
+  setWorkspaceReviewers(profile, false, workspaceOwnReviewers(profile))
+  assert.deepEqual(profile, { reviewerOverride: false, inactiveReviewerEntries: [] }, 'an emptied list stays empty, not never-set')
+  setWorkspaceReviewers(profile, false, undefined)
+  assert.deepEqual(profile, { reviewerOverride: false })
+})
+
+test('workspace lists from Settings may be empty, the global list may not', () => {
+  assert.deepEqual(validateWorkspaceReviewerEntries([]), [])
+  assert.throws(() => validateReviewerEntries([]), /Choose between 1 and/)
+  assert.throws(() => validateWorkspaceReviewerEntries([{ id: 'x', cli: 'nope' }]), /Invalid settings for reviewer 1/)
+  assert.throws(() => validateWorkspaceReviewerEntries(null), /Choose between 1 and/)
 })

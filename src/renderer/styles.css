@@ -1371,6 +1371,13 @@ button:disabled {
 
 .reviewer-settings-remove {
   align-self: end;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.reviewer-settings-empty {
+  margin: 6px 0 10px;
 }
 
 .other-cli-settings {
