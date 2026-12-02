@@ -229,8 +229,8 @@ It is never sent: add your input and press Enter.
   and Antigravity CLI recognise a `/` skill only at the start of the prompt, so while their prompt may hold text the
   menu asks you to send or clear it first (Ctrl+C clears it).
 - Nothing is inserted into a session that is not running, is restarting, waits for an approval, shows a dialog or the
-  resume picker, or (another CLI) may be asking whether to trust the folder or may still be starting: until Desktop has
-  seen another CLI reach its prompt (an answered trust screen), it asks you to confirm. The menu says why. Another CLI's screens are
+  resume picker, or (another CLI) may be asking whether to trust the folder or may still be starting: Desktop cannot see
+  another CLI's screen, so the first insert after it starts asks you to confirm its prompt is showing. The menu says why. Another CLI's screens are
   not read, so after a `/command` (`/skills`, `/config`, `/codesearch components`), which may have opened a panel, the menu
   asks you to close it with Esc first, even after an Enter or text typed inside that panel. Esc or Ctrl+C clears it. For
   these cases, which rest only on what Desktop cannot see, the menu also offers **Insert anyway** for when you can see

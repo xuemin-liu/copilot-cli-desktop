@@ -48,6 +48,14 @@ setTimeout(() => {
   process.stdin.off('data', ignore)
   process.stdout.write('Do you trust the files in this folder?\r\n 1. Yes, proceed\r\n')
   process.stdin.once('data', () => {
+    // Accepting trust is not the prompt yet: the CLI goes on loading for a moment, dropping keys.
+    process.stdout.write('Initializing workspace after trust...\r\n')
+    process.stdin.on('data', ignore)
+    setTimeout(startRepl, 1500)
+  })
+}, Number(process.env.CLI_LOADING_MS || 0))
+function startRepl() {
+    process.stdin.off('data', ignore)
     if (process.stdin.isTTY) process.stdin.setRawMode(false)
     process.stdin.pause()
     const repl = require('node:repl').start('> ')
@@ -64,8 +72,7 @@ setTimeout(() => {
       }
       process.stdin.on('data', take)
     }
-  })
-}, Number(process.env.CLI_LOADING_MS || 0))
+}
 `)
     // Set for the fixture tabs only once Copilot is up: Copilot CLI's own binary refuses NODE_REPL_EXTERNAL_MODULE.
     env.CLI_TRUST_MODULE = startup
@@ -149,7 +156,8 @@ setTimeout(() => {
       return (lines.at(-1) ?? '').replace(/^> /, '')
     }
     const write = (tabId, data) => ui(`window.copilotDesktop.writeTab(${JSON.stringify(tabId)}, ${JSON.stringify(data)})`)
-    const insert = (tabId, skill) => ui(`window.copilotDesktop.insertSkill(${JSON.stringify(tabId)}, ${JSON.stringify(skill)})`)
+    const insert = (tabId, skill, promptConfirmed = false) =>
+      ui(`window.copilotDesktop.insertSkill(${JSON.stringify(tabId)}, ${JSON.stringify(skill)}, ${promptConfirmed})`)
     const results = {}
 
     await until('!!document.querySelector(".xterm")', 'first session', 60_000)
@@ -187,6 +195,13 @@ setTimeout(() => {
     assert.equal(trusted.overridable, true)
     results.trustRefused = trusted.reason
     for (const tab of opened) await write(tab.id, '\r')
+    // Trust accepted, the CLI still initializing: an insert would be dropped, so it is still refused.
+    await waitFor(one, text => /Initializing workspace after trust/.test(text), 'No post-trust loading')
+    // Past the trust screen's settle time: the trust guard has let go, so only the startup guard is left.
+    await delay(400)
+    const initializing = await insert(one.id, 'review-pr')
+    assert.equal(initializing.ok, false)
+    assert.match(initializing.reason, /may still be starting/)
     for (const tab of opened) await waitFor(tab, text => text.trimEnd().endsWith('>'), 'No REPL prompt')
     await delay(800)
 
@@ -226,7 +241,8 @@ setTimeout(() => {
 
     // Empty prompt: the invocation lands in tab one only, and nothing is sent.
     const beforeTwo = await snapshot(two.id)
-    assert.deepEqual(await insert(one.id, 'review-pr'), { ok: true, text: '/review-pr ' })
+    // The person sees the prompt and confirms it, once for this process.
+    assert.deepEqual(await insert(one.id, 'review-pr', true), { ok: true, text: '/review-pr ' })
     await delay(800)
     assert.match(await promptLine(one.id), /^\/review-pr\s*$/, 'the invocation is in tab one\'s prompt')
     assert.equal(await snapshot(two.id), beforeTwo, 'tab two is untouched')
@@ -253,7 +269,7 @@ setTimeout(() => {
     // Past startup, output that talks about trusting a folder is ordinary text.
     await write(two.id, 'console.log("Do you trust " + "this folder?")\r')
     await delay(1000)
-    assert.deepEqual(await insert(two.id, 'review-pr'), { ok: true, text: '/review-pr ' })
+    assert.deepEqual(await insert(two.id, 'review-pr', true), { ok: true, text: '/review-pr ' })
     await delay(600)
     assert.match(await promptLine(two.id), /^\/review-pr\s*$/)
     await write(two.id, '\x03')

@@ -218,12 +218,14 @@ export class PromptDraft {
       this.lineStart = first === '/' ? 'slash' : 'other'
     }
     const deletes = /[\x7f\b]|\x1b\[3~/.test(typed)
-    if (/[\x15\x17]/.test(typed) || (deletes && (this.caretMoved || this.typedChars === null)) || (this.caretMoved && typed.includes('/'))) {
+    // Any control key (Ctrl+A, Ctrl+D, Ctrl+U, Ctrl+W...) may move the caret or delete at the start: the start is unknown.
+    const controlKey = /[\x00-\x07\x0b-\x1a\x1c-\x1f]/.test(typed)
+    if (controlKey || (deletes && (this.caretMoved || this.typedChars === null)) || (this.caretMoved && typed.includes('/'))) {
       this.lineStart = 'unknown'
       return
     }
-    // Other control keys (Ctrl+A, Ctrl+B, an arrow in a paste) may move the caret.
-    if (/[\x01-\x07\x0b-\x1f]|\x1b/.test(typed.replace(/\x1b\[3~/g, ''))) this.caretMoved = true
+    // An escape sequence other than Delete (an arrow in a paste, say) may move the caret.
+    if (/\x1b/.test(typed.replace(/\x1b\[3~/g, ''))) this.caretMoved = true
   }
 
   private noteContent(text: string, dialogShown: boolean): void {
