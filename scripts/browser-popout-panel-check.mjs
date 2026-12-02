@@ -113,19 +113,31 @@ if (!process.versions.electron) {
       const openControls = `${dockedPanel} .browser-controls:not([hidden])`
       await pointerClick(`${openControls} .browser-settings summary`)
       await until(`Boolean(document.querySelector(${JSON.stringify(`${openControls} .browser-settings[open] select`)}))`, 'Browser settings stays accessible')
-      const menuBottom = await ui(`document.querySelector(${JSON.stringify(openControls)}).getBoundingClientRect().bottom`)
-      await until('document.querySelector(".browser-viewport").getBoundingClientRect().height > 0', 'visible viewport in short dock')
       const resized = Date.now() + 5000
-      while (dockedPage.getBounds().y < Math.floor(menuBottom)) { assert.ok(Date.now() < resized, 'native page stays below the controls'); await delay(30) }
-      assert.ok(dockedPage.getVisible() && dockedPage.getBounds().height > 0, 'native page stays visible')
+      const zoom = win.webContents.getZoomFactor()
+      while (true) {
+        const layout = await ui(`(() => {
+          const menu = document.querySelector(${JSON.stringify(openControls)}).getBoundingClientRect();
+          const viewport = document.querySelector('.browser-viewport').getBoundingClientRect();
+          return {menuBottom: menu.bottom, viewportTop: viewport.top, viewportHeight: viewport.height};
+        })()`)
+        const bounds = dockedPage.getBounds()
+        if (dockedPage.getVisible() && bounds.height > 0 && bounds.y === Math.round(layout.viewportTop * zoom)
+          && bounds.y >= Math.round(layout.menuBottom * zoom)) break
+        assert.ok(Date.now() < resized, `native page stays visible below the controls: ${JSON.stringify({layout, bounds, zoom})}`)
+        await delay(30)
+      }
       await pointerClick(`${openControls} [aria-label="Select element to add to the prompt"]`)
       await until('document.body.innerText.includes("Click an element in the page")', 'picker started from More')
       await pointerClick(more)
       await until(controlsOpen, 'More opens during a pick')
       await pointerClick(more)
       await until(`!(${controlsOpen}) && document.body.innerText.includes("Click an element in the page")`, 'disclosure does not cancel picking')
-      await ui(`window.copilotDesktop.browserPickCancel(${JSON.stringify(tab.resource)})`)
-      await until('!document.body.innerText.includes("Click an element in the page")', 'picker canceled')
+      await pointerClick(more)
+      await until(controlsOpen, 'More reopens during a pick')
+      await until('document.activeElement.getAttribute("aria-label") === "More browser controls"', 'More has focus during picking')
+      press('Escape')
+      await until(`!(${controlsOpen}) && !document.body.innerText.includes("Click an element in the page")`, 'Escape dismisses More and cancels the active pick')
 
       win.webContents.focus()
       await ui(`document.querySelector(${JSON.stringify(more)}).focus()`)

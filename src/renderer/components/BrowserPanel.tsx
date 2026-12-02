@@ -294,8 +294,9 @@ export function BrowserPanel({
   return <aside className="browser-panel" aria-label="Debug browser" style={{ display: active ? undefined : 'none' }}
     onKeyDown={event => {
       if (isShortcutModifier(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f') { event.preventDefault(); openFind() }
-      if (controlsOpen && !picking && event.key === 'Escape' && (controls.current?.contains(event.target as Node) || event.target === controlsButton.current)) {
+      if ((controlsOpen || picking) && event.key === 'Escape' && (controls.current?.contains(event.target as Node) || event.target === controlsButton.current)) {
         event.preventDefault()
+        if (picking) void window.copilotDesktop.browserPickCancel(tabId).catch(error => setError(errorMessage(error)))
         closeControls()
       }
     }}>
