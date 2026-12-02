@@ -449,16 +449,18 @@ export class MeetingHub {
       if (kind === 'propose-close') throw new MeetingError('Nobody has joined yet, so there is nobody to agree.')
       meeting.post = post
       // A proposal to close that everyone left is waiting here too. What replaces it is a post to review: without this,
-      // the next reviewer would be asked to vote on it, and one AGREE would close the meeting.
+      // the next reviewer would be asked to vote on it, and one AGREE would close the meeting. That review is a review
+      // round the vote was not, so it counts toward minor-finding deferral.
+      if (meeting.vote) meeting.reviewRounds++
       meeting.vote = false
       this.writePost(meeting, 'Opening post (revised before anyone joined)', changes)
       this.changed(meeting)
       return `Nobody has joined meeting ${meeting.id} yet; the revised post will be the first thing they see. End your turn.`
     }
     // With minor-finding deferral on and reached, the close vote right after the last allowed round still goes out: the
-    // deferral needs no extra review round. Only that vote, and only once per cap: a review round, or another proposal
-    // after a failed vote, still pauses here.
-    const closeAtCap = kind === 'propose-close' && meeting.round === meeting.maxRounds && this.deferralActive(meeting)
+    // deferral needs no extra review round. Only after a review round at the cap, so only once per cap: a review round,
+    // or another proposal after a failed vote (even one held at the cap itself), still pauses here.
+    const closeAtCap = kind === 'propose-close' && !meeting.vote && meeting.round === meeting.maxRounds && this.deferralActive(meeting)
     if (meeting.round >= meeting.maxRounds && !closeAtCap) {
       // Saved with the meeting, in the folder every reviewer can read: filtered like any shared patch before it is kept.
       meeting.held = { kind, text: post, changes: changes === null ? null : sharedChanges(changes) }
@@ -1062,7 +1064,9 @@ export class MeetingHub {
     meeting.late = []
     this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, collected, late))
     if (meeting.vote && collected.length > 0 && collected.every((reply) => reply.vote === 'agree')) {
-      this.send(meeting, meeting.host.tabId, 'agreed', agreedMessage(meeting.id, meeting.round, collected.length, meeting.folder, this.deferralActive(meeting)))
+      // The votes may carry follow-ups even if the setting was turned off while they were cast: point the host at them.
+      const followUps = this.deferralActive(meeting) || collected.some((reply) => /^\s*(?:[-*]\s+)?Follow-up:/im.test(reply.text ?? ''))
+      this.send(meeting, meeting.host.tabId, 'agreed', agreedMessage(meeting.id, meeting.round, collected.length, meeting.folder, followUps))
       this.close(meeting, 'agreed')
       return
     }
