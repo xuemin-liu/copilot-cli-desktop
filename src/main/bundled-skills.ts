@@ -115,20 +115,23 @@ export function skillInsertDecision(state: SkillInsertState, name: PrWorkflowSki
   if (state.transitionPending) return { ok: false, reason: 'This session is changing. Wait for it to finish.' }
   if (state.typing) return { ok: false, reason: 'Desktop is typing into this session. Try again in a moment.' }
   if (!state.cli && (state.picker || state.dialog)) return { ok: false, reason: 'A dialog or picker is open in this session. Close it first.' }
-  const unseen = state.cli && !options.promptConfirmed
-  if (unseen && state.trustScreen) {
-    return { ok: false, overridable: true, reason: `${label} may be asking whether to trust this folder. Answer it in the terminal first, or, if its prompt is showing, choose Insert anyway.` }
-  }
-  if (unseen && state.startupUnconfirmed) {
-    return { ok: false, overridable: true, reason: `${label} may still be starting, and Desktop cannot see its screen. If its prompt is showing, choose Insert anyway (asked once per session start).` }
-  }
-  if (unseen && state.panel) {
-    // Esc is offered only for an open panel: in a session with a turn running, it would stop the turn.
-    return { ok: false, overridable: true, reason: `A /command may have opened a panel in ${label}. If one is open, close it with Esc and try again; if its prompt is showing, choose Insert anyway.` }
-  }
   const invocation = skillInvocation(state.cli, name)
+  // Checked before asking for a confirmation, so the person is never asked and then refused anyway.
   if (state.draft && state.cli && SLASH_AT_START_CLIS.includes(state.cli)) {
     return { ok: false, reason: `Send or clear the text in this prompt first (Ctrl+C clears it): ${label} recognises ${invocation.trim()} only at the start of a prompt.` }
+  }
+  // Desktop cannot see another CLI's screen: a trust screen, a panel, an approval or a loading screen may have the keys.
+  // So every insert there waits for the person to confirm its prompt is showing; the reason names what may be in the way.
+  if (state.cli && !options.promptConfirmed) {
+    const reason = state.trustScreen
+      ? `${label} may be asking whether to trust this folder. Answer it in the terminal first, or, if its prompt is showing, choose Insert.`
+      : state.startupUnconfirmed
+        ? `${label} may still be starting. If its prompt is showing, choose Insert.`
+        // Esc is offered only for an open panel: in a session with a turn running, it would stop the turn.
+        : state.panel
+          ? `A /command may have opened a panel in ${label}. If one is open, close it with Esc first; if its prompt is showing, choose Insert.`
+          : `Desktop cannot see ${label}'s screen. Check that its prompt is showing (not an approval, a panel or a dialog), then choose Insert.`
+    return { ok: false, overridable: true, reason }
   }
   return { ok: true, text: state.draft ? ` ${invocation}` : invocation }
 }

@@ -132,7 +132,7 @@ export function BundledSkillsMenu({ tab }: { tab: DesktopSessionTab }): JSX.Elem
           {notice && <p className="bundled-skills-notice" role="alert">{notice}</p>}
           {notice && overridable && (
             <button type="button" className="bundled-skills-override" disabled={pending} onClick={() => choose(overridable, true)}>
-              Insert anyway: the {cliLabel} prompt is showing
+              Insert: the {cliLabel} prompt is showing
             </button>
           )}
         </div>

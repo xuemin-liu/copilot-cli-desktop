@@ -241,7 +241,7 @@ function startRepl() {
 
     // Empty prompt: the invocation lands in tab one only, and nothing is sent.
     const beforeTwo = await snapshot(two.id)
-    // The person sees the prompt and confirms it, once for this process.
+    // The person sees the prompt and confirms it: every insert into another CLI asks.
     assert.deepEqual(await insert(one.id, 'review-pr', true), { ok: true, text: '/review-pr ' })
     await delay(800)
     assert.match(await promptLine(one.id), /^\/review-pr\s*$/, 'the invocation is in tab one\'s prompt')
@@ -260,7 +260,7 @@ function startRepl() {
     // Ctrl+C clears the REPL line and the draft; inserting works again.
     await write(one.id, '\x03')
     await delay(800)
-    assert.deepEqual(await insert(one.id, 'deliver-pr'), { ok: true, text: '/deliver-pr ' })
+    assert.deepEqual(await insert(one.id, 'deliver-pr', true), { ok: true, text: '/deliver-pr ' })
     await delay(600)
     assert.match(await promptLine(one.id), /^\/deliver-pr\s*$/)
     await write(one.id, '\x03')
@@ -287,10 +287,10 @@ function startRepl() {
     results.panelRefused = panel.reason
     await write(two.id, '\r')
     await delay(600)
-    assert.equal((await insert(two.id, 'fix-pr')).ok, false, 'an Enter inside the panel leaves it guarded')
+    assert.match((await insert(two.id, 'fix-pr')).reason, /may have opened a panel/, 'an Enter inside the panel leaves it guarded')
     for (const key of 'widget\r') await write(two.id, key)
     await delay(600)
-    assert.equal((await insert(two.id, 'fix-pr')).ok, false, 'text and an Enter inside the panel leave it guarded')
+    assert.match((await insert(two.id, 'fix-pr')).reason, /may have opened a panel/, 'text and an Enter inside the panel leave it guarded')
     const panelLogs = (await readdir(dirname(process.env.CLI_TRUST_MODULE))).filter(name => /^panel-\d+\.log$/.test(name))
     assert.equal(panelLogs.length, 1, 'the panel kept a log')
     const panelLog = join(dirname(process.env.CLI_TRUST_MODULE), panelLogs[0])
@@ -299,7 +299,7 @@ function startRepl() {
     await waitFor(two, text => /panel closed/.test(text), 'Esc did not close the panel')
     // Past readline's escape timeout, so the REPL does not read Esc and the next "/" as Alt+/.
     await delay(1000)
-    assert.deepEqual(await insert(two.id, 'fix-pr'), { ok: true, text: '/fix-pr ' })
+    assert.deepEqual(await insert(two.id, 'fix-pr', true), { ok: true, text: '/fix-pr ' })
     await delay(600)
     assert.match(await promptLine(two.id), /\/fix-pr\s*$/)
     assert.doesNotMatch(await readFile(panelLog, 'utf8'), /fix-pr|review-pr/, 'no skill reached the panel')

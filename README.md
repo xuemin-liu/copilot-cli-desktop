@@ -228,14 +228,12 @@ It is never sent: add your input and press Enter.
 - Text you already typed stays. Copilot CLI and Codex CLI take the invocation at the cursor, after a space. Claude Code
   and Antigravity CLI recognise a `/` skill only at the start of the prompt, so while their prompt may hold text the
   menu asks you to send or clear it first (Ctrl+C clears it).
-- Nothing is inserted into a session that is not running, is restarting, waits for an approval, shows a dialog or the
-  resume picker, or (another CLI) may be asking whether to trust the folder or may still be starting: Desktop cannot see
-  another CLI's screen, so the first insert after it starts asks you to confirm its prompt is showing. The menu says why. Another CLI's screens are
-  not read, so after a `/command` (`/skills`, `/config`, `/codesearch components`), which may have opened a panel, the menu
-  asks you to close it with Esc first, even after an Enter or text typed inside that panel. Esc or Ctrl+C clears it. For
-  these cases, which rest only on what Desktop cannot see, the menu also offers **Insert anyway** for when you can see
-  the CLI's prompt showing. Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions
-  and reviewer tabs have no menu.
+- Nothing is inserted into a session that is not running, is restarting, waits for an approval, or shows a dialog or
+  the resume picker. Desktop reads Copilot CLI's screen, but not another CLI's: there a trust screen, a panel, an
+  approval or a loading screen could take the keys. So for Claude Code, Codex CLI and Antigravity CLI every insert asks
+  you to confirm that the prompt is showing (**Insert**), naming what may be in the way when Desktop has a reason to
+  think so, such as a `/command` that may have opened a panel (close it with Esc). Restricted (read-only) Copilot
+  sessions cannot run the skills, and side chats, remote sessions and reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 
 ## Session windows

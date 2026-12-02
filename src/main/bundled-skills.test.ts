@@ -100,10 +100,12 @@ test('the insert decision refuses every state where the prompt cannot take the i
 
 test('drafts: Copilot and Codex insert after a space, Claude and Antigravity refuse and keep the text', () => {
   assert.deepEqual(skillInsertDecision({ ...ready, draft: true }, 'fix-pr'), { ok: true, text: ' /fix-pr ' })
-  assert.deepEqual(skillInsertDecision({ ...ready, cli: 'codex', draft: true }, 'fix-pr'), { ok: true, text: ' $fix-pr ' })
-  assert.deepEqual(skillInsertDecision({ ...ready, cli: 'codex' }, 'fix-pr'), { ok: true, text: '$fix-pr ' })
+  const seen = { promptConfirmed: true }
+  assert.deepEqual(skillInsertDecision({ ...ready, cli: 'codex', draft: true }, 'fix-pr', seen), { ok: true, text: ' $fix-pr ' })
+  assert.deepEqual(skillInsertDecision({ ...ready, cli: 'codex' }, 'fix-pr', seen), { ok: true, text: '$fix-pr ' })
   for (const cli of ['claude', 'antigravity'] as const) {
-    assert.deepEqual(skillInsertDecision({ ...ready, cli }, 'review-pr'), { ok: true, text: '/review-pr ' })
+    assert.deepEqual(skillInsertDecision({ ...ready, cli }, 'review-pr', seen), { ok: true, text: '/review-pr ' })
+    // Refused before any confirmation is asked for.
     const decision = skillInsertDecision({ ...ready, cli, draft: true }, 'review-pr')
     assert.equal(decision.ok, false)
     if (!decision.ok) assert.match(decision.reason, /Send or clear the text.*Ctrl\+C.*\/review-pr only at the start/)
@@ -112,7 +114,16 @@ test('drafts: Copilot and Codex insert after a space, Claude and Antigravity ref
 
 test('other CLIs: Copilot-only signals are ignored, the trust screen is not', () => {
   // A Copilot dialog or picker signal means nothing for another CLI, and its tabs carry no Copilot preset.
-  assert.equal(skillInsertDecision({ ...ready, cli: 'claude', dialog: true, picker: true, preset: 'read-only' }, 'review-pr').ok, true)
+  assert.equal(skillInsertDecision({ ...ready, cli: 'claude', dialog: true, picker: true, preset: 'read-only' }, 'review-pr', { promptConfirmed: true }).ok, true)
+  // Desktop cannot see another CLI's screen (an approval, say): every insert there waits for the person to confirm.
+  const unseen = skillInsertDecision({ ...ready, cli: 'codex' }, 'review-pr')
+  assert.equal(unseen.ok, false)
+  if (!unseen.ok) {
+    assert.match(unseen.reason, /Desktop cannot see Codex CLI's screen\. Check that its prompt is showing \(not an approval/)
+    assert.equal(unseen.overridable, true)
+  }
+  // Hard refusals stay hard, confirmed or not.
+  assert.equal(skillInsertDecision({ ...ready, cli: 'codex', status: 'exited' }, 'review-pr', { promptConfirmed: true }).ok, false)
   const trust = skillInsertDecision({ ...ready, cli: 'claude', trustScreen: true }, 'review-pr')
   assert.equal(trust.ok, false)
   if (!trust.ok) {
@@ -128,7 +139,7 @@ test('other CLIs: Copilot-only signals are ignored, the trust screen is not', ()
   const panel = skillInsertDecision({ ...ready, cli: 'antigravity', panel: true }, 'review-pr')
   assert.equal(panel.ok, false)
   if (!panel.ok) {
-    assert.match(panel.reason, /panel in Antigravity CLI\. If one is open, close it with Esc/)
+    assert.match(panel.reason, /panel in Antigravity CLI\. If one is open, close it with Esc first/)
     assert.equal(panel.overridable, true)
   }
   assert.equal(skillInsertDecision({ ...ready, cli: 'antigravity', panel: true }, 'review-pr', { promptConfirmed: true }).ok, true)
