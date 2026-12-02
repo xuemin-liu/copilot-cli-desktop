@@ -220,7 +220,7 @@ with isolated homes, and a local executable fixture for `agy`.
 ## Bundled skills picker
 
 Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
-`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting` and `deliver-pr`. For each skill it shows what the skill
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting` and `deliver-pr`. For each skill it shows what the skill
 does, an example and the input you add, such as a pull request URL. Choosing one puts the skill's invocation in that
 session's own prompt box: `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
 It is never sent: add your input and press Enter.
@@ -328,9 +328,9 @@ and measurements are saved under `test-results/clipboard-status/`.
 
 A meeting lets several sessions review one session's plan or local changes without copying anything or pushing a branch.
 
-1. In the session that wrote the plan or made the changes, ask: **"start a meeting to review your plan"** (or "…your local
-   changes"). Copilot writes the material to a file and runs the meeting helper; it tells you the meeting id, for example
-   **K7QF**.
+1. In the session that wrote the plan or made the changes, choose **Skills → host-meeting**, add the topic and press
+   Enter. You can also ask **"start a meeting to review your plan"**. The host starts the meeting and gives you an ID
+   to share, such as **K7QF**.
 2. In each session that should review it (any project, any model, read-only sessions too), type **"join meeting K7QF"**,
    or give it a role: **"join meeting K7QF as security reviewer"**. **Add session…** on the meeting bar does the same, with
    an optional role in the box beside it. A reviewer with a role is asked to look at the material from that angle first.

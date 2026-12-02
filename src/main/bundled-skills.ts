@@ -3,7 +3,7 @@ import type { SessionCli } from './session-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 
 /** The pull request and review meeting skills the desktop installs for every CLI. The picker and the installer share it. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'deliver-pr'] as const
+export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'deliver-pr'] as const
 export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
 
 export function isPrWorkflowSkillName(value: unknown): value is PrWorkflowSkillName {
@@ -32,8 +32,12 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
     argument: { hint: 'the pull request URL or number', example: 'https://github.com/owner/repo/pull/12' },
   },
   'review-meeting': {
-    summary: 'Host a review meeting with hidden reviewers about a plan or your local changes, round by round until agreed.',
+    summary: 'Host a review meeting and have Desktop start your configured hidden reviewers.',
     argument: { hint: 'what to review (a plan, or "my uncommitted changes")', example: 'review my plan for the settings migration' },
+  },
+  'host-meeting': {
+    summary: 'Start a meeting and share its ID so attendees can join from their own sessions.',
+    argument: { hint: 'the topic or material to discuss', example: 'discuss my plan for the settings migration' },
   },
   'deliver-pr': {
     summary: 'Take one task from a reviewed plan to a merged pull request: plan meeting, implementation, PR review and merge.',

@@ -392,7 +392,8 @@ When the person asks for fix-pr, review-pr, or review-and-fix-pr (including /fix
 If CLI discovery selects a personal copy or the skill is unavailable, read the packaged workflow with the shell: ${process.platform === 'win32' ? 'node "$env:COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs"' : 'node "$COPILOT_DESKTOP_PR_TOOLS/pr-poll.mjs"'} --guide <fix-pr|review-pr|review-and-fix-pr>. Follow that output in this chat.
 When the person invokes /deliver-pr, use the bundled deliver-pr skill for the full plan-to-PR workflow. If needed, read the packaged guide with the same command and --guide deliver-pr.
 For an explicit request to start or stop repository-wide discovery, use the meeting helper's pr-start command.
-When the person asks for a review meeting with reviewers started for them (including /review-meeting, "review this plan in a meeting", or "start a meeting with the reviewers"), invoke the review-meeting skill and follow it: you host the meeting and the desktop starts the hidden reviewer sessions. If the skill is unavailable, read it with the same --guide command and review-meeting as its name. A plain "start a meeting" without reviewers stays as described above.
+When the person asks for a review meeting with reviewers started for them (including /review-meeting, "review this plan in a meeting", or "start a meeting with the reviewers"), invoke the review-meeting skill and follow it: you host the meeting and the desktop starts the hidden reviewer sessions. If the skill is unavailable, read it with the same --guide command and review-meeting as its name.
+When the person invokes /host-meeting or $host-meeting, use the bundled host-meeting skill to start a meeting for attendees who join by ID. If needed, read the packaged guide with the same command and --guide host-meeting. A plain "start a meeting" stays as described above.
 `
 
 const PR_REPLY_INSTRUCTIONS = `

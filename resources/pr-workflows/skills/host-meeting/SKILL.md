@@ -1,0 +1,27 @@
+---
+name: host-meeting
+description: Host a Copilot CLI Desktop meeting with manually joining attendees and share its ID. Use for /host-meeting, $host-meeting, or when the person asks to host a meeting and invite attendees themselves.
+user-invocable: true
+---
+
+# Host a meeting
+
+Prepare a short topic and opening post from the material the person wants to discuss. Attach uncommitted changes only when they are part of the requested material.
+
+## Start and share
+
+- **With meeting tools:** Call `meeting_start` with `topic`, `post`, the absolute project `folder`, and `reviewers: false`. Add `changes: true` when the meeting needs the uncommitted patch. If starting is pending, tell the person what it is waiting for and call `meeting_next` for the result.
+- **With the Desktop shell helper:** Save the opening post as a Markdown file. Run `& $env:COPILOT_DESKTOP_MEETING_HELPER start -Topic "<topic>" -File "<file>"` in PowerShell, or `sh "$COPILOT_DESKTOP_MEETING_HELPER" start -Topic "<topic>" -File "<file>"` on macOS or Linux. Add `-Changes` when the meeting needs the uncommitted patch. This starts a meeting for manually joining attendees.
+
+Use these manual start options for this skill. When the person asks Desktop to start its configured hidden reviewers, use `review-meeting`.
+
+Share the meeting ID in the start result. Tell attendees to type `join meeting <id>` in a running Copilot Desktop session or an agent session with the meeting tools. The host can use **Add session…** on the meeting bar. For outside agents without the tools, use **Invite outside agent…** on that bar.
+
+Keep the MCP seat key private. After reconnecting, pass that key as `invitation` to `meeting_join` to reclaim the host seat.
+
+## Run the meeting
+
+- **With meeting tools:** Share the ID while keeping your turn open. Call `meeting_next` for replies. If no one has joined, check `meeting_status` and tell the person the meeting is waiting for attendees. After each round, use `meeting_round` to continue or `meeting_propose_close` to request the close vote, then return to `meeting_next`. Use `meeting_end` if the person wants to stop early.
+- **With the shell helper:** End your turn after sharing the ID and after each subsequent command. Desktop delivers replies as the next message. Use `round -File <answer.md>` to continue, `propose-close -File <agreed-items.md>` to request the close vote, or `end` to stop early.
+
+Keep the agreed items and any recorded follow-ups in the closing proposal. The meeting closes when the reviewers agree or the host ends it.
