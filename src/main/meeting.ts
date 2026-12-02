@@ -405,9 +405,11 @@ export class MeetingHub {
     if (meeting.stage === 'waiting') {
       // While reviewers are being gathered the round waits for `release`, so a fast one cannot finish it alone.
       if (!meeting.gathering) this.openRound(meeting)
-    } else if (options.nextRound === true || (meeting.stage === 'reviewing' && meeting.voters !== null)) {
+    } else if (options.nextRound === true || (meeting.stage === 'reviewing' && meeting.voters !== null) || (meeting.stage === 'paused' && meeting.vote)) {
       // A vote is answered by those it was put to, and a seat that replaces another starts with the next round, whatever
-      // the meeting is doing now: it is in the meeting, and gets nothing until the host posts again.
+      // the meeting is doing now: it is in the meeting, and gets nothing until the host posts again. Nor is one who joins
+      // a meeting paused after a vote asked to vote on it: that vote is over or being replaced, and the round the person
+      // lets go on reaches it with everyone else.
       if (meeting.stage === 'reviewing') meeting.skipping.add(participant.tabId)
     } else {
       // Mid-round it answers this round; otherwise (host thinking, paused) its reply joins the next digest as a late one.

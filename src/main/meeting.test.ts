@@ -1282,6 +1282,7 @@ test('minor-finding deferral: a review posted in place of a close vote everyone 
   assert.equal(after.hub.views()[0]!.stage, 'paused')
   after.hub.join(reviewerC, 'K7QF')
   assert.ok(after.to('tab-c').every((delivery) => !/v3/.test(delivery.text)), 'no review past the limit goes out without the person')
+  assert.deepEqual(after.to('tab-c'), [], 'nor is the joiner asked to vote on the proposal being replaced')
   after.hub.resume('K7QF')
   assert.match(after.last('tab-c').text, /v3/)
   assert.equal(JSON.parse(after.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 3, 'the review after the vote counts')
