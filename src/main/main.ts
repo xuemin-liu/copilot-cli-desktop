@@ -213,6 +213,7 @@ import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnS
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
+import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
@@ -4346,7 +4347,7 @@ const meetingHub = new MeetingHub(meetingRoot, {
     void writeAppLog(`Meeting ${meetingId}: the model failed in "${title}" (${tabId})${retrying ? '; its message goes in again' : '; no more tries'}: ${error}`).catch(() => {})
     if (!retrying) showNotification('Copilot CLI Desktop', `Meeting ${meetingId}: the model of "${title}" keeps failing, so it has not answered. ${error}`)
   },
-}, () => ({ maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion }))
+}, () => ({ maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion, minorDeferralRounds: minorDeferralRounds(desktopConfig) }))
 
 // Outside agents as reviewers (docs/meeting-guests-plan.md): seats, tokens and messages live in the mailbox; the hub sees
 // each guest as a party with a `guest:` id. Their helper, the endpoint file and their reply folders are in `guestRoot()`.
@@ -5036,6 +5037,7 @@ async function launchTempReviewerSeatNow(
       roundHistory: group.roundHistory,
       forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
       seatReceiptConfigPath: seatReceiptPath,
+      minorDeferralRounds: minorDeferralRounds(desktopConfig),
     }), { encoding: 'utf8', mode: 0o600 })
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
@@ -5356,10 +5358,11 @@ async function askTempReviewerConsent(
 }
 
 function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): string {
-  const basePayload = tempReviewers.statusPayload(group)
-  if (!hostKey) return basePayload
-  const parsed = JSON.parse(basePayload) as Record<string, unknown>
-  return JSON.stringify({ ...parsed, hostKey })
+  const parsed = JSON.parse(tempReviewers.statusPayload(group)) as Record<string, unknown>
+  // The author's view of the minor-finding deferral: null while the setting is off.
+  const afterRounds = minorDeferralRounds(desktopConfig)
+  const minorDeferral = afterRounds === null ? null : { afterRounds, active: minorDeferralActive(afterRounds, group.round) }
+  return JSON.stringify({ ...parsed, minorDeferral, ...(hostKey ? { hostKey } : {}) })
 }
 
 async function startTempReviewersFlow(options: {
@@ -7083,6 +7086,7 @@ async function advanceGroupTempReviewers(
                   roundHistory: group.roundHistory,
                   forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
                   seatReceiptConfigPath: seatReceiptPath,
+                  minorDeferralRounds: minorDeferralRounds(desktopConfig),
                 }), { encoding: 'utf8', mode: 0o600 }).then(() => true, () => false)
                 if (!briefWritten) return owned() ? 'relaunch' : 'stale'
                 if (!owned() || seat.area !== area || !seat.tabId) return owned() ? 'relaunch' : 'stale'
@@ -7094,9 +7098,14 @@ async function advanceGroupTempReviewers(
                   requireDeliveryEvidence(group, loaded, revisions.head, revisions.base)
                 }
                 startTempSeatRoundTimer(group, seat)
+                // A session reused from an earlier round read its brief then: point it at the rewritten one, and say when
+                // the minor-finding deferral it describes now applies.
+                const deferralNote = minorDeferralActive(minorDeferralRounds(desktopConfig), targetRound)
+                  ? ' Deferring minor findings is active from this round: follow its section in the brief.'
+                  : ''
                 const sent = sendSessionTask(
                   seat.tabId,
-                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Inspect the delta and 🤖 replies on the PR, run checks in this detached worktree, and post your updated review or current-head approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. Use the updated reviewer brief and receipt instructions.`,
+                  `Round ${targetRound} is ready on ${group.prUrl ?? `${group.repository} ${group.prLabel}`} at head ${revisions.head} (base ${revisions.base}). Inspect the delta and 🤖 replies on the PR, run checks in this detached worktree, and post your updated review or current-head approval starting with "Approved at ${revisions.head}" (with "Reviewed base: ${revisions.base}") and including "${seat.tag}" on its own line directly on the PR. Re-read the updated reviewer brief at ${join(area.helper, 'reviewer-brief.md')} and follow it and its receipt instructions.${deferralNote}`,
                   false,
                 )
                 return sent.result === 'sent' ? 'done' : 'relaunch'
@@ -7678,7 +7687,10 @@ function meetingStatus(partyId: string): string {
   const current = meetingHub.meetingOf(partyId)
   const view = current ? meetingHub.views().find((meeting) => meeting.id === current.id) : undefined
   if (!view) return 'You are not in an open meeting.'
-  return `Meeting ${view.id}: you are the ${current!.role}; round ${view.round} of at most ${view.maxRounds}, ${view.stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} reviewer(s). ${meetingWaitingOn(view, partyId)}`
+  const rounds = view.round > view.maxRounds
+    ? `round ${view.round}, a close vote past the limit of ${view.maxRounds}`
+    : `round ${view.round} of at most ${view.maxRounds}`
+  return `Meeting ${view.id}: you are the ${current!.role}; ${rounds}, ${view.stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} reviewer(s). ${meetingWaitingOn(view, partyId)}`
 }
 
 function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<typeof joinRequest>>, usage: MeetingTurnReader['usage']): void {
@@ -9726,6 +9738,8 @@ function settingsPreferences(): DesktopPreferences {
     reviewerEntries: desktopConfig.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: desktopConfig.reviewerAllowAll,
     reviewerStartPrompt: desktopConfig.reviewerStartPrompt,
+    minorFindingDeferral: desktopConfig.minorFindingDeferral,
+    minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
     showCliUsage: desktopConfig.showCliUsage,
   }
 }
@@ -10992,6 +11006,8 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     'reviewerEntries',
     'reviewerAllowAll',
     'reviewerStartPrompt',
+    'minorFindingDeferral',
+    'minorFindingDeferralRounds',
     'showCliUsage',
   ])
   const keys = Object.keys(values)
@@ -11021,6 +11037,8 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     || ('turnCheckpoints' in values && typeof values.turnCheckpoints !== 'boolean')
     || ('reviewerAllowAll' in values && typeof values.reviewerAllowAll !== 'boolean')
     || ('reviewerStartPrompt' in values && typeof values.reviewerStartPrompt !== 'boolean')
+    || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
+    || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
     || ('showCliUsage' in values && typeof values.showCliUsage !== 'boolean')
   ) {
     throw new Error('Invalid desktop preferences')
@@ -11092,6 +11110,9 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     if (typeof values.reviewerAllowAll === 'boolean') desktopConfig.reviewerAllowAll = values.reviewerAllowAll
     // Read when reviewers are about to start, so a start already waiting on its question still asks.
     if (typeof values.reviewerStartPrompt === 'boolean') desktopConfig.reviewerStartPrompt = values.reviewerStartPrompt
+    // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
+    if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral
+    if (isMinorDeferralRounds(values.minorFindingDeferralRounds)) desktopConfig.minorFindingDeferralRounds = values.minorFindingDeferralRounds
     showCliUsageChanged = typeof values.showCliUsage === 'boolean' && desktopConfig.showCliUsage !== values.showCliUsage
     if (typeof values.showCliUsage === 'boolean') desktopConfig.showCliUsage = values.showCliUsage
     // A remembered tray action is unusable without a tray icon. Move back to

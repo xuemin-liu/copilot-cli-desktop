@@ -24,6 +24,7 @@ import {
 } from './meeting-messages.js'
 import type { GuestContact } from './meeting-contact.js'
 import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
+import { minorDeferralActive } from './review-deferral.js'
 import type { MeetingUsage } from './meeting-turns.js'
 
 /**
@@ -155,8 +156,11 @@ export const realMeetingTimers: MeetingTimers = {
   set: (callback, ms) => { const timer = setTimeout(callback, ms); timer.unref?.(); return () => clearTimeout(timer) },
 }
 
-/** `discussion`: after a review round's replies are in, reviewers answer each other before the host sees them. */
-export interface MeetingSettings { maxRounds: number; roundTimeoutMinutes: number; discussion?: boolean }
+/**
+ * `discussion`: after a review round's replies are in, reviewers answer each other before the host sees them.
+ * `minorDeferralRounds`: from this many review rounds on, minor findings may be deferred as follow-ups (null: off).
+ */
+export interface MeetingSettings { maxRounds: number; roundTimeoutMinutes: number; discussion?: boolean; minorDeferralRounds?: number | null }
 
 export class MeetingError extends Error {
   override name = 'MeetingError'
@@ -180,6 +184,11 @@ interface Meeting {
   participants: Map<string, Participant>
   stage: MeetingStage
   round: number
+  /**
+   * Review rounds sent so far, the one under way included; a close vote is a round but not a review round. Minor-finding
+   * deferral counts these, so an early vote does not bring it on.
+   */
+  reviewRounds: number
   maxRounds: number
   vote: boolean
   post: string
@@ -247,6 +256,8 @@ interface SavedMeeting {
   participants: Array<SavedParty & { joinedRound: number; reply: Reply | null; awaited: boolean; missed: number }>
   stage: MeetingStage
   round: number
+  /** Absent in meetings saved before it existed: those count from 0 again, so deferral can only come later, never early. */
+  reviewRounds?: number
   maxRounds: number
   vote: boolean
   post: string
@@ -338,6 +349,7 @@ export class MeetingHub {
       participants: new Map(),
       stage: 'waiting',
       round: 1,
+      reviewRounds: 1,
       maxRounds: this.settings().maxRounds,
       vote: false,
       post,
@@ -443,7 +455,11 @@ export class MeetingHub {
       this.changed(meeting)
       return `Nobody has joined meeting ${meeting.id} yet; the revised post will be the first thing they see. End your turn.`
     }
-    if (meeting.round >= meeting.maxRounds) {
+    // With minor-finding deferral on and reached, the close vote right after the last allowed round still goes out: the
+    // deferral needs no extra review round. Only that vote, and only once per cap: a review round, or another proposal
+    // after a failed vote, still pauses here.
+    const closeAtCap = kind === 'propose-close' && meeting.round === meeting.maxRounds && this.deferralActive(meeting)
+    if (meeting.round >= meeting.maxRounds && !closeAtCap) {
       // Saved with the meeting, in the folder every reviewer can read: filtered like any shared patch before it is kept.
       meeting.held = { kind, text: post, changes: changes === null ? null : sharedChanges(changes) }
       this.clearHostDigest(meeting)
@@ -480,7 +496,8 @@ export class MeetingHub {
     const reason = meeting.pauseReason
     meeting.pauseReason = null
     if (reason === 'round-limit') {
-      meeting.maxRounds = Math.min(MAX_MEETING_MAX_ROUNDS, meeting.maxRounds + MEETING_EXTRA_ROUNDS)
+      // A close vote let past the cap already used a round beyond it: the extra rounds count from where the meeting is.
+      meeting.maxRounds = Math.min(MAX_MEETING_MAX_ROUNDS, Math.max(meeting.maxRounds, meeting.round) + MEETING_EXTRA_ROUNDS)
       const held = meeting.held
       meeting.held = null
       if (held && meeting.participants.size) { this.nextRound(meeting, held.kind, held.text, held.changes); return }
@@ -752,6 +769,7 @@ export class MeetingHub {
       participants: new Map(),
       stage: state.stage,
       round: state.round,
+      reviewRounds: state.reviewRounds ?? 0,
       maxRounds: state.maxRounds,
       vote: state.vote,
       post: state.post,
@@ -855,6 +873,7 @@ export class MeetingHub {
       })),
       stage: meeting.stage,
       round: meeting.round,
+      reviewRounds: meeting.reviewRounds,
       maxRounds: meeting.maxRounds,
       vote: meeting.vote,
       post: meeting.post,
@@ -903,6 +922,7 @@ export class MeetingHub {
 
   private nextRound(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null): void {
     meeting.round++
+    if (kind === 'round') meeting.reviewRounds++
     meeting.vote = kind === 'propose-close'
     meeting.post = post
     meeting.remindedHost = false
@@ -914,6 +934,7 @@ export class MeetingHub {
   /** The host's next post when nobody is in the meeting: it becomes the next round, opened when someone joins. */
   private keepForNextReviewer(meeting: Meeting, kind: 'round' | 'propose-close', post: string, changes: string | null): void {
     meeting.round++
+    if (kind === 'round') meeting.reviewRounds++
     meeting.vote = kind === 'propose-close'
     meeting.post = post
     meeting.remindedHost = false
@@ -957,9 +978,10 @@ export class MeetingHub {
   private deliverRound(meeting: Meeting, tabId: string, joinedLate: boolean): void {
     const host = meeting.host
     const role = meeting.participants.get(tabId)?.role ?? null
+    const deferral = this.deferralActive(meeting)
     const text = meeting.vote
-      ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role })
-      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role })
+      ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role, deferral })
+      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral })
     this.send(meeting, tabId, meeting.vote ? 'vote' : 'post', text)
   }
 
@@ -1040,7 +1062,7 @@ export class MeetingHub {
     meeting.late = []
     this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, collected, late))
     if (meeting.vote && collected.length > 0 && collected.every((reply) => reply.vote === 'agree')) {
-      this.send(meeting, meeting.host.tabId, 'agreed', agreedMessage(meeting.id, meeting.round, collected.length, meeting.folder))
+      this.send(meeting, meeting.host.tabId, 'agreed', agreedMessage(meeting.id, meeting.round, collected.length, meeting.folder, this.deferralActive(meeting)))
       this.close(meeting, 'agreed')
       return
     }
@@ -1050,8 +1072,16 @@ export class MeetingHub {
   private toHost(meeting: Meeting, replies: MeetingReplyView[], late: MeetingReplyView[], discussion: MeetingReplyView[] | null): void {
     meeting.stage = 'host'
     meeting.remindedHost = false
-    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion }))
+    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting) }))
     this.changed(meeting)
+  }
+
+  /**
+   * Minor findings may be deferred: the setting is on and the meeting has had that many review rounds. For a review round
+   * the count includes it; for a vote it is the review rounds before it. Read live, as the setting can change.
+   */
+  private deferralActive(meeting: Meeting): boolean {
+    return minorDeferralActive(this.settings().minorDeferralRounds, meeting.reviewRounds)
   }
 
   private hostSilent(meeting: Meeting): void {
@@ -1211,6 +1241,8 @@ function readSavedMeeting(value: unknown): SavedMeeting | null {
     participants,
     stage,
     round,
+    ...(typeof value.reviewRounds === 'number' && Number.isInteger(value.reviewRounds) && value.reviewRounds >= 0 && value.reviewRounds <= round
+      ? { reviewRounds: value.reviewRounds } : {}),
     maxRounds,
     vote: value.vote === true,
     post,

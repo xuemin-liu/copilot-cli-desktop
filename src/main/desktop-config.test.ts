@@ -524,6 +524,8 @@ test('a failed preference save restores the values it changed but not a newer ch
     reviewerEntries: config.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: config.reviewerAllowAll,
     reviewerStartPrompt: config.reviewerStartPrompt,
+    minorFindingDeferral: config.minorFindingDeferral,
+    minorFindingDeferralRounds: config.minorFindingDeferralRounds,
     showCliUsage: config.showCliUsage,
   })
   const before = preferences({ ...DEFAULT_DESKTOP_CONFIG, closeBehavior: 'tray', trayEnabled: true, notifications: true, showCliUsage: true })

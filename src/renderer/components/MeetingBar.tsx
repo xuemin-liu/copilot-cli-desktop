@@ -57,6 +57,13 @@ function GuestQuietNote({ contact, now }: { contact: GuestContact; now: number }
 }
 
 /** Where the meeting stands, in a few words. */
+/** "round 3 of 6"; a close vote let past the round limit (minor-finding deferral) says so instead of "round 7 of 6". */
+export function meetingRoundLabel(meeting: Pick<MeetingView, 'round' | 'maxRounds'>): string {
+  return meeting.round > meeting.maxRounds
+    ? `round ${meeting.round}, a close vote past the ${meeting.maxRounds}-round limit`
+    : `round ${meeting.round} of ${meeting.maxRounds}`
+}
+
 export function meetingStageLabel(meeting: MeetingView, titleOf: (tabId: string) => string): string {
   switch (meeting.stage) {
     case 'waiting': return meeting.participants.length ? 'Waiting for the host' : 'Waiting for someone to join'
@@ -156,7 +163,7 @@ export function MeetingBar({ meetings, tabs, activeTabId, focusedPeekTabId = nul
           <section key={meeting.id} className={`meeting-bar meeting-bar-${meeting.stage}`} aria-label={`Meeting ${meeting.id}`}>
             <span className="meeting-bar-id">Meeting {meeting.id}</span>
             <span className="meeting-bar-detail">
-              {role} · round {meeting.round} of {meeting.maxRounds} · {meetingStageLabel(meeting, titleOf)}
+              {role} · {meetingRoundLabel(meeting)} · {meetingStageLabel(meeting, titleOf)}
               {meeting.participants.length > 0 && ` · reviewers: ${meeting.participants.map(named).join(', ')}`}
               {` · ${formatMeetingCost(meeting.cost, guests.length > 0)}`}
             </span>

@@ -1477,6 +1477,10 @@ button:disabled {
   margin-left: auto;
 }
 
+.settings-row .settings-inline-number {
+  width: 64px;
+}
+
 .profile-row {
   display: flex;
   align-items: center;

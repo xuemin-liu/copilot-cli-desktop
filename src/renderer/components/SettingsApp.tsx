@@ -19,6 +19,7 @@ import { MigrationSettings } from './MigrationSettings.js'
 import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
+import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
 import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
 import { errorMessage } from '../errors.js'
 import { matchesSearch, searchHits, searchTerms } from '../settings-search.js'
@@ -956,7 +957,7 @@ export function SettingsApp(): JSX.Element | null {
   const updatePreference = (
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     setSnapshot((previous) => (previous ? { ...previous, ...patch } : previous))
@@ -1232,6 +1233,41 @@ export function SettingsApp(): JSX.Element | null {
           already counts as the answer when only Copilot reviewers run. You are always asked for a pull request not verified
           as opened by your GitHub account, for a repository that has repo-local CLI or MCP configuration (hooks among it),
           and when the desktop could not read what the pull request changes.
+        </p>
+        <label className="settings-row">
+          <input
+            type="checkbox"
+            checked={snapshot.minorFindingDeferral}
+            onChange={(event) => updatePreference({ minorFindingDeferral: event.target.checked })}
+          />
+          Allow minor findings to be deferred after
+          <input
+            key={snapshot.minorFindingDeferralRounds}
+            className="settings-inline-number"
+            type="number"
+            aria-label="Rounds before minor findings may be deferred"
+            min={MIN_MINOR_DEFERRAL_ROUNDS}
+            max={MAX_MINOR_DEFERRAL_ROUNDS}
+            step={1}
+            required
+            disabled={!snapshot.minorFindingDeferral}
+            defaultValue={snapshot.minorFindingDeferralRounds}
+            onBlur={(event) => {
+              const input = event.currentTarget
+              if (!input.reportValidity()) return
+              const rounds = input.valueAsNumber
+              if (rounds !== snapshot.minorFindingDeferralRounds) updatePreference({ minorFindingDeferralRounds: rounds })
+            }}
+          />
+          rounds
+        </label>
+        <p className="settings-disclaimer">
+          Off by default. When on, from that review round of a pull request review or a review meeting, reviewers may record
+          minor points (cosmetic, naming, readability, small cleanups) as follow-ups instead of holding the review open for
+          them. Follow-ups stay visible in the approval or the meeting record. Anything with a correctness, security, data or
+          test impact, anything blocking, and anything of uncertain severity is still handled as usual, and reaching the round
+          never approves a pull request or closes a meeting by itself. The close vote right after a meeting's last allowed
+          round can still go out once deferral applies.
         </p>
       </section>
 
