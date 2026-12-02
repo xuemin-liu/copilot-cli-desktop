@@ -6,6 +6,7 @@ import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides, type ReviewerEntry,
   emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
+  reviewersCheckedOnSave,
 } from './reviewer-settings.js'
 import { buildSessionLaunchArgs, DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
 
@@ -197,6 +198,27 @@ test('switching a workspace override keeps its own list in exactly one field', (
   assert.deepEqual(profile, { reviewerOverride: false, inactiveReviewerEntries: [] }, 'an emptied list stays empty, not never-set')
   setWorkspaceReviewers(profile, false, undefined)
   assert.deepEqual(profile, { reviewerOverride: false })
+})
+
+test('a workspace save checks the list it would start, and nothing for General', () => {
+  const global: ReviewerEntry[] = [{ id: 'global', cli: 'codex', reasoningEffort: 'high' }]
+  const own: ReviewerEntry[] = [{ id: 'own', cli: 'copilot', reasoningEffort: 'high' }]
+  assert.deepEqual(reviewersCheckedOnSave({}, null, global), { entries: global, label: 'the Desktop list' })
+  assert.deepEqual(reviewersCheckedOnSave({ reviewerOverride: true, reviewerEntries: own }, null, global), { entries: own })
+  assert.deepEqual(reviewersCheckedOnSave({ reviewerOverride: true, reviewerEntries: own }, { override: false, own }, global), { entries: global, label: 'the Desktop list' })
+  assert.deepEqual(reviewersCheckedOnSave({ reviewerOverride: false, inactiveReviewerEntries: own }, { override: true, own }, global), { entries: own })
+  assert.deepEqual(reviewersCheckedOnSave({ reviewerOverride: true, reviewerEntries: own }, 'clear', global), { entries: global, label: 'the Desktop list' })
+  assert.deepEqual(reviewersCheckedOnSave({ reviewerOverride: true, reviewerEntries: [] }, null, global), { entries: [] }, 'an empty override never checks the global list')
+  // A General workspace an older build saved with its own list loads with the override on; it still starts nothing.
+  const general = { general: true as const, reviewerOverride: true, reviewerEntries: own }
+  assert.deepEqual(reviewersCheckedOnSave(general, null, global), { entries: [] })
+  assert.deepEqual(reviewersCheckedOnSave(general, { override: true, own }, global), { entries: [] })
+  assert.deepEqual(reviewersCheckedOnSave({ general: true }, null, global), { entries: [] })
+  // So a General model with no reasoning efforts saves even though that hidden list asks for one.
+  const catalogs = { copilot: [{ id: 'auto', label: 'Auto', efforts: [] }] }
+  const generalModels = reviewerWorkspaceModels({ ...DEFAULT_SESSION_LAUNCH_CONFIG, model: 'auto' }, undefined)
+  assert.throws(() => validateReviewerModelOverrides(own, catalogs, generalModels), /auto does not support high/)
+  validateReviewerModelOverrides(reviewersCheckedOnSave(general, null, global).entries, catalogs, generalModels)
 })
 
 test('workspace lists from Settings may be empty, the global list may not', () => {

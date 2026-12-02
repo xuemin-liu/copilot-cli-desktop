@@ -151,6 +151,7 @@ import {
   desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
   emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
+  reviewersCheckedOnSave,
   type ResolvedReviewer, type ReviewerEntry, type ReviewerModelCatalogs,
 } from './reviewer-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, isReviewerCli, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli, type SessionCliChoice } from './session-cli.js'
@@ -8963,16 +8964,7 @@ async function updateWorkspaceProfile(
     if (reviewerOverride === undefined) return reviewerEntries === undefined ? null : reviewerEntries === null ? 'clear' : { override: true, own: submittedReviewers }
     return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
   }
-  const desktopReviewers = () => profile.general ? [] : desktopConfig.reviewerEntries
-  // The list this workspace will start: its own while the override is on (even empty), else the global one.
-  const usedReviewers = (): { entries: readonly ReviewerEntry[]; label?: string } => {
-    // The General workspace never starts hidden reviewers, so no list of its own or the global one is checked for it.
-    if (profile.general) return { entries: [] }
-    const next = nextReviewers()
-    const override = next === null ? profile.reviewerOverride === true : next !== 'clear' && next.override
-    if (!override) return { entries: desktopReviewers(), label: 'the Desktop list' }
-    return { entries: next === null || next === 'clear' ? profile.reviewerEntries ?? [] : next.own ?? [] }
-  }
+  const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
   const requiredClis = () => reviewerCatalogClis(usedReviewers().entries, [workspaceModels])
   // Taken when this save's turn comes, right before the change, so undoing a failed save keeps what earlier saves wrote.
   let before: Pick<WorkspaceProfile, 'name' | 'permissionPreset' | 'defaultResumeMode' | 'launch'> & {

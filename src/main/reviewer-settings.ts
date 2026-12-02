@@ -107,6 +107,23 @@ export function emptyReviewerOverrideError(profile: WorkspaceReviewerFields & Pi
     : null
 }
 
+/**
+ * The reviewers a workspace save checks against the model catalogs: the list the workspace would start after the save.
+ * Its own list while the override is on (even empty, never the global one), else the global list. The General
+ * workspace never starts hidden reviewers, so nothing is checked for it, not even a list an older build let it keep.
+ * `next` is the save's reviewer change: null leaves the saved fields, 'clear' turns the override off.
+ */
+export function reviewersCheckedOnSave(
+  profile: WorkspaceReviewerFields & Pick<WorkspaceProfile, 'general'>,
+  next: { override: boolean; own: readonly ReviewerEntry[] | undefined } | 'clear' | null,
+  global: readonly ReviewerEntry[],
+): { entries: readonly ReviewerEntry[]; label?: string } {
+  if (profile.general) return { entries: [] }
+  const override = next === null ? profile.reviewerOverride === true : next !== 'clear' && next.override
+  if (!override) return { entries: global, label: 'the Desktop list' }
+  return { entries: next === null || next === 'clear' ? profile.reviewerEntries ?? [] : next.own ?? [] }
+}
+
 /** A workspace's own list from Settings: 0 to the maximum valid, unique rows. */
 export function validateWorkspaceReviewerEntries(value: unknown): ReviewerEntry[] {
   if (Array.isArray(value) && value.length === 0) return []
