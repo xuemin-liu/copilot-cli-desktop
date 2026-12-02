@@ -483,6 +483,17 @@ class AgyStub {
     // model moved to the front. Turned on for the first time, the override starts from a copy of the global list.
     const toggleOverride = () => sui(`[...document.querySelectorAll('label.settings-row')].find(label => label.textContent.includes('Override the global reviewer list')).querySelector('input').click()`)
     const own = '.settings-card .reviewer-settings-list'
+    // Trying the switch and turning it back off leaves no list behind, even when the profile is then saved.
+    await toggleOverride()
+    await until('the override to show the global list', () => sui(`document.querySelectorAll('${own} li').length === 2`))
+    await toggleOverride()
+    await until('the editor to collapse with nothing kept', () => sui(`!document.querySelector('${own}') && !document.body.textContent.includes('is kept for when')`))
+    await clickSetting('Save profile')
+    await until('the untouched override to save as off with no list', async () => {
+      const profile = (await readDesktopConfig(configPath)).profiles[0]
+      return profile.reviewerOverride === false && profile.inactiveReviewerEntries === undefined && profile.reviewerEntries === undefined
+    })
+    await until('profile save to finish', () => sui(`[...document.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`))
     await toggleOverride()
     await until('the workspace to show its own two reviewer rows', () => sui(`document.querySelectorAll('${own} li').length === 2`))
     await clickSetting('Remove reviewer', `document.querySelector('${own} li:nth-child(2)')`)

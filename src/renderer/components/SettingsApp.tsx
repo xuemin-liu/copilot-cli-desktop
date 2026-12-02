@@ -244,7 +244,8 @@ function WorkspaceProfileEditor({
   const [launch, setLaunch] = useState<SessionLaunchConfig>(profile.launch)
   const [otherCli, setOtherCli] = useState<OtherCliConfig>(profile.otherCli ?? {})
   // The switch and the workspace's own list are separate: turning the override off keeps the list for later, and null
-  // means the workspace never had one (only then does turning it on start from a copy of the global list).
+  // means the workspace never had one. Then the override shows a copy of the global list, which becomes the workspace's
+  // own only once it is edited or saved with the override on, so trying the switch leaves nothing behind.
   const [reviewerOverride, setReviewerOverride] = useState(profile.reviewerOverride === true)
   const [ownReviewers, setOwnReviewers] = useState<ReviewerEntry[] | null>(() => {
     const own = profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
@@ -479,11 +480,7 @@ function WorkspaceProfileEditor({
           <input
             type="checkbox"
             checked={reviewerOverride}
-            onChange={(event) => {
-              const on = event.target.checked
-              setReviewerOverride(on)
-              if (on && ownReviewers === null) setOwnReviewers([...defaultReviewers])
-            }}
+            onChange={(event) => setReviewerOverride(event.target.checked)}
           />
           Override the global reviewer list
         </label>
@@ -497,12 +494,12 @@ function WorkspaceProfileEditor({
             return error && <p key={id} className="reviewer-settings-error" role="alert">Desktop reviewer {index + 1} ({sessionCliLabel(cli)}). {error}</p>
           })}
         </> : <>
-          {!ownReviewers?.length && <p className="reviewer-settings-error reviewer-settings-empty" role="status">
+          {!(ownReviewers ?? defaultReviewers).length && <p className="reviewer-settings-error reviewer-settings-empty" role="status">
             No reviewers: hidden reviewers will not start for pull request reviews or review meetings from this workspace. The
             global list is not used while the override is on.
           </p>}
           <ReviewerEditor
-            entries={ownReviewers ?? []}
+            entries={ownReviewers ?? defaultReviewers}
             catalogs={modelCatalogs}
             workspaceModels={workspaceModels}
             disabled={saving}
@@ -528,6 +525,8 @@ function WorkspaceProfileEditor({
                 clearedEfforts.push(cli)
               }
             }
+            // Saving the override on makes the shown copy of the global list the workspace's own.
+            const savedOwnReviewers = ownReviewers ?? (reviewerOverride ? defaultReviewers.map((entry) => ({ ...entry })) : null)
             setSaving(true)
             void onSave(
               window.copilotDesktopSettings.updateWorkspaceProfile(
@@ -537,9 +536,10 @@ function WorkspaceProfileEditor({
                 defaultResumeMode,
                 nextLaunch,
                 Object.keys(nextOtherCli).length > 0 ? nextOtherCli : undefined,
-                ownReviewers ?? undefined,
+                savedOwnReviewers ?? undefined,
                 reviewerOverride,
               ).then((next) => {
+                if (savedOwnReviewers) setOwnReviewers((current) => current ?? savedOwnReviewers)
                 if (nextLaunch !== launch) {
                   setLaunch((current) => sameModelEffort(current, launch)
                     ? { ...current, reasoningEffort: nextLaunch.reasoningEffort }
