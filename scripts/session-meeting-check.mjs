@@ -80,10 +80,15 @@ export async function runMeetingCheck() {
     await until(async () => (await backlog(reviewer.id)).includes('The saved marker is desktop-side-chat-42.'), 'reviewer answered once')
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(host.id)})`)
 
-    // The person asks the host; its model runs the helper, which opens the meeting with the plan and the patch.
-    await type(host.id, 'Start a meeting to review the plan in plan.md')
+    // Submit the invocation inserted by the Skills picker. The loopback model opens the meeting through the helper.
+    assert.deepEqual(await ui(`window.copilotDesktop.insertSkill(${JSON.stringify(host.id)}, 'host-meeting', true)`), { ok: true, text: '/host-meeting ' })
+    await type(host.id, 'Host a meeting to review the plan in plan.md and attach the uncommitted changes')
     const opening = await until(async () => (await state()).meetings?.find(meeting => meeting.hostTabId === host.id), 'meeting opened by the host', 90_000)
     assert.match(opening.id, /^[2-9A-HJ-NP-Z]{4}$/)
+    assert.equal(opening.stage, 'waiting')
+    assert.deepEqual(opening.participants, [], 'attendees join the manual meeting themselves')
+    assert.equal((await state()).tempReviewerGroups?.some(group => group.meetingId === opening.id) ?? false, false, 'the manual meeting opens without hidden reviewer seats')
+    await until(async () => (await backlog(host.id)).includes(`join meeting ${opening.id}`), 'host shared the meeting ID')
     const folder = opening.folder
     assert.equal((await readFile(join(folder, 'round-1', 'post.md'), 'utf8')).replace(/\r\n/g, '\n'), '# Plan\n\n1. Retry the login.\n2. Clear the token on logout.\n')
     assert.match(await readFile(join(folder, 'round-1', 'changes.patch'), 'utf8'), /\+retry = 3/, 'the host\'s uncommitted change is attached')
@@ -93,6 +98,10 @@ export async function runMeetingCheck() {
       return value?.stage === 'waiting' && value.host.sessionId ? value : null
     }, 'meeting saved with its host\'s session id')
     assert.equal(saved.host.sessionId, (await state()).tabs.find(tab => tab.id === host.id).lastSessionId)
+    const historyPath = join(process.env.COPILOT_HOME, 'session-state', saved.host.sessionId, 'events.jsonl')
+    const history = await readFile(historyPath, 'utf8')
+    const events = history.trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(events.some(event => event.type === 'skill.invoked' && event.data?.name === 'host-meeting'), 'Copilot loaded the host-meeting skill')
 
     // The person invites an outside agent; it is used only after the restart, so the seat must survive it.
     const savedClipboard = await clipboard.readText()

@@ -16,7 +16,7 @@ import { SESSION_CLIS } from './session-cli.js'
 
 const BUNDLED_PR_TOOLS = resolve('resources', 'pr-workflows')
 
-test('provisions the four bundled skills across Copilot, Claude, Codex, and Antigravity', async (t) => {
+test('provisions every bundled skill across Copilot, Claude, Codex, and Antigravity', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-'))
   t.after(() => rm(root, { recursive: true, force: true }))
 
@@ -213,7 +213,7 @@ test('allocates suffixed backup paths on repeated unmanaged replacements and sup
   await assert.rejects(stat(join(hostHome, '.claude', 'skills')), { code: 'ENOENT' })
 })
 
-test('every bundled skill ships a SKILL.md named after it, and review-meeting names both channels to the desktop', async () => {
+test('every bundled skill ships a SKILL.md and both meeting skills use the correct start options', async () => {
   const skills = resolve('resources/pr-workflows/skills')
   assert.deepEqual((await readdir(skills)).sort(), [...PR_WORKFLOW_SKILL_NAMES].sort(), 'the folder and the list of provisioned skills are the same')
   for (const name of PR_WORKFLOW_SKILL_NAMES) {
@@ -229,6 +229,12 @@ test('every bundled skill ships a SKILL.md named after it, and review-meeting na
   assert.match(meeting, /Never start reviewer CLIs yourself/)
   assert.match(meeting, /Tell the person the meeting id at once/)
   assert.match(meeting, /\*\*Peek\*\*, \*\*Retry\*\* and \*\*Dismiss\*\*/)
+
+  const host = await readFile(join(skills, 'host-meeting', 'SKILL.md'), 'utf8')
+  assert.match(host, /`meeting_start`.*`reviewers: false`/)
+  assert.match(host, /COPILOT_DESKTOP_MEETING_HELPER start -Topic/)
+  assert.match(host, /`join meeting <id>`/)
+  assert.doesNotMatch(host, /-Reviewers|reviewers: true/)
 })
 
 test('bundled skills name only helper flags, meeting tools and paths that exist', async () => {

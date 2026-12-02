@@ -217,11 +217,15 @@ function startRepl() {
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(one.id)})`)
     await until(`[...document.querySelectorAll('.bundled-skills-toggle')].some(button => button.getClientRects().length > 0)`, 'Skills button visible')
     await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
-    await until(`document.querySelectorAll('.bundled-skills-item').length === 5`, 'five skills listed')
+    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'deliver-pr']
+    const menuListed = `document.querySelectorAll('.bundled-skills-item').length === ${skillNames.length}`
+    await until(menuListed, 'all bundled skills listed')
     const listed = await ui(`[...document.querySelectorAll('.bundled-skills-item')].map(item => item.innerText)`)
-    for (const name of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'deliver-pr']) {
+    for (const name of skillNames) {
       assert.ok(listed.some(text => text.startsWith(name) && text.includes('Example:') && text.includes('You supply:')), `${name} is listed with an example`)
     }
+    assert.match(listed.find(text => text.startsWith('host-meeting')), /attendees can join from their own sessions/)
+    assert.match(listed.find(text => text.startsWith('review-meeting')), /configured hidden reviewers/)
     await writeFile(join(out, 'menu.png'), (await main.webContents.capturePage()).toPNG())
     // The keyboard, as a person uses it: focus moves into the menu once it shows, and real key presses go to whatever has it.
     const press = keyCode => {
@@ -247,12 +251,16 @@ function startRepl() {
     await until(`!document.querySelector('.bundled-skills-menu')`, 'Escape closes the menu again')
     results.keyboard = 'focus in on open, ArrowDown, Escape back to the button'
 
-    // Empty prompt: the invocation lands in tab one only, and nothing is sent.
+    // Choosing the manual host skill inserts into tab one only and leaves submission to the person.
     const beforeTwo = await snapshot(two.id)
-    // The person sees the prompt and confirms it: every insert into another CLI asks.
-    assert.deepEqual(await insert(one.id, 'review-pr', true), { ok: true, text: '/review-pr ' })
+    await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
+    await until(menuListed, 'host skill menu opened')
+    await ui(`[...document.querySelectorAll('.bundled-skills-item')].find(item => item.querySelector('.bundled-skills-name').textContent === 'host-meeting').click()`)
+    await until(`!!document.querySelector('.bundled-skills-override:enabled')`, 'host skill prompts for confirmation')
+    await ui(`document.querySelector('.bundled-skills-override').click()`)
+    await until(`!document.querySelector('.bundled-skills-menu')`, 'host skill was inserted')
     await delay(800)
-    assert.match(await promptLine(one.id), /^\/review-pr\s*$/, 'the invocation is in tab one\'s prompt')
+    assert.match(await promptLine(one.id), /^\/host-meeting\s*$/, 'the host invocation is in tab one\'s prompt')
     assert.equal(await snapshot(two.id), beforeTwo, 'tab two is untouched')
     assert.doesNotMatch(await snapshot(one.id), /Uncaught|SyntaxError/, 'nothing was submitted')
     results.inserted = await promptLine(one.id)
@@ -262,7 +270,7 @@ function startRepl() {
     assert.equal(refused.ok, false)
     assert.match(refused.reason, /Send or clear the text in this prompt first/)
     await delay(400)
-    assert.match(await promptLine(one.id), /^\/review-pr\s*$/, 'the typed text stays, nothing added')
+    assert.match(await promptLine(one.id), /^\/host-meeting\s*$/, 'the typed text stays, nothing added')
     results.refusedWithDraft = refused.reason
 
     // Ctrl+C clears the REPL line and the draft; inserting works again.
@@ -320,7 +328,7 @@ function startRepl() {
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(two.id)})`)
     await delay(300)
     await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
-    await until(`document.querySelectorAll('.bundled-skills-item').length === 5`, 'menu for the override')
+    await until(menuListed, 'menu for the override')
     await ui(`[...document.querySelectorAll('.bundled-skills-item')].find(item => item.querySelector('.bundled-skills-name').textContent === 'review-pr').click()`)
     await until(`!!document.querySelector('.bundled-skills-override')`, 'Insert anyway offered')
     results.override = await ui(`document.querySelector('.bundled-skills-override').textContent`)
@@ -339,7 +347,7 @@ function startRepl() {
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(two.id)})`)
     await delay(300)
     await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
-    await until(`document.querySelectorAll('.bundled-skills-item').length === 5`, 'menu in a narrow window')
+    await until(menuListed, 'menu in a narrow window')
     await delay(200)
     const bounds = await ui(`(() => { const r = document.querySelector('.bundled-skills-menu').getBoundingClientRect(); return { left: r.left, right: r.right, width: innerWidth } })()`)
     assert.ok(bounds.width <= 560, `the page is narrow: ${JSON.stringify(bounds)}`)

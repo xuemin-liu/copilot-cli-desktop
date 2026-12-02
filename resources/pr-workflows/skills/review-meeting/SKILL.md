@@ -8,7 +8,7 @@ user-invocable: true
 
 You host a review meeting. The desktop starts one hidden reviewer session for each entry in **Desktop Settings → Reviewers** (a workspace can override the list), each joins the meeting by itself, and all of them are closed when the meeting closes. You do not start, join or message those sessions yourself: you post rounds and read their replies.
 
-Use this skill only when the person asked for the meeting. To have other agents join a meeting without hidden reviewers, start it without the reviewers option and tell the person its id.
+Use this skill when the person asks Desktop to start the hidden reviewers. For a meeting with manually joining attendees, use `host-meeting`.
 
 ## Your channel to the desktop
 
