@@ -10,6 +10,8 @@ import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import type { DesktopControlTabView } from '../../main/types.js'
+import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
+import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
 
 interface SessionWorkspaceProps {
@@ -135,6 +137,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                 {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
+              {bundledSkillsPickerShown(tab) && !poppedOutTabIds.includes(tab.id) && <BundledSkillsMenu tab={tab} />}
               {onToggleGit && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}
                   title="Git (Ctrl+Shift+G)" onClick={onToggleGit}><GitBranchIcon /></button>
