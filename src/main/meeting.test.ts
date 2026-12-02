@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingSettings, type MeetingTimers } from './meeting.js'
+import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { deliveryGrantMatches, isDeliverPrRequest, readDeliveryTarget } from './deliver-pr.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 
@@ -1133,4 +1134,177 @@ test('a vote everyone it was put to agrees with closes although someone joined m
   h.hub.join(reviewerD, 'K7QF')
   h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE')
   assert.equal(h.hub.views()[0]!.outcome, 'agreed')
+})
+
+test('minor-finding deferral: the close vote after the last allowed round goes out, follow-ups are kept, and an objection still keeps it open', () => {
+  const settings: MeetingSettings = { maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 2 }
+  const h = harness(settings)
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  assert.doesNotMatch(h.last('tab-b').text, /Deferring minor findings/, 'review round 1 is below the threshold')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  assert.match(h.last('tab-b').text, /Deferring minor findings is on/, 'review round 2 reaches it')
+  assert.match(h.last('tab-b').text, /Follow-up: <what>/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Nit-level naming only.')
+  assert.match(h.last('tab-host').text, /you may propose to close, listing those follow-ups/)
+  // A review round at the cap still pauses; the close vote does not.
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2\n- Follow-up: rename x — cosmetic (deferred at round 2)', null), /^Sent round 3/)
+  assert.equal(h.hub.views()[0]!.vote, true)
+  assert.match(h.last('tab-b').text, /you may AGREE and add the points you defer as Follow-up lines/)
+  // An objection keeps the meeting open, follow-ups or not, and another proposal past the cap pauses.
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'OBJECT\n- Blocking: logout race is still open\nFollow-up: rename x — cosmetic (deferred at round 3)')
+  assert.equal(h.hub.views()[0]!.stage, 'host')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /reached its limit of 2 rounds/)
+  assert.equal(h.hub.views()[0]!.stage, 'paused')
+  // More rounds count from where the meeting is, past the vote that went over the cap.
+  h.hub.resume('K7QF')
+  assert.equal(h.hub.views()[0]!.maxRounds, 6)
+  assert.equal(h.hub.views()[0]!.round, 4)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE\nFollow-up: rename x — cosmetic (deferred at round 4)')
+  assert.equal(h.hub.views()[0]!.outcome, 'agreed')
+  assert.ok(h.last('tab-host').text.includes(`Follow-up lines the reviewers added to their votes are in ${at('K7QF', 'round-4', 'replies.md')}`))
+  assert.match(h.files.get(at('K7QF', 'round-4', 'replies.md'))!, /Follow-up: rename x/)
+})
+
+test('minor-finding deferral off: the meeting pauses at its cap for a close vote as before, with no deferral wording', () => {
+  const h = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: null })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r2')
+  assert.ok(h.delivered.every((delivery) => !/Deferring minor findings|Follow-up/.test(delivery.text)))
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /reached its limit of 2 rounds/)
+  // On, a review round at the cap still pauses.
+  const on = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  on.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  on.hub.join(reviewerB, 'K7QF')
+  on.hub.turnCompleted('tab-b', on.last('tab-b'), 'r1')
+  on.hub.post('tab-host', 'round', 'v2', null)
+  on.hub.turnCompleted('tab-b', on.last('tab-b'), 'r2')
+  assert.match(on.hub.post('tab-host', 'round', 'v3', null), /reached its limit of 2 rounds/)
+})
+
+test('minor-finding deferral counts review rounds: an early close vote neither brings it on nor counts toward it', () => {
+  const h = harness({ maxRounds: 3, roundTimeoutMinutes: 10, minorDeferralRounds: 3 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'propose-close', '- ship it', null)
+  assert.doesNotMatch(h.last('tab-b').text, /Deferring minor findings/, 'a vote after one review round')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'OBJECT\n- missing tests')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  assert.equal(h.hub.views()[0]!.round, 3)
+  assert.doesNotMatch(h.last('tab-b').text, /Deferring minor findings/, 'round 3 is only the second review round')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r2')
+  // At the cap with two review rounds of three: no deferral, so the close vote pauses as before.
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /reached its limit of 3 rounds/)
+  // The count is saved, and a meeting saved before it existed starts again from 0.
+  const saved = JSON.parse(h.files.get(at('K7QF', 'meeting.json'))!)
+  assert.equal(saved.reviewRounds, 2)
+  const tabs = (sessionId: string) => ({ tabId: sessionId === SESSIONS['tab-host'] ? 'h2' : 'b2', title: 't', folder: null })
+  const restored = harness({ maxRounds: 3, roundTimeoutMinutes: 10, minorDeferralRounds: 2 })
+  restored.hub.restore(saved, '', tabs)
+  assert.equal(JSON.parse(restored.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 2)
+  const { reviewRounds: _reviewRounds, ...legacy } = saved
+  const fromLegacy = harness({ maxRounds: 3, roundTimeoutMinutes: 10, minorDeferralRounds: 2 })
+  fromLegacy.hub.restore(legacy, '', tabs)
+  assert.equal(JSON.parse(fromLegacy.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 0)
+})
+
+test('minor-finding deferral: a failed vote held at the cap does not open another round without the person', () => {
+  const h = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship it', null), /^Sent round 2/, 'a vote inside the limit goes out as always')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'OBJECT\n- the race is still open')
+  assert.equal(h.hub.views()[0]!.round, 2)
+  // Round 2 was the vote, not a review: the extra close vote is only for after a review round at the cap.
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship it', null), /reached its limit of 2 rounds/)
+  assert.equal(h.hub.views()[0]!.stage, 'paused')
+})
+
+test('minor-finding deferral: a review that replaces a held close vote counts as a review round', () => {
+  const h = harness({ maxRounds: 1, roundTimeoutMinutes: 10, minorDeferralRounds: 2 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship it', null), /reached its limit of 1 round/, 'one review round of two: no deferral yet')
+  h.hub.leave('tab-b')
+  h.hub.resume('K7QF')
+  assert.equal(h.hub.views()[0]!.stage, 'waiting', 'the vote waits for the next reviewer')
+  h.hub.post('tab-host', 'round', 'plan v2', null)
+  h.hub.join(reviewerC, 'K7QF')
+  assert.match(h.last('tab-c').text, /Deferring minor findings is on for this meeting/, 'the replacing review is the second review round')
+  assert.equal(JSON.parse(h.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 2)
+})
+
+test('minor-finding deferral: follow-ups in an agreeing vote are pointed out even if the setting was turned off during it', () => {
+  const settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10, minorDeferralRounds: 1 }
+  const h = harness(settings)
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'propose-close', '- ship it', null)
+  assert.match(h.last('tab-b').text, /you may AGREE and add the points you defer as Follow-up lines/)
+  settings.minorDeferralRounds = null
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE\n- Follow-up: rename x — cosmetic (deferred at round 2)')
+  assert.equal(h.hub.views()[0]!.outcome, 'agreed')
+  assert.match(h.last('tab-host').text, /Follow-up lines the reviewers added to their votes are in/)
+  // Without follow-ups and with the setting off, the closing message is as before.
+  const plain = harness({ maxRounds: 6, roundTimeoutMinutes: 10, minorDeferralRounds: null })
+  plain.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  plain.hub.join(reviewerB, 'K7QF')
+  plain.hub.turnCompleted('tab-b', plain.last('tab-b'), 'r1')
+  plain.hub.post('tab-host', 'propose-close', '- ship it', null)
+  plain.hub.turnCompleted('tab-b', plain.last('tab-b'), 'AGREE')
+  assert.doesNotMatch(plain.last('tab-host').text, /Follow-up/)
+})
+
+test('minor-finding deferral: a review posted in place of a close vote everyone left past the cap waits for the person', () => {
+  const h = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  h.hub.post('tab-host', 'round', 'v2', null)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r2')
+  assert.match(h.hub.post('tab-host', 'propose-close', '- ship v2', null), /^Sent round 3/)
+  // Leaving a live vote fails it (the host is asked again, and a post past the cap pauses). A vote restored after a restart
+  // without its voters is different: it waits for whoever joins next, past the cap.
+  const saved = JSON.parse(h.files.get(at('K7QF', 'meeting.json'))!)
+  const after = harness({ maxRounds: 2, roundTimeoutMinutes: 10, minorDeferralRounds: 1 })
+  after.hub.restore(saved, '', (sessionId) => sessionId === SESSIONS['tab-host'] ? { tabId: 'h2', title: 't', folder: null } : null)
+  assert.equal(after.hub.views()[0]!.stage, 'waiting')
+  assert.equal(after.hub.views()[0]!.round, 3)
+  assert.match(after.hub.post('h2', 'round', 'v3', null), /reached its limit of 2 rounds/, 'a review in place of the vote is past the limit too')
+  assert.equal(after.hub.views()[0]!.stage, 'paused')
+  after.hub.join(reviewerC, 'K7QF')
+  assert.ok(after.to('tab-c').every((delivery) => !/v3/.test(delivery.text)), 'no review past the limit goes out without the person')
+  assert.deepEqual(after.to('tab-c'), [], 'nor is the joiner asked to vote on the proposal being replaced')
+  after.hub.resume('K7QF')
+  assert.match(after.last('tab-c').text, /v3/)
+  assert.equal(JSON.parse(after.files.get(at('K7QF', 'meeting.json'))!).reviewRounds, 3, 'the review after the vote counts')
+})
+
+test('a post the person already allowed past the highest round limit is revised in place while it waits', () => {
+  const h = harness({ maxRounds: MAX_MEETING_MAX_ROUNDS, roundTimeoutMinutes: 10, minorDeferralRounds: null })
+  h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.join(reviewerB, 'K7QF')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'r1')
+  for (let round = 2; round <= MAX_MEETING_MAX_ROUNDS; round++) {
+    h.hub.post('tab-host', 'round', `v${round}`, null)
+    h.hub.turnCompleted('tab-b', h.last('tab-b'), `r${round}`)
+  }
+  assert.match(h.hub.post('tab-host', 'round', 'v31', null), /reached its limit of 30 rounds/)
+  h.hub.leave('tab-b')
+  h.hub.resume('K7QF')
+  assert.equal(h.hub.views()[0]!.stage, 'waiting')
+  assert.equal(h.hub.views()[0]!.round, 31)
+  // The person allowed round 31: revising it before anyone joins does not ask them again.
+  assert.match(h.hub.post('tab-host', 'round', 'v31 revised', null), /revised post will be the first thing they see/)
+  h.hub.join(reviewerC, 'K7QF')
+  assert.match(h.last('tab-c').text, /v31 revised/)
+  assert.equal(h.hub.views()[0]!.round, 31)
 })

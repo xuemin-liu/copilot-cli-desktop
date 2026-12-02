@@ -56,6 +56,15 @@ function GuestQuietNote({ contact, now }: { contact: GuestContact; now: number }
   return <span className="meeting-bar-quiet"> · {guestStalled(contact, now) ? `no contact since ${time}` : `last contact ${time}, message delivered`}</span>
 }
 
+/**
+ * "round 3 of 6". Past the round limit (a close vote let through by minor-finding deferral, or rounds the person allowed
+ * beyond the highest limit) it says so instead of "round 7 of 6", and calls it a close vote only when it is one.
+ */
+export function meetingRoundLabel(meeting: Pick<MeetingView, 'round' | 'maxRounds' | 'vote'>): string {
+  if (meeting.round <= meeting.maxRounds) return `round ${meeting.round} of ${meeting.maxRounds}`
+  return `round ${meeting.round}, ${meeting.vote ? 'a close vote ' : ''}past the ${meeting.maxRounds}-round limit`
+}
+
 /** Where the meeting stands, in a few words. */
 export function meetingStageLabel(meeting: MeetingView, titleOf: (tabId: string) => string): string {
   switch (meeting.stage) {
@@ -156,7 +165,7 @@ export function MeetingBar({ meetings, tabs, activeTabId, focusedPeekTabId = nul
           <section key={meeting.id} className={`meeting-bar meeting-bar-${meeting.stage}`} aria-label={`Meeting ${meeting.id}`}>
             <span className="meeting-bar-id">Meeting {meeting.id}</span>
             <span className="meeting-bar-detail">
-              {role} · round {meeting.round} of {meeting.maxRounds} · {meetingStageLabel(meeting, titleOf)}
+              {role} · {meetingRoundLabel(meeting)} · {meetingStageLabel(meeting, titleOf)}
               {meeting.participants.length > 0 && ` · reviewers: ${meeting.participants.map(named).join(', ')}`}
               {` · ${formatMeetingCost(meeting.cost, guests.length > 0)}`}
             </span>

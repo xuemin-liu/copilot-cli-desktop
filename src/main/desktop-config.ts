@@ -16,6 +16,7 @@ import type { RestoredTab, WorkspaceProfile } from './types.js'
 import { DEFAULT_WORKTREE_TIMEOUT_MINUTES, normalizeWorktreeTimeoutMinutes } from './worktree-timeout.js'
 import { DEFAULT_WORKTREE_CLEANUP, isWorktreeCleanupMode, type WorktreeCleanupMode } from './session-worktree-cleanup.js'
 import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, normalizeMeetingMaxRounds, normalizeMeetingRoundTimeoutMinutes } from './meeting-settings.js'
+import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
 
@@ -56,6 +57,9 @@ export interface DesktopConfig extends CliUpdatePreferences {
   reviewerAllowAll: boolean
   /** Ask before hidden reviewers start for a meeting or a pull request. Off (the default): they start at once, unless the pull request is not verified as the person's own, its repository has repo-local CLI/MCP configuration, or its changes could not be read. */
   reviewerStartPrompt: boolean
+  /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
+  minorFindingDeferral: boolean
+  minorFindingDeferralRounds: number
   /** Automatically collect live CLI usage/quotas, color close-to-limit session titles, and show details in the session three-dot menu. */
   showCliUsage: boolean
   provider: CopilotProviderConfig
@@ -63,7 +67,7 @@ export interface DesktopConfig extends CliUpdatePreferences {
 
 export type DesktopPreferences = CliUpdatePreferences & Pick<
   DesktopConfig,
-  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'showCliUsage'
+  'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerEntries' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
 >
 
 function sameReviewerEntries(left: readonly ReviewerEntry[], right: readonly ReviewerEntry[]): boolean {
@@ -168,6 +172,8 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
   reviewerAllowAll: true,
   reviewerStartPrompt: false,
+  minorFindingDeferral: false,
+  minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
   showCliUsage: true,
   provider: { ...DEFAULT_PROVIDER_CONFIG },
 }
@@ -474,6 +480,8 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     openFilesOutsideWorkspace: value.openFilesOutsideWorkspace === true,
     turnCheckpoints: value.turnCheckpoints !== false,
     reviewerEntries: normalizeReviewerEntries(value.reviewerEntries, value.reviewerClis, DEFAULT_REVIEWER_CLIS),
+    minorFindingDeferral: value.minorFindingDeferral === true,
+    minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,
     reviewerAllowAll: value.reviewerAllowAll !== false,
     reviewerStartPrompt: value.reviewerStartPrompt === true,
     showCliUsage: value.showCliUsage !== false,

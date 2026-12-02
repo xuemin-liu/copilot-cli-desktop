@@ -85,7 +85,7 @@ else {
       if (/meeting is closed|closed ·|You were taken out|This reviewer|The person (removed|stopped)/i.test(message) && !/round \d+ · from the desktop/.test(message)) return
       const vote = /Start your reply with AGREE/.test(message)
       if (vote && behavior.mode === 'exit-on-vote') return
-      await tool('meeting_reply', { text: vote ? 'AGREE' : (behavior.reply ?? 'Stub review: looks fine.') })
+      await tool('meeting_reply', { text: vote ? ((behavior.votes ?? []).shift() ?? 'AGREE') : (behavior.reply ?? 'Stub review: looks fine.') })
       // An agent that leaves the meeting and goes on running: its seat is gone, its process is not.
       if (behavior.mode === 'leave-after-reply') { await tool('meeting_leave', {}); dump({ stage: 'left', ...info }); await new Promise((done) => setTimeout(done, 120_000)); return }
     }
@@ -573,7 +573,56 @@ class AgyStub {
     await hostJ('meeting_end')
     await until('both reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
 
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingD, meetingE, meetingF, meetingH, meetingI, meetingK, meetingJ] }, null, 2))
+    // 12. Minor-finding deferral, set in Settings: with the round limit and the threshold both at 2, the close vote right
+    // after round 2 goes out instead of pausing. An objection still keeps the meeting open (follow-ups or not), and AGREE
+    // with follow-ups closes it with the follow-ups on the record.
+    await ui('window.copilotDesktop.openSettings()')
+    const deferralSettings = await until('Settings to open for deferral', () => BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('settings.html')))
+    const dui = (code) => deferralSettings.webContents.executeJavaScript(code)
+    const deferralBox = `[...document.querySelectorAll('.settings-row')].find(row => row.textContent.includes('Allow minor findings to be deferred after'))`
+    await until('the deferral setting to render', () => dui(`Boolean(${deferralBox})`))
+    assert.equal(await dui(`${deferralBox}.querySelector('input[type=checkbox]').checked`), false, 'off by default')
+    assert.equal(await dui(`${deferralBox}.querySelector('input[type=number]').disabled`), true, 'its round field waits for the box')
+    assert.equal(await dui(`Boolean(${deferralBox}.querySelector('input[type=number]').closest('label'))`), false, 'the round field is not part of the checkbox label')
+    await dui(`window.copilotDesktopSettings.updatePreferences({ meetingMaxRounds: 2, minorFindingDeferral: true, minorFindingDeferralRounds: 2 })`)
+    await until('the deferral setting to persist', async () => {
+      const config = await readDesktopConfig(configPath)
+      return config.minorFindingDeferral === true && config.minorFindingDeferralRounds === 2 && config.meetingMaxRounds === 2
+    })
+    await until('the deferral setting to show', () => dui(`${deferralBox}.querySelector('input[type=checkbox]').checked && ${deferralBox}.querySelector('input[type=number]').value === '2' && !${deferralBox}.querySelector('input[type=number]').disabled`))
+    deferralSettings.close()
+    const FOLLOW_UP = 'Follow-up: rename `version` — cosmetic, no behaviour change (deferred at round 3)'
+    const deferralMeeting = async (topic, votes) => {
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub review: only naming left.', votes }))
+      const deferralHost = await client('claude-code')
+      const opened = await deferralHost('meeting_start', { topic, post: 'Plan v1.', folder: repo, reviewers: true })
+      const id = meetingIdOf(opened.text)
+      assert.ok(id, opened.text)
+      assert.match(await nextMessage(deferralHost, 60_000), /round 1 · replies/)
+      await deferralHost('meeting_round', { post: 'Plan v2.' })
+      const second = await nextMessage(deferralHost, 60_000)
+      assert.match(second, /round 2 · replies/)
+      assert.match(second, /Deferring minor findings is on: when only deferred minor points/, 'the host is told from review round 2')
+      const proposed = await deferralHost('meeting_propose_close', { items: `- ship plan v2\n- ${FOLLOW_UP}` })
+      assert.match(proposed.text, /Sent round 3/, 'the close vote right after the last allowed round goes out')
+      return { id, host: deferralHost }
+    }
+    const objected = await deferralMeeting('deferral objection', [`OBJECT\n- Blocking: the logout race is still open\n${FOLLOW_UP}`])
+    const objection = await nextMessage(objected.host, 60_000)
+    assert.match(objection, /Not everyone agreed to close/, 'an objection keeps the meeting open, follow-ups or not')
+    assert.match((await objected.host('meeting_propose_close', { items: '- ship plan v2' })).text, /reached its limit of 2 rounds/, 'a second proposal past the limit pauses')
+    await objected.host('meeting_end')
+    await until('the objecting reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
+    const agreed = await deferralMeeting('deferral agreement', [`AGREE\n${FOLLOW_UP}`, `AGREE\n${FOLLOW_UP}`])
+    const closing = await nextMessage(agreed.host, 60_000)
+    assert.match(closing, /All 2 reviewers agreed/)
+    // An outside host is pointed at the meeting tool rather than the file.
+    assert.match(closing, /Follow-up lines the reviewers added to their votes are in (?:.*round-3.replies\.md|the result of meeting_show\(name: "replies", round: 3\))/)
+    const transcript = (await agreed.host('meeting_show', { name: 'transcript' })).text
+    assert.ok(transcript.includes(FOLLOW_UP), 'the follow-up is on the record')
+    await until('the agreeing reviewers to clean up', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
+
+    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, meetings: [meetingA, meetingB, meetingC, meetingD, meetingE, meetingF, meetingH, meetingI, meetingK, meetingJ, objected.id, agreed.id] }, null, 2))
     app.exit(0)
   }
 

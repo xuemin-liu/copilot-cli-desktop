@@ -3,7 +3,7 @@
 // and clean worktree teardown inside the real Electron app.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer, request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
@@ -97,7 +97,10 @@ if (!process.versions.electron) {
         '  const runOneShot = async () => {',
         '    const prompt = args[args.indexOf("--print") + 1]',
         '    const briefPath = /"([^"]+reviewer-brief[.]md)"/.exec(prompt)?.[1]',
-        '    const tag = readFileSync(briefPath, "utf8").match(/\\[Antigravity CLI[^\\]]*\\]/)[0]',
+        '    const briefText = readFileSync(briefPath, "utf8")',
+        '    if (dumpDir) writeFileSync(join(dumpDir, `brief-${dumpPid}.md`), briefText)',
+        '    const tag = briefText.match(/\\[Antigravity CLI[^\\]]*\\]/)[0]',
+        '    const followUp = behavior.followUp ? `\\nFollow-up: ${behavior.followUp}` : ""',
         '    if (behavior.holdMs) await new Promise((r) => setTimeout(r, behavior.holdMs))',
         '    if (behavior.mode === "silent") {',
         '      return',
@@ -106,7 +109,7 @@ if (!process.versions.electron) {
         '      const res = await fetch(`${behavior.giteaOrigin}/api/v1/repos/daq/daq-service/issues/12/comments`, {',
         '        method: "POST",',
         '        headers: { "content-type": "application/json", authorization: "token e2e-tok", connection: "close" },',
-        '        body: JSON.stringify({ body: `Blocking: bump version to 3 before merging.\\n${tag}` }),',
+        '        body: JSON.stringify({ body: `Blocking: bump version to 3 before merging.\\n${tag}${followUp}` }),',
         '      })',
         '      const posted = await res.json()',
         '      if (process.env.COPILOT_DESKTOP_PR_TOOLS && process.env.COPILOT_DESKTOP_SEAT_RECEIPT) {',
@@ -117,7 +120,7 @@ if (!process.versions.electron) {
         '    if (behavior.mode === "approve" && behavior.giteaOrigin && process.env.COPILOT_DESKTOP_PR_TOOLS && process.env.COPILOT_DESKTOP_SEAT_RECEIPT) {',
         '      const cfg = JSON.parse(readFileSync(process.env.COPILOT_DESKTOP_SEAT_RECEIPT, "utf8"))',
         '      const notePath = join(dumpDir, `approve-note-${dumpPid}.md`)',
-        '      writeFileSync(notePath, `${tag}\\nVerified round 2 fix and checks pass.\\n`)',
+        '      writeFileSync(notePath, `${tag}\\nVerified round 2 fix and checks pass.${followUp}\\n`)',
         '      const out = execFileSync(process.execPath, [',
         '        join(process.env.COPILOT_DESKTOP_PR_TOOLS, "pr-approve.mjs"),',
         '        `${behavior.giteaOrigin}/daq/daq-service/pulls/12`,',
@@ -599,9 +602,14 @@ class AgyStub {
       if (!settings) await delay(100)
     }
     assert.ok(settings)
+    const offStatus = JSON.parse((await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 30, method: 'tools/call', params: { name: 'pr_reviewers_wait', arguments: { wait_seconds: 1 } } }, mcpSessionId)).json.result.content[0].text)
+    assert.equal(offStatus.minorDeferral, null, 'status says deferral is off')
+    const offBriefs = (await readdir(dumpDir)).filter((name) => name.startsWith('brief-'))
+    assert.ok(offBriefs.length > 0)
+    for (const name of offBriefs) assert.doesNotMatch(await readFile(join(dumpDir, name), 'utf8'), /Deferring minor findings/, 'no deferral section while it is off')
     await settings.webContents.executeJavaScript(`(async () => {
       const api = window.copilotDesktopSettings
-      const saved = await api.updatePreferences({ reviewerAllowAll: false })
+      const saved = await api.updatePreferences({ reviewerAllowAll: false, minorFindingDeferral: true, minorFindingDeferralRounds: 1 })
       const profile = saved.profiles.find((candidate) => candidate.id === ${JSON.stringify(project.id)})
       await api.updateWorkspaceProfile(profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode,
         profile.launch, profile.otherCli, [{ id: 'changed', cli: 'antigravity', model: 'changed-model' }])
@@ -609,7 +617,8 @@ class AgyStub {
     settings.close()
 
     // 3b. Mode "findings" + holdMs 1500: Retry seat from UI; while running, verify pr_reviewers_round refuses premature advance; then verify 'findings' settles!
-    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, holdMs: 1200 }))
+    const FOLLOW_UP = 'rename `version` to `serviceVersion` — cosmetic, no behaviour change (deferred at round 1)'
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin, holdMs: 1200, followUp: FOLLOW_UP }))
     await ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(groupId)}, 'retry', 'pr-first')`)
 
     let retryRunningTab = null
@@ -650,6 +659,9 @@ class AgyStub {
     }
     assert.ok(findingsPayload, 'Gitea findings + seat receipt settled seat as findings')
     assert.equal(findingsPayload.allApprovedCurrentHead, false)
+    assert.deepEqual(findingsPayload.minorDeferral, { afterRounds: 1, active: true }, 'status says deferral applies')
+    assert.match(await readFile(join(dumpDir, `brief-${retryRunningTab.processId}.md`), 'utf8'), /## Deferring minor findings \(active from round 1; this is round 1\)/)
+    assert.match(giteaIssueComments.at(-1).body, /^Blocking: [\s\S]*\nFollow-up: rename/, 'the mixed verdict holds a blocker and a deferred point')
     assert.equal(findingsPayload.group.seats[1].verdict, 'incomplete', 'a sibling has its own verdict')
     assert.equal(giteaIssueComments.length, 1)
 
@@ -659,10 +671,10 @@ class AgyStub {
       { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'pr_reviewers_finish', arguments: { outcome: 'approved' } } },
       mcpSessionId,
     )
-    assert.equal(prematureFinish2.json.result.isError, true, 'finish("approved") refused when seat has open findings')
+    assert.equal(prematureFinish2.json.result.isError, true, 'finish("approved") refused when seat has open findings, a deferred point beside them or not')
 
     // 3c. Author fixes finding, pushes head2Sha, and calls pr_reviewers_round -> verifies worktree reuse + pr-approve.mjs approval!
-    await writeFile(behaviorFile, JSON.stringify({ mode: 'approve', giteaOrigin }))
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'approve', giteaOrigin, followUp: FOLLOW_UP }))
     await writeFile(join(repo, 'service.ts'), 'export const version = 3\n')
     git('add', '.')
     git('commit', '-q', '-m', 'fix reviewer finding round 2')
@@ -706,6 +718,8 @@ class AgyStub {
       await delay(100)
     }
     assert.ok(approvedPayload, 'Round 2 Gitea approval via pr-approve.mjs settled allApprovedCurrentHead === true')
+    // The approval carries the deferred point: it counted, and the follow-up is on the PR.
+    assert.ok([...giteaReviews, ...giteaIssueComments].some((item) => /^Approved at /.test(item.body ?? '') && item.body.includes(`Follow-up: ${FOLLOW_UP}`)), 'the approval keeps the follow-up visible')
     assert.deepEqual(approvedPayload.expectedReviewerTags, startPayload.expectedReviewerTags, 'tags survive retry and round advance')
     assert.ok(approvedPayload.group.seats.every((seat) => seat.verdict === 'approved' && seat.checkedOut === head2Sha))
 

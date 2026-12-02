@@ -3,7 +3,7 @@ import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { MeetingView } from './meeting.js'
 import type { DesktopSessionTab } from './types.js'
-import { MeetingBar, formatMeetingCost } from '../renderer/components/MeetingBar.js'
+import { MeetingBar, formatMeetingCost, meetingRoundLabel } from '../renderer/components/MeetingBar.js'
 import { activeWorkspaceRegularTab } from '../renderer/peek-state.js'
 
 function tab(id: string, title: string, extra: Partial<DesktopSessionTab> = {}): DesktopSessionTab {
@@ -248,4 +248,11 @@ test('MCP-hosted and MCP-joined Desktop tabs anchor the meeting bar to their own
     <MeetingBar meetings={[externalWithHiddenOnly]} tabs={[unrelated, hiddenClaude]} activeTabId="tab-unrelated" onError={() => undefined} now={1_500} />,
   )
   assert.match(externalUnpeekedHtml, /Hosted by Antigravity \(guest\) · round 1 of 6/)
+})
+
+test('a round past the limit says so, and is called a close vote only when it is one', () => {
+  assert.equal(meetingRoundLabel({ round: 3, maxRounds: 6, vote: false }), 'round 3 of 6')
+  assert.equal(meetingRoundLabel({ round: 6, maxRounds: 6, vote: true }), 'round 6 of 6')
+  assert.equal(meetingRoundLabel({ round: 7, maxRounds: 6, vote: true }), 'round 7, a close vote past the 6-round limit')
+  assert.equal(meetingRoundLabel({ round: 31, maxRounds: 30, vote: false }), 'round 31, past the 30-round limit')
 })

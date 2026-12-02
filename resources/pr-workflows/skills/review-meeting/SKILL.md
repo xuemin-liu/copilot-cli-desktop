@@ -60,6 +60,7 @@ For each round's replies:
 ## 4. Close
 
 - When the open points are settled, list the agreed items: `meeting_propose_close({ items: "<the agreed items>" })` (helper: `propose-close -File <items.md>`). Every reviewer the proposal was put to answers AGREE or OBJECT; all AGREE closes the meeting.
+- When the desktop's minor-finding deferral is on (the round messages say so), reviewers may record minor points as `Follow-up:` lines rather than open items. Once only such follow-ups remain, you may propose to close: list them in the agreed items so they stay on the record. Anything else a reviewer raised is handled as usual, and an OBJECT still keeps the meeting open. At the round limit, that one close vote can still go out without pausing.
 - A reviewer who leaves during the vote counts as not having agreed, and the proposal comes back to you: propose again once you know who is still in.
 - To stop without agreement: `meeting_end()` (helper: `end`).
 - If the meeting pauses at its round limit or because you did not answer, the person decides whether it goes on.
