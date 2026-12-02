@@ -228,6 +228,8 @@ if (!process.versions.electron) {
     // Exercise the built renderer with a fixed Auto catalog independent of any installed account's model policies.
     const fixtureState = await sui('window.copilotDesktopSettings.get()')
     fixtureState.reviewerEntries = [{ id: 'fixture-reviewer', cli: 'copilot', reasoningEffort: 'high' }]
+    // A General workspace card after the project one: it cannot start hidden reviewers, so it offers no reviewer list.
+    fixtureState.profiles = [...fixtureState.profiles, { ...fixtureState.profiles[0], id: 'general-fixture', name: 'General', general: true }]
     const fixturePreload = join(directory, 'fixture-settings-preload.cjs')
     await writeFile(fixturePreload, `
       const { contextBridge } = require('electron')
@@ -271,6 +273,15 @@ if (!process.versions.electron) {
     await fixtureSettings.loadFile(resolve('dist/src/renderer/settings.html'))
     for (let attempt = 0; attempt < 100 && !await fixtureUi('Boolean(document.querySelector(\'option[value="auto"]\'))'); attempt++) await delay(50)
     assert.ok(await fixtureUi('document.querySelector(\'option[value="auto"]\') !== null'), 'fixed Auto catalog reached the built renderer')
+    const reviewerSections = await fixtureUi(`[...document.querySelectorAll('.settings-card')].filter(card => card.querySelector('.other-cli-settings')).map(card => ({
+      general: Boolean(card.querySelector('.reviewer-settings-general')),
+      overrideSwitch: [...card.querySelectorAll('label.settings-row')].some(label => label.textContent.includes('Override the global reviewer list')),
+      usesGlobal: card.textContent.includes('uses the global list'),
+    }))`)
+    assert.deepEqual(reviewerSections, [
+      { general: false, overrideSwitch: true, usesGlobal: true },
+      { general: true, overrideSwitch: false, usesGlobal: false },
+    ], 'the General workspace says hidden reviewers start from project workspaces instead of offering a list')
     await selectOption(`${copilotGrid} option[value="high"]`, fixtureUi)
     await selectOption(`${copilotGrid} option[value="--custom-model"]`, fixtureUi)
     const customInput = `${copilotGrid} input[maxlength="200"]`

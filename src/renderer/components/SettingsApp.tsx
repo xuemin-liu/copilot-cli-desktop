@@ -476,6 +476,10 @@ function WorkspaceProfileEditor({
           <strong>Reviewers</strong>
           <span>Hidden reviewers for <code>review-meeting</code> and <code>review-and-fix-pr</code> in this workspace.</span>
         </div>
+        {/* The General workspace has no project to review, so neither flow starts hidden reviewers from it. */}
+        {profile.general ? (
+          <p className="settings-disclaimer reviewer-settings-general">Hidden reviewers start from project workspaces, not from General.</p>
+        ) : <>
         <label className="settings-row">
           <input
             type="checkbox"
@@ -489,7 +493,7 @@ function WorkspaceProfileEditor({
             This workspace uses the global list in Settings → Reviewers.
             {ownReviewers?.length ? ` Its own list (${ownReviewers.length}) is kept for when the override is on again.` : ''}
           </p>
-          {!profile.general && defaultReviewers.map(({ id, cli, model, reasoningEffort }, index) => {
+          {defaultReviewers.map(({ id, cli, model, reasoningEffort }, index) => {
             const error = reviewerModelEffortError(model ?? workspaceModels[cli], reasoningEffort, modelCatalogs[cli])
             return error && <p key={id} className="reviewer-settings-error" role="alert">Desktop reviewer {index + 1} ({sessionCliLabel(cli)}). {error}</p>
           })}
@@ -506,6 +510,7 @@ function WorkspaceProfileEditor({
             minEntries={0}
             onChange={setOwnReviewers}
           />
+        </>}
         </>}
       </div>
       <div className="settings-actions">
