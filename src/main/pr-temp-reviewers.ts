@@ -10,7 +10,7 @@ import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import type { ReviewerArea } from './pr-review-launch.js'
 import type { ReviewReservation, ReviewReservations } from './pr-review-reservations.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
-import { minorDeferralActive, prReviewerDeferralSection } from './review-deferral.js'
+import { minorDeferralActive, prReviewerDeferralSection, prReviewerPendingFollowUpsSection } from './review-deferral.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import type {
   TempReviewerGroupView,
@@ -522,6 +522,8 @@ export function buildReviewerBrief(options: {
   seatReceiptConfigPath?: string
   /** From this many rounds on, minor findings may be deferred as follow-ups; null or absent: the setting is off. */
   minorDeferralRounds?: number | null
+  /** An earlier round of this review allowed deferral: its follow-ups are carried forward even if it no longer applies. */
+  minorDeferralSeen?: boolean
 }): string {
   const tag = options.tag
   const markerTrimmed = options.marker.trimEnd()
@@ -546,7 +548,7 @@ export function buildReviewerBrief(options: {
     : ''
   const deferralSection = minorDeferralActive(options.minorDeferralRounds, round)
     ? prReviewerDeferralSection(round, options.minorDeferralRounds!)
-    : ''
+    : options.minorDeferralSeen ? prReviewerPendingFollowUpsSection(round) : ''
 
   return `# Temporary PR Reviewer ${tag} (Round ${round})
 
@@ -688,6 +690,8 @@ export interface TempReviewerGroup {
   base: string
   initialBase: string
   baseMovedInGroup: boolean
+  /** A round of this review allowed deferring minor findings: later briefs keep the recorded follow-ups on the record. */
+  minorDeferralSeen?: boolean
   origin: string
   deliveryTarget?: DeliveryTarget
   stage: 'starting' | 'active' | 'ended'

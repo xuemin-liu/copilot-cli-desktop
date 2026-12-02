@@ -5057,7 +5057,7 @@ async function launchTempReviewerSeatNow(
       roundHistory: group.roundHistory,
       forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
       seatReceiptConfigPath: seatReceiptPath,
-      minorDeferralRounds: minorDeferralRounds(desktopConfig),
+      ...rememberMinorDeferral(group, group.round),
     }), { encoding: 'utf8', mode: 0o600 })
     const prompt = reviewerPromptLine(group.prUrl ?? `${group.repository} ${group.prLabel}`, briefPath)
     const tempMeta = {
@@ -5375,6 +5375,16 @@ async function askTempReviewerConsent(
   } finally {
     release()
   }
+}
+
+/**
+ * The deferral setting for a brief of this review's round, read once. A round that allows it is remembered, so later
+ * rounds keep carrying the follow-ups already recorded even after the setting is turned off or its round raised.
+ */
+function rememberMinorDeferral(group: TempReviewerGroup, round: number): { minorDeferralRounds: number | null; minorDeferralSeen: boolean } {
+  const rounds = minorDeferralRounds(desktopConfig)
+  if (minorDeferralActive(rounds, round)) group.minorDeferralSeen = true
+  return { minorDeferralRounds: rounds, minorDeferralSeen: group.minorDeferralSeen === true }
 }
 
 function tempGroupStatusPayload(group: TempReviewerGroup, hostKey?: string): string {
@@ -7090,7 +7100,8 @@ async function advanceGroupTempReviewers(
                 const seatStateDir = join(area.helper, 'pr-state')
                 // A brief that could not be written would leave the tab reading the previous round's: relaunch instead.
                 // One reading of the deferral setting, so the prompt below says what the brief it points at says.
-                const deferralRounds = minorDeferralRounds(desktopConfig)
+                const deferral = rememberMinorDeferral(group, targetRound)
+                const deferralRounds = deferral.minorDeferralRounds
                 const briefWritten = await writeFile(join(area.helper, 'reviewer-brief.md'), buildReviewerBrief({
                   tag: seat.tag,
                   repository: group.repository,
@@ -7108,7 +7119,7 @@ async function advanceGroupTempReviewers(
                   roundHistory: group.roundHistory,
                   forceFullDiff: group.baseMovedInGroup || group.skippedSeatsForHead.has(seat.id),
                   seatReceiptConfigPath: seatReceiptPath,
-                  minorDeferralRounds: deferralRounds,
+                  ...deferral,
                 }), { encoding: 'utf8', mode: 0o600 }).then(() => true, () => false)
                 if (!briefWritten) return owned() ? 'relaunch' : 'stale'
                 if (!owned() || seat.area !== area || !seat.tabId) return owned() ? 'relaunch' : 'stale'

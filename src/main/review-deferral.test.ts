@@ -49,6 +49,20 @@ test('a hidden PR reviewer is told about deferral only from the configured round
   assert.match(active, /Keep severity label words out of the whole approval/)
   assert.match(active, /does not approve the pull request by itself/)
   assert.match(brief(8, 6), /this is round 8/)
+  // An earlier round allowed deferral; this one no longer does (turned off, or its round raised): the recorded
+  // follow-ups are carried forward, and nothing new is deferred.
+  const seen = (round: number, minorDeferralRounds: number | null) => buildReviewerBrief({
+    tag: '[Codex CLI]', repository: 'o/r', prLabel: 'PR #1', prNumber: 1, prUrl: null, round, head: HEAD, base: BASE, marker: '🤖 ',
+    minorDeferralRounds, minorDeferralSeen: true,
+  })
+  for (const later of [seen(7, null), seen(7, 8)]) {
+    assert.doesNotMatch(later, /## Deferring minor findings/)
+    assert.match(later, /## Follow-ups from earlier rounds \(round 7\)/)
+    assert.match(later, /do not defer anything new/)
+    assert.match(later, /repeat them in your next verdict, including your approval/)
+  }
+  assert.match(seen(7, 6), /## Deferring minor findings/, 'still active: the usual section')
+  assert.doesNotMatch(brief(7, null), /Follow-ups from earlier rounds/, 'never active: nothing about follow-ups')
 })
 
 test('meeting messages carry the deferral notes only while it applies', () => {

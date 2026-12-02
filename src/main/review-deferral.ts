@@ -45,6 +45,18 @@ ${minorDeferralRules(round).map((rule) => `- ${rule}`).join('\n')}
 `
 }
 
+/**
+ * A later round of a pull request review in which deferral no longer applies (the setting was turned off, or its round
+ * raised) after an earlier round allowed it: the follow-ups already recorded stay on the record, nothing new is deferred.
+ */
+export function prReviewerPendingFollowUpsSection(round: number): string {
+  return `
+## Follow-ups from earlier rounds (round ${round})
+- Earlier rounds of this review allowed deferring minor findings, and that no longer applies: do not defer anything new; every finding in this round is handled as usual.
+- Any \`Follow-up:\` lines your earlier verdicts on this pull request recorded and that are still pending stay on the record: repeat them in your next verdict, including your approval, so they reach your final one. Keep severity label words out of them and out of the whole approval.
+`
+}
+
 /** A reviewer's round of a meeting while deferral is active. */
 export function meetingReviewDeferralNote(round: number): string {
   return [
