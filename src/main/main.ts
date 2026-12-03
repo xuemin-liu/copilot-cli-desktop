@@ -27,7 +27,7 @@ import { resolveConfigRecovery, type ConfigRecoveryOutcome, type RecoveryOperati
 import { access, appendFile, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { SessionLogs } from './session-logs.js'
 import { createGeneralWorkspaceFolder, GENERAL_WORKSPACES_FOLDER } from './general-workspace.js'
-import { existsSync, readdirSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -8502,7 +8502,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       }
       return 'falls-back'
     }
-    let moveDecision = movePending && bestKnownStored ? await decideMove(bestKnownSessionId!) : null
+    const decidedFor = movePending && bestKnownStored ? bestKnownSessionId : null
+    let moveDecision = decidedFor ? await decideMove(decidedFor) : null
     if (moveDecision === 'move') plan.changeDirectory = plan.cwd
     plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, plan.env, logBrowserError)
     plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
@@ -8526,7 +8527,9 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
     noteTurn((turns) => turns.tabClosed(tabId))
     managed?.session.removeAllListeners()
-    if (movePending && resumeSessionId && resumeSessionId !== bestKnownSessionId) {
+    // Decided again unless it was decided for exactly this session's stored record: another id, or the same id whose
+    // record first appeared while the old process stopped.
+    if (movePending && resumeSessionId && resumeSessionId !== decidedFor) {
       try {
         moveDecision = await decideMove(resumeSessionId)
       } catch (error) {
@@ -8870,6 +8873,11 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
     }
     // Applied as the settings are written, after one last check, so nothing else is written in between.
     const change = (): void => {
+      // The chosen folder may have gone while the write waited its turn: the saved binding is then left as it was.
+      const target = again.kind === 'workspace' ? again.path : again.worktree
+      let present = target === null
+      try { present ||= statSync(target!).isDirectory() } catch { present = false }
+      if (!present) throw new Error(`${target} no longer exists, so the folder was not changed.`)
       if (again.kind === 'workspace') {
         // The folder may have become another workspace's meanwhile: two workspaces never share one folder.
         if (desktopConfig.profiles.some((candidate) => candidate.id !== currentProfile.id && profilePathKey(candidate.path) === profilePathKey(again.path))) {
@@ -8885,7 +8893,11 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
           return runsInWorkspaceFolder(candidate) && copilotTab(candidate) ? { ...kept, moveOnResume: true as const } : kept
         }) }
         const unrestored = unrestoredProfileTabs.get(currentProfile.id)
-        if (unrestored) unrestoredProfileTabs.set(currentProfile.id, unrestored.map((saved) => !saved.cli && !saved.sideChat && saved.launchWorktree !== true && !saved.launchWorktreePath ? { ...saved, moveOnResume: true as const } : saved))
+        // A saved tab from an older release has no launchWorktree: it is restored with the workspace's setting, so it is
+        // judged by that here too.
+        if (unrestored) unrestoredProfileTabs.set(currentProfile.id, unrestored.map((saved) => !saved.cli && !saved.sideChat
+          && runsInWorkspaceFolder({ launchWorktree: saved.launchWorktree ?? currentProfile.launch.worktree === true, ...(saved.launchWorktreePath ? { launchWorktreePath: saved.launchWorktreePath } : {}) })
+          ? { ...saved, moveOnResume: true as const } : saved))
       } else if (again.kind === 'worktree') {
         tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
           if (candidate.id !== tabId) return candidate

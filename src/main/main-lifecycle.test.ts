@@ -22,6 +22,7 @@ import type { SessionBindingReader } from './session-binding.js'
 import type { CliQuotasState } from './cli-quota-types.js'
 import type { AgentCliResolution } from './agent-cli.js'
 import type { CodexUpdateState } from './codex-npm-update.js'
+import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -4666,6 +4667,94 @@ test('a pending move is decided for the session that resumes, even when the runn
   const after = (await harness.request('desktop:get-state')).tabs[0]!
   assert.equal(after.moveOnResume, true, 'the move stays pending')
   assert.notEqual(after.status, 'running')
+}))
+
+test('a pending move is decided again when the same session first gets a stored record during the restart', async () => fixture(async (harness, directory) => {
+  const id = '8b8b8b8b-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Moved', lastSessionId: id, launchWorktree: false, moveOnResume: true, withholdAutoStart: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.status, 'dormant')
+  assert.equal(tab.moveOnResume, true)
+  let release!: () => void
+  harness.blockSpawnPlan(new Promise<void>((done) => { release = done }))
+  const restarted = harness.request('desktop:restart-tab', tab.id)
+  const refused = assert.rejects(async () => restarted, /resumes the conversation in its recorded folder/)
+  try {
+    // Copilot's first record of the session appears only now, in the old folder, which exists again.
+    const old = join(directory, 'old-project')
+    await mkdir(old)
+    await mkdir(join(directory, 'session-state', id), { recursive: true })
+    await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: old } } })}\n`)
+    await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${old}\n`)
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 0, 'the session is not resumed in its old folder')
+}))
+
+test('a repaired folder that is gone by the time the settings are written leaves the saved folder as it was', async () => fixture(async (harness, directory) => {
+  const { project } = configureMovable(harness, directory, [{ title: 'One', lastSessionId: null, launchWorktree: false }])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  await harness.flushConfig()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  const asked = harness.answerMessageBoxes(0)
+  let release!: () => void
+  harness.holdConfigWrite(new Promise<void>((done) => { release = done }))
+  const repaired = harness.request('desktop:choose-tab-folder', tab.id)
+  const refused = assert.rejects(async () => repaired, /no longer exists, so the folder was not changed/)
+  try {
+    await waitFor(async () => asked.length, (count) => count === 1, 'the repair is confirmed')
+    await pause(500)
+    await rm(renamed, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  const state = await harness.request('desktop:get-state')
+  assert.ok(sameFolderText(state.profiles[0]!.path, project), state.profiles[0]!.path)
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(saved.profiles[0]!.path, project), saved.profiles[0]!.path)
+  assert.equal(harness.spawns.length, 0)
+}))
+
+test('a workspace repair never moves a saved tab from an older release that runs in a worktree by the workspace setting', async () => fixture(async (harness, directory) => {
+  const project = join(directory, 'project')
+  const profile = createWorkspaceProfile(project, 'default')
+  profile.defaultResumeMode = 'new'
+  profile.launch = { ...profile.launch, worktree: true }
+  profile.tabs = [
+    { title: 'Root', lastSessionId: null, launchWorktree: false, active: true },
+    ...Array.from({ length: MAX_MAX_SESSION_TABS - 1 }, (_, index) => ({ title: `Filler ${index}`, lastSessionId: null, launchWorktree: false })),
+    // Held back by the tab limit; this one was saved before launchWorktree was recorded.
+    { title: 'Legacy', lastSessionId: '9c9c9c9c-1111-4222-8333-444444444444' },
+    { title: 'Plain', lastSessionId: '0d0d0d0d-1111-4222-8333-444444444444', launchWorktree: false },
+  ]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id },
+    { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true, changeDirectory: true,
+      supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.ok(!(await harness.request('desktop:get-state')).tabs.some((tab) => tab.title === 'Legacy' || tab.title === 'Plain'), 'both are held back')
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', (await harness.request('desktop:get-state')).tabs[0]!.id)
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.deepEqual(saved.profiles[0]!.tabs.filter((tab) => !tab.title.startsWith('Filler')).map((tab) => [tab.title, tab.moveOnResume ?? false]),
+    [['Root', false], ['Legacy', false], ['Plain', true]])
 }))
 
 test('a session repaired to the project folder never starts in a new worktree, even where the project makes one for each session', async () => fixture(async (harness, directory) => {
