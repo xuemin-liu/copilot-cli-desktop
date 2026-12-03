@@ -131,12 +131,20 @@ async function findRelatedSource(options: {
   signal: AbortSignal; budget: number
 }) {
   const { runner, cwd, head, symbols, preferred, signal } = options
-  const paths = new Map<string, number[]>()
   const citations = new Map<string, string>()
-  if (!symbols.length) return { paths, citations, incomplete: false }
+  const preferredPaths = new Map<string, number[]>()
+  const quotablePaths = new Map<string, number[]>()
+  const shortPaths = new Map<string, number[]>()
+  if (!symbols.length) return { paths: preferredPaths, citations, incomplete: false }
   let pending = '', longLine = false
   let remainingBudget = options.budget
-  let currentPath = '', currentCount = 0
+  let currentPath = ''
+  let quotable: number[] = [], short: number[] = []
+  const keepAnchors = (): void => {
+    if (!quotable.length && !short.length) return
+    const candidates = preferred.has(currentPath) ? preferredPaths : quotable.length ? quotablePaths : shortPaths
+    if (candidates.size < 45) candidates.set(currentPath, [...quotable, ...short])
+  }
   const readMatch = (): void => {
     const [ref, number, source] = pending.split('\0', 3)
     pending = ''
@@ -145,20 +153,20 @@ async function findRelatedSource(options: {
     const path = ref?.slice(head.length + 1) ?? ''
     const line = Number(number)
     if (!ref?.startsWith(head + ':') || !reviewPath(path) || !Number.isSafeInteger(line) || line < 1) return
-    if (currentPath !== path) { currentPath = path; currentCount = 0 }
-    if (!complete || !source || currentCount >= 4) return
-    currentCount++
-    const lines = paths.get(path)
-    if (lines || paths.size < 45 || preferred.has(path)) {
-      const kept = lines ?? []
-      if (kept.length < 4 && !kept.includes(line)) {
-        kept.push(line)
-        paths.set(path, kept)
-      }
+    if (currentPath !== path) {
+      keepAnchors()
+      currentPath = path
+      quotable = []
+      short = []
     }
+    if (!complete || !source) return
     const snippet = source.trim()
+    const canQuote = snippet.length >= MIN_CHECKER_QUOTE
+    const anchors = canQuote ? quotable : short
+    if (anchors.length >= 4) return
+    anchors.push(line)
     const citation = `head:${path} (match line ${line})`
-    if (snippet.length >= MIN_CHECKER_QUOTE && snippet.length <= remainingBudget && citations.size < 320 && !citations.has(citation)) {
+    if (canQuote && snippet.length <= remainingBudget && citations.size < 320 && !citations.has(citation)) {
       citations.set(citation, snippet)
       remainingBudget -= snippet.length
     }
@@ -180,6 +188,8 @@ async function findRelatedSource(options: {
     },
   })
   signal.throwIfAborted()
+  keepAnchors()
+  const paths = new Map([...preferredPaths, ...quotablePaths, ...shortPaths].slice(0, 45))
   return { paths, citations, incomplete: result.timedOut || (result.exitCode !== 0 && result.exitCode !== 1) }
 }
 
@@ -216,10 +226,11 @@ export async function prepareTieredInput(options: {
       async checkerContext(groups, signal, warn) {
         const context: Record<string, string> = Object.create(null) as Record<string, string>
         const candidates = new Set<string>()
+        const symbols = new Set<string>()
         const anchored = new Map<string, number[]>()
         let size = 0
         // Reserve citable patch lines in finding priority order across files before spending on surrounding code.
-        for (const { finding } of groups) {
+        for (const { finding, sources } of groups) {
           const key = `${finding.side}:${finding.path}`
           const lines = anchored.get(key) ?? []
           lines.push(finding.line)
@@ -233,10 +244,12 @@ export async function prepareTieredInput(options: {
               size += anchor.excerpt.length
             }
           }
-          for (const path of finding.relatedPaths) candidates.add(path)
+          for (const hint of [finding, ...sources.map(source => source.finding)]) {
+            for (const path of hint.relatedPaths) candidates.add(path)
+            if (hint.symbol) symbols.add(hint.symbol)
+          }
         }
-        const symbols = [...new Set(groups.map(group => group.finding.symbol).filter(Boolean))].slice(0, 12)
-        const related = await findRelatedSource({ runner, cwd, head, symbols, preferred: new Set([...candidates].slice(0, 45)),
+        const related = await findRelatedSource({ runner, cwd, head, symbols: [...symbols].slice(0, 12), preferred: new Set([...candidates].slice(0, 45)),
           signal, budget: Math.min(12_000, CONTEXT_LIMIT - size) })
         if (related.incomplete) warn?.('Related symbol lookup did not complete')
         for (const [key, source] of related.citations) {

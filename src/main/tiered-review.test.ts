@@ -323,8 +323,9 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     for (let index = 0; index < 80; index++) {
       await writeFile(join(root, `early-${String(index).padStart(2, '0')}.js`), '// id\n'.repeat(4))
     }
-    await writeFile(join(root, 'helper.ts'), '// Unchanged helper setup\n'.repeat(400) +
+    await writeFile(join(root, 'helper.ts'), '// id\n'.repeat(4) + '// Unchanged helper setup\n'.repeat(396) +
       'export function validate(value: string | null) {\n  if (value === null) return ""\n  return value.trim()\n}\n')
+    await writeFile(join(root, 'options.ts'), 'export const allowNull = false\n')
     const huge = Array.from({ length: 3000 }, (_, index) => `// source line ${index + 1} ${'-'.repeat(90)}`)
     huge[2600] = 'const receipt = priorReceipt'
     await writeFile(join(root, 'huge.ts'), huge.join('\n'))
@@ -380,7 +381,21 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       const unlisted = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, symbol: 'id', relatedPaths: [] }] }], 1)
       const discovered = await prepared.checkerContext(unlisted, signal)
       assert.match(discovered['head:helper.ts (match line 401)'] ?? '', /function validate/)
+      const helperGuard = 'if (value === null) return ""'
+      const hasGuard = (context: Record<string, string>) => Object.entries(context)
+        .some(([key, source]) => key.startsWith('head:helper.ts') && source.includes(helperGuard))
+      assert.ok(hasGuard(discovered), 'short matches must leave room for the citable declaration and its guard')
       assert.ok(!Object.keys(discovered).some(key => key.startsWith('head:early-') && key.includes('(match line ')))
+      const withHints = groupFindings([
+        { seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, symbol: '', relatedPaths: [] }] },
+        { seat: 'two', findings: [{ ...finding, path: 'send.ts', line: 1, symbol: 'id', relatedPaths: ['options.ts'] }] },
+      ], 2)
+      assert.equal(withHints.length, 1)
+      assert.equal(withHints[0]?.finding.symbol, '')
+      const combined = await prepared.checkerContext(withHints, signal)
+      assert.match(combined['head:helper.ts (match line 401)'] ?? '', /function validate/)
+      assert.ok(hasGuard(combined), 'evidence hints from the second reviewer must reach the checker')
+      assert.match(combined['head:options.ts'] ?? '', /allowNull = false/)
       const distant = groupFindings([{ seat: 'one', findings: [
         { ...finding, path: 'send.ts', line: 40, symbol: '' }, { ...finding, path: 'send.ts', line: 390, symbol: '' },
       ] }], 1)
