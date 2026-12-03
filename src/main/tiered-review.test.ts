@@ -8,7 +8,7 @@ import test from 'node:test'
 import { normalizeDesktopConfig } from './desktop-config.js'
 import { resolveGitExecutable, GitRunner } from './git-runner.js'
 import { prepareTieredInput, readTieredRevision, reviewDiffLocations, sameTieredRevision } from './tiered-review-input.js'
-import { readTieredProviderResult } from './tiered-review-provider.js'
+import { readTieredProviderResult, tieredProvider } from './tiered-review-provider.js'
 import { DEFAULT_TIERED_REVIEW, tieredReviewPlan, validateTieredReview } from './tiered-review-settings.js'
 import { checkDecisions, groupFindings, parseFindings, ReviewSeatError, TieredReviews, type ReviewFinding, type ReviewInput, type TieredReviewView } from './tiered-review.js'
 
@@ -21,6 +21,7 @@ const diff = [
 ].join('\n')
 const finding: ReviewFinding = {
   path: 'src/main.ts', side: 'head', line: 2, severity: 'critical', description: 'The request no longer checks the input',
+  failure: 'send accepts invalid input', trigger: 'The value was not validated',
   evidence: 'send receives the value before validation', relatedPaths: ['src/helpers.ts'], symbol: 'validate',
 }
 const reviewResponse = JSON.stringify({ findings: [finding] })
@@ -47,17 +48,33 @@ test('old desktop settings inherit Existing and tier assignments are independent
   assert.throws(() => tieredReviewPlan({ ...settings, tier: 'max' }), /Assign a checker/)
 })
 
-test('only changed lines on the correct side are accepted and empty results are valid', () => {
-  assert.deepEqual(parseFindings(reviewResponse, input()), [finding])
-  assert.deepEqual(parseFindings('{"findings":[]}', input()), [])
-  for (const bad of [{ ...finding, line: 1 }, { ...finding, path: '../other' }, { ...finding, severity: 'unknown' }]) {
+test('locations must be in a hunk on the correct side and empty results are valid', () => {
+  assert.deepEqual(parseFindings(reviewResponse, input()), { findings: [finding], discarded: 0 })
+  assert.deepEqual(parseFindings('{"findings":[]}', input()), { findings: [], discarded: 0 })
+  assert.equal(parseFindings(JSON.stringify({ findings: [{ ...finding, line: 1 }] }), input()).findings[0]?.line, 1)
+  for (const bad of [{ ...finding, line: 3 }, { ...finding, path: '../other' }, { ...finding, severity: 'unknown' }]) {
     assert.throws(() => parseFindings(JSON.stringify({ findings: [bad] }), input()), /location|severity/)
   }
   assert.throws(() => parseFindings('{}', input()))
 })
 
+test('an invalid anchor does not discard valid findings from the same reviewer', () => {
+  const response = JSON.stringify({ findings: [{ ...finding, line: 800 }, finding] })
+  assert.deepEqual(parseFindings(response, input()), { findings: [finding], discarded: 1 })
+})
+
+test('nearby findings agreeing on the trigger and failure are consolidated despite differently phrased evidence', () => {
+  const common = { ...finding, failure: 'Saved reviewer model fails validation', trigger: 'User restores a custom reviewer model' }
+  const groups = groupFindings([
+    { seat: 'one', findings: [{ ...common, description: 'Restoring a custom reviewer fails', evidence: 'The value of `--custom-model` is compared with `workspace-own-model`.' }] },
+    { seat: 'two', findings: [{ ...common, line: 3, symbol: '', description: 'The restart check compares the wrong select value', evidence: "The expected 'workspace-own-model' comes from a textbox. The dropdown returns '--custom-model'." }] },
+  ], 2)
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0]?.quorum, true)
+})
+
 test('equivalent findings get one vote per reviewer and conflicting or minority critical findings are kept', () => {
-  const contrast: ReviewFinding = { ...finding, description: 'The request now checks the input', severity: 'medium' }
+  const contrast: ReviewFinding = { ...finding, description: 'The request now checks the input', failure: 'send rejects invalid input', severity: 'medium' }
   const groups = groupFindings([
     { seat: 'one', findings: [finding, finding, contrast] },
     { seat: 'two', findings: [{ ...finding, description: 'The request no longer checks the input.' }] },
@@ -65,6 +82,14 @@ test('equivalent findings get one vote per reviewer and conflicting or minority 
   assert.deepEqual(groups.map(group => [group.finding.severity, group.sources.length, group.quorum]), [
     ['critical', 2, false], ['medium', 1, false],
   ])
+})
+
+test('findings at one location that cite the same calls stay distinct when the defects differ', () => {
+  const evidence = 'The `saveUser` function calls `writeUser`.'
+  const first = { ...finding, symbol: 'saveUser', evidence, failure: 'Invalid users are stored', trigger: 'Validation returns false' }
+  const second = { ...first, failure: 'Storage exceptions escape the caller', trigger: 'writeUser throws an error' }
+  const groups = groupFindings([{ seat: 'first', findings: [first] }, { seat: 'second', findings: [second] }], 2)
+  assert.deepEqual(groups.map(group => [group.sources.length, group.quorum]), [[1, false], [1, false]])
 })
 
 test('checker confirmation and rejection require a quote in pinned cross-file context', () => {
@@ -180,9 +205,16 @@ test('provider adapters only accept structured messages from completed turns and
   const codexMessage = { type: 'item.completed', item: { type: 'agent_message', text: message } }
   assert.throws(() => readTieredProviderResult('codex', JSON.stringify(codexMessage)), /did not complete/)
   assert.equal(readTieredProviderResult('codex', [codexMessage, { type: 'turn.completed' }].map(row => JSON.stringify(row)).join('\n')).message, message)
-  assert.equal(readTieredProviderResult('copilot', [
-    { type: 'assistant.message', data: { content: message } }, { type: 'session.idle' },
-  ].map(row => JSON.stringify(row)).join('\n')).message, message)
+})
+
+test('an unsupported tiered reviewer fails closed before model resolution', async () => {
+  const run = tieredProvider({
+    root: 'unused',
+    resolve: async () => { throw new Error('Must not probe any CLI') },
+    catalog: async () => { throw new Error('Must not substitute a model') },
+  })
+  await assert.rejects(run({ id: 'no', cli: 'copilot', model: 'chosen' }, '', {}, new AbortController().signal),
+    { status: 'unavailable', message: 'This provider has no verified read-only tiered review mode' })
 })
 
 test('GitHub revision parsing requires the precise open PR and pins both refs', async () => {
@@ -207,12 +239,13 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     exec(['init', '-b', 'main', '--quiet'])
     exec(['config', 'user.email', 'review@example.invalid'])
     exec(['config', 'user.name', 'Test fixture'])
-    await writeFile(join(root, 'send.ts'), 'validate(value)\n')
+    const tail = Array.from({ length: 500 }, (_, index) => `// fixture line ${index + 2}\n`).join('')
+    await writeFile(join(root, 'send.ts'), 'validate(value)\n' + tail)
     await writeFile(join(root, 'helper.ts'), 'export function validate(value: string) { return value.trim() }\n')
     exec(['add', '.'])
     exec(['commit', '-qm', 'common parent'])
     exec(['switch', '-qc', 'change'])
-    await writeFile(join(root, 'send.ts'), 'send(value)\n')
+    await writeFile(join(root, 'send.ts'), 'send(value)\n' + tail)
     exec(['commit', '-qam', 'change'])
     const head = exec(['rev-parse', 'HEAD'])
     exec(['update-ref', 'refs/pull/12/head', head])
@@ -230,6 +263,12 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       const groups = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, relatedPaths: [] }] }], 1)
       const evidence = await prepared.checkerContext(groups, signal)
       assert.match(evidence['head:helper.ts'] ?? '', /value\.trim/)
+      const distant = groupFindings([{ seat: 'one', findings: [
+        { ...finding, path: 'send.ts', line: 40 }, { ...finding, path: 'send.ts', line: 390 },
+      ] }], 1)
+      const separate = await prepared.checkerContext(distant, signal)
+      assert.ok(Object.values(separate).some(text => text.includes('// fixture line 40\n')))
+      assert.ok(Object.values(separate).some(text => text.includes('// fixture line 390\n')))
     } finally { await prepared.dispose() }
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }
 })

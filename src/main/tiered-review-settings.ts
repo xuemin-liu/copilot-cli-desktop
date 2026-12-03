@@ -1,7 +1,9 @@
 import { validateWorkspaceReviewerEntries, type ReviewerEntry } from './reviewer-settings.js'
 import { MAX_TEMP_REVIEWER_TABS } from './session-tab-limit.js'
+import type { CliModelOption } from './cli-model-catalog.js'
 
 export const REVIEW_TIERS = ['existing', 'lite', 'balanced', 'max'] as const
+export const TIERED_REVIEW_CLIS = ['claude', 'codex'] as const
 export type ReviewTier = typeof REVIEW_TIERS[number]
 export const REVIEW_TIER_LABEL: Record<ReviewTier, string> = {
   existing: 'Existing', lite: 'Lite', balanced: 'Balanced', max: 'Max',
@@ -30,6 +32,16 @@ export function tierDefaults(tier: ReviewTier) {
 }
 
 export const usesChecker = (tier: ReviewTier): boolean => tier === 'balanced' || tier === 'max'
+
+export function invalidTieredModel(entry: ReviewerEntry, models: readonly CliModelOption[]): string | null {
+  if (!entry.model || entry.model === 'auto') return 'Select an explicit model for this reviewer'
+  const model = models.find(model => model.id === entry.model)
+  if (!model) return 'The selected model is unavailable for this CLI'
+  if (entry.reasoningEffort && entry.reasoningEffort !== 'default' && model.efforts && !model.efforts.includes(entry.reasoningEffort)) {
+    return 'This model does not support the selected effort'
+  }
+  return null
+}
 
 export function validateTieredReview(value: unknown): TieredReviewSettings {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid PR review settings')

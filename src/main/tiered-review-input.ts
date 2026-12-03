@@ -47,7 +47,7 @@ export function sameTieredRevision(a: ReviewRevision, b: ReviewRevision | null):
     a.headRef === b.headRef && a.baseRef === b.baseRef
 }
 
-/** Use changed lines only. Git's non-ASCII quoting is disabled; escaped path delimiters are unsupported. */
+/** Accept lines in the patch, including hunk context. Git's non-ASCII quoting is disabled. */
 export function reviewDiffLocations(diff: string): ReviewInput['locate'] {
   const paths = { base: new Map<string, Set<number>>(), head: new Map<string, Set<number>>() }
   let base = '', head = '', oldLine = 0, newLine = 0
@@ -71,7 +71,10 @@ export function reviewDiffLocations(diff: string): ReviewInput['locate'] {
     } else if (inHunk) {
       if (text.startsWith('-')) note('base', base, oldLine++)
       else if (text.startsWith('+')) note('head', head, newLine++)
-      else if (text.startsWith(' ')) { oldLine++; newLine++ }
+      else if (text.startsWith(' ')) {
+        note('base', base, oldLine++)
+        note('head', head, newLine++)
+      }
     } else if (text.startsWith('--- a/')) {
       base = text.slice(6).replace(/\t$/, '')
     } else if (text.startsWith('+++ b/')) {
@@ -113,9 +116,12 @@ export async function prepareTieredInput(options: {
       async checkerContext(groups, signal) {
         const context: Record<string, string> = Object.create(null) as Record<string, string>
         const candidates = new Set<string>()
-        const anchored = new Map<string, number>()
+        const anchored = new Map<string, number[]>()
         for (const { finding } of groups) {
-          anchored.set(`${finding.side}:${finding.path}`, finding.line)
+          const key = `${finding.side}:${finding.path}`
+          const lines = anchored.get(key) ?? []
+          lines.push(finding.line)
+          anchored.set(key, lines)
           for (const path of finding.relatedPaths) candidates.add(path)
         }
         const symbols = [...new Set(groups.map(group => group.finding.symbol).filter(Boolean))].slice(0, 12)
@@ -131,8 +137,9 @@ export async function prepareTieredInput(options: {
           if (reviewPath(path) && /(?:^|\/)(?:tsconfig[^/]*\.json|package\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/.test(path)) candidates.add(path)
         }
         let size = 0
-        const sources = new Map([...anchored, ...[...candidates].map(path => [`head:${path}`, anchored.get(`head:${path}`) ?? 0] as const)])
-        for (const [key, anchor] of [...sources].slice(0, 45)) {
+        const sources = new Map(anchored)
+        for (const path of candidates) if (!sources.has(`head:${path}`)) sources.set(`head:${path}`, [])
+        for (const [key, anchors] of [...sources].slice(0, 45)) {
           if (size >= CONTEXT_LIMIT) break
           const side = key.slice(0, 4), path = key.slice(5)
           const result = await git(['cat-file', 'blob', `${side === 'base' ? mergeBase : head}:${path}`], signal, 220_000)
@@ -140,10 +147,25 @@ export async function prepareTieredInput(options: {
           if (!gitSucceeded(result) || result.stdout.includes(0)) continue
           const text = result.stdout.toString('utf8')
           const lines = text.split('\n')
-          const start = anchor ? Math.max(0, anchor - 100) : 0
-          const excerpt = lines.slice(start, start + 220).join('\n')
-          context[key] = excerpt.slice(0, Math.min(14_000, CONTEXT_LIMIT - size))
-          size += context[key].length
+          const windows: { start: number; end: number; priority: number }[] = []
+          for (const { line, priority } of anchors.map((line, priority) => ({ line, priority })).sort((a, b) => a.line - b.line)) {
+            const start = Math.max(0, line - 90), end = Math.min(lines.length, line + 100)
+            const previous = windows.at(-1)
+            if (previous && start <= previous.end && end - previous.start <= 220) {
+              previous.end = Math.max(previous.end, end)
+              previous.priority = Math.min(previous.priority, priority)
+            } else {
+              windows.push({ start, end, priority })
+            }
+          }
+          if (!windows.length) windows.push({ start: 0, end: Math.min(220, lines.length), priority: 0 })
+          for (const { start, end } of windows.sort((a, b) => a.priority - b.priority)) {
+            if (size >= CONTEXT_LIMIT) break
+            const citation = windows.length === 1 ? key : `${key} (lines ${start + 1}–${end})`
+            const excerpt = lines.slice(start, end).join('\n')
+            context[citation] = excerpt.slice(0, Math.min(14_000, CONTEXT_LIMIT - size))
+            size += context[citation].length
+          }
         }
         return context
       },

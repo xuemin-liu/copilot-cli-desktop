@@ -20,7 +20,7 @@ import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
-import { DEFAULT_TIERED_REVIEW, REVIEW_TIERS, REVIEW_TIER_LABEL, tierDefaults, usesChecker, type ReviewTier, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
+import { DEFAULT_TIERED_REVIEW, REVIEW_TIERS, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, tierDefaults, usesChecker, type ReviewTier, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
 import { errorMessage } from '../errors.js'
 import { matchesSearch, searchHits, searchTerms } from '../settings-search.js'
@@ -137,7 +137,7 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
         <option value="">{explicit ? 'Select a model' : workspaceDefaults ? (inheritedModel ? `Workspace default (${inheritedModel})` : 'Workspace default') : 'Use CLI default'}</option>
         {model && !selected && !custom && <option value={model}>{model} (saved)</option>}
         {catalog?.filter(entry => !explicit || entry.id !== 'auto').map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-        <option value={CUSTOM_MODEL}>Custom model…</option>
+        {!explicit && <option value={CUSTOM_MODEL}>Custom model…</option>}
       </select>
       {!catalog?.length && <small role="status">{catalog ? 'Model list unavailable' : 'Loading models…'}</small>}
     </label>
@@ -198,7 +198,7 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
               <label>
                 CLI
                 <select value={cli} onChange={(event) => update({ id, cli: event.target.value as ReviewerCli })}>
-                  {SUPPORTED_REVIEWER_CLIS.filter(option => !explicit || option !== 'antigravity' || option === cli).map((option) => <option key={option} value={option}>{sessionCliLabel(option)}</option>)}
+                  {SUPPORTED_REVIEWER_CLIS.filter(option => !explicit || TIERED_REVIEW_CLIS.some(provider => provider === option) || option === cli).map((option) => <option key={option} value={option}>{sessionCliLabel(option)}</option>)}
                 </select>
               </label>
               <ModelFields
@@ -226,7 +226,7 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
       })}
     </ul>
     <button type="button" disabled={disabled || entries.length >= maxEntries} onClick={() => onChange([
-      ...entries, { id: crypto.randomUUID(), cli: 'copilot' },
+      ...entries, { id: crypto.randomUUID(), cli: explicit ? 'codex' : 'copilot' },
     ])}>{checker ? 'Assign checker' : 'Add reviewer'}</button>
   </>
 }

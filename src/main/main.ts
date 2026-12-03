@@ -14,7 +14,7 @@ import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,par
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
-import { tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, type TieredReviewSettings } from './tiered-review-settings.js'
+import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
@@ -1363,17 +1363,10 @@ async function startTieredPrReview(url: string, profile: WorkspaceProfile, setti
   const userData = app.getPath('userData')
   const root = await tieredReviewStorage()
   if (!desktopConfig.profiles.includes(profile) || shuttingDown()) throw new Error('Choose an open repository workspace')
-  const provider = desktopConfig.provider
   const run = tieredProvider({
     root,
-    resolve: async cli => cli === 'copilot'
-      ? state.resolution ?? (await probeCopilotResolution()).resolution
-      : otherCliResolution(cli),
+    resolve: cli => otherCliResolution(cli),
     catalog: getModelCatalog,
-    async copilotEnvironment() {
-      const inherited = { ...process.env, ...await credentialStore?.resolveEnvironment() }
-      return { ...inherited, ...providerEnvironment(provider, inherited) }
-    },
   })
   tieredReviews.start(profile.id, canonicalUrl, plan, {
     async prepare(signal) {
@@ -9937,7 +9930,7 @@ async function stopAllSessions(): Promise<void> {
   // that hasn't reached managedTabs.set() yet) are included too.
   const tabIds = new Set([...managedTabs.keys(), ...tabTransitionQueue.keys()])
   for(const tabId of tabIds)cancelHeldInput(tabId)
-  await Promise.all([...tabIds].map((tabId) => queueTabTransition(tabId, async () => {
+  const tabStops = [...tabIds].map((tabId) => queueTabTransition(tabId, async () => {
     cancelHeldInput(tabId)
     const managed = managedTabs.get(tabId)
     if (!managed) return
@@ -9945,7 +9938,8 @@ async function stopAllSessions(): Promise<void> {
     noteTurn((turns) => turns.tabClosed(tabId))
     managed.session.removeAllListeners()
     managedTabs.delete(tabId)
-  })))
+  }))
+  await Promise.all([tieredReviews.stop(), ...tabStops])
   // Sync any rotated Codex OAuth refresh tokens from active/starting temporary reviewers back to the user's real
   // CODEX_HOME and delete seat credentials before Desktop exits on quit or update install.
   const activeTempGroups = tempReviewers.list()
@@ -10626,6 +10620,17 @@ ipcMain.handle('desktop-settings:save-tiered-review', async (event, profileId: u
   const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
   if (profileId !== null && !profile) throw new Error('Choose an open repository workspace')
   const settings = value === null && profile ? undefined : validateTieredReview(value)
+  if (settings && settings.tier !== 'existing') {
+    const plan = tieredReviewPlan(settings)
+    const seats = [...plan.reviewers, ...(plan.checker ? [plan.checker] : [])]
+    await Promise.all(seats.map(async (entry, index) => {
+      const label = index === plan.reviewers.length ? 'Checker' : `Reviewer ${index + 1}`
+      const cli = TIERED_REVIEW_CLIS.find(cli => cli === entry.cli)
+      if (!cli) throw new Error(`${label} needs a supported CLI for tiered review`)
+      const problem = invalidTieredModel(entry, await getModelCatalog(cli))
+      if (problem) throw new Error(`${label}. ${problem}`)
+    }))
+  }
   let previous: TieredReviewSettings | undefined
   await persistReviewerSettings(null, () => {
     if (profile) {
@@ -12034,7 +12039,7 @@ app.on('before-quit', (event) => {
   // before that last write actually lands on disk.
   const service = usageService
   const quotaService = cliQuotaService
-  void withShutdownDeadline(Promise.all([stopAllSessions(), tieredReviews.stop()])
+  void withShutdownDeadline(stopAllSessions()
     .then(() => configWriteQueue)
     .finally(async () => {
       usageService = null

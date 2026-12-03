@@ -6,6 +6,7 @@ import { detachedGroup, killProcessTree, startProcessWatchdog } from './process-
 import { withCopilotPathAdditions } from './resolve-copilot.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
 import { ReviewSeatError, type ProviderUsage } from './tiered-review.js'
+import { TIERED_REVIEW_CLIS, invalidTieredModel } from './tiered-review-settings.js'
 
 interface Executable {
   command: string
@@ -71,7 +72,9 @@ function usage(input: unknown, output: unknown, cost?: unknown): ProviderUsage |
   return Object.keys(values).length ? values : undefined
 }
 
-export function readTieredProviderResult(cli: ReviewerEntry['cli'], stdout: string): { message: string; usage?: ProviderUsage } {
+type TieredCli = typeof TIERED_REVIEW_CLIS[number]
+
+export function readTieredProviderResult(cli: TieredCli, stdout: string): { message: string; usage?: ProviderUsage } {
   let message: unknown
   let reported: ProviderUsage | undefined
   if (cli === 'claude') {
@@ -84,90 +87,68 @@ export function readTieredProviderResult(cli: ReviewerEntry['cli'], stdout: stri
     message = value.result
   } else {
     const events = stdout.trim().split(/\r?\n/).map(parsed)
-    if (cli === 'codex') {
-      const completion = events.findLast(event => event.type === 'turn.completed')
-      if (!completion || events.some(event => event.type === 'turn.failed')) throw new Error('Codex did not complete the review')
-      const counts = object(completion.usage)
-      reported = usage(counts.input_tokens, counts.output_tokens)
-      message = object(events.findLast(event => event.type === 'item.completed' && object(event.item).type === 'agent_message')?.item).text
-    } else {
-      const reply = events.findLast(event => event.type === 'assistant.message')
-      const idle = events.findLastIndex(event => event.type === 'session.idle' || event.type === 'session.shutdown')
-      if (!reply || idle <= events.lastIndexOf(reply)) throw new Error('Copilot did not complete the review')
-      message = object(reply.data).content
-      const metrics = object(events.findLast(event => event.type === 'assistant.usage')?.data)
-      reported = usage(metrics.inputTokens, metrics.outputTokens)
-    }
+    const completion = events.findLast(event => event.type === 'turn.completed')
+    if (!completion || events.some(event => event.type === 'turn.failed')) throw new Error('Codex did not complete the review')
+    const counts = object(completion.usage)
+    reported = usage(counts.input_tokens, counts.output_tokens)
+    message = object(events.findLast(event => event.type === 'item.completed' && object(event.item).type === 'agent_message')?.item).text
   }
   if (typeof message !== 'string' || !message.trim()) throw new Error('Provider returned no structured review')
   return { message, ...(reported ? { usage: reported } : {}) }
 }
 
-const FLAGS: Partial<Record<ReviewerEntry['cli'], readonly string[]>> = {
+const FLAGS: Record<TieredCli, readonly string[]> = {
   claude: ['--print', '--tools', '--restricted', '--strict-mcp-config', '--mcp-config', '--no-session-persistence', '--disable-slash-commands', '--output-format', '--model'],
   codex: ['--sandbox', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--disable', '--json', '--model'],
-  copilot: ['--prompt', '--available-tools', '--disable-builtin-mcps', '--no-custom-instructions', '--trust-folder', '--no-auto-update', '--stream', '--output-format', '--model'],
 }
 
-function launchOptions(entry: ReviewerEntry, instruction: string): string[] {
+function launchOptions(cli: TieredCli, entry: ReviewerEntry): string[] {
   const model = entry.model!
   const effort = entry.reasoningEffort !== 'default' ? entry.reasoningEffort : undefined
-  if (entry.cli === 'claude') {
+  if (cli === 'claude') {
     return ['--print', '--tools', '', '--restricted', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json',
       '--model', model, ...(effort ? ['--effort', effort] : [])]
   }
-  if (entry.cli === 'codex') {
-    return ['exec', '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
-      '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', '--disable', 'shell_tool', '--disable', 'plugins',
-      '--disable', 'multi_agent', '--skip-git-repo-check', '--ephemeral', '--json', '--model', model,
-      ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []), '-']
-  }
-  return ['--prompt', instruction, '--available-tools=tiered_review_no_tools', '--disable-builtin-mcps',
-    '--no-custom-instructions', '--trust-folder', '--no-auto-update', '--stream', 'off', '--output-format', 'json',
-    '--model', model, ...(effort ? ['--reasoning-effort', effort] : [])]
+  return ['exec', '--ignore-user-config', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
+    '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', '--disable', 'shell_tool', '--disable', 'plugins',
+    '--disable', 'multi_agent', '--skip-git-repo-check', '--ephemeral', '--json', '--model', model,
+    ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []), '-']
 }
 
 export function tieredProvider(options: {
   root: string
-  resolve(cli: ReviewerEntry['cli']): Promise<Executable>
-  catalog(cli: ReviewerEntry['cli']): Promise<readonly CliModelOption[]>
-  copilotEnvironment?: () => Promise<NodeJS.ProcessEnv>
+  resolve(cli: TieredCli): Promise<Executable>
+  catalog(cli: TieredCli): Promise<readonly CliModelOption[]>
 }) {
   return async (entry: ReviewerEntry, instruction: string, packet: object, signal: AbortSignal) => {
-    const flags = FLAGS[entry.cli]
-    if (!flags) throw new ReviewSeatError('unavailable', 'This provider has no verified read-only tiered review mode')
-    const [executable, models] = await Promise.all([options.resolve(entry.cli), options.catalog(entry.cli)]).catch(() => {
+    const cli = TIERED_REVIEW_CLIS.find(cli => cli === entry.cli)
+    if (!cli) throw new ReviewSeatError('unavailable', 'This provider has no verified read-only tiered review mode')
+    const [executable, models] = await Promise.all([options.resolve(cli), options.catalog(cli)]).catch(() => {
       throw new ReviewSeatError('unavailable', 'Could not verify the provider and its model catalog')
     })
     signal.throwIfAborted()
     if (!executable.version) throw new ReviewSeatError('unavailable', 'The selected CLI is unavailable')
-    const model = models.find(model => model.id === entry.model && model.id !== 'auto')
-    if (!model) throw new ReviewSeatError('unavailable', 'The selected model is unavailable for this CLI')
-    if (entry.reasoningEffort && entry.reasoningEffort !== 'default' && model.efforts && !model.efforts.includes(entry.reasoningEffort)) {
-      throw new ReviewSeatError('unavailable', 'This model does not support the selected effort')
-    }
-    const inherited = entry.cli === 'copilot' ? await options.copilotEnvironment?.() : undefined
-    signal.throwIfAborted()
+    const invalidModel = invalidTieredModel(entry, models)
+    if (invalidModel) throw new ReviewSeatError('unavailable', invalidModel)
     const cwd = await mkdtemp(join(options.root, 'tiered-review-seat-'))
-    const env: NodeJS.ProcessEnv = { ...process.env, ...inherited, NO_COLOR: '1' }
+    const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: '1' }
     for (const key of Object.keys(env)) {
-      if (/^(?:GH_|GITHUB_|COPILOT_DESKTOP_|MCP_|NODE_OPTIONS$|COPILOT_CLI_ENABLED_FEATURE_FLAGS$)/i.test(key)) delete env[key]
+      if (/^(?:GH_|GITHUB_|COPILOT_|MCP_|NODE_OPTIONS$)/i.test(key)) delete env[key]
     }
-    if (entry.cli === 'copilot') env.COPILOT_HOME = cwd
     try {
-      const help = await runCli(executable, entry.cli === 'codex' ? ['exec', '--help'] : ['--help'], cwd, env, signal, '')
-      if (help.code !== 0 || flags.some(flag => !help.out.includes(flag))) {
+      const help = await runCli(executable, cli === 'codex' ? ['exec', '--help'] : ['--help'], cwd, env, signal, '')
+      if (help.code !== 0 || FLAGS[cli].some(flag => !help.out.includes(flag))) {
         throw new ReviewSeatError('unavailable', 'This CLI version does not support the required read-only structured mode')
       }
       const input = `${instruction}\n\nMaterial:\n${JSON.stringify(packet)}`
-      const result = await runCli(executable, launchOptions(entry, instruction), cwd, env, signal, input)
+      const result = await runCli(executable, launchOptions(cli, entry), cwd, env, signal, input)
       if (result.code !== 0) {
         const unavailable = /(?:not supported|unknown (?:option|feature|model)|unrecognized (?:argument|option)|not (?:logged|signed) in|model.*(?:not found|unavailable|does not exist))/i.test(result.out + result.err)
         throw new ReviewSeatError(unavailable ? 'unavailable' : 'failed',
           unavailable ? 'The provider declined the selected model or read-only mode' : `The provider exited with status ${result.code ?? 'unknown'}`)
       }
-      try { return readTieredProviderResult(entry.cli, result.out) } catch (error) {
+      try { return readTieredProviderResult(cli, result.out) } catch (error) {
         throw new ReviewSeatError('invalid', error instanceof SyntaxError ? 'Provider output is not valid JSON' : 'Provider returned no completed structured review')
       }
     } finally {

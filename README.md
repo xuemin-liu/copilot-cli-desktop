@@ -378,7 +378,8 @@ A meeting lets several sessions review one session's plan or local changes witho
 Under **Settings → Reviewers → Manual PR review**, choose the Desktop default or a workspace override.
 **Existing** uses the publishing review loop and is the default. **Lite** groups independent findings
 and uses a vote threshold. **Balanced** and **Max** use a checker to verify findings against the pinned
-source. Assign a model to each reviewer and checker. You can also set concurrency and a total timeout.
+source. Assign a Claude Code or Codex CLI model to each reviewer and checker. You can also set concurrency
+and a total timeout.
 
 Choose **Tasks → Review a PR** for an open PR you authored in the workspace's GitHub repository.
 The tiered review sends the diff and relevant code to the selected providers for read-only analysis.

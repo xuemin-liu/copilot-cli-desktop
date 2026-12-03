@@ -11,6 +11,7 @@ function Seat({ seat, label }: { seat: ReviewSeat; label: string }): JSX.Element
   return <li>
     <strong>{label}</strong> {reviewerName(seat)}
     <p>{seat.state}{seat.detail ? ` · ${seat.detail}` : ''}</p>
+    {seat.discardedFindings && <p>Skipped {seat.discardedFindings} invalid or excess findings.</p>}
     {seat.usage && <p>{[
       seat.usage.inputTokens === undefined ? null : `${seat.usage.inputTokens.toLocaleString()} input tokens`,
       seat.usage.outputTokens === undefined ? null : `${seat.usage.outputTokens.toLocaleString()} output tokens`,
