@@ -4740,11 +4740,14 @@ test('a workspace repair never moves a conversation Copilot runs in a surviving 
     const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' }
     const run = (cwd: string, ...args: string[]): void => { execFileSync(git.path, args, { cwd, env, stdio: 'ignore' }) }
     const inWorktree = randomSessionId()
+    const below = randomSessionId()
     const { project } = configureMovable(harness, directory, [
       { title: 'Root', lastSessionId: null, launchWorktree: false, active: true },
       // No worktree launch setting: Copilot's own record puts this conversation in a linked worktree.
       { title: 'Feature', lastSessionId: inWorktree, launchWorktree: false },
-    ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+      // Recorded in a folder below that worktree's root.
+      { title: 'Deeper', lastSessionId: below, launchWorktree: false },
+    ],{ changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
     await mkdir(project)
     run(project, 'init', '-q')
     writeFileSync(join(project, 'a.txt'), 'one\n')
@@ -4752,9 +4755,13 @@ test('a workspace repair never moves a conversation Copilot runs in a surviving 
     run(project, 'commit', '-q', '-m', 'init')
     const worktree = join(directory, 'project.worktrees', 'feature')
     run(project, 'worktree', 'add', '-q', '-b', 'feature', worktree, 'HEAD')
-    await mkdir(join(directory, 'session-state', inWorktree), { recursive: true })
-    await writeFile(join(directory, 'session-state', inWorktree, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: inWorktree, startTime: new Date().toISOString(), context: { cwd: worktree } } })}\n`)
-    await writeFile(join(directory, 'session-state', inWorktree, 'workspace.yaml'), `cwd: ${worktree}\n`)
+    const subfolder = join(worktree, 'src')
+    await mkdir(subfolder)
+    for (const [id, cwd] of [[inWorktree, worktree], [below, subfolder]] as const) {
+      await mkdir(join(directory, 'session-state', id), { recursive: true })
+      await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd } } })}\n`)
+      await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${cwd}\n`)
+    }
     // The project is renamed and its worktree links repaired, as the recovery notice suggests.
     const renamed = join(directory, 'renamed')
     await rename(project, renamed)
@@ -4765,11 +4772,13 @@ test('a workspace repair never moves a conversation Copilot runs in a surviving 
     harness.chooseFolder(renamed)
     harness.answerMessageBoxes(0)
     await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Root')!.id)
-    await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Feature')!.id)
-    const started = harness.spawns.at(-1)!
-    assert.ok(started.args.includes(`--resume=${inWorktree}`), started.args.join(' '))
-    assert.ok(!started.args.includes('-C'), `the conversation stays in its worktree: ${started.args.join(' ')}`)
-    assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Feature')?.moveOnResume, undefined, 'nothing left to move')
+    for (const [title, id] of [['Feature', inWorktree], ['Deeper', below]] as const) {
+      await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === title)!.id)
+      const started = harness.spawns.at(-1)!
+      assert.ok(started.args.includes(`--resume=${id}`), started.args.join(' '))
+      assert.ok(!started.args.includes('-C'), `${title} stays in its worktree: ${started.args.join(' ')}`)
+      assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === title)?.moveOnResume, undefined, 'nothing left to move')
+    }
   })
 })
 
