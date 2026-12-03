@@ -2876,7 +2876,6 @@ async function startSessionTab(
   onCreated: ((tabId: string) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
-  if (!sideOptions.reviewer) await requireWorkspaceFolder(profile)
   if (sideOptions.reviewer && (sideOptions.sideChat || sideOptions.cli || sideOptions.worktreePath || connectSessionId || attachmentPaths.length)) throw new Error('A review session takes no other session options')
   if (sideOptions.sideChat) profile = sideChatProfile(profile, copilotCapabilities)
   // An existing worktree: chosen now, it must still be one of the project's, or nothing starts.
@@ -2922,6 +2921,8 @@ async function startSessionTab(
   let plan: Awaited<ReturnType<typeof buildSessionSpawnPlan>>
   let desktopEnvironment: NodeJS.ProcessEnv | null
   try {
+    // Counted as starting first, so nothing slips in while the folder is checked.
+    if (!sideOptions.reviewer) await requireWorkspaceFolder(profile)
     plan = await buildSessionSpawnPlan(launchProfile, resumeMode, resumeSessionId, attachmentPaths, connectSessionId, sessionTitle)
     if (sideOptions.expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== sideOptions.expectedActiveProfileId) return snapshot()
     plan.nameSession = !autoTitle
@@ -3552,7 +3553,6 @@ async function startOtherCliTab(
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
   const side = options.side
-  await requireWorkspaceFolder(profile)
   // Snapshot the workspace's settings for this CLI now, so a later profile edit never changes how this tab relaunches.
   // A side chat keeps only its parent's model and effort.
   const otherCliConfig = side ? side.config : profile.otherCli?.[cli]
@@ -3566,6 +3566,7 @@ async function startOtherCliTab(
   let quotaSkipReason: StatusLineBridgeSkipReason | null = null
   const meetingTag = newMeetingTabTag()
   try {
+    await requireWorkspaceFolder(profile)
     if (side) {
       // Prepared by the fork: the restricted flags, checked against this resolution. No meeting tools or status line.
       resolution = side.resolution

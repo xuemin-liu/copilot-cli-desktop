@@ -1,0 +1,240 @@
+// Real Electron, real git and the real Copilot CLI: saved sessions whose workspace or worktree folder is missing are not
+// started anywhere else, and recover through Check again or a replacement folder (issue #392).
+//
+//   npm run build && node scripts/missing-folder-recovery-check.mjs [--out D:\copilot-desktop-test-data\missing-folder]
+//
+// It creates one real Copilot session (a short `copilot -p` prompt), so Copilot must be signed in. The app runs with its
+// own userData under --out and its own meeting port; the folder picker and confirmation boxes are answered in-process.
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, readFileSync, writeFileSync as writeFileSyncNow } from 'node:fs'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const option = (name, fallback) => { const index = process.argv.indexOf(`--${name}`); return index >= 0 ? process.argv[index + 1] : fallback }
+const out = resolve(option('out', 'D:\\copilot-desktop-test-data\\missing-folder'))
+const delay = (ms) => new Promise((done) => setTimeout(done, ms))
+const sessionState = join(process.env.COPILOT_HOME ?? join(homedir(), '.copilot'), 'session-state')
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const same = (left, right) => resolve(left).toLowerCase() === resolve(right).toLowerCase()
+
+async function workspaceCwd(id) {
+  const yaml = await readFile(join(sessionState, id, 'workspace.yaml'), 'utf8').catch(() => '')
+  return /^cwd:\s*(.+)$/m.exec(yaml)?.[1]?.trim().replace(/^['"]|['"]$/g, '') ?? null
+}
+
+/** The folder of the session's latest start or resume, as Copilot records it in its event log the moment it opens. */
+async function launchedCwd(id) {
+  const events = await readFile(join(sessionState, id, 'events.jsonl'), 'utf8').catch(() => '')
+  let cwd = null
+  for (const line of events.split('\n')) {
+    if (!/"type":"session\.(start|resume)"/.test(line)) continue
+    try { cwd = JSON.parse(line).data?.context?.cwd ?? cwd } catch { /* a partly written line */ }
+  }
+  return cwd
+}
+
+/** Removes Copilot's trusted-folder entries under `prefix` (its config.json has comment lines, so it is edited by line). */
+function untrust(prefix) {
+  const path = join(process.env.COPILOT_HOME ?? join(homedir(), '.copilot'), 'config.json')
+  if (!existsSync(path)) return
+  const lines = readFileSync(path, 'utf8').split('\n')
+  const kept = lines.filter((line) => {
+    const match = /^\s*"((?:[^"\\]|\\.)*)",?\s*\r?$/.exec(line)
+    return !(match && JSON.parse(`"${match[1]}"`).toLowerCase().startsWith(prefix.toLowerCase()))
+  })
+  if (kept.length === lines.length) return
+  // A removed last entry leaves a trailing comma before the closing bracket.
+  for (let index = 0; index < kept.length - 1; index++) if (/^\s*\]/.test(kept[index + 1])) kept[index] = kept[index].replace(/,(\s*\r?)$/, '$1')
+  writeFileSyncNow(path, kept.join('\n'))
+}
+
+if (!process.versions.electron) {
+  // ---- setup, outside Electron: a real repository with two linked worktrees and one stored Copilot session ----------
+  const run = join(out, `run-${Date.now()}`)
+  const project = join(run, 'project')
+  const worktrees = join(run, 'project.worktrees')
+  await mkdir(project, { recursive: true })
+  git(project, 'init', '-q', '-b', 'main')
+  await writeFile(join(project, 'README.md'), '# fixture\n')
+  git(project, 'add', '.')
+  git(project, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'fixture')
+  git(project, 'worktree', 'add', '-q', '-b', 'a', join(worktrees, 'a'))
+  git(project, 'worktree', 'add', '-q', '-b', 'b', join(worktrees, 'b'))
+  const before = new Set(await readdir(sessionState).catch(() => []))
+  execFileSync('copilot', ['-p', 'Remember the word HERON. Reply with exactly: ok', '--allow-all-tools'], { cwd: project, stdio: 'ignore', timeout: 180_000 })
+  const created = (await readdir(sessionState)).filter((id) => !before.has(id))
+  assert.equal(created.length, 1, `one new Copilot session: ${created.join(', ')}`)
+  const sessionId = created[0]
+  assert.ok(same(await workspaceCwd(sessionId), project), 'Copilot recorded the project folder')
+  // The workspace is renamed outside the app before it starts.
+  await rename(project, join(run, 'project-renamed'))
+  const env = { ...process.env, MISSING_FOLDER_RUN: run, MISSING_FOLDER_SESSION: sessionId, COPILOT_DESKTOP_MEETING_MCP_PORT: '47977' }
+  delete env.ELECTRON_RUN_AS_NODE
+  const renamed = join(run, 'project-renamed')
+  try {
+    for (const phase of ['repair', 'restart']) {
+      const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), phase], { env, stdio: 'inherit', windowsHide: true })
+      const timer = setTimeout(() => child.kill(), 600_000)
+      try { assert.equal(await new Promise((done, fail) => { child.once('error', fail); child.once('exit', done) }), 0, `phase ${phase}`) }
+      finally { clearTimeout(timer) }
+      // Read once Copilot has stopped and let go of its files.
+      assert.ok(same(await launchedCwd(sessionId) ?? '', renamed), `after ${phase}, Copilot last opened the session in the new folder: ${await launchedCwd(sessionId)}`)
+    }
+    // The conversation is the same one: resumed in the new folder, Copilot still knows the word from before the rename.
+    const answer = execFileSync('copilot', [`--resume=${sessionId}`, '-p', 'What word did I ask you to remember? Reply with just that word.', '--allow-all-tools'],
+      { cwd: renamed, encoding: 'utf8', timeout: 180_000 })
+    assert.match(answer, /HERON/i, answer)
+    assert.ok(same(await workspaceCwd(sessionId) ?? '', renamed), 'after a turn, Copilot keeps the new folder for the session')
+  } finally {
+    // Copilot's trust prompt was answered for the test folders: take them out of its trusted folders again.
+    untrust(run)
+  }
+  console.log(`PASS: missing workspace and worktree folders recover in the real app (${run})`)
+} else {
+  const { app, BrowserWindow, dialog } = await import('electron')
+  const phase = process.argv.at(-1)
+  const run = process.env.MISSING_FOLDER_RUN
+  const sessionId = process.env.MISSING_FOLDER_SESSION
+  const project = join(run, 'project')
+  const renamed = join(run, 'project-renamed')
+  const worktreeA = join(run, 'project.worktrees', 'a')
+  const worktreeB = join(run, 'project.worktrees', 'b')
+  const userData = join(run, 'userdata')
+  app.setPath('userData', userData)
+  // The person's answers: the folder they pick (null cancels the picker) and the confirmation button they press.
+  let picked = null
+  let confirm = 0
+  const asked = []
+  dialog.showOpenDialog = async () => (picked ? { canceled: false, filePaths: [picked] } : { canceled: true, filePaths: [] })
+  dialog.showMessageBox = async (...args) => { const options = args.at(-1); asked.push(options); return { response: confirm, checkboxChecked: false } }
+  void main().then(() => app.exit(0), (error) => { console.error(error); app.exit(1) })
+
+  async function main() {
+    if (phase === 'repair') {
+      await mkdir(userData, { recursive: true })
+      const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+      const profile = createWorkspaceProfile(project)
+      profile.tabs = [
+        { title: 'Worktree A', lastSessionId: null, launchWorktree: false, launchWorktreePath: worktreeA },
+        { title: 'Worktree B', lastSessionId: null, launchWorktree: false, launchWorktreePath: worktreeB },
+        { title: 'Root', lastSessionId: sessionId, launchWorktree: false, active: true },
+      ]
+      await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
+        closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
+    }
+    await import('../dist/src/main/main.js')
+    await app.whenReady()
+    let win
+    for (let index = 0; index < 600 && !win; index++) { win = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
+    assert.ok(win, 'the main window opened')
+    win.setContentSize(1400, 900)
+    win.show()
+    const ui = (code) => win.webContents.executeJavaScript(code)
+    const state = () => ui('window.copilotDesktop.getState()')
+    const tabNamed = async (title) => (await state()).tabs.find((tab) => tab.title === title)
+    const until = async (check, label, ms = 60_000) => {
+      const end = Date.now() + ms
+      while (Date.now() < end) { if (await check()) return; await delay(250) }
+      throw new Error(`Timed out: ${label}`)
+    }
+    const call = (code) => ui(`${code}.then(() => 'ok', (error) => String(error && error.message || error))`)
+    const shot = async (name) => { await delay(400); await writeFile(join(run, `${name}.png`), (await win.webContents.capturePage()).toPNG()) }
+    // Copilot asks whether it may work in a folder it has not seen: Enter answers "yes" for this session only.
+    const answerTrust = async (title) => {
+      const end = Date.now() + 90_000
+      while (Date.now() < end) {
+        const tab = await tabNamed(title)
+        if (tab?.activity === 'idle' || tab?.activity === 'working') return
+        const text = await ui('[...document.querySelectorAll(".session-pane-visible .xterm-rows")].map((rows) => rows.innerText).join("\\n")')
+        if (/trust the files in this folder/i.test(text)) { await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tab.id)}, "\\r")`); await delay(2000) }
+        await delay(500)
+      }
+    }
+
+    if (phase === 'repair') {
+      // ---- 1. The renamed workspace: nothing starts anywhere; the shown tab says why --------------------------------
+      await until(async () => (await tabNamed('Root'))?.folderMissing?.kind === 'workspace', 'Root reports its missing workspace folder')
+      let root = await tabNamed('Root')
+      assert.equal(root.status, 'dormant')
+      assert.equal(root.processId, null)
+      assert.ok((await state()).tabs.every((tab) => tab.processId === null), 'no session started anywhere else')
+      await until(() => ui('[...document.querySelectorAll(".session-stopped-heading")].some((node) => /workspace folder is missing/.test(node.textContent))'), 'the notice shows')
+      assert.ok(await ui('[...document.querySelectorAll(".session-stopped-actions button")].some((button) => button.textContent === "Choose replacement folder…")'))
+      await shot('1-workspace-missing')
+
+      // ---- 4. An invalid folder and a cancelled picker change nothing ------------------------------------------------
+      const profileBefore = (await state()).profiles[0]
+      picked = join(run, 'nowhere')
+      assert.match(await call(`window.copilotDesktop.chooseTabFolder(${JSON.stringify(root.id)})`), /not a folder that exists/)
+      picked = null
+      assert.equal(await call(`window.copilotDesktop.chooseTabFolder(${JSON.stringify(root.id)})`), 'ok')
+      picked = renamed
+      confirm = 1
+      assert.equal(await call(`window.copilotDesktop.chooseTabFolder(${JSON.stringify(root.id)})`), 'ok')
+      assert.deepEqual((await state()).profiles[0].path, profileBefore.path, 'invalid, cancelled and declined choices keep the binding')
+      assert.equal((await tabNamed('Root')).processId, null)
+
+      // ---- 1. Recover through the picker: the workspace keeps its id and the session moves to the new folder ----------
+      confirm = 0
+      asked.length = 0
+      await ui(`[...document.querySelectorAll(".session-stopped-actions button")].find((button) => button.textContent === "Choose replacement folder…").click()`)
+      await until(async () => (await tabNamed('Root'))?.processId, 'Root starts in the new folder')
+      assert.match(asked[0]?.detail ?? '', /all 3 saved sessions of this workspace/)
+      const repaired = (await state()).profiles[0]
+      assert.equal(repaired.id, profileBefore.id, 'the workspace keeps its id')
+      assert.ok(same(repaired.path, renamed), repaired.path)
+      await answerTrust('Root')
+      await until(async () => same((await tabNamed('Root'))?.sessionCwd ?? (await launchedCwd(sessionId)) ?? '', renamed), 'Copilot resumes the session in the new folder', 90_000)
+      const view = await ui(`window.copilotDesktop.gitOpen(${JSON.stringify(repaired.id)})`)
+      assert.ok(view.repos.some((repo) => same(repo.folder, renamed)), `the Git panel reads the new checkout: ${view.repos.map((repo) => repo.folder).join(', ')}`)
+      await shot('2-workspace-repaired')
+
+      // ---- 1. A worktree that stayed where it was: git worktree repair, then Check again ------------------------------
+      const a = await tabNamed('Worktree A')
+      assert.match(await call(`window.copilotDesktop.restartTab(${JSON.stringify(a.id)})`), /cannot be used as a worktree of this project/)
+      assert.equal((await tabNamed('Worktree A')).folderMissing?.reason, 'unusable')
+      await ui(`window.copilotDesktop.activateTab(${JSON.stringify(a.id)})`)
+      await shot('3-worktree-unusable')
+      git(renamed, 'worktree', 'repair', worktreeA, worktreeB)
+      assert.equal(await call(`window.copilotDesktop.restartTab(${JSON.stringify(a.id)})`), 'ok')
+      await until(async () => (await tabNamed('Worktree A'))?.processId, 'Worktree A starts in its own worktree')
+      assert.ok(same((await tabNamed('Worktree A')).launchWorktreePath, worktreeA), 'its binding is kept')
+
+      // ---- 3. One linked worktree is deleted: cancelling keeps everything; a repair changes only that session ---------
+      await rm(worktreeB, { recursive: true, force: true })
+      const b = await tabNamed('Worktree B')
+      assert.match(await call(`window.copilotDesktop.restartTab(${JSON.stringify(b.id)})`), /no longer exists/)
+      assert.equal((await tabNamed('Worktree B')).folderMissing?.reason, 'missing')
+      picked = renamed
+      confirm = 1
+      assert.equal(await call(`window.copilotDesktop.chooseTabFolder(${JSON.stringify(b.id)})`), 'ok')
+      assert.ok(same((await tabNamed('Worktree B')).launchWorktreePath, worktreeB), 'a cancelled repair keeps the binding')
+      confirm = 0
+      asked.length = 0
+      assert.equal(await call(`window.copilotDesktop.chooseTabFolder(${JSON.stringify(b.id)})`), 'ok')
+      assert.match(asked[0]?.detail ?? '', /for this session only/)
+      await until(async () => (await tabNamed('Worktree B'))?.processId, 'Worktree B starts in the project folder, as chosen')
+      const after = await state()
+      assert.equal(after.tabs.find((tab) => tab.title === 'Worktree B').launchWorktreePath, undefined)
+      assert.ok(same(after.tabs.find((tab) => tab.title === 'Worktree A').launchWorktreePath, worktreeA), 'the sibling worktree session is untouched')
+      assert.ok(same(after.profiles[0].path, renamed), 'the workspace root is untouched')
+      assert.ok(existsSync(worktreeA) && (await stat(join(renamed, '.git'))).isDirectory(), 'no folders were moved or removed')
+      await ui(`window.copilotDesktop.activateTab(${JSON.stringify(root.id)})`)
+      await delay(1500)
+    } else {
+      // ---- After another restart: the repaired session, its id and its workspace id are still there -------------------
+      await until(async () => (await tabNamed('Root'))?.processId, 'Root resumes after the restart')
+      const saved = JSON.parse(await readFile(join(userData, 'desktop.json'), 'utf8'))
+      assert.ok(same(saved.profiles[0].path, renamed))
+      const root = await tabNamed('Root')
+      assert.equal(root.lastSessionId, sessionId, 'the Desktop session keeps its identity')
+      assert.equal(root.folderMissing, undefined)
+      await answerTrust('Root')
+      await until(async () => same((await tabNamed('Root'))?.sessionCwd ?? '', renamed), 'it resumes in the new folder again, without being moved', 90_000)
+      await shot('4-after-restart')
+    }
+  }
+}
