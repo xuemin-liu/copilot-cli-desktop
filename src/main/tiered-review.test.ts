@@ -317,7 +317,7 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     exec(['config', 'user.name', 'Test fixture'])
     const tail = Array.from({ length: 500 }, (_, index) => `// fixture line ${index + 2}${index < 38 ? ' '+ 'x'.repeat(550) : ''}\n`).join('')
     await writeFile(join(root, 'send.ts'), 'validate(value)\n' + tail)
-    await writeFile(join(root, 'helper.ts'), 'export function validate(value: string) { return value.trim() }\n')
+    await writeFile(join(root, 'helper.ts'), '// Unchanged helper setup\n'.repeat(400) + 'export function validate(value: string) { return value.trim() }\n')
     const huge = Array.from({ length: 3000 }, (_, index) => `// source line ${index + 1} ${'-'.repeat(90)}`)
     huge[2600] = 'const receipt = priorReceipt'
     await writeFile(join(root, 'huge.ts'), huge.join('\n'))
@@ -354,6 +354,7 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       const groups = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, relatedPaths: [] }] }], 1)
       const evidence = await prepared.checkerContext(groups, signal)
       assert.match(evidence['head:helper.ts'] ?? '', /value\.trim/)
+      assert.match(evidence['head:helper.ts (match line 401)'] ?? '', /function validate/)
       const distant = groupFindings([{ seat: 'one', findings: [
         { ...finding, path: 'send.ts', line: 40 }, { ...finding, path: 'send.ts', line: 390 },
       ] }], 1)

@@ -179,11 +179,32 @@ export async function prepareTieredInput(options: {
           for (const path of finding.relatedPaths) candidates.add(path)
         }
         const symbols = [...new Set(groups.map(group => group.finding.symbol).filter(Boolean))].slice(0, 12)
+        const relatedLines = new Map<string, number[]>()
         if (symbols.length) {
-          const hits = await git(['grep', '-l', '-z', '-F', ...symbols.flatMap(symbol => ['-e', symbol]), head, '--'], signal, 24_000)
-          if (gitSucceeded(hits)) for (const hit of hits.stdout.toString('utf8').split('\0')) {
-            const path = hit.slice(head.length + 1)
-            if (hit.startsWith(head + ':') && reviewPath(path)) candidates.add(path)
+          const hits = await git(['grep', '-I', '-n', '-z', '-F', ...symbols.flatMap(symbol => ['-e', symbol]), head, '--'], signal, 24_000)
+          signal.throwIfAborted()
+          if (gitSucceeded(hits) || hits.stdoutTruncated) {
+            const rows = hits.stdout.toString('utf8').split('\n')
+            if (hits.stdoutTruncated) rows.pop()
+            let matchBudget = Math.min(12_000, CONTEXT_LIMIT - size)
+            for (const row of rows) {
+              const [ref, number, source] = row.split('\0', 3)
+              const path = ref?.slice(head.length + 1) ?? ''
+              const line = Number(number)
+              if (!ref?.startsWith(head + ':') || !reviewPath(path) || !Number.isSafeInteger(line) || line < 1 || !source) continue
+              const matches = relatedLines.get(path) ?? []
+              if (matches.length >= 4 || matches.includes(line)) continue
+              matches.push(line)
+              relatedLines.set(path, matches)
+              candidates.add(path)
+              const snippet = source.trim()
+              if (snippet && snippet.length <= matchBudget) {
+                const citation = `head:${path} (match line ${line})`
+                context[citation] = snippet
+                size += snippet.length
+                matchBudget -= snippet.length
+              }
+            }
           }
         }
         const tree = await git(['ls-tree', '-r', '-z', '--name-only', head], signal, 180_000)
@@ -191,7 +212,10 @@ export async function prepareTieredInput(options: {
           if (reviewPath(path) && /(?:^|\/)(?:tsconfig[^/]*\.json|package\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/.test(path)) candidates.add(path)
         }
         const sources = new Map(anchored)
-        for (const path of candidates) if (!sources.has(`head:${path}`)) sources.set(`head:${path}`, [])
+        for (const path of candidates) {
+          const key = `head:${path}`
+          sources.set(key, [...new Set([...(sources.get(key) ?? []), ...(relatedLines.get(path) ?? [])])])
+        }
         for (const [key, anchors] of [...sources].slice(0, 45)) {
           if (size >= CONTEXT_LIMIT) break
           const side = key.slice(0, 4), path = key.slice(5)
