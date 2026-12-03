@@ -96,6 +96,23 @@ async function waitFor<T>(read: () => T | undefined | false, timeoutMs = 8_000):
 
 const repoAt = (view: GitProjectView, relativePath: string) => view.repos.find(repo => repo.relativePath === relativePath)
 
+shardedTest('a workspace whose folder was repaired opens again for the new folder and stays subscribed', { skip }, async (t) => {
+  let folder = ''
+  const h = await harness(t, (f, project) => { f.plain(project, 'init', '-q'); folder = project }, { resolveProject: (profileId) => profileId === PROFILE ? folder : null })
+  await h.service.subscribe(SUBSCRIBER, PROFILE)
+  const moved = join(h.fixture.root, 'moved')
+  mkdirSync(moved)
+  h.fixture.plain(moved, 'init', '-q')
+  folder = moved
+  // The panel opens again without closing first: the old folder's project is let go, and the new one stays registered.
+  const view = await h.service.subscribe(SUBSCRIBER, PROFILE)
+  assert.equal(repoAt(view, '.')?.folder.toLowerCase(), realpathSync.native(moved).toLowerCase())
+  const rescanned = await h.service.rescan(SUBSCRIBER, PROFILE)
+  assert.equal(repoAt(rescanned, '.')?.state, 'ready')
+  h.service.unsubscribe(SUBSCRIBER, PROFILE)
+  assert.equal(h.service.hasSubscribers(), false, 'nothing of either folder keeps running')
+})
+
 shardedTest('subscribing lists the project repository with its branch and no changes', { skip }, async (t) => {
   const h = await harness(t, (f, project) => f.plain(project, 'init', '-q'))
   const view = await h.service.subscribe(SUBSCRIBER, PROFILE)

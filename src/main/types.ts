@@ -54,6 +54,8 @@ export interface RestoredTab {
   renamePending?: true
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. */
   withholdAutoStart?: true
+  /** Its folder was repaired: the next Copilot resume moves the session there (`-C`), even after a restart. */
+  moveOnResume?: true
   /** The tab on screen when it was saved: a restart shows it again instead of the project's last tab. */
   active?: true
 }
@@ -150,6 +152,9 @@ export interface DesktopSessionTab {
   renamePending?: true
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. Saved. */
   withholdAutoStart?: true
+  /** Its folder was repaired: Copilot resumes in the folder it last ran the session in while that folder exists, so the
+   * next resume moves the session to the repaired folder (`-C`). Cleared once a start succeeds. Saved. */
+  moveOnResume?: true
   /** Ephemeral PR reviewer session owned by `hostTabId`; hidden from the main sidebar list and never persisted. */
   tempReviewer?: TempReviewerTabInfo
   /** Sandboxed PR review loop session (`startPrReview`); runtime-only and never persisted. */

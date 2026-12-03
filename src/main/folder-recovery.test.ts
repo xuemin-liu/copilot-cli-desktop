@@ -93,3 +93,12 @@ test('the picker opens at the nearest folder above the missing one that still ex
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+test('a workspace folder that differs from another workspace only in case is refused, as saved settings cannot tell them apart', async () => {
+  const other = join(root, 'Repo')
+  const chosen = join(root, 'repo')
+  const checks = disk([other, chosen])
+  const refused = await validateReplacement({ kind: 'workspace' }, chosen, { profilePath: project, otherWorkspacePaths: [other] }, checks)
+  assert.equal(refused.ok, false)
+  assert.match(JSON.stringify(refused), /another workspace/)
+})

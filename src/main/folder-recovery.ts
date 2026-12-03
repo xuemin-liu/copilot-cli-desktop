@@ -1,3 +1,4 @@
+import { profilePathKey } from './desktop-config.js'
 import { hostPath, samePath } from './host-path.js'
 import type { SessionFolderMissing } from './types.js'
 
@@ -69,7 +70,9 @@ export async function validateReplacement(
   if (!await checks.isDirectory(chosen)) return { ok: false, error: `${chosen} is not a folder that exists.` }
   if (problem.kind === 'workspace') {
     for (const other of context.otherWorkspacePaths) {
-      if (samePath(other, chosen) || await checks.sameFolder(other, chosen)) {
+      // Workspaces are told apart the way saved settings tell them apart (ignoring case everywhere), else a folder that
+      // differs only in case on a case-sensitive disk would replace another workspace when the settings are read again.
+      if (profilePathKey(other) === profilePathKey(chosen) || await checks.sameFolder(other, chosen)) {
         return { ok: false, error: `${chosen} is already the folder of another workspace.` }
       }
     }

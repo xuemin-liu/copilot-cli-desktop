@@ -4530,8 +4530,93 @@ test('a session in a worktree the desktop made is not resumed in the project fol
   assert.ok(sameFolderText(started.cwd, directory), started.cwd)
   assert.ok(started.args.includes(`--resume=${sessionId}`) && started.args.includes('-C'), started.args.join(' '))
   const after = (await harness.request('desktop:get-state')).tabs[0]!
-  assert.equal(after.launchWorktree, undefined)
+  assert.equal(after.launchWorktree, false, "it runs in the folder chosen, never in a new worktree")
   assert.equal(after.lastSessionId, sessionId)
+}))
+
+test('a workspace repair moves the sessions that run in the workspace folder, and never one in its own worktree', async () => fixture(async (harness, directory) => {
+  const root = '2b2b2b2b-1111-4222-8333-444444444444'
+  const sibling = '3c3c3c3c-1111-4222-8333-444444444444'
+  const made = '4d4d4d4d-1111-4222-8333-444444444444'
+  const { project, profile } = configureMovable(harness, directory, [
+    { title: 'Sibling', lastSessionId: sibling, launchWorktree: false },
+    { title: 'Made', lastSessionId: made, launchWorktree: true },
+    { title: 'Root', lastSessionId: root, launchWorktree: false, active: true },
+  ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  // The worktree the desktop made sits next to the project, so it survives the project's rename.
+  const worktree = join(directory, 'project.worktrees', 'desktop-made')
+  await mkdir(worktree, { recursive: true })
+  for (const [id, cwd] of [[root, project], [sibling, project], [made, worktree]] as const) {
+    await mkdir(join(directory, 'session-state', id), { recursive: true })
+    await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd } } })}\n`)
+    await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${cwd}\n`)
+  }
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tabs = (await harness.request('desktop:get-state')).tabs
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  harness.answerMessageBoxes(0)
+  // Repaired from the tab whose session runs in its own worktree: it stays there, without -C.
+  await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Made')!.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(started.args.includes(`--resume=${made}`), started.args.join(' '))
+  assert.ok(!started.args.includes('-C'), `a session in its own worktree is not moved: ${started.args.join(' ')}`)
+  // The sessions in the workspace folder are moved on their next resume, even after a restart of the app.
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.deepEqual(saved.profiles[0]!.tabs.map((tab) => [tab.title, tab.moveOnResume ?? false]), [['Sibling', true], ['Made', false], ['Root', true]])
+  await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id)
+  const sib = harness.spawns.at(-1)!
+  const moved = sib.args.indexOf('-C')
+  assert.ok(moved >= 0 && sameFolderText(sib.args[moved + 1]!, renamed), sib.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Sibling')?.moveOnResume, undefined, 'moved once')
+  assert.equal(profile.id, (await harness.request('desktop:get-state')).profiles[0]!.id)
+}))
+
+test('a session repaired to the project folder never starts in a new worktree, even where the project makes one for each session', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  profile.defaultResumeMode = 'new'
+  profile.launch = { ...profile.launch, worktree: true }
+  const gone = join(directory, 'gone-worktree')
+  profile.tabs = [{ title: 'Gone', lastSessionId: null, launchWorktree: false, launchWorktreePath: gone }]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.folderMissing?.reason, 'missing')
+  harness.chooseFolder(directory)
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', tab.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, directory), started.cwd)
+  assert.ok(!started.args.some((arg) => arg.startsWith('--worktree')), started.args.join(' '))
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.tabs[0]!.launchWorktree, false)
+  assert.equal(saved.profiles[0]!.tabs[0]!.launchWorktreePath, undefined)
+}))
+
+test('two workspaces repaired at once cannot both take one folder', async () => fixture(async (harness, directory) => {
+  const first = createWorkspaceProfile(join(directory, 'first-gone'), 'default')
+  const second = createWorkspaceProfile(join(directory, 'second-gone'), 'default')
+  first.tabs = [{ title: 'First', lastSessionId: null, launchWorktree: false }]
+  second.tabs = [{ title: 'Second', lastSessionId: null, launchWorktree: false }]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [first, second], activeProfileId: first.id },
+    { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'] })
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tabs = (await harness.request('desktop:get-state')).tabs
+  const shared = join(directory, 'shared')
+  await mkdir(shared)
+  harness.chooseFolder(shared)
+  harness.answerMessageBoxes(0)
+  const results = await Promise.allSettled(['First', 'Second'].map((title) => harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === title)!.id)))
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1, JSON.stringify(results.map((result) => result.status === 'rejected' ? String(result.reason) : 'ok')))
+  assert.match(String((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason), /already the folder of another workspace/)
+  const profiles = (await harness.request('desktop:get-state')).profiles
+  assert.equal(profiles.filter((profile) => sameFolderText(profile.path, shared)).length, 1)
 }))
 
 test('two replacement dialogs of one workspace cannot both change it', async () => fixture(async (harness, directory) => {

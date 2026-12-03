@@ -234,10 +234,14 @@ export function acquireGitProjectSubscription(
 
   function open(): Promise<void> {
     if (entry.inFlight) return entry.inFlight
+    // An open started for a folder the workspace has since moved away from is followed by one for the new folder.
+    const folderAtOpen = entry.folder
+    const movedSince = (): boolean => entry.count > 0 && entry.folder !== folderAtOpen
     entry.inFlight = ipc.gitOpen(profileId).then(
       next => {
         entry.inFlight = null
         if (entry.count === 0) return
+        if (movedSince()) return open()
         entry.subscribed = true
         entry.recovering = false
         publish({ view: next, error: null, reconnecting: false })
@@ -245,6 +249,7 @@ export function acquireGitProjectSubscription(
       (cause: unknown) => {
         entry.inFlight = null
         if (entry.count === 0) return
+        if (movedSince()) return open()
         if (matchesGitError(cause, GIT_OPEN_CANCELLED)) return recover()
         publish({ error: entry.recovering ? retryGitMessage + ' ' + errorMessage(cause) : errorMessage(cause), reconnecting: false })
       },
@@ -260,7 +265,8 @@ export function acquireGitProjectSubscription(
     entry.seq++
     publish({ view: payload.view, error: null })
   })
-  // The workspace's folder was repaired while its subscription was open: open it again, for the new folder.
+  // The workspace's folder was repaired while its subscription was open: open it again, for the new folder. An open still
+  // under way for the old folder is followed by one for the new folder when it settles.
   const moved = folder !== undefined && entry.folder !== undefined && entry.folder !== folder
   if (folder !== undefined) entry.folder = folder
   if (moved && entry.subscribed) {
