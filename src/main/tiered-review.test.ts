@@ -73,6 +73,21 @@ test('nearby findings agreeing on the trigger and failure are consolidated despi
   assert.equal(groups[0]?.quorum, true)
 })
 
+test('matching grounded defect roles consolidate paraphrases while swapped roles stay distinct', () => {
+  const match = {
+    defect: 'missing-validation' as const, condition: 'invalid-input' as const, operation: 'send',
+    source: 'value', destination: 'send', triggerValue: 'invalid',
+  }
+  const first = { ...finding, failure: 'send forwards unvalidated value', trigger: 'Caller passes invalid value', match }
+  const second = { ...finding, failure: 'Unvalidated value reaches send', trigger: 'An invalid value is passed', symbol: 'send', match }
+  const third = { ...second, match: { ...match, source: 'send', destination: 'value' } }
+  const groups = groupFindings([
+    { seat: 'first', findings: [first] }, { seat: 'second', findings: [second] }, { seat: 'third', findings: [third] },
+  ], 2)
+  assert.deepEqual(groups.map(group => [group.sources.length, group.quorum]), [[2, true], [1, false]])
+  assert.deepEqual(parseFindings(JSON.stringify({ findings: [first] }), input()).findings[0]?.match, match)
+})
+
 test('equivalent findings get one vote per reviewer and conflicting or minority critical findings are kept', () => {
   const contrast: ReviewFinding = { ...finding, description: 'The request now checks the input', failure: 'send rejects invalid input', severity: 'medium' }
   const groups = groupFindings([
@@ -103,9 +118,29 @@ test('checker confirmation and rejection require a quote in pinned cross-file co
   const groups = groupFindings([{ seat: 'one', findings: [finding] }], 1)
   const context = { 'head:src/helpers.ts': 'return value.trim()' }
   const answer = { id: 1, verdict: 'rejected', path: 'head:src/helpers.ts', quote: 'value.trim()', reason: 'The helper trims the validated value' }
-  assert.equal(checkDecisions(JSON.stringify({ decisions: [answer] }), groups, context).get(1)?.verdict, 'rejected')
+  assert.equal(checkDecisions(JSON.stringify({ decisions: [answer] }), groups, context).decisions.get(1)?.verdict, 'rejected')
   assert.throws(() => checkDecisions(JSON.stringify({ decisions: [{ ...answer, quote: 'unknown()' }] }), groups, context), /pinned source/)
   assert.throws(() => checkDecisions(JSON.stringify({ decisions: [{ ...answer, path: 'toString' }] }), groups, context), /pinned source/)
+})
+
+test('a checker quote mismatch keeps independently grounded decisions and marks the run degraded', async () => {
+  const plan = tieredReviewPlan({ ...settings, tier: 'balanced', checker: { ...reviewers[0]!, id: 'verify' } })
+  const twoFindings = JSON.stringify({ findings: [finding, { ...finding, failure: 'An independent operation fails' }] })
+  const runs = new TieredReviews(() => 2, () => {})
+  runs.start('project', url, plan, {
+    prepare: async () => input(),
+    verify: async () => true,
+    async run(entry) {
+      if (entry.id !== 'verify') return { message: twoFindings }
+      const grounded = { id: 1, verdict: 'confirmed', path: 'head:src/helpers.ts', quote: 'return value.trim()', reason: 'Source checks the value' }
+      return { message: JSON.stringify({ decisions: [grounded, { ...grounded, id: 2, quote: 'not in the pinned code' }] }) }
+    },
+  })
+  await until(() => !runs.hasActive())
+  const result = candidate(runs)
+  assert.equal(result.degraded, true)
+  assert.deepEqual(result.findings.map(group => group.decision?.verdict), ['confirmed', undefined])
+  assert.match(result.checker?.detail ?? '', /did not receive a valid/)
 })
 
 test('partial failures and a moved base leave observed findings visible', async () => {
@@ -249,10 +284,15 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     const tail = Array.from({ length: 500 }, (_, index) => `// fixture line ${index + 2}${index < 38 ? ' '+ 'x'.repeat(550) : ''}\n`).join('')
     await writeFile(join(root, 'send.ts'), 'validate(value)\n' + tail)
     await writeFile(join(root, 'helper.ts'), 'export function validate(value: string) { return value.trim() }\n')
+    const huge = Array.from({ length: 3000 }, (_, index) => `// source line ${index + 1} ${'-'.repeat(90)}`)
+    huge[2600] = 'const receipt = priorReceipt'
+    await writeFile(join(root, 'huge.ts'), huge.join('\n'))
     exec(['add', '.'])
     exec(['commit', '-qm', 'common parent'])
     exec(['switch', '-qc', 'change'])
     await writeFile(join(root, 'send.ts'), 'send(value)\n' + tail)
+    huge[2600] = 'const receipt = await chargeAgain()'
+    await writeFile(join(root, 'huge.ts'), huge.join('\n'))
     exec(['commit', '-qam', 'change'])
     const head = exec(['rev-parse', 'HEAD'])
     exec(['update-ref', 'refs/pull/12/head', head])
@@ -276,6 +316,11 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       const separate = await prepared.checkerContext(distant, signal)
       assert.ok(Object.values(separate).some(text => text.includes('// fixture line 40\n')))
       assert.ok(Object.values(separate).some(text => text.includes('// fixture line 390\n')))
+      const largeBlob = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'huge.ts', line: 2601, relatedPaths: [] }] }], 1)
+      const fallback = await prepared.checkerContext(largeBlob, signal)
+      const key = Object.keys(fallback).find(key => key.startsWith('head:huge.ts (diff lines '))
+      assert.ok(key, 'the large pinned blob should still have citable lines from its hunk')
+      assert.match(fallback[key] ?? '', /const receipt = await chargeAgain\(\)/)
     } finally { await prepared.dispose() }
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }
 })

@@ -69,16 +69,16 @@ export function sameTieredRevision(a: ReviewRevision, b: ReviewRevision | null):
     a.headRef === b.headRef && a.baseRef === b.baseRef
 }
 
-/** Accept lines in the patch, including hunk context. Git's non-ASCII quoting is disabled. */
-export function reviewDiffLocations(diff: string): ReviewInput['locate'] {
-  const paths = { base: new Map<string, Set<number>>(), head: new Map<string, Set<number>>() }
+/** Git's non-ASCII quoting is disabled. Keep source lines so large blobs have a bounded fallback. */
+function patchSource(diff: string) {
+  const paths = { base: new Map<string, Map<number, string>>(), head: new Map<string, Map<number, string>>() }
   let base = '', head = '', oldLine = 0, newLine = 0
   let inHunk = false
-  const note = (side: 'base' | 'head', path: string, line: number): void => {
+  const note = (side: 'base' | 'head', path: string, line: number, source: string): void => {
     if (!reviewPath(path)) return
-    const lines = paths[side].get(path) ?? new Set<number>()
+    const lines = paths[side].get(path) ?? new Map<number, string>()
     paths[side].set(path, lines)
-    lines.add(line)
+    lines.set(line, source)
   }
   for (const text of diff.split('\n')) {
     if (text.startsWith('diff --git ')) {
@@ -91,11 +91,11 @@ export function reviewDiffLocations(diff: string): ReviewInput['locate'] {
       oldLine = Number(hunk?.[1])
       newLine = Number(hunk?.[2])
     } else if (inHunk) {
-      if (text.startsWith('-')) note('base', base, oldLine++)
-      else if (text.startsWith('+')) note('head', head, newLine++)
+      if (text.startsWith('-')) note('base', base, oldLine++, text.slice(1))
+      else if (text.startsWith('+')) note('head', head, newLine++, text.slice(1))
       else if (text.startsWith(' ')) {
-        note('base', base, oldLine++)
-        note('head', head, newLine++)
+        note('base', base, oldLine++, text.slice(1))
+        note('head', head, newLine++, text.slice(1))
       }
     } else if (text.startsWith('--- a/')) {
       base = text.slice(6).replace(/\t$/, '')
@@ -103,7 +103,12 @@ export function reviewDiffLocations(diff: string): ReviewInput['locate'] {
       head = text.slice(6).replace(/\t$/, '')
     }
   }
-  return (path, side, line) => paths[side].get(path)?.has(line) ?? false
+  return paths
+}
+
+export function reviewDiffLocations(diff: string): ReviewInput['locate'] {
+  const source = patchSource(diff)
+  return (path, side, line) => source[side].get(path)?.has(line) ?? false
 }
 
 export async function prepareTieredInput(options: {
@@ -133,8 +138,9 @@ export async function prepareTieredInput(options: {
     if (!SHA.test(mergeBase)) throw new Error('Could not pin the PR merge base')
     const diff = await required(['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv',
       '--no-color', '--no-renames', '--src-prefix=a/', '--dst-prefix=b/', mergeBase, head, '--'], 'Could not read the pinned diff', DIFF_LIMIT)
+    const patch = patchSource(diff)
     return {
-      revision, diff, locate: reviewDiffLocations(diff), dispose,
+      revision, diff, locate: (path, side, line) => patch[side].get(path)?.has(line) ?? false, dispose,
       async checkerContext(groups, signal) {
         const context: Record<string, string> = Object.create(null) as Record<string, string>
         const candidates = new Set<string>()
@@ -166,6 +172,24 @@ export async function prepareTieredInput(options: {
           const side = key.slice(0, 4), path = key.slice(5)
           const result = await git(['cat-file', 'blob', `${side === 'base' ? mergeBase : head}:${path}`], signal, 220_000)
           signal.throwIfAborted()
+          if (result.stdoutTruncated) {
+            const hunk = patch[side === 'base' ? 'base' : 'head'].get(path)
+            if (!hunk) continue
+            for (const anchor of [...new Set(anchors)]) {
+              if (!hunk.has(anchor) || size >= CONTEXT_LIMIT) continue
+              let start = anchor, end = anchor
+              while (anchor - start < 12 && hunk.has(start - 1)) start--
+              while (end - anchor < 12 && hunk.has(end + 1)) end++
+              const lines = Array.from({ length: end - start + 1 }, (_, index) => hunk.get(index + start)!)
+              const excerpt = anchoredExcerpt(lines, { start: 0, end: lines.length, anchors: [anchor - start], priority: 0 }, CONTEXT_LIMIT - size)
+              if (!excerpt) continue
+              const citation = `${key} (diff lines ${start + excerpt.start}–${start + excerpt.end - 1})`
+              if (Object.hasOwn(context, citation)) continue
+              context[citation] = excerpt.text
+              size += excerpt.text.length
+            }
+            continue
+          }
           if (!gitSucceeded(result) || result.stdout.includes(0)) continue
           const text = result.stdout.toString('utf8')
           const lines = text.split('\n')
