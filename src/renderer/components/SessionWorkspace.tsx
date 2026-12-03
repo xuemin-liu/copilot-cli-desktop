@@ -25,6 +25,7 @@ interface SessionWorkspaceProps {
   onRestart: (tabId: string) => void
   /** Clear the named saved settings of a tab that could not launch with them, then start it again. */
   onUseCliSettings?: (tabId: string, keys: string[]) => void
+  onChooseFolder?: (tabId: string) => void
   onShowLog: (tabId: string) => void
   onCreate: () => void
   /** Project tools live in the existing session toolbar; also available with no sessions. */
@@ -56,7 +57,7 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onShowLog, onCreate, toolsControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
   const focusedTabId = effectiveFocusedPeekId ?? activeTabId
@@ -206,7 +207,8 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                   <button type="button" onClick={() => onActivate(tab.id)}>Show session window</button>
                 </div>
               </div>
-            ) : <SessionTerminal tab={tab} active={visible} focused={focused} onRestart={() => onRestart(tab.id)} onShowLog={() => onShowLog(tab.id)} />}
+            ) : <SessionTerminal tab={tab} active={visible} focused={focused} onRestart={() => onRestart(tab.id)} onShowLog={() => onShowLog(tab.id)}
+              onChooseFolder={onChooseFolder ? () => onChooseFolder(tab.id) : undefined} />}
           </section>
         )
       })}

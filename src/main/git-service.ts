@@ -261,10 +261,12 @@ export class GitService {
       }
       this.projects.set(key, project)
     }
+    // The workspace's folder moved (a repaired workspace keeps its id): let go of the old folder's project first. Releasing
+    // the subscriber's last project drops its map, so the map is looked up again afterwards.
+    const previous = this.subscriptions.get(subscriberId)?.get(profileId)
+    if (previous && previous !== project) this.release(subscriberId, profileId)
     let mine = this.subscriptions.get(subscriberId)
     if (!mine) { mine = new Map(); this.subscriptions.set(subscriberId, mine) }
-    const previous = mine.get(profileId)
-    if (previous && previous !== project) this.release(subscriberId, profileId)
     mine.set(profileId, project)
     await this.refreshProject(project, true)
     if (cancelled()) throw new GitCancelledError(GIT_OPEN_CANCELLED)

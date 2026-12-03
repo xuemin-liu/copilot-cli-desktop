@@ -54,6 +54,8 @@ export interface RestoredTab {
   renamePending?: true
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. */
   withholdAutoStart?: true
+  /** Its folder was repaired: the next Copilot resume moves the session there (`-C`), even after a restart. */
+  moveOnResume?: true
   /** The tab on screen when it was saved: a restart shows it again instead of the project's last tab. */
   active?: true
 }
@@ -98,6 +100,9 @@ export interface DesktopSessionTab {
   /** The saved settings this tab's last start or restart could not apply, so it did not launch with them. The tab keeps
    * its old process, if any, until the user clears those fields. Runtime-only. */
   otherCliBlocked?: IncompatibleField[]
+  /** The folder this session would start in does not exist (or is no longer a usable worktree), so it was not started
+   * anywhere else. Set by the last start or restart that refused; cleared by a start that succeeds. Runtime-only. */
+  folderMissing?: SessionFolderMissing
   browserProfileId?: string
   workspaceProfileId: string
   lastSessionId: string | null
@@ -147,10 +152,29 @@ export interface DesktopSessionTab {
   renamePending?: true
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. Saved. */
   withholdAutoStart?: true
+  /** Its folder was repaired: Copilot resumes in the folder it last ran the session in while that folder exists, so the
+   * next resume moves the session to the repaired folder (`-C`). Cleared once a start succeeds. Saved. */
+  moveOnResume?: true
   /** Ephemeral PR reviewer session owned by `hostTabId`; hidden from the main sidebar list and never persisted. */
   tempReviewer?: TempReviewerTabInfo
   /** Sandboxed PR review loop session (`startPrReview`); runtime-only and never persisted. */
   reviewer?: true
+}
+
+/**
+ * Why a saved session was not started: `workspace` is the workspace folder, which a repair changes for every saved
+ * session of the workspace; `worktree` is the existing worktree the session was started in; `folder` is the folder the
+ * session last ran in (a worktree the desktop made). The last two are repaired for this session only.
+ */
+export interface SessionFolderMissing {
+  kind: 'workspace' | 'worktree' | 'folder'
+  path: string
+  /** `unusable`: the folder exists but is not a worktree of the project's repository that can be opened. */
+  reason: 'missing' | 'unusable'
+  /** Why an existing worktree folder was refused, when that is known. */
+  issue?: string | null
+  /** The saved sessions a repair applies to. */
+  sessions: number
 }
 
 export interface TempReviewerTabInfo {

@@ -761,3 +761,63 @@ test('deliverBrowserPrompt reports failure when no terminal accepts the prompt i
   })
   assert.deepEqual(accepted, { ok: true, notice: 'Elements added to the prompt box.' })
 })
+
+test('panels open the workspace again once its folder is repaired, sharing one reopen', async () => {
+  const oldView: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: ['old folder'] }
+  const newView = { ...oldView, notes: ['new folder'] }
+  let openCalls = 0
+  let closeCalls = 0
+  const ipc: GitPanelIpcClient = {
+    gitOpen: async () => (++openCalls === 1 ? oldView : newView),
+    gitRescan: async () => oldView,
+    gitClose: async () => { closeCalls++ },
+    onGitChanged: () => () => undefined,
+  }
+  const store = new Map()
+  const panel = { view: null as GitProjectView | null }
+  const other = { view: null as GitProjectView | null }
+  const first = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store, 'D:/old')
+  const second = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(other, state), store, 'D:/old')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(openCalls, 1)
+  assert.equal(panel.view, oldView)
+  // Each panel re-acquires for the repaired folder; the first one to do so opens it again, once.
+  first.dispose()
+  const firstAgain = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store, 'D:/new')
+  second.dispose()
+  const secondAgain = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(other, state), store, 'D:/new')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(openCalls, 2)
+  assert.equal(closeCalls, 0, 'the subscription is never closed under a panel that still shows it')
+  assert.equal(panel.view, newView)
+  assert.equal(other.view, newView)
+  firstAgain.dispose()
+  secondAgain.dispose()
+  assert.equal(closeCalls, 1)
+})
+
+test('a folder repaired while the panel is still opening the old one is opened once that open settles', async () => {
+  const oldView: GitProjectView = { git: { available: true, version: '2.45.0', supported: true, error: null }, repos: [summary()], truncated: false, notes: ['old folder'] }
+  const newView = { ...oldView, notes: ['new folder'] }
+  let resolveFirst!: (view: GitProjectView) => void
+  let openCalls = 0
+  const ipc: GitPanelIpcClient = {
+    gitOpen: () => (++openCalls === 1 ? new Promise<GitProjectView>(resolve => { resolveFirst = resolve }) : Promise.resolve(newView)),
+    gitRescan: async () => oldView,
+    gitClose: async () => undefined,
+    onGitChanged: () => () => undefined,
+  }
+  const store = new Map()
+  const panel = { view: null as GitProjectView | null }
+  const other = { view: null as GitProjectView | null }
+  const first = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(panel, state), store, 'D:/old')
+  // A second panel already sees the repaired folder while the first open is under way.
+  const second = acquireGitProjectSubscription('workspace', ipc, state => Object.assign(other, state), store, 'D:/new')
+  resolveFirst(oldView)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(openCalls, 2, 'the new folder is opened after the old open settles')
+  assert.equal(panel.view, newView)
+  assert.equal(other.view, newView)
+  first.dispose()
+  second.dispose()
+})

@@ -97,6 +97,22 @@ async function readSession(root: string, sessionId: string, events: { mtimeMs: n
   }
 }
 
+/**
+ * The folder Copilot resumes a stored session in: the latest `cwd` it keeps in `workspace.yaml` (a resume moved with
+ * `-C` updates it), or the `session.start` folder when that file has none. Null when the session is not stored or names
+ * no folder. Data the CLI wrote.
+ */
+export async function storedSessionCwd(root: string, sessionId: string): Promise<string | null> {
+  if (!UUID.test(sessionId)) return null
+  const directory = join(root, sessionId)
+  const workspace = await modified(join(directory, 'workspace.yaml'))
+  const yaml = workspace && workspace.size <= WORKSPACE_BYTES ? await readFile(join(directory, 'workspace.yaml'), 'utf8').catch(() => '') : ''
+  const latest = boundedField(yaml ? workspaceField(yaml, 'cwd') : null)
+  if (latest) return latest
+  const start = await readSessionStart(join(directory, 'events.jsonl')).catch(() => null)
+  return boundedField(start?.cwd ?? null)
+}
+
 /** The `limit` most recently used stored sessions that received a prompt, newest first. Sessions that never did are left
  * out: there is nothing in them to go back to. */
 export async function listStoredSessions(root: string, options: { limit?: number; cache?: SessionCatalogCache } = {}): Promise<StoredSession[]> {

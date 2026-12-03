@@ -136,7 +136,7 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
       const owner = sessions.find(session => view.ownerId && session.browserProfileId === view.ownerId)
       const active = shown && view.tabId !== null && view.tabId === selected?.id
       return <div key={view.key} className="tool-git-host" hidden={!active} role="tabpanel" id={view.tabId ? `tool-content-${view.tabId}` : undefined}>
-        <GitPanel embedded active={active} profileId={project.profileId} selectionKey={view.selectionKey} promptTarget={promptTarget}
+        <GitPanel embedded active={active} profileId={project.profileId} folder={profile?.path} selectionKey={view.selectionKey} promptTarget={promptTarget}
           sessionWorktreePath={owner?.worktree?.path ?? owner?.launchWorktreePath}
           worktreeSessions={sessions.flatMap(tab => tab.worktree ? [{ path: tab.worktree.path, title: tab.title }] : [])}
           onClose={() => { if (view.tabId) action({ type: 'close', id: view.tabId }) }} />

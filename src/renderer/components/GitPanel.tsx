@@ -35,6 +35,8 @@ import { GitRequestContext } from '../git-request.js'
 
 export interface GitPanelProps {
   profileId: string
+  /** The workspace's folder: when a repair moves it, the panel opens the new folder. */
+  folder?: string | undefined
   selectionKey?: string | undefined
   /** The session whose prompt box receives text, or null when there is none or it lives in another window. `cwd` is the folder it
    * works in; `taskBlocker` says why it cannot take a task that edits files and runs Git. */
@@ -180,6 +182,8 @@ interface SharedGitView {
   recovering: boolean
   off: (() => void) | null
   listeners: Set<(state: GitProjectState) => void>
+  /** The workspace folder the subscription was opened for; a repaired workspace keeps its id but moves. */
+  folder?: string | undefined
 }
 
 const gitViews = new Map<string, SharedGitView>()
@@ -195,6 +199,7 @@ export function acquireGitProjectSubscription(
   ipc: GitPanelIpcClient,
   onUpdate: (state: GitProjectState) => void,
   store: Map<string, SharedGitView> = gitViews,
+  folder?: string,
 ): {
   rescan(): Promise<void>
   replace(next: GitProjectView, generation: number): void
@@ -229,10 +234,14 @@ export function acquireGitProjectSubscription(
 
   function open(): Promise<void> {
     if (entry.inFlight) return entry.inFlight
+    // An open started for a folder the workspace has since moved away from is followed by one for the new folder.
+    const folderAtOpen = entry.folder
+    const movedSince = (): boolean => entry.count > 0 && entry.folder !== folderAtOpen
     entry.inFlight = ipc.gitOpen(profileId).then(
       next => {
         entry.inFlight = null
         if (entry.count === 0) return
+        if (movedSince()) return open()
         entry.subscribed = true
         entry.recovering = false
         publish({ view: next, error: null, reconnecting: false })
@@ -240,6 +249,7 @@ export function acquireGitProjectSubscription(
       (cause: unknown) => {
         entry.inFlight = null
         if (entry.count === 0) return
+        if (movedSince()) return open()
         if (matchesGitError(cause, GIT_OPEN_CANCELLED)) return recover()
         publish({ error: entry.recovering ? retryGitMessage + ' ' + errorMessage(cause) : errorMessage(cause), reconnecting: false })
       },
@@ -255,7 +265,16 @@ export function acquireGitProjectSubscription(
     entry.seq++
     publish({ view: payload.view, error: null })
   })
-  if (!entry.subscribed && !entry.inFlight) {
+  // The workspace's folder was repaired while its subscription was open: open it again, for the new folder. An open still
+  // under way for the old folder is followed by one for the new folder when it settles.
+  const moved = folder !== undefined && entry.folder !== undefined && entry.folder !== folder
+  if (folder !== undefined) entry.folder = folder
+  if (moved && entry.subscribed) {
+    entry.subscribed = false
+    entry.seq++
+    publish({ generation: ++nextGitProjectGeneration, view: null, error: null, reconnecting: true })
+    void open()
+  } else if (!entry.subscribed && !entry.inFlight) {
     publish({ error: null, reconnecting: entry.recovering })
     void open()
   } else {
@@ -317,19 +336,19 @@ export function acquireGitProjectSubscription(
 }
 
 /** Opens the project in the main process, follows its pushed changes, and closes it again on unmount. */
-function useGitProject(profileId: string) {
+function useGitProject(profileId: string, folder?: string) {
   const [project, setProject] = useState({ profileId, state: initialGitProject })
   const [busy, setBusy] = useState(false)
   const handleRef = useRef<ReturnType<typeof acquireGitProjectSubscription> | null>(null)
   useEffect(() => {
     setBusy(false)
-    const handle = acquireGitProjectSubscription(profileId, window.copilotDesktop, state => setProject({ profileId, state }))
+    const handle = acquireGitProjectSubscription(profileId, window.copilotDesktop, state => setProject({ profileId, state }), undefined, folder)
     handleRef.current = handle
     return () => {
       if (handleRef.current === handle) handleRef.current = null
       handle.dispose()
     }
-  }, [profileId])
+  }, [profileId, folder])
   const rescan = useCallback(() => {
     const handle = handleRef.current
     if (!handle) return
@@ -570,13 +589,13 @@ function EntryGroup({ title, entries, codeOf, staged, selection, marked, multipl
   )
 }
 
-export function GitPanel({ profileId, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [] }: GitPanelProps): JSX.Element {
+export function GitPanel({ profileId, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [] }: GitPanelProps): JSX.Element {
   const currentPromptTarget = useRef(promptTarget)
   useLayoutEffect(() => {
     currentPromptTarget.current = promptTarget
     return () => { currentPromptTarget.current = null }
   }, [promptTarget])
-  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId)
+  const { view, error, busy, rescan, replace, reconnecting, generation, requests, isCurrent } = useGitProject(profileId, folder)
   const [storedRepo, setStoredRepo] = useState(() => readStoredRepo(selectionKey))
   const previousSelectionKey = useRef(selectionKey)
   useLayoutEffect(() => {

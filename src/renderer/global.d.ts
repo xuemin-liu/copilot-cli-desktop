@@ -132,6 +132,8 @@ export interface CopilotDesktopBridge {
   closeTab(tabId: string): Promise<DesktopState>
   restartTab(tabId: string): Promise<DesktopState>
   useCliSettings(tabId: string, keys: string[]): Promise<DesktopState>
+  /** For a tab whose folder is missing: pick a replacement folder, confirm what it changes, and start the tab there. */
+  chooseTabFolder(tabId: string): Promise<DesktopState>
   unloadTab(tabId: string): Promise<DesktopState>
   writeTab(tabId: string, data: string, gitCursorContext?: string): Promise<{ gitCursorContextAttached: boolean }>
   /** Put a bundled skill's invocation in the session's prompt box, never submitting it; or say why not. */

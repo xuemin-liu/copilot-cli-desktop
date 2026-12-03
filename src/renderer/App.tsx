@@ -550,6 +550,7 @@ export function App(): JSX.Element {
       onDismissError={() => setOperationError(null)}
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
       onRestart={() => handleOperation(window.copilotDesktop.restartTab(tab.id))}
+      onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
       onShowLog={() => showLog(tab.id)} /> : <div className="loading-screen">Returning session…</div>
   }
 
@@ -715,6 +716,7 @@ export function App(): JSX.Element {
             onClose={requestCloseTab}
             onRestart={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
             onUseCliSettings={(tabId, keys) => handleOperation(window.copilotDesktop.useCliSettings(tabId, keys))}
+            onChooseFolder={(tabId) => handleOperation(window.copilotDesktop.chooseTabFolder(tabId))}
             onShowLog={(tabId) => showLog(tabId)}
             onCreate={() => openNewSession()}
             onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />

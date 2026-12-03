@@ -191,17 +191,38 @@ export const MAX_PROFILES = 20
 const MAX_RESTORED_TABS = MAX_MAX_SESSION_TABS
 
 export function workspaceProfileId(path: string): string {
-  return createHash('sha256').update(resolve(path).toLowerCase()).digest('hex').slice(0, 16)
+  return createHash('sha256').update(profilePathKey(path)).digest('hex').slice(0, 16)
+}
+
+/** One spelling of a workspace folder for telling profiles apart, the way profile ids have always compared folders. */
+export function profilePathKey(path: string): string {
+  return resolve(path).toLowerCase()
+}
+
+const STORED_PROFILE_ID = /^[0-9a-f]{16}$/
+
+/**
+ * A profile's id is made from its folder when the profile is created, and kept when the folder is later repaired, so
+ * everything keyed by the id (its tabs, browser partitions, tools) stays with it. A folder whose own id is already
+ * taken (by a profile repaired away from that folder) gets the next free id derived from it.
+ */
+export function newWorkspaceProfileId(path: string, taken: ReadonlySet<string>): string {
+  let id = workspaceProfileId(path)
+  for (let n = 1; taken.has(id); n += 1) {
+    id = createHash('sha256').update(`${profilePathKey(path)}\n${n}`).digest('hex').slice(0, 16)
+  }
+  return id
 }
 
 export function createWorkspaceProfile(
   path: string,
   permissionPreset: PermissionPreset = 'default',
   defaultResumeMode: ResumeMode = 'auto-resume',
+  takenIds: ReadonlySet<string> = new Set(),
 ): WorkspaceProfile {
   const normalized = resolve(path)
   return {
-    id: workspaceProfileId(normalized),
+    id: newWorkspaceProfileId(normalized, takenIds),
     name: basename(normalized) || normalized,
     path: normalized,
     permissionPreset,
@@ -218,14 +239,14 @@ export function activateWorkspaceProfile(
   options: { general?: boolean; manualSessionStart?: boolean; onEvicted?: ((profile: WorkspaceProfile) => void) | undefined } = {},
 ): WorkspaceProfile {
   const normalized = resolve(path)
-  const id = workspaceProfileId(normalized)
-  const existing = config.profiles.find((profile) => profile.id === id)
+  // The folder finds the profile: a repaired profile keeps the id of the folder it was created for.
+  const existing = config.profiles.find((profile) => profilePathKey(profile.path) === profilePathKey(normalized))
   const profile: WorkspaceProfile = existing ?? {
-    ...createWorkspaceProfile(normalized),
+    ...createWorkspaceProfile(normalized, 'default', 'auto-resume', new Set(config.profiles.map((candidate) => candidate.id))),
     ...(options.general ? { general: true } : {}),
     ...(options.manualSessionStart ? { manualSessionStart: true } : {}),
   }
-  const ordered = [profile, ...config.profiles.filter((candidate) => candidate.id !== id)]
+  const ordered = [profile, ...config.profiles.filter((candidate) => candidate.id !== profile.id)]
   if (ordered.length > MAX_PROFILES) {
     const evictable = (candidate: WorkspaceProfile, index: number): boolean => index > 0 && !protectedProfileIds.has(candidate.id)
     // Quick investigations must not push a project out: general workspaces go first, and a new one can only replace another.
@@ -349,6 +370,7 @@ function readRestoredTabs(value: unknown): RestoredTab[] {
       ...(typeof tab.autoTitle === 'boolean' ? { autoTitle: tab.autoTitle } : {}),
       ...(tab.renamePending === true ? { renamePending: true as const } : {}),
       ...(!isOtherCli(tab.cli) && tab.withholdAutoStart === true ? { withholdAutoStart: true as const } : {}),
+      ...(!isOtherCli(tab.cli) && tab.moveOnResume === true ? { moveOnResume: true as const } : {}),
       ...(typeof tab.launchWorktree === 'boolean' ? { launchWorktree: tab.launchWorktree } : {}),
       ...(typeof tab.launchWorktreePath === 'string' && tab.launchWorktreePath.length > 0 && tab.launchWorktreePath.length <= 4_096
         ? { launchWorktreePath: tab.launchWorktreePath } : {}),
@@ -431,8 +453,12 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       const normalized = resolve(profile.path)
       const permissionPreset = isPermissionPreset(profile.permissionPreset) ? profile.permissionPreset : 'default'
       const defaultResumeMode = isResumeMode(profile.defaultResumeMode) ? profile.defaultResumeMode : 'auto-resume'
-      const id = workspaceProfileId(normalized)
-      if (profiles.some((entry) => entry.id === id)) continue
+      if (profiles.some((entry) => profilePathKey(entry.path) === profilePathKey(normalized))) continue
+      // A repaired profile keeps the id it was created with; older files and malformed or repeated ids get one from the folder.
+      const taken = new Set(profiles.map((entry) => entry.id))
+      const id = typeof profile.id === 'string' && STORED_PROFILE_ID.test(profile.id) && !taken.has(profile.id)
+        ? profile.id
+        : newWorkspaceProfileId(normalized, taken)
       profiles.push({
         id,
         name: typeof profile.name === 'string' && profile.name.trim().length > 0

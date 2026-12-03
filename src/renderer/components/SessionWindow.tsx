@@ -7,13 +7,14 @@ import { OperationError } from './OperationError.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 
-export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onDismissError, desktopControl }: {
+export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl }: {
   tab: DesktopSessionTab
   desktopControl?: { allowed: boolean; ready: boolean; view: DesktopControlTabView | undefined }
   error: string | null
   onReturn: () => void
   onRestart: () => void
   onShowLog: () => void
+  onChooseFolder?: () => void
   onDismissError?: () => void
 }): JSX.Element {
   const [browserError, setBrowserError] = useState<string | null>(null)
@@ -35,7 +36,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onDi
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
     {browserError && <OperationError message={browserError} onDismiss={() => setBrowserError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
-    <SessionTerminal tab={tab} active onRestart={onRestart} onShowLog={onShowLog} />
+    <SessionTerminal tab={tab} active onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
 
   </main>
 }
