@@ -320,8 +320,8 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     for (let index = 0; index < 3; index++) {
       await writeFile(join(root, `a-bundle-${index}.js`), 'const validateBundle = "' + 'x'.repeat(31_000) + '"\n')
     }
-    for (let index = 0; index < 46; index++) {
-      await writeFile(join(root, `early-${String(index).padStart(2, '0')}.js`), '// validate only\n')
+    for (let index = 0; index < 80; index++) {
+      await writeFile(join(root, `early-${String(index).padStart(2, '0')}.js`), '// id\n'.repeat(4))
     }
     await writeFile(join(root, 'helper.ts'), '// Unchanged helper setup\n'.repeat(400) +
       'export function validate(value: string | null) {\n  if (value === null) return ""\n  return value.trim()\n}\n')
@@ -377,9 +377,10 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       assert.match(evidence['head:helper.ts'] ?? '', /if \(value === null\)/)
       assert.match(evidence['head:helper.ts (match line 401)'] ?? '', /function validate/)
       assert.ok(!Object.keys(evidence).some(key => key.startsWith('head:a-bundle-')))
-      const unlisted = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, relatedPaths: [] }] }], 1)
+      const unlisted = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, symbol: 'id', relatedPaths: [] }] }], 1)
       const discovered = await prepared.checkerContext(unlisted, signal)
       assert.match(discovered['head:helper.ts (match line 401)'] ?? '', /function validate/)
+      assert.ok(!Object.keys(discovered).some(key => key.startsWith('head:early-') && key.includes('(match line ')))
       const distant = groupFindings([{ seat: 'one', findings: [
         { ...finding, path: 'send.ts', line: 40, symbol: '' }, { ...finding, path: 'send.ts', line: 390, symbol: '' },
       ] }], 1)

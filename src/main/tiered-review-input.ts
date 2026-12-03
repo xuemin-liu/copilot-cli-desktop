@@ -158,7 +158,7 @@ async function findRelatedSource(options: {
     }
     const snippet = source.trim()
     const citation = `head:${path} (match line ${line})`
-    if (snippet && snippet.length <= remainingBudget && citations.size < 320 && !citations.has(citation)) {
+    if (snippet.length >= MIN_CHECKER_QUOTE && snippet.length <= remainingBudget && citations.size < 320 && !citations.has(citation)) {
       citations.set(citation, snippet)
       remainingBudget -= snippet.length
     }
