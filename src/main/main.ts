@@ -11,6 +11,10 @@ import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, i
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull } from './workflow-github.js'
+import { TieredReviews } from './tiered-review.js'
+import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
+import { tieredProvider } from './tiered-review-provider.js'
+import { tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
@@ -1341,6 +1345,58 @@ const reviewEnrollments=new Map<string,Promise<unknown>>()
 /** Where reviewer folders live: beside the desktop's data, never inside it, because the sandbox denies that folder. */
 function reviewerAreaBase():string{return join(dirname(app.getPath('userData')),`${basename(app.getPath('userData'))}-pr-reviewers`)}
 
+const tieredReviews = new TieredReviews(() => MAX_TEMP_REVIEWER_TABS - hiddenReviewerSlotsInUse(), () => broadcastState())
+let tieredStorage: Promise<string> | undefined
+
+function tieredReviewStorage(): Promise<string> {
+  return tieredStorage ??= openTieredReviewStorage(app.getPath('userData')).catch(error => {
+    tieredStorage = undefined
+    throw error
+  })
+}
+
+async function startTieredPrReview(url: string, profile: WorkspaceProfile, settings: TieredReviewSettings): Promise<void> {
+  if (profile.general || !desktopConfig.profiles.includes(profile) || shuttingDown()) throw new Error('Choose an open repository workspace')
+  const pull = parseGithubPullUrl(url)
+  const canonicalUrl = `https://github.com/${pull.repository.toLowerCase()}/pull/${pull.number}`
+  const plan = tieredReviewPlan(settings)
+  const userData = app.getPath('userData')
+  const root = await tieredReviewStorage()
+  if (!desktopConfig.profiles.includes(profile) || shuttingDown()) throw new Error('Choose an open repository workspace')
+  const provider = desktopConfig.provider
+  const run = tieredProvider({
+    root,
+    resolve: async cli => cli === 'copilot'
+      ? state.resolution ?? (await probeCopilotResolution()).resolution
+      : otherCliResolution(cli),
+    catalog: getModelCatalog,
+    async copilotEnvironment() {
+      const inherited = { ...process.env, ...await credentialStore?.resolveEnvironment() }
+      return { ...inherited, ...providerEnvironment(provider, inherited) }
+    },
+  })
+  tieredReviews.start(profile.id, canonicalUrl, plan, {
+    async prepare(signal) {
+      const runner = await meetingGitRunner()
+      signal.throwIfAborted()
+      if (!runner) throw new Error('Git is unavailable')
+      const origin = await runner.run({ cwd: profile.path, args: ['remote', 'get-url', 'origin'], signal })
+      const originUrl = origin.stdout.toString('utf8').trim()
+      if (origin.exitCode !== 0 || githubRemoteRepository(originUrl) !== pull.repository.toLowerCase()) {
+        throw new Error('The selected workspace must have this GitHub repository as its origin')
+      }
+      const api = await githubCliApi(userData, signal)
+      const revision = await readTieredRevision(api, canonicalUrl)
+      if (!revision) throw new Error('Tiered reviews require an open pull request with its head and base in this repository')
+      return prepareTieredInput({ runner, root, origin: originUrl, revision, signal })
+    },
+    async verify(revision, signal) {
+      return sameTieredRevision(revision, await readTieredRevision(await githubCliApi(userData, signal), canonicalUrl, false))
+    },
+    run,
+  })
+}
+
 /**
  * Review a PR (docs/pr-loops-plan.md, Phases 2-3): the person's consent, a same-repository PR by the person's own account,
  * a project whose origin is that repository, the desktop's own clone at the PR head, a sandboxed session there with the
@@ -1430,6 +1486,8 @@ async function startPrReview(url:string,profileId?:string):Promise<{profileId:st
  */
 async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:import('./pr-loop-request.js').PrLoopRequest):Promise<MeetingResponse>{
   const profile=desktopConfig.profiles.find(candidate=>candidate.id===tab.workspaceProfileId),runner=await meetingGitRunner()
+  const tierSettings = profile?.tieredReview ?? desktopConfig.tieredReview
+  const tiered = asked.kind === 'review' && tierSettings.tier !== 'existing'
   let repository=asked.repository
   if(!repository){
     if(!profile||profile.general||!runner)return {ok:false,message:'Name the PR by its URL: this conversation is not in a project with a GitHub origin.'}
@@ -1443,11 +1501,12 @@ async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:
     // "review my PR": the person's own open PR here. Several: they choose. None: like /review-pr, wait for the next one.
     if(!profile||profile.general)return {ok:false,message:'Ask from a Copilot tab in the project whose pull request should be reviewed.'}
     let listing:import('./pr-review-queue.js').QueueListing
-    try{listing=await reviewCandidates(profile.id)}catch(error){return {ok:false,message:`GitHub did not list the pull requests: ${error instanceof Error?error.message:'unknown error'}`}}
+    try{listing=await reviewCandidates(profile.id,tiered)}catch(error){return {ok:false,message:`GitHub did not list the pull requests: ${error instanceof Error?error.message:'unknown error'}`}}
     const mine=listing.pulls.filter(pull=>pull.reason===null)
     if(mine.length>1)return {ok:true,message:`You have ${mine.length} open pull requests here that can be reviewed: ${mine.slice(0,20).map(pull=>`#${pull.number} ${pull.title}`).join('; ')}. Tell the person to say which one, for example "review PR ${mine[0]!.number}".`}
     if(mine.length===1){asked={...asked,number:mine[0]!.number}}
     else{
+      if (tiered) return { ok: false, message: 'No open pull request of yours is available for a tiered review in this workspace.' }
       try{await (await openReviewQueue()).enable(profile.id,repository);broadcastState()}
       catch(error){return {ok:false,message:`No open pull request of yours here can be reviewed now, and new ones could not be watched: ${error instanceof Error?error.message:'unknown error'}`}}
       return {ok:true,message:`No open pull request of yours in ${repository} can be reviewed now, so the desktop waits for the next one: each new PR of yours here gets a sandboxed review loop in its own tab as it opens. Say "stop reviewing new PRs" to turn that off.`}
@@ -1466,6 +1525,15 @@ async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:
     repository=own;asked={...asked,number:found[0]!.number}
   }
   const number=asked.number as number,url=`https://github.com/${repository}/pull/${number}`
+  if (tiered) {
+    if (!profile || profile.general) return { ok: false, message: 'Start a tiered review from the workspace that owns the PR.' }
+    try {
+      await startTieredPrReview(url, profile, tierSettings)
+      return { ok: true, message: `Started a ${REVIEW_TIER_LABEL[tierSettings.tier]} review of PR #${number}. The assigned providers receive the PR diff and relevant code for analysis. Track the run and results in Tasks.` }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : 'The tiered review could not start.' }
+    }
+  }
   if(asked.kind==='review'){
     // A PR asked for by number that GitHub does not know yet (it is being created in another tab) is waited for.
     const exists=await api(`repos/${repository}/pulls/${number}`).then(()=>true,(error:unknown)=>error instanceof GithubReadFailed&&error.status===404?false:true)
@@ -1501,7 +1569,7 @@ async function startPrLoopFromChat(tab:DesktopSessionTab,sessionId:string,asked:
   }catch(error){return {ok:false,message:`The fix loop did not start: ${error instanceof Error?error.message:'unknown error'}`}}
 }
 /** Every open PR of a project's repository (all pages), each with why it cannot be reviewed, if it cannot. */
-async function reviewCandidates(profileId:string):Promise<import('./pr-review-queue.js').QueueListing>{
+async function reviewCandidates(profileId:string,advisory=false):Promise<import('./pr-review-queue.js').QueueListing>{
   const profile=desktopConfig.profiles.find(candidate=>candidate.id===profileId),runner=await meetingGitRunner()
   if(!profile||profile.general)throw new Error('Choose a project first')
   if(!runner)throw new Error('Git is not available')
@@ -1515,7 +1583,7 @@ async function reviewCandidates(profileId:string):Promise<import('./pr-review-qu
   const pulls=(pages as unknown[][]).flat().filter((pull):pull is Record<string,any>=>!!pull&&typeof pull==='object'&&Number.isSafeInteger((pull as {number?:unknown}).number))
   return {repository,pulls:pulls.map(pull=>({
     number:pull.number,title:typeof pull.title==='string'?pull.title.slice(0,200):'',author:typeof pull.user?.login==='string'?pull.user.login:'',
-    url:`https://github.com/${repository}/pull/${pull.number}`,reason:reviewCandidateReason(pull,me.id as number,loops.has(pull.number)),
+    url:`https://github.com/${repository}/pull/${pull.number}`,reason:reviewCandidateReason(pull,me.id as number,!advisory&&loops.has(pull.number)),
     // An unreadable date counts as old: it never starts a review by itself.
     createdAt:Number.isFinite(Date.parse(pull.created_at))?Date.parse(pull.created_at):0}))}
 }
@@ -1689,6 +1757,8 @@ function snapshot(windowSessionId?: string): DesktopState {
     newSessionPrivateOverrides: desktopConfig.browserOverrides === 'private',
     meetings: meetingViews(),
     tempReviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()],
+    tieredReviews: tieredReviews.views(),
+    tieredReviewDefault: desktopConfig.tieredReview,
     workflowTasks: workflowViews(),
     workflowFollowups: followupViews(),
     workflowPrPosts: prPostViews(),
@@ -5981,7 +6051,7 @@ async function startTempReviewersMcp(options: {
 function hiddenReviewerSlotsInUse(): number {
   const pullSeats = tempReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.requiredSeats.values()].filter((seat) => seat.tabId === null && seat.lifecycle === 'starting').length), 0)
   const meetingSeats = meetingReviewers.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.seats.values()].filter((seat) => seat.tabId === null && seat.lifecycle === 'starting').length), 0)
-  return tempReviewerTabCount(tabsState) + pullSeats + meetingSeats
+  return tempReviewerTabCount(tabsState) + pullSeats + meetingSeats + tieredReviews.slots()
 }
 
 /** How long a started reviewer has to take its seat in the meeting before its seat counts as failed. */
@@ -9721,6 +9791,7 @@ async function showSettingsWindow(): Promise<void> {
 }
 
 interface DesktopSettingsSnapshot extends DesktopPreferences {
+  tieredReview: TieredReviewSettings
   launchAtLogin: boolean
   launchAtLoginAvailable: boolean
   globalShortcutRegistered: boolean
@@ -9792,6 +9863,7 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
   ])
   return {
     ...settingsPreferences(),
+    tieredReview: desktopConfig.tieredReview,
     launchAtLogin: launchAtLoginEnabled(),
     launchAtLoginAvailable: launchAtLoginAvailable(),
     globalShortcutRegistered: globalShortcut.isRegistered(GLOBAL_TOGGLE_SHORTCUT),
@@ -10525,10 +10597,56 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
   }
   throw new Error('Invalid temporary reviewer action')
 })
-ipcMain.handle('desktop:pr-review-start',async(event,url:unknown,consent:unknown):Promise<void>=>{
+ipcMain.handle('desktop:pr-review-start',async(event,url:unknown,consent:unknown,profileId?:unknown,expectedTier?:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
-  if(typeof url!=='string'||url.length>300||consent!==true)throw new Error('Confirm that the review session may run this PR\'s code in its sandbox')
-  await startPrReview(url)
+  if (typeof url !== 'string' || url.length > 300 || consent !== true) throw new Error('Confirm the review before starting')
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
+  if (profileId !== undefined && !profile) throw new Error('Choose an open repository workspace')
+  const settings = profile?.tieredReview ?? desktopConfig.tieredReview
+  if ((expectedTier ?? 'existing') !== settings.tier) throw new Error('The review settings changed. Check the displayed tier and confirm again.')
+  if (settings.tier !== 'existing') {
+    if (!profile) throw new Error('Choose a workspace for the tiered review')
+    await startTieredPrReview(url, profile, settings)
+    return
+  }
+  if (profile) {
+    const runner = await meetingGitRunner()
+    if (!runner) throw new Error('Git is unavailable')
+    await projectOrigin(runner, profile.path, parseGithubPullUrl(url).repository)
+  }
+  await startPrReview(url, profile?.id)
+})
+ipcMain.handle('desktop:tiered-review-cancel', (event, id: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof id !== 'string' || id.length !== 36) throw new Error('Invalid review')
+  tieredReviews.cancel(id)
+})
+ipcMain.handle('desktop-settings:save-tiered-review', async (event, profileId: unknown, value: unknown): Promise<DesktopSettingsSnapshot> => {
+  assertTrustedSettingsSender(event)
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === profileId && !candidate.general)
+  if (profileId !== null && !profile) throw new Error('Choose an open repository workspace')
+  const settings = value === null && profile ? undefined : validateTieredReview(value)
+  let previous: TieredReviewSettings | undefined
+  await persistReviewerSettings(null, () => {
+    if (profile) {
+      assertWorkspaceListed(profile)
+      previous = profile.tieredReview
+      if (settings) profile.tieredReview = settings
+      else delete profile.tieredReview
+      syncWorkspaceState()
+    } else {
+      previous = desktopConfig.tieredReview
+      desktopConfig.tieredReview = settings!
+    }
+  }, () => {
+    if (profile) {
+      if (previous) profile.tieredReview = previous
+      else delete profile.tieredReview
+      syncWorkspaceState()
+    } else if (previous) desktopConfig.tieredReview = previous
+  })
+  broadcastState()
+  return settingsSnapshot()
 })
 ipcMain.handle('desktop:followup-confirm-approval',async(event,id:unknown,shown:unknown):Promise<void>=>{
   assertTrustedIpcSender(event)
@@ -11906,7 +12024,7 @@ app.on('before-quit', (event) => {
     return
   }
   clearTimeout(updateQuitTimer)
-  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !usageService && !cliQuotaService && !projectToolService) return
+  if (managedTabs.size === 0 && tempReviewers.list().length === 0 && !tieredReviews.hasActive() && !usageService && !cliQuotaService && !projectToolService) return
   event.preventDefault()
   quittingAllSessions = true
   // Each stopped session's 'exit' handler persists its final resume id via
@@ -11916,7 +12034,7 @@ app.on('before-quit', (event) => {
   // before that last write actually lands on disk.
   const service = usageService
   const quotaService = cliQuotaService
-  void withShutdownDeadline(stopAllSessions()
+  void withShutdownDeadline(Promise.all([stopAllSessions(), tieredReviews.stop()])
     .then(() => configWriteQueue)
     .finally(async () => {
       usageService = null

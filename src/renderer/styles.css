@@ -1922,6 +1922,14 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .workflow-automations label, .workflow-followups label { display: block; margin: 6px 0; }
 .workflow-automations input, .workflow-automations select, .workflow-followups input:not([type=checkbox]) { display: block; width: 100%; min-width: 0; box-sizing: border-box; }
 .workflow-automations button, .workflow-followups button { white-space: normal; overflow-wrap: anywhere; }
+.workflow-review-start label { display: block; margin: 6px 0; }
+.workflow-review-start input:not([type=checkbox]), .workflow-review-start select {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.workflow-review-run { overflow-wrap: anywhere; }
 .needs-you-heading { width: 100%; text-align: left; font-weight: 600; }
 .needs-you ul { list-style: none; margin: 4px 0; padding: 0; }
 .needs-you li button { width: 100%; text-align: left; padding: 6px; border-radius: 4px; }

@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import test from 'node:test'
+import { normalizeDesktopConfig } from './desktop-config.js'
+import { resolveGitExecutable, GitRunner } from './git-runner.js'
+import { prepareTieredInput, readTieredRevision, reviewDiffLocations, sameTieredRevision } from './tiered-review-input.js'
+import { readTieredProviderResult } from './tiered-review-provider.js'
+import { DEFAULT_TIERED_REVIEW, tieredReviewPlan, validateTieredReview } from './tiered-review-settings.js'
+import { checkDecisions, groupFindings, parseFindings, ReviewSeatError, TieredReviews, type ReviewFinding, type ReviewInput, type TieredReviewView } from './tiered-review.js'
+
+const revision = {
+  repository: 'owner/project', number: 12, head: 'a'.repeat(40), headRef: 'change', base: 'b'.repeat(40), baseRef: 'main',
+}
+const diff = [
+  'diff --git a/src/main.ts b/src/main.ts', '--- a/src/main.ts', '+++ b/src/main.ts', '@@ -1,2 +1,2 @@',
+  ' import { validate } from "./helpers.js"', '-validate(value)', '+send(value)',
+].join('\n')
+const finding: ReviewFinding = {
+  path: 'src/main.ts', side: 'head', line: 2, severity: 'critical', description: 'The request no longer checks the input',
+  evidence: 'send receives the value before validation', relatedPaths: ['src/helpers.ts'], symbol: 'validate',
+}
+const reviewResponse = JSON.stringify({ findings: [finding] })
+const reviewers = ['one', 'two', 'three'].map(id => ({ id, cli: 'codex' as const, model: 'chosen' }))
+const settings = { ...DEFAULT_TIERED_REVIEW, tier: 'lite' as const, reviewers, concurrency: 2, quorum: 3 }
+const input = (dispose = async () => {}): ReviewInput => ({
+  revision, diff, locate: reviewDiffLocations(diff), dispose,
+  checkerContext: async () => ({ 'head:src/helpers.ts': 'export function validate(value: string) { return value.trim() }' }),
+})
+const url = 'https://github.com/owner/project/pull/12'
+const candidate = (views: TieredReviews): TieredReviewView => views.views()[0]!
+async function until(predicate: () => boolean): Promise<void> {
+  for (let index = 0; index < 100 && !predicate(); index++) await delay(5)
+  assert.ok(predicate(), 'the review should reach the expected state')
+}
+
+test('old desktop settings inherit Existing and tier assignments are independent of existing reviewer rows', () => {
+  const old = normalizeDesktopConfig({})
+  assert.equal(old.tieredReview.tier, 'existing')
+  const saved = normalizeDesktopConfig({ tieredReview: settings })
+  assert.deepEqual(saved.tieredReview.reviewers, reviewers)
+  assert.deepEqual(saved.reviewerEntries, old.reviewerEntries)
+  assert.throws(() => validateTieredReview({ ...settings, concurrency: 9 }), /concurrency/)
+  assert.throws(() => tieredReviewPlan({ ...settings, tier: 'max' }), /Assign a checker/)
+})
+
+test('only changed lines on the correct side are accepted and empty results are valid', () => {
+  assert.deepEqual(parseFindings(reviewResponse, input()), [finding])
+  assert.deepEqual(parseFindings('{"findings":[]}', input()), [])
+  for (const bad of [{ ...finding, line: 1 }, { ...finding, path: '../other' }, { ...finding, severity: 'unknown' }]) {
+    assert.throws(() => parseFindings(JSON.stringify({ findings: [bad] }), input()), /location|severity/)
+  }
+  assert.throws(() => parseFindings('{}', input()))
+})
+
+test('equivalent findings get one vote per reviewer and conflicting or minority critical findings are kept', () => {
+  const contrast: ReviewFinding = { ...finding, description: 'The request now checks the input', severity: 'medium' }
+  const groups = groupFindings([
+    { seat: 'one', findings: [finding, finding, contrast] },
+    { seat: 'two', findings: [{ ...finding, description: 'The request no longer checks the input.' }] },
+  ], 3)
+  assert.deepEqual(groups.map(group => [group.finding.severity, group.sources.length, group.quorum]), [
+    ['critical', 2, false], ['medium', 1, false],
+  ])
+})
+
+test('checker confirmation and rejection require a quote in pinned cross-file context', () => {
+  const groups = groupFindings([{ seat: 'one', findings: [finding] }], 1)
+  const context = { 'head:src/helpers.ts': 'return value.trim()' }
+  const answer = { id: 1, verdict: 'rejected', path: 'head:src/helpers.ts', quote: 'value.trim()', reason: 'The helper trims the validated value' }
+  assert.equal(checkDecisions(JSON.stringify({ decisions: [answer] }), groups, context).get(1)?.verdict, 'rejected')
+  assert.throws(() => checkDecisions(JSON.stringify({ decisions: [{ ...answer, quote: 'unknown()' }] }), groups, context), /pinned source/)
+  assert.throws(() => checkDecisions(JSON.stringify({ decisions: [{ ...answer, path: 'toString' }] }), groups, context), /pinned source/)
+})
+
+test('partial failures and a moved base leave observed findings visible', async () => {
+  let high = 0, active = 0, holdsFirstWave = false
+  const runs = new TieredReviews(() => 2, () => {})
+  runs.start('project', url, tieredReviewPlan(settings), {
+    prepare: async () => input(),
+    verify: async exact => sameTieredRevision(exact, { ...revision, base: 'c'.repeat(40) }),
+    async run(entry, _prompt, packet) {
+      assert.deepEqual(packet, { revision, diff })
+      high = Math.max(high, ++active)
+      await delay(11)
+      active--
+      if (entry.id === 'three') holdsFirstWave = high === 2 && runs.slots() === 2
+      if (entry.id === 'one') throw new ReviewSeatError('unavailable', 'Model unavailable')
+      return { message: entry.id === 'two' ? reviewResponse : '{missed' }
+    },
+  })
+  assert.throws(() => runs.start('project', url, tieredReviewPlan(settings), null!), /already running/)
+  await until(() => !runs.hasActive())
+  const result = candidate(runs)
+  assert.equal(high, 2)
+  assert.ok(holdsFirstWave)
+  assert.equal(result.freshness, 'stale')
+  assert.equal(result.degraded, true)
+  assert.match(result.detail!, /Quorum requires 3/)
+  assert.deepEqual(result.reviewers.map(seat => seat.state), ['unavailable', 'succeeded', 'invalid'])
+  assert.equal(result.findings[0]?.sources.length, 1)
+})
+
+test('shared admission rejects missing capacity and retains the reservation across the checker handoff', async () => {
+  const plan = tieredReviewPlan({ ...settings, tier: 'balanced', checker: { ...reviewers[0]!, id: 'verify' } })
+  let free = 1
+  const runs = new TieredReviews(() => free - runs.slots(), () => {})
+  assert.throws(() => runs.start('project', url, plan, null!), /1 are free/)
+  free = 2
+  let started = 0
+  runs.start('project', url, plan, {
+    prepare: async () => input(),
+    verify: async () => true,
+    async run(entry, _prompt, packet) {
+      if (entry.id !== 'verify') { started++; return { message: reviewResponse } }
+      assert.equal(started, reviewers.length)
+      assert.equal(runs.slots(), 2)
+      assert.ok('context' in packet)
+      return { message: '{"decisions":[{"id":1,"verdict":"confirmed","reason":"The caller must validate first","path":"head:src/helpers.ts","quote":"return value.trim()"}]}' }
+    },
+  })
+  await until(() => !runs.hasActive())
+  assert.equal(candidate(runs).findings[0]?.decision?.verdict, 'confirmed')
+  assert.equal(candidate(runs).freshness, 'current')
+})
+
+test('cancellation during preparation disposes an input that completed after cancellation', async () => {
+  let disposed = false
+  const runs = new TieredReviews(() => 2, () => {})
+  const id = runs.start('project', url, tieredReviewPlan(settings), {
+    async prepare() { await delay(10); return input(async () => { disposed = true }) },
+    verify: async () => { throw new Error('Should not verify') },
+    run: async () => { throw new Error('Should not start') },
+  })
+  runs.cancel(id)
+  await until(() => !runs.hasActive())
+  assert.equal(candidate(runs).phase, 'cancelled')
+  assert.ok(disposed)
+})
+
+test('checker cancellation retains findings and timeout stops queued seats', async () => {
+  const plan = tieredReviewPlan({ ...settings, tier: 'max', checker: { ...reviewers[0]!, id: 'verify' } })
+  const runs = new TieredReviews(() => 2, () => {})
+  const id = runs.start('project', url, plan, {
+    prepare: async () => input(),
+    verify: async () => true,
+    async run(entry, _prompt, _packet, signal) {
+      if (entry.id === 'verify') await delay(200, undefined, { signal })
+      return { message: reviewResponse }
+    },
+  })
+  await until(() => candidate(runs).checker?.state === 'running')
+  runs.cancel(id)
+  await until(() => !runs.hasActive())
+  assert.equal(candidate(runs).phase, 'cancelled')
+  assert.equal(candidate(runs).checker?.state, 'cancelled')
+  assert.equal(candidate(runs).findings[0]?.sources.length, 3)
+  const history = new TieredReviews(() => 1, () => {})
+  history.start('project', url, { ...plan, concurrency: 1, timeoutMs: 20 }, {
+    prepare: async () => input(),
+    verify: async () => true,
+    async run(_entry, _prompt, _packet, signal) {
+      await delay(200, undefined, { signal })
+      return { message: reviewResponse }
+    },
+  })
+  await until(() => !history.hasActive())
+  assert.equal(candidate(history).phase, 'timed-out')
+  assert.deepEqual(candidate(history).reviewers.map(seat => seat.state), ['timed-out', 'timed-out', 'timed-out'])
+})
+
+test('provider adapters only accept structured messages from completed turns and expose usage', () => {
+  const message = '{"findings":[]}'
+  assert.deepEqual(readTieredProviderResult('claude', JSON.stringify({
+    type: 'result', subtype: 'success', is_error: false, result: message, usage: { output_tokens: 12 }, total_cost_usd: 0.02,
+  })), { message, usage: { outputTokens: 12, costUsd: 0.02 } })
+  const codexMessage = { type: 'item.completed', item: { type: 'agent_message', text: message } }
+  assert.throws(() => readTieredProviderResult('codex', JSON.stringify(codexMessage)), /did not complete/)
+  assert.equal(readTieredProviderResult('codex', [codexMessage, { type: 'turn.completed' }].map(row => JSON.stringify(row)).join('\n')).message, message)
+  assert.equal(readTieredProviderResult('copilot', [
+    { type: 'assistant.message', data: { content: message } }, { type: 'session.idle' },
+  ].map(row => JSON.stringify(row)).join('\n')).message, message)
+})
+
+test('GitHub revision parsing requires the precise open PR and pins both refs', async () => {
+  const pull = { number: 12, state: 'open', user: { id: 8 },
+    head: { sha: revision.head, ref: revision.headRef, repo: { full_name: revision.repository } },
+    base: { sha: revision.base, ref: revision.baseRef, repo: { full_name: revision.repository } },
+  }
+  const api = async (path: string) => path === 'user' ? { id: 8 } : pull
+  assert.deepEqual(await readTieredRevision(api, url), revision)
+  assert.equal(sameTieredRevision(revision, { ...revision, baseRef: 'release' }), false)
+  assert.equal(await readTieredRevision(async () => ({ ...pull, state: 'closed' }), url), null)
+  assert.equal(await readTieredRevision(async () => ({ ...pull, head: { ...pull.head, repo: { full_name: 'fork/project' } } }), url), null)
+  await assert.rejects(readTieredRevision(async path => path === 'user' ? { id: 9 } : pull, url), /your own/)
+})
+
+test('isolated Git preparation uses the merge-base diff and reads pinned surrounding code', async t => {
+  const executable = await resolveGitExecutable()
+  if (!executable?.supported) return t.skip('Git is unavailable')
+  const root = await mkdtemp(join(tmpdir(), 'tiered-review-fixture-'))
+  const exec = (args: string[]) => execFileSync(executable.path, args, { cwd: root, encoding: 'utf8' }).trim()
+  try {
+    exec(['init', '-b', 'main', '--quiet'])
+    exec(['config', 'user.email', 'review@example.invalid'])
+    exec(['config', 'user.name', 'Test fixture'])
+    await writeFile(join(root, 'send.ts'), 'validate(value)\n')
+    await writeFile(join(root, 'helper.ts'), 'export function validate(value: string) { return value.trim() }\n')
+    exec(['add', '.'])
+    exec(['commit', '-qm', 'common parent'])
+    exec(['switch', '-qc', 'change'])
+    await writeFile(join(root, 'send.ts'), 'send(value)\n')
+    exec(['commit', '-qam', 'change'])
+    const head = exec(['rev-parse', 'HEAD'])
+    exec(['update-ref', 'refs/pull/12/head', head])
+    exec(['switch', '-q', 'main'])
+    await writeFile(join(root, 'base-only.txt'), 'base branch advances\n')
+    exec(['add', 'base-only.txt'])
+    exec(['commit', '-qm', 'base moves independently'])
+    const base = exec(['rev-parse', 'HEAD'])
+    const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(root, 'no-hooks') })
+    const signal = AbortSignal.timeout(25_000)
+    const prepared = await prepareTieredInput({ runner, root, origin: root, revision: { ...revision, head, base }, signal })
+    try {
+      assert.ok(prepared.locate('send.ts', 'head', 1))
+      assert.doesNotMatch(prepared.diff, /base-only/)
+      const groups = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, relatedPaths: [] }] }], 1)
+      const evidence = await prepared.checkerContext(groups, signal)
+      assert.match(evidence['head:helper.ts'] ?? '', /value\.trim/)
+    } finally { await prepared.dispose() }
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }
+})

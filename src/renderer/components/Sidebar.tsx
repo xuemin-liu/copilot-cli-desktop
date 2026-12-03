@@ -102,6 +102,8 @@ export interface SidebarProps {
   workflowDeliveries?: readonly WorkflowDelivery[]
   workflowDeliveryError?: string | null
   workflowTasks?: readonly WorkflowTask[]
+  tieredReviewDefault?: import('../../main/types.js').DesktopState['tieredReviewDefault']
+  tieredReviews?: import('../../main/types.js').DesktopState['tieredReviews']
   workflowError?: string | null
   profiles: WorkspaceProfile[]
   tabs: DesktopSessionTab[]
@@ -143,6 +145,7 @@ export function Sidebar({
   workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,
   workflowDeliveries = [], workflowDeliveryError,
   workflowTasks = [], workflowError,
+  tieredReviewDefault, tieredReviews = [],
   profiles,
   tabs,
   meetings = [],
@@ -664,7 +667,8 @@ export function Sidebar({
       </div>, document.body)}
 
       <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts)} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
-      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null} />}
+      {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
+        profiles={profiles} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
       {!collapsed && <WorkflowAutomations profiles={profiles} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
       {!collapsed && <DeliveryQueue deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
       {searchOpen && (

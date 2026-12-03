@@ -6,6 +6,8 @@ import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
 import type { MeetingView } from './meeting.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
+import type { TieredReviewSettings } from './tiered-review-settings.js'
+import type { TieredReviewView } from './tiered-review.js'
 import type { OtherCli, ReviewerCli } from './session-cli.js'
 import type { IncompatibleField, OtherCliConfig, PerCliConfig } from './agent-cli-settings.js'
 
@@ -75,6 +77,7 @@ export interface WorkspaceProfile {
   reviewerEntries?: ReviewerEntry[]
   /** The workspace's own reviewer list kept while the override is off. Absent: it never had one. */
   inactiveReviewerEntries?: ReviewerEntry[]
+  tieredReview?: TieredReviewSettings
   tabs: RestoredTab[]
   /** An empty workspace waits for an explicit session start, including after the last tab closes. Saved. */
   manualSessionStart?: true
@@ -306,6 +309,8 @@ export interface DesktopState {
   meetings?: MeetingView[]
   /** Temporary PR reviewer groups attached to host fix-pr sessions. Runtime-only. */
   tempReviewerGroups?: TempReviewerGroupView[]
+  tieredReviews?: TieredReviewView[]
+  tieredReviewDefault?: TieredReviewSettings
   /** Where outside agents reach the meeting tools over MCP; null when the port was taken. Runtime-only. */
   meetingToolsUrl?: string | null
   /** The tools listen on a port the OS picked because the usual one was taken; it can change when the desktop restarts. */

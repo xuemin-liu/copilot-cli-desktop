@@ -4,6 +4,7 @@ import type { PermissionPreset } from '../main/permission-presets.js'
 import type { ResumeMode } from '../main/resume-args.js'
 import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
+import type { ReviewTier, TieredReviewSettings } from '../main/tiered-review-settings.js'
 import type { SessionCli, SessionCliChoice } from '../main/session-cli.js'
 import type { PrWorkflowSkillName, SkillInsertDecision } from '../main/bundled-skills.js'
 import type { CliModelOption } from '../main/cli-model-catalog.js'
@@ -147,7 +148,8 @@ export interface CopilotDesktopBridge {
   confirmFollowupApproval(id:string,shown:import('../main/pr-loop-rules.js').ApprovalEvidence):Promise<void>
   extendFollowup(id:string):Promise<void>
   dismissPrPost(id:string):Promise<void>
-  startPrReview(url:string,consent:boolean):Promise<void>
+  startPrReview(url: string, consent: boolean, profileId?: string, tier?: ReviewTier): Promise<void>
+  cancelTieredReview(id: string): Promise<void>
   saveFollowupDefault(projectId:string,url:string,reviewers:string[],checks:boolean,completeOnMerge:boolean):Promise<void>
   removeFollowupDefault(projectId:string):Promise<void>
   pauseFollowup(id:string):Promise<void>
@@ -203,6 +205,7 @@ export interface CopilotDesktopBridge {
 }
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences {
+  tieredReview?: TieredReviewSettings
   copilotModelCatalogRevision: number
   launchAtLogin: boolean
   launchAtLoginAvailable: boolean
@@ -261,6 +264,7 @@ export interface CopilotDesktopSettingsBridge {
   get(): Promise<DesktopSettingsSnapshot>
   getModelCatalog(cli: SessionCli, reload: boolean): Promise<CliModelOption[]>
   updatePreferences(preferences: Partial<DesktopPreferences>): Promise<DesktopSettingsSnapshot>
+  saveTieredReview(profileId: string | null, settings: TieredReviewSettings | null): Promise<DesktopSettingsSnapshot>
   setLaunchAtLogin(enabled: boolean): Promise<DesktopSettingsSnapshot>
   clearSharedBrowserData(): Promise<void>
   clearBrowserHistory(): Promise<void>
