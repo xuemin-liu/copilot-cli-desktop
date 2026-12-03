@@ -8490,22 +8490,20 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     // Copilot resumes in the folder it last ran the session in while that folder exists: after a repair, move it to the
     // chosen folder for good. The move stays pending until Copilot's own record shows the chosen folder, and a Copilot
     // that cannot move a session is refused while the recorded folder exists elsewhere.
-    if (tab.moveOnResume && bestKnownStored) {
-      const recorded = await storedSessionCwd(copilotSessionRoot({ ...process.env, ...plan.env }), bestKnownSessionId!).catch(() => null)
-      if (recorded && (samePath(recorded, plan.cwd) || await sameFolderOnDisk(recorded, plan.cwd))) {
-        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
-          if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
-          const { moveOnResume: _moved, ...rest } = candidate
-          return rest
-        }) }
-        tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
-        syncTabState()
-      } else if (copilotCapabilities.changeDirectory) {
-        plan.changeDirectory = plan.cwd
-      } else if (recorded && await sessionFolderChecks.isDirectory(recorded)) {
+    // Decided for the session id that resumes: checked here, and again below if the running CLI switched sessions meanwhile.
+    const movePending = Boolean(tab.moveOnResume)
+    const sessionRoot = copilotSessionRoot({ ...process.env, ...plan.env })
+    const decideMove = async (sessionId: string): Promise<'done' | 'move' | 'falls-back'> => {
+      const recorded = await storedSessionCwd(sessionRoot, sessionId).catch(() => null)
+      if (recorded && (samePath(recorded, plan.cwd) || await sameFolderOnDisk(recorded, plan.cwd))) return 'done'
+      if (copilotCapabilities.changeDirectory) return 'move'
+      if (recorded && await sessionFolderChecks.isDirectory(recorded)) {
         throw new Error(`This Copilot version resumes the conversation in its recorded folder ${recorded} while that folder exists. Update Copilot, or remove or rename that folder, then restart the session.`)
       }
+      return 'falls-back'
     }
+    let moveDecision = movePending && bestKnownStored ? await decideMove(bestKnownSessionId!) : null
+    if (moveDecision === 'move') plan.changeDirectory = plan.cwd
     plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, plan.env, logBrowserError)
     plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
     const desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
@@ -8528,6 +8526,31 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
     noteTurn((turns) => turns.tabClosed(tabId))
     managed?.session.removeAllListeners()
+    if (movePending && resumeSessionId && resumeSessionId !== bestKnownSessionId) {
+      try {
+        moveDecision = await decideMove(resumeSessionId)
+      } catch (error) {
+        // The old process is already gone: the tab must not look alive.
+        managedTabs.delete(tabId)
+        tabsState = setTabStatus(tabsState, tabId, 'crashed')
+        tabsState = setTabProcessId(tabsState, tabId, null)
+        syncTabState()
+        broadcastState()
+        throw error
+      }
+      if (moveDecision === 'move') plan.changeDirectory = plan.cwd
+      else delete plan.changeDirectory
+    }
+    // Copilot already records the chosen folder for the session that resumes: the move is done.
+    if (resumeSessionId && moveDecision === 'done') {
+      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+        if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
+        const { moveOnResume: _moved, ...rest } = candidate
+        return rest
+      }) }
+      tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
+      syncTabState()
+    }
     // Capture the terminal size as the very last step before constructing
     // the replacement — no further awaits happen between this line and
     // `new PtySession(...)` below, so whatever size is current at this exact

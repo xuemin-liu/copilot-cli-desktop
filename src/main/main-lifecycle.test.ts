@@ -4620,6 +4620,54 @@ test('without -C, a moved session is not resumed while the folder Copilot record
   assert.ok(sameFolderText(started.cwd, renamed) && started.args.includes(`--resume=${sibling}`) && !started.args.includes('-C'), started.args.join(' '))
 }))
 
+test('a pending move is decided for the session that resumes, even when the running CLI switches sessions during the restart', async () => fixture(async (harness, directory) => {
+  const first = '6f6f6f6f-1111-4222-8333-444444444444'
+  const second = '7a7a7a7a-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Moved', lastSessionId: first, launchWorktree: false, moveOnResume: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  const old = join(directory, 'old-project')
+  const store = (id: string) => join(directory, 'session-state', id)
+  for (const id of [first, second]) {
+    await mkdir(store(id), { recursive: true })
+    await writeFile(join(store(id), 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: old } } })}\n`)
+    await writeFile(join(store(id), 'workspace.yaml'), `cwd: ${old}\n`)
+  }
+  harness.createTestWindow()
+  // The old folder is gone, so Copilot falls back to the folder it is started in, and the move stays pending.
+  await harness.restoreSaved()
+  const id = (await harness.request('desktop:get-state')).activeTabId!
+  assert.equal(harness.spawns.length, 1)
+  assert.ok(harness.spawns[0]!.args.includes(`--resume=${first}`), harness.spawns[0]!.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs[0]!.moveOnResume, true)
+  harness.configureBinding(id, 7700, [7700])
+  await writeFile(join(store(first), 'inuse.7700.lock'), '')
+  await harness.refreshRecords(id)
+  // Copilot has recorded the new folder for the first session; the second one still points at the old folder, which is back.
+  await writeFile(join(store(first), 'workspace.yaml'), `cwd: ${project}\n`)
+  await mkdir(old)
+  let release!: () => void
+  harness.blockSpawnPlan(new Promise<void>((done) => { release = done }))
+  const restarted = harness.request('desktop:restart-tab', id)
+  const refused = assert.rejects(async () => restarted, /resumes the conversation in its recorded folder/)
+  try {
+    // While the restart is planned, the running CLI switches to the second session (as a native /resume reports it).
+    await writeFile(join(store(second), 'inuse.7700.lock'), '')
+    await appendFile(join(store(second), 'events.jsonl'), `${JSON.stringify({ type: 'session.resume', data: { resumeTime: new Date().toISOString() } })}\n${JSON.stringify({ type: 'user.message', data: { content: 'next', interactionId: 'in-second' } })}\n`)
+    const switched = await harness.meetingCommand(id, 'start', second)
+    assert.equal(switched.ok, true, switched.message)
+    assert.equal((await harness.request('desktop:get-state')).tabs[0]!.lastSessionId, second)
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 1, 'the second session is not resumed in its old folder')
+  const after = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(after.moveOnResume, true, 'the move stays pending')
+  assert.notEqual(after.status, 'running')
+}))
+
 test('a session repaired to the project folder never starts in a new worktree, even where the project makes one for each session', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   profile.defaultResumeMode = 'new'

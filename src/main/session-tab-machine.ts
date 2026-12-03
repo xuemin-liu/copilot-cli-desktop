@@ -41,6 +41,8 @@ export interface NewTabInput {
   renamePending?: boolean
   /** Keep this saved tab dormant across cold starts until the person explicitly resumes it. */
   withholdAutoStart?: boolean
+  /** A folder repair still has to move this Copilot session to its folder on its next resume. */
+  moveOnResume?: boolean
   launchWorktree?: boolean
   launchWorktreePath?: string
   privateOverrides?: boolean
@@ -116,6 +118,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.autoTitle !== undefined ? { autoTitle: input.autoTitle } : {}),
     ...(input.renamePending ? { renamePending: true as const } : {}),
     ...(input.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
+    ...(input.moveOnResume ? { moveOnResume: true as const } : {}),
     ...(input.tempReviewer ? { tempReviewer: input.tempReviewer } : {}),
     ...(input.reviewer ? { reviewer: true as const } : {}),
   }
