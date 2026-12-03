@@ -4483,6 +4483,11 @@ test('a replacement workspace folder repairs every session of the workspace, kee
   assert.ok(started.args.includes(`--resume=${sessionId}`), started.args.join(' '))
   const moved = started.args.indexOf('-C')
   assert.ok(moved >= 0 && sameFolderText(started.args[moved + 1]!, renamed), `the session is moved to the new folder: ${started.args.join(' ')}`)
+  // Copilot reports the resume in the new folder: the tab follows it, not the folder the session started in.
+  await appendFile(join(directory, 'session-state', sessionId, 'events.jsonl'), `${JSON.stringify({ type: 'session.resume', data: { resumeTime: new Date().toISOString(), context: { cwd: renamed } } })}\n`)
+  started.emitData('ready\r\n')
+  await waitFor(async () => (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Stored')?.sessionCwd ?? null,
+    (cwd) => cwd !== null && sameFolderText(cwd, renamed), 'the tab shows the folder the session runs in')
 
   const state = await harness.request('desktop:get-state')
   assert.equal(state.profiles[0]!.id, profile.id, 'the workspace keeps its id')

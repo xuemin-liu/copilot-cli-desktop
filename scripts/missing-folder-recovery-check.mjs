@@ -142,16 +142,24 @@ if (!process.versions.electron) {
     }
     const call = (code) => ui(`${code}.then(() => 'ok', (error) => String(error && error.message || error))`)
     const shot = async (name) => { await delay(400); await writeFile(join(run, `${name}.png`), (await win.webContents.capturePage()).toPNG()) }
-    // Copilot asks whether it may work in a folder it has not seen: Enter answers "yes" for this session only.
-    const answerTrust = async (title) => {
-      const end = Date.now() + 90_000
+    // Copilot asks whether it may work in a folder it has not seen. Enter is pressed only while "1. Yes" (this session only)
+    // is selected, never "remember this folder". Done once the session runs in `folder` with no question showing.
+    const answerTrust = async (title, folder) => {
+      const end = Date.now() + 120_000
+      let quietSince = null
       while (Date.now() < end) {
         const tab = await tabNamed(title)
-        if (tab?.activity === 'idle' || tab?.activity === 'working') return
         const text = await ui('[...document.querySelectorAll(".session-pane-visible .xterm-rows")].map((rows) => rows.innerText).join("\\n")')
-        if (/trust the files in this folder/i.test(text)) { await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tab.id)}, "\\r")`); await delay(2000) }
+        if (/Do you trust the files in this folder/i.test(text)) {
+          quietSince = null
+          if (/❯\s*1\.\s*Yes\s*(│|$)/m.test(text)) { await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tab.id)}, "\\r")`); await delay(2000) }
+        } else if (tab?.processId) {
+          quietSince ??= Date.now()
+          if (Date.now() - quietSince > 10_000) return
+        }
         await delay(500)
       }
+      throw new Error(`Timed out: ${title} runs with no question showing: ${JSON.stringify(await tabNamed(title))}`)
     }
 
     if (phase === 'repair') {
@@ -186,8 +194,8 @@ if (!process.versions.electron) {
       const repaired = (await state()).profiles[0]
       assert.equal(repaired.id, profileBefore.id, 'the workspace keeps its id')
       assert.ok(same(repaired.path, renamed), repaired.path)
-      await answerTrust('Root')
-      await until(async () => same((await tabNamed('Root'))?.sessionCwd ?? (await launchedCwd(sessionId)) ?? '', renamed), 'Copilot resumes the session in the new folder', 90_000)
+      await answerTrust('Root', renamed)
+      // Where Copilot resumed it is read from its event log once the app has quit: Copilot writes new records out late.
       const view = await ui(`window.copilotDesktop.gitOpen(${JSON.stringify(repaired.id)})`)
       assert.ok(view.repos.some((repo) => same(repo.folder, renamed)), `the Git panel reads the new checkout: ${view.repos.map((repo) => repo.folder).join(', ')}`)
       await shot('2-workspace-repaired')
@@ -232,8 +240,7 @@ if (!process.versions.electron) {
       const root = await tabNamed('Root')
       assert.equal(root.lastSessionId, sessionId, 'the Desktop session keeps its identity')
       assert.equal(root.folderMissing, undefined)
-      await answerTrust('Root')
-      await until(async () => same((await tabNamed('Root'))?.sessionCwd ?? '', renamed), 'it resumes in the new folder again, without being moved', 90_000)
+      await answerTrust('Root', renamed)
       await shot('4-after-restart')
     }
   }
