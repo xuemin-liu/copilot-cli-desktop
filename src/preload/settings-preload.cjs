@@ -32,6 +32,7 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
   get: () => ipcRenderer.invoke('desktop-settings:get'),
   getModelCatalog: (cli, reload) => ipcRenderer.invoke('desktop-settings:model-catalog', cli, reload),
   updatePreferences: (preferences) => ipcRenderer.invoke('desktop-settings:update-preferences', preferences),
+  saveTieredReview: (profileId, settings) => ipcRenderer.invoke('desktop-settings:save-tiered-review', profileId, settings),
   setLaunchAtLogin: (enabled) => ipcRenderer.invoke('desktop-settings:set-launch-at-login', enabled),
   clearSharedBrowserData: () => ipcRenderer.invoke('desktop-settings:clear-shared-browser-data'),
   clearBrowserHistory: () => ipcRenderer.invoke('desktop-settings:clear-browser-history'),

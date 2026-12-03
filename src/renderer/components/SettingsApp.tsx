@@ -20,6 +20,7 @@ import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
+import { DEFAULT_TIERED_REVIEW, REVIEW_TIERS, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, tierDefaults, usesChecker, type ReviewTier, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
 import { errorMessage } from '../errors.js'
 import { matchesSearch, searchHits, searchTerms } from '../settings-search.js'
@@ -107,7 +108,7 @@ function acceptsNewModelEffort(
   return levels === undefined || levels.includes(effort)
 }
 
-function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inheritedModel, workspaceDefaults = false, onChange }: {
+function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inheritedModel, workspaceDefaults = false, explicit = false, onChange }: {
   label: string
   catalog: CliModelOption[] | undefined
   model: string
@@ -115,6 +116,7 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
   fallbackEfforts?: readonly string[]
   inheritedModel?: string | undefined
   workspaceDefaults?: boolean
+  explicit?: boolean
   onChange: (model: string, effort: string) => void
 }): JSX.Element {
   const [custom, setCustom] = useState(false)
@@ -132,10 +134,10 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
         setCustom(next === CUSTOM_MODEL)
         if (next !== CUSTOM_MODEL) chooseModel(next)
       }}>
-        <option value="">{workspaceDefaults ? (inheritedModel ? `Workspace default (${inheritedModel})` : 'Workspace default') : 'Use CLI default'}</option>
+        <option value="">{explicit ? 'Select a model' : workspaceDefaults ? (inheritedModel ? `Workspace default (${inheritedModel})` : 'Workspace default') : 'Use CLI default'}</option>
         {model && !selected && !custom && <option value={model}>{model} (saved)</option>}
-        {catalog?.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-        <option value={CUSTOM_MODEL}>Custom model…</option>
+        {catalog?.filter(entry => !explicit || entry.id !== 'auto').map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
+        {!explicit && <option value={CUSTOM_MODEL}>Custom model…</option>}
       </select>
       {!catalog?.length && <small role="status">{catalog ? 'Model list unavailable' : 'Loading models…'}</small>}
     </label>
@@ -164,13 +166,16 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
   </>
 }
 
-function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntries = 1, onChange }: {
+function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntries = 1, maxEntries = MAX_REVIEWER_ENTRIES, checker = false, explicit = false, onChange }: {
   entries: readonly ReviewerEntry[]
   catalogs: ModelCatalogs
   workspaceModels?: Readonly<Record<ReviewerCli, string>>
   disabled?: boolean
   /** The global list keeps at least one reviewer; a workspace's own list may be emptied. */
   minEntries?: number
+  maxEntries?: number
+  checker?: boolean
+  explicit?: boolean
   onChange: (entries: ReviewerEntry[]) => void
 }): JSX.Element {
   const update = (entry: ReviewerEntry): void => onChange(entries.map((other) => other.id === entry.id ? entry : other))
@@ -182,18 +187,18 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
     onChange(next)
   }
   return <>
-    <ul className="reviewer-settings-list" aria-label="Reviewers">
+    <ul className="reviewer-settings-list" aria-label={checker ? 'Checker' : 'Reviewers'}>
       {entries.map(({ id, cli, model, reasoningEffort }, index) => {
         const efforts = reviewerEfforts(cli)
         const effortError = reviewerModelEffortError(model ?? workspaceModels?.[cli], reasoningEffort, catalogs[cli])
         return (
           <li key={id}>
             <fieldset className="settings-form-grid" disabled={disabled}>
-              <legend>Reviewer {index + 1}</legend>
+              <legend>{checker ? 'Checker' : `Reviewer ${index + 1}`}</legend>
               <label>
                 CLI
                 <select value={cli} onChange={(event) => update({ id, cli: event.target.value as ReviewerCli })}>
-                  {SUPPORTED_REVIEWER_CLIS.map((option) => <option key={option} value={option}>{sessionCliLabel(option)}</option>)}
+                  {SUPPORTED_REVIEWER_CLIS.filter(option => !explicit || TIERED_REVIEW_CLIS.some(provider => provider === option) || option === cli).map((option) => <option key={option} value={option}>{sessionCliLabel(option)}</option>)}
                 </select>
               </label>
               <ModelFields
@@ -202,7 +207,8 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
                 catalog={catalogs[cli]}
                 model={model ?? ''}
                 inheritedModel={workspaceModels?.[cli]}
-                workspaceDefaults
+                workspaceDefaults={!explicit}
+                explicit={explicit}
                 {...(efforts.length ? { effort: reasoningEffort ?? '', fallbackEfforts: efforts } : {})}
                 onChange={(nextModel, effort) => update({
                   id, cli, ...(nextModel ? { model: nextModel } : {}), ...(effort ? { reasoningEffort: effort } : {}),
@@ -210,19 +216,69 @@ function ReviewerEditor({ entries, catalogs, workspaceModels, disabled, minEntri
               />
               {effortError && <p className="settings-grid-wide reviewer-settings-error" role="alert">{effortError}</p>}
               <div className="reviewer-settings-remove">
-                <button type="button" disabled={index === 0} aria-label={`Move reviewer ${index + 1} up`} onClick={() => move(index, -1)}>Move up</button>
-                <button type="button" disabled={index === entries.length - 1} aria-label={`Move reviewer ${index + 1} down`} onClick={() => move(index, 1)}>Move down</button>
-                <button type="button" disabled={entries.length <= minEntries} onClick={() => onChange(entries.filter((entry) => entry.id !== id))}>Remove reviewer</button>
+                {!checker && <><button type="button" disabled={index === 0} aria-label={`Move reviewer ${index + 1} up`} onClick={() => move(index, -1)}>Move up</button>
+                  <button type="button" disabled={index === entries.length - 1} aria-label={`Move reviewer ${index + 1} down`} onClick={() => move(index, 1)}>Move down</button></>}
+                <button type="button" disabled={entries.length <= minEntries} onClick={() => onChange(entries.filter((entry) => entry.id !== id))}>{checker ? 'Remove checker' : 'Remove reviewer'}</button>
               </div>
             </fieldset>
           </li>
         )
       })}
     </ul>
-    <button type="button" disabled={disabled || entries.length >= MAX_REVIEWER_ENTRIES} onClick={() => onChange([
-      ...entries, { id: crypto.randomUUID(), cli: 'copilot' },
-    ])}>Add reviewer</button>
+    <button type="button" disabled={disabled || entries.length >= maxEntries} onClick={() => onChange([
+      ...entries, { id: crypto.randomUUID(), cli: explicit ? 'codex' : 'copilot' },
+    ])}>{checker ? 'Assign checker' : 'Add reviewer'}</button>
   </>
+}
+
+function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSettingsSnapshot; catalogs: ModelCatalogs; save: Save }): JSX.Element {
+  const [scope, setScope] = useState('')
+  const [draft, setDraft] = useState<TieredReviewSettings | null>(null)
+  const [saving, setSaving] = useState(false)
+  const global = snapshot.tieredReview ?? DEFAULT_TIERED_REVIEW
+  const profile = snapshot.profiles.find(profile => !profile.general && profile.id === scope)
+  const current = draft ?? profile?.tieredReview ?? global
+  const inherited = Boolean(profile && !profile.tieredReview && !draft)
+  const defaults = tierDefaults(current.tier)
+  const update = (fields: Partial<TieredReviewSettings>) => setDraft({ ...current, ...fields })
+  const persist = (value: TieredReviewSettings | null): void => {
+    setSaving(true)
+    const operation = window.copilotDesktopSettings.saveTieredReview(profile?.id ?? null, value)
+      .then(result => { setDraft(null); return result })
+    void save(operation, 'PR review settings saved')
+      .finally(() => setSaving(false))
+  }
+  const numberField = (label: string, key: 'concurrency' | 'quorum' | 'timeoutMinutes', max: number, fallback: number) => (
+    <label>{label}<input type="number" min={1} max={max} step={1} value={current[key] ?? ''} placeholder={String(fallback)}
+      onChange={event => update({ [key]: event.target.value === '' ? null : Number(event.target.value) })} /></label>
+  )
+  return <fieldset className="settings-form-grid" disabled={saving}>
+    <legend>Manual PR review</legend>
+    <label>Settings for<select value={profile?.id ?? ''} onChange={event => { setScope(event.target.value); setDraft(null) }}>
+      <option value="">Desktop default</option>
+      {snapshot.profiles.filter(profile => !profile.general).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+    </select></label>
+    <label>Review tier<select value={current.tier} onChange={event => update({ tier: event.target.value as ReviewTier })}>
+      {REVIEW_TIERS.map(tier => <option key={tier} value={tier}>{REVIEW_TIER_LABEL[tier]}</option>)}
+    </select></label>
+    {inherited && <p className="settings-grid-wide">This workspace inherits the Desktop default. Save changes here to override it.</p>}
+    {current.tier === 'existing' ? <p className="settings-grid-wide">Run the existing review loop on GitHub.</p> : <>
+      <p className="settings-grid-wide">Suggested reviewer count is {defaults.seats}. Reviewers independently analyze the same diff. {usesChecker(current.tier) ? 'A checker verifies findings against the pinned source.' : 'Findings are grouped and counted against the quorum.'}</p>
+      {numberField('Concurrent reviewers', 'concurrency', MAX_REVIEWER_ENTRIES, defaults.seats)}
+      {current.tier === 'lite' && numberField('Votes required', 'quorum', MAX_REVIEWER_ENTRIES, defaults.quorum)}
+      {numberField('Total timeout (minutes)', 'timeoutMinutes', 60, defaults.timeoutMinutes)}
+      <div className="settings-grid-wide">
+        <ReviewerEditor explicit entries={current.reviewers} catalogs={catalogs} minEntries={0} onChange={reviewers => update({ reviewers })} />
+        {usesChecker(current.tier) && <ReviewerEditor explicit checker entries={current.checker ? [current.checker] : []}
+          catalogs={catalogs} minEntries={0} maxEntries={1} onChange={entries => update({ checker: entries[0] ?? null })} />}
+      </div>
+    </>}
+    <div className="settings-actions settings-grid-wide">
+      <button type="button" disabled={!draft} onClick={() => { if (draft) persist(draft) }}>Save PR review settings</button>
+      {draft && <button type="button" onClick={() => setDraft(null)}>Discard changes</button>}
+      {profile?.tieredReview && <button type="button" onClick={() => { setDraft(null); persist(null) }}>Use Desktop default</button>}
+    </div>
+  </fieldset>
 }
 
 function WorkspaceProfileEditor({
@@ -1185,6 +1241,7 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Reviewers</h2>
+        <TieredReviewEditor snapshot={snapshot} catalogs={modelCatalogs} save={save} />
         <p className="settings-disclaimer">Default reviewer list for meetings and pull requests. A workspace can set its own list.</p>
         <ReviewerEditor
           entries={reviewerDraft ?? snapshot.reviewerEntries}

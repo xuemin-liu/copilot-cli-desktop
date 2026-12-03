@@ -591,6 +591,8 @@ export function App(): JSX.Element {
         tabs={state.tabs}
         meetings={state.meetings ?? []}
         workflowTasks={state.workflowTasks ?? []}
+        tieredReviewDefault={state.tieredReviewDefault}
+        tieredReviews={state.tieredReviews}
         workflowFollowups={state.workflowFollowups ?? []}
         workflowPrPosts={state.workflowPrPosts ?? []}
         workflowPrPostsError={state.workflowPrPostsError ?? null}

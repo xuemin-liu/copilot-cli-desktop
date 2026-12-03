@@ -7,6 +7,7 @@ import { isPermissionPreset, type PermissionPreset } from './permission-presets.
 import { isSessionPermissionMode } from './permission-modes.js'
 import { isOtherCli, DEFAULT_REVIEWER_CLIS, type OtherCli } from './session-cli.js'
 import { normalizeReviewerEntries, workspaceReviewerFields, type ReviewerEntry } from './reviewer-settings.js'
+import { DEFAULT_TIERED_REVIEW, normalizeTieredReview, type TieredReviewSettings } from './tiered-review-settings.js'
 import { normalizeOtherCliConfig, normalizePerCliConfig, otherCliModelSelection } from './agent-cli-settings.js'
 import { isSideChatOtherCli } from './side-chat.js'
 import { isResumeMode, type ResumeMode } from './resume-args.js'
@@ -57,12 +58,18 @@ export interface DesktopConfig extends CliUpdatePreferences {
   reviewerAllowAll: boolean
   /** Ask before hidden reviewers start for a meeting or a pull request. Off (the default): they start at once, unless the pull request is not verified as the person's own, its repository has repo-local CLI/MCP configuration, or its changes could not be read. */
   reviewerStartPrompt: boolean
+  tieredReview: TieredReviewSettings
   /** From `minorFindingDeferralRounds` review rounds on, reviewers may record minor findings as follow-ups (off by default). */
   minorFindingDeferral: boolean
   minorFindingDeferralRounds: number
   /** Automatically collect live CLI usage/quotas, color close-to-limit session titles, and show details in the session three-dot menu. */
   showCliUsage: boolean
   provider: CopilotProviderConfig
+}
+
+function tieredProfileFields(value: unknown): { tieredReview?: TieredReviewSettings } {
+  const tieredReview = normalizeTieredReview(value)
+  return tieredReview ? { tieredReview } : {}
 }
 
 export type DesktopPreferences = CliUpdatePreferences & Pick<
@@ -172,6 +179,7 @@ export const DEFAULT_DESKTOP_CONFIG: DesktopConfig = {
   reviewerEntries: normalizeReviewerEntries(undefined, undefined, DEFAULT_REVIEWER_CLIS),
   reviewerAllowAll: true,
   reviewerStartPrompt: false,
+  tieredReview: DEFAULT_TIERED_REVIEW,
   minorFindingDeferral: false,
   minorFindingDeferralRounds: DEFAULT_MINOR_DEFERRAL_ROUNDS,
   showCliUsage: true,
@@ -436,6 +444,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
         launch: normalizeSessionLaunchConfig(profile.launch),
         ...otherCliProfileField(profile.otherCli),
         ...workspaceReviewerFields(profile),
+        ...tieredProfileFields(profile.tieredReview),
         tabs: readRestoredTabs(profile.tabs),
         ...(profile.manualSessionStart === true ? { manualSessionStart: true } : {}),
         ...(profile.general === true ? { general: true as const } : {}),
@@ -484,6 +493,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
     minorFindingDeferralRounds: isMinorDeferralRounds(value.minorFindingDeferralRounds) ? value.minorFindingDeferralRounds : DEFAULT_MINOR_DEFERRAL_ROUNDS,
     reviewerAllowAll: value.reviewerAllowAll !== false,
     reviewerStartPrompt: value.reviewerStartPrompt === true,
+    tieredReview: normalizeTieredReview(value.tieredReview) ?? DEFAULT_TIERED_REVIEW,
     showCliUsage: value.showCliUsage !== false,
     provider: normalizeProviderConfig(value.provider, reportMigration),
   }
