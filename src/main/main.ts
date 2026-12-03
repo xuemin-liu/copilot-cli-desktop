@@ -8496,6 +8496,9 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     const decideMove = async (sessionId: string): Promise<'done' | 'move' | 'falls-back'> => {
       const recorded = await storedSessionCwd(sessionRoot, sessionId).catch(() => null)
       if (recorded && (samePath(recorded, plan.cwd) || await sameFolderOnDisk(recorded, plan.cwd))) return 'done'
+      // A conversation Copilot runs in a surviving linked worktree of the project stays there, as it would without a repair:
+      // only the workspace folder itself moved.
+      if (recorded && await resolveLinkedWorktree(savedProfile.path, recorded).catch(() => null)) return 'done'
       if (copilotCapabilities.changeDirectory) return 'move'
       if (recorded && await sessionFolderChecks.isDirectory(recorded)) {
         throw new Error(`This Copilot version resumes the conversation in its recorded folder ${recorded} while that folder exists. Update Copilot, or remove or rename that folder, then restart the session.`)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { access, appendFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -4729,6 +4729,49 @@ test('a pending move is decided again when the old folder comes back while the r
   await refused
   assert.equal(harness.spawns.length, 1, 'the session is not resumed in its old folder')
 }))
+
+test('a workspace repair never moves a conversation Copilot runs in a surviving linked worktree of the project', async (t) => {
+  const git = await findGitForTests()
+  if (!git) return t.skip('Git unavailable')
+  await fixture(async (harness, directory) => {
+    const { execFileSync } = await import('node:child_process')
+    const globalConfig = join(directory, 'gitconfig')
+    writeFileSync(globalConfig, '[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n')
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: globalConfig, GIT_CONFIG_NOSYSTEM: '1' }
+    const run = (cwd: string, ...args: string[]): void => { execFileSync(git.path, args, { cwd, env, stdio: 'ignore' }) }
+    const inWorktree = randomSessionId()
+    const { project } = configureMovable(harness, directory, [
+      { title: 'Root', lastSessionId: null, launchWorktree: false, active: true },
+      // No worktree launch setting: Copilot's own record puts this conversation in a linked worktree.
+      { title: 'Feature', lastSessionId: inWorktree, launchWorktree: false },
+    ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+    await mkdir(project)
+    run(project, 'init', '-q')
+    writeFileSync(join(project, 'a.txt'), 'one\n')
+    run(project, 'add', '.')
+    run(project, 'commit', '-q', '-m', 'init')
+    const worktree = join(directory, 'project.worktrees', 'feature')
+    run(project, 'worktree', 'add', '-q', '-b', 'feature', worktree, 'HEAD')
+    await mkdir(join(directory, 'session-state', inWorktree), { recursive: true })
+    await writeFile(join(directory, 'session-state', inWorktree, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: inWorktree, startTime: new Date().toISOString(), context: { cwd: worktree } } })}\n`)
+    await writeFile(join(directory, 'session-state', inWorktree, 'workspace.yaml'), `cwd: ${worktree}\n`)
+    // The project is renamed and its worktree links repaired, as the recovery notice suggests.
+    const renamed = join(directory, 'renamed')
+    await rename(project, renamed)
+    run(renamed, 'worktree', 'repair', worktree)
+    harness.createTestWindow()
+    await harness.restoreSaved()
+    const tabs = (await harness.request('desktop:get-state')).tabs
+    harness.chooseFolder(renamed)
+    harness.answerMessageBoxes(0)
+    await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Root')!.id)
+    await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Feature')!.id)
+    const started = harness.spawns.at(-1)!
+    assert.ok(started.args.includes(`--resume=${inWorktree}`), started.args.join(' '))
+    assert.ok(!started.args.includes('-C'), `the conversation stays in its worktree: ${started.args.join(' ')}`)
+    assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Feature')?.moveOnResume, undefined, 'nothing left to move')
+  })
+})
 
 test('a worktree the desktop made that is removed while the running session stops is reported, not swapped for the project folder', async () => fixture(async (harness, directory) => {
   const id = '2f2f2f2f-1111-4222-8333-444444444444'
