@@ -4741,23 +4741,33 @@ test('a workspace repair never moves a conversation Copilot runs in a surviving 
     const run = (cwd: string, ...args: string[]): void => { execFileSync(git.path, args, { cwd, env, stdio: 'ignore' }) }
     const inWorktree = randomSessionId()
     const below = randomSessionId()
+    const throughLink = randomSessionId()
     const { project } = configureMovable(harness, directory, [
       { title: 'Root', lastSessionId: null, launchWorktree: false, active: true },
       // No worktree launch setting: Copilot's own record puts this conversation in a linked worktree.
       { title: 'Feature', lastSessionId: inWorktree, launchWorktree: false },
       // Recorded in a folder below that worktree's root.
       { title: 'Deeper', lastSessionId: below, launchWorktree: false },
-    ],{ changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+      // Recorded through a link to that worktree.
+      { title: 'Linked', lastSessionId: throughLink, launchWorktree: false },
+    ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
     await mkdir(project)
     run(project, 'init', '-q')
     writeFileSync(join(project, 'a.txt'), 'one\n')
     run(project, 'add', '.')
     run(project, 'commit', '-q', '-m', 'init')
+    // More worktrees than the picker lists, all sorted before the one the conversations run in.
+    for (let index = 0; index < 50; index++) {
+      const name = `a${String(index).padStart(2, '0')}`
+      run(project, 'worktree', 'add', '-q', '-b', name, join(directory, 'project.worktrees', name), 'HEAD')
+    }
     const worktree = join(directory, 'project.worktrees', 'feature')
     run(project, 'worktree', 'add', '-q', '-b', 'feature', worktree, 'HEAD')
     const subfolder = join(worktree, 'src')
     await mkdir(subfolder)
-    for (const [id, cwd] of [[inWorktree, worktree], [below, subfolder]] as const) {
+    const link = join(directory, 'link-to-feature')
+    await symlink(worktree, link, process.platform === 'win32' ? 'junction' : 'dir')
+    for (const [id, cwd] of [[inWorktree, worktree], [below, subfolder], [throughLink, link]] as const) {
       await mkdir(join(directory, 'session-state', id), { recursive: true })
       await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd } } })}\n`)
       await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${cwd}\n`)
@@ -4765,14 +4775,14 @@ test('a workspace repair never moves a conversation Copilot runs in a surviving 
     // The project is renamed and its worktree links repaired, as the recovery notice suggests.
     const renamed = join(directory, 'renamed')
     await rename(project, renamed)
-    run(renamed, 'worktree', 'repair', worktree)
+    run(renamed, 'worktree', 'repair')
     harness.createTestWindow()
     await harness.restoreSaved()
     const tabs = (await harness.request('desktop:get-state')).tabs
     harness.chooseFolder(renamed)
     harness.answerMessageBoxes(0)
     await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Root')!.id)
-    for (const [title, id] of [['Feature', inWorktree], ['Deeper', below]] as const) {
+    for (const [title, id] of [['Feature', inWorktree], ['Deeper', below], ['Linked', throughLink]] as const) {
       await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === title)!.id)
       const started = harness.spawns.at(-1)!
       assert.ok(started.args.includes(`--resume=${id}`), started.args.join(' '))
