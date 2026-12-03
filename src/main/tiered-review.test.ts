@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { normalizeDesktopConfig } from './desktop-config.js'
-import { resolveGitExecutable, GitRunner } from './git-runner.js'
+import { resolveGitExecutable, GitRunner, type GitRunOptions } from './git-runner.js'
 import { prepareTieredInput, readTieredRevision, reviewDiffLocations, sameTieredRevision } from './tiered-review-input.js'
 import { readTieredProviderResult, tieredProvider } from './tiered-review-provider.js'
 import { DEFAULT_TIERED_REVIEW, tieredReviewPlan, validateTieredReview } from './tiered-review-settings.js'
@@ -317,8 +317,14 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     exec(['config', 'user.name', 'Test fixture'])
     const tail = Array.from({ length: 500 }, (_, index) => `// fixture line ${index + 2}${index < 38 ? ' '+ 'x'.repeat(550) : ''}\n`).join('')
     await writeFile(join(root, 'send.ts'), 'validate(value)\n' + tail)
-    await writeFile(join(root, 'a-bundle.js'), 'const validateBundle = "' + 'x'.repeat(31_000) + '"\n')
-    await writeFile(join(root, 'helper.ts'), '// Unchanged helper setup\n'.repeat(400) + 'export function validate(value: string) { return value.trim() }\n')
+    for (let index = 0; index < 3; index++) {
+      await writeFile(join(root, `a-bundle-${index}.js`), 'const validateBundle = "' + 'x'.repeat(31_000) + '"\n')
+    }
+    for (let index = 0; index < 46; index++) {
+      await writeFile(join(root, `early-${String(index).padStart(2, '0')}.js`), '// validate only\n')
+    }
+    await writeFile(join(root, 'helper.ts'), '// Unchanged helper setup\n'.repeat(400) +
+      'export function validate(value: string | null) {\n  if (value === null) return ""\n  return value.trim()\n}\n')
     const huge = Array.from({ length: 3000 }, (_, index) => `// source line ${index + 1} ${'-'.repeat(90)}`)
     huge[2600] = 'const receipt = priorReceipt'
     await writeFile(join(root, 'huge.ts'), huge.join('\n'))
@@ -346,32 +352,49 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     exec(['add', 'base-only.txt'])
     exec(['commit', '-qm', 'base moves independently'])
     const base = exec(['rev-parse', 'HEAD'])
-    const runner = new GitRunner({ gitPath: executable.path, hooksDirectory: join(root, 'no-hooks') })
-    const signal = AbortSignal.timeout(25_000)
+    let simulateGrepFailure = false
+    class FixtureRunner extends GitRunner {
+      override run(options: GitRunOptions) {
+        if (options.args[0] === 'grep') {
+          assert.ok(!options.args.some(option => option.startsWith('--max-count')))
+          if (simulateGrepFailure) return Promise.resolve({
+            exitCode: 129, stdout: Buffer.alloc(0), stderr: 'grep failed', stdoutTruncated: false,
+            timedOut: false, cancelled: false, durationMs: 0,
+          })
+        }
+        return super.run(options)
+      }
+    }
+    const runner = new FixtureRunner({ gitPath: executable.path, hooksDirectory: join(root, 'no-hooks') })
+    const signal = AbortSignal.timeout(60_000)
     const prepared = await prepareTieredInput({ runner, root, origin: root, revision: { ...revision, head, base }, signal })
     try {
       assert.ok(prepared.locate('send.ts', 'head', 1))
       assert.doesNotMatch(prepared.diff, /base-only/)
-      const groups = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, relatedPaths: [] }] }], 1)
+      const groups = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, relatedPaths: ['helper.ts'] }] }], 1)
       const evidence = await prepared.checkerContext(groups, signal)
       assert.match(evidence['head:helper.ts'] ?? '', /value\.trim/)
+      assert.match(evidence['head:helper.ts'] ?? '', /if \(value === null\)/)
       assert.match(evidence['head:helper.ts (match line 401)'] ?? '', /function validate/)
-      assert.ok(!Object.hasOwn(evidence, 'head:a-bundle.js (match line 1)'))
+      assert.ok(!Object.keys(evidence).some(key => key.startsWith('head:a-bundle-')))
+      const unlisted = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'send.ts', line: 1, relatedPaths: [] }] }], 1)
+      const discovered = await prepared.checkerContext(unlisted, signal)
+      assert.match(discovered['head:helper.ts (match line 401)'] ?? '', /function validate/)
       const distant = groupFindings([{ seat: 'one', findings: [
-        { ...finding, path: 'send.ts', line: 40 }, { ...finding, path: 'send.ts', line: 390 },
+        { ...finding, path: 'send.ts', line: 40, symbol: '' }, { ...finding, path: 'send.ts', line: 390, symbol: '' },
       ] }], 1)
       const separate = await prepared.checkerContext(distant, signal)
       assert.ok(Object.values(separate).some(text => text.includes('// fixture line 40\n')))
       assert.ok(Object.values(separate).some(text => text.includes('// fixture line 390\n')))
-      const largeBlob = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'huge.ts', line: 2601, relatedPaths: [] }] }], 1)
+      const largeBlob = groupFindings([{ seat: 'one', findings: [{ ...finding, path: 'huge.ts', line: 2601, relatedPaths: [], symbol: '' }] }], 1)
       const fallback = await prepared.checkerContext(largeBlob, signal)
       const key = Object.keys(fallback).find(key => key.startsWith('head:huge.ts (diff lines '))
       assert.ok(key, 'the large pinned blob should still have citable lines from its hunk')
       assert.match(fallback[key] ?? '', /const receipt = await chargeAgain\(\)/)
       const crowded = groupFindings([{ seat: 'one', findings: [
-        ...anchors.map((line, index): ReviewFinding => ({ ...finding, path: 'wide.ts', line, severity: index ? 'low' : 'critical' })),
-        { ...finding, path: 'huge.ts', line: 2601 },
-        { ...finding, path: 'short.ts', line: 3 },
+        ...anchors.map((line, index): ReviewFinding => ({ ...finding, path: 'wide.ts', line, symbol: '', severity: index ? 'low' : 'critical' })),
+        { ...finding, path: 'huge.ts', line: 2601, symbol: '' },
+        { ...finding, path: 'short.ts', line: 3, symbol: '' },
       ] }], 1)
       const prioritized = await prepared.checkerContext(crowded, signal)
       assert.equal(prioritized['head:huge.ts (line 2601)'], 'const receipt = await chargeAgain()')
@@ -383,6 +406,11 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       }] }), [shortFinding], prioritized)
       assert.equal(decisions.decisions.get(shortFinding.id)?.verdict, 'confirmed')
       assert.ok(Object.values(prioritized).reduce((size, excerpt) => size + excerpt.length, 0) <= 95_000)
+      simulateGrepFailure = true
+      const warnings: string[] = []
+      const partial = await prepared.checkerContext(groups, signal, warning => warnings.push(warning))
+      assert.deepEqual(warnings, ['Related symbol lookup did not complete'])
+      assert.equal(partial['head:send.ts (line 1)'], 'send(value)')
     } finally { await prepared.dispose() }
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }
 })

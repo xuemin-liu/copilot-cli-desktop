@@ -78,7 +78,7 @@ export interface ReviewInput {
   revision: ReviewRevision
   diff: string
   locate(path: string, side: Side, line: number): boolean
-  checkerContext(findings: readonly ReviewFindingGroup[], signal: AbortSignal): Promise<Record<string, string>>
+  checkerContext(findings: readonly ReviewFindingGroup[], signal: AbortSignal, warn?: (message: string) => void): Promise<Record<string, string>>
   dispose(): Promise<void>
 }
 
@@ -353,7 +353,8 @@ export class TieredReviews {
         view.phase = 'checking'
         this.onChange()
         try {
-          const context = await input.checkerContext(view.findings, signal)
+          let contextWarning: string | undefined
+          const context = await input.checkerContext(view.findings, signal, warning => { contextWarning = warning })
           const checked = await seatRun(view.checker, plan.checker, CHECK_INSTRUCTION, { ...packet, context, findings: view.findings }, answer => checkDecisions(answer, view.findings, context))
           if (checked) {
             for (const group of view.findings) {
@@ -365,6 +366,10 @@ export class TieredReviews {
               view.degraded = true
             }
           } else view.degraded = true
+          if (contextWarning) {
+            view.checker.detail = [view.checker.detail, contextWarning].filter(Boolean).join('. ')
+            view.degraded = true
+          }
         } catch (error) {
           signal.throwIfAborted()
           view.degraded = true

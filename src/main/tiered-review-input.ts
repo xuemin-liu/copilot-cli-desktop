@@ -126,10 +126,17 @@ function patchAnchor(hunk: Map<number, string> | undefined, anchor: number) {
   return { start, end, excerpt }
 }
 
-async function findRelatedSource(runner: GitRunner, cwd: string, head: string, symbols: readonly string[], signal: AbortSignal) {
-  const paths = new Map<string, Array<{ line: number; source: string }>>()
-  if (!symbols.length) return paths
+async function findRelatedSource(options: {
+  runner: GitRunner; cwd: string; head: string; symbols: readonly string[]; preferred: ReadonlySet<string>
+  signal: AbortSignal; budget: number
+}) {
+  const { runner, cwd, head, symbols, preferred, signal } = options
+  const paths = new Map<string, number[]>()
+  const citations = new Map<string, string>()
+  if (!symbols.length) return { paths, citations, incomplete: false }
   let pending = '', longLine = false
+  let remainingBudget = options.budget
+  let currentPath = '', currentCount = 0
   const readMatch = (): void => {
     const [ref, number, source] = pending.split('\0', 3)
     pending = ''
@@ -138,18 +145,29 @@ async function findRelatedSource(runner: GitRunner, cwd: string, head: string, s
     const path = ref?.slice(head.length + 1) ?? ''
     const line = Number(number)
     if (!ref?.startsWith(head + ':') || !reviewPath(path) || !Number.isSafeInteger(line) || line < 1) return
-    const kept = paths.get(path)
-    if (!kept && paths.size >= 45) return
-    const matches = kept ?? []
-    if (matches.length >= 4 || matches.some(match => match.line === line)) return
-    matches.push({ line, source: complete ? source?.trim() ?? '' : '' })
-    paths.set(path, matches)
+    if (currentPath !== path) { currentPath = path; currentCount = 0 }
+    if (!complete || !source || currentCount >= 4) return
+    currentCount++
+    const lines = paths.get(path)
+    if (lines || paths.size < 45 || preferred.has(path)) {
+      const kept = lines ?? []
+      if (kept.length < 4 && !kept.includes(line)) {
+        kept.push(line)
+        paths.set(path, kept)
+      }
+    }
+    const snippet = source.trim()
+    const citation = `head:${path} (match line ${line})`
+    if (snippet && snippet.length <= remainingBudget && citations.size < 320 && !citations.has(citation)) {
+      citations.set(citation, snippet)
+      remainingBudget -= snippet.length
+    }
   }
-  await runner.run({
+  const result = await runner.run({
     cwd, signal, kind: 'read', captureStdout: false,
-    args: ['grep', '-I', '-n', '-z', '--max-count=4', '-F', ...symbols.flatMap(symbol => ['-e', symbol]), head, '--'],
-    // A minified or generated file can emit a very long line. Keep its location and
-    // continue streaming later paths without storing the rest of that line.
+    args: ['grep', '-I', '-n', '-z', '-F', ...symbols.flatMap(symbol => ['-e', symbol]), head, '--'],
+    // Minified or generated source can emit a very long line. Ignore that row
+    // and continue streaming, keeping short citations and file excerpts bounded separately.
     onOutput(stream, chunk) {
       if (stream !== 'stdout') return
       const pieces = chunk.split('\n')
@@ -162,7 +180,7 @@ async function findRelatedSource(runner: GitRunner, cwd: string, head: string, s
     },
   })
   signal.throwIfAborted()
-  return paths
+  return { paths, citations, incomplete: result.timedOut || (result.exitCode !== 0 && result.exitCode !== 1) }
 }
 
 export async function prepareTieredInput(options: {
@@ -195,7 +213,7 @@ export async function prepareTieredInput(options: {
     const patch = patchSource(diff)
     return {
       revision, diff, locate: (path, side, line) => patch[side].get(path)?.has(line) ?? false, dispose,
-      async checkerContext(groups, signal) {
+      async checkerContext(groups, signal, warn) {
         const context: Record<string, string> = Object.create(null) as Record<string, string>
         const candidates = new Set<string>()
         const anchored = new Map<string, number[]>()
@@ -218,17 +236,14 @@ export async function prepareTieredInput(options: {
           for (const path of finding.relatedPaths) candidates.add(path)
         }
         const symbols = [...new Set(groups.map(group => group.finding.symbol).filter(Boolean))].slice(0, 12)
-        const related = await findRelatedSource(runner, cwd, head, symbols, signal)
-        let matchBudget = Math.min(12_000, CONTEXT_LIMIT - size)
-        for (const [path, matches] of related) {
-          candidates.add(path)
-          for (const { line, source } of matches) {
-            if (!source || source.length > matchBudget) continue
-            context[`head:${path} (match line ${line})`] = source
-            size += source.length
-            matchBudget -= source.length
-          }
+        const related = await findRelatedSource({ runner, cwd, head, symbols, preferred: new Set([...candidates].slice(0, 45)),
+          signal, budget: Math.min(12_000, CONTEXT_LIMIT - size) })
+        if (related.incomplete) warn?.('Related symbol lookup did not complete')
+        for (const [key, source] of related.citations) {
+          context[key] = source
+          size += source.length
         }
+        for (const path of related.paths.keys()) candidates.add(path)
         const tree = await git(['ls-tree', '-r', '-z', '--name-only', head], signal, 180_000)
         if (gitSucceeded(tree)) for (const path of tree.stdout.toString('utf8').split('\0')) {
           if (reviewPath(path) && /(?:^|\/)(?:tsconfig[^/]*\.json|package\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/.test(path)) candidates.add(path)
@@ -236,7 +251,7 @@ export async function prepareTieredInput(options: {
         const sources = new Map(anchored)
         for (const path of candidates) {
           const key = `head:${path}`
-          sources.set(key, [...new Set([...(sources.get(key) ?? []), ...(related.get(path) ?? []).map(match => match.line)])])
+          sources.set(key, [...new Set([...(sources.get(key) ?? []), ...(related.paths.get(path) ?? [])])])
         }
         for (const [key, anchors] of [...sources].slice(0, 45)) {
           if (size >= CONTEXT_LIMIT) break
