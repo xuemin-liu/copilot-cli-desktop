@@ -8527,20 +8527,25 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
     noteTurn((turns) => turns.tabClosed(tabId))
     managed?.session.removeAllListeners()
-    // Decided again on the final record and folders: the session id, its record or the old folder may have changed while
-    // the old process stopped. The check before the stop only keeps a running session from being stopped for nothing.
-    if (movePending && resumeSessionId) {
-      try {
-        moveDecision = await decideMove(resumeSessionId)
-      } catch (error) {
-        // The old process is already gone: the tab must not look alive.
-        managedTabs.delete(tabId)
-        tabsState = setTabStatus(tabsState, tabId, 'crashed')
-        tabsState = setTabProcessId(tabsState, tabId, null)
-        syncTabState()
-        broadcastState()
-        throw error
+    // Checked again on the final record and folders: the session id, its record or its folders may have changed while the
+    // old process stopped. The checks before the stop only keep a running session from being stopped for nothing.
+    try {
+      const finalProblem = await tabFolderProblem(tab, savedProfile)
+      if (finalProblem) {
+        setFolderMissing(tabId, finalProblem)
+        throw new SessionFolderMissingError(finalProblem)
       }
+      if (movePending && resumeSessionId) moveDecision = await decideMove(resumeSessionId)
+    } catch (error) {
+      // The old process is already gone: the tab must not look alive.
+      managedTabs.delete(tabId)
+      tabsState = setTabStatus(tabsState, tabId, 'crashed')
+      tabsState = setTabProcessId(tabsState, tabId, null)
+      syncTabState()
+      broadcastState()
+      throw error
+    }
+    if (movePending && resumeSessionId) {
       if (moveDecision === 'move') plan.changeDirectory = plan.cwd
       else delete plan.changeDirectory
     }

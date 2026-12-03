@@ -4730,6 +4730,40 @@ test('a pending move is decided again when the old folder comes back while the r
   assert.equal(harness.spawns.length, 1, 'the session is not resumed in its old folder')
 }))
 
+test('a worktree the desktop made that is removed while the running session stops is reported, not swapped for the project folder', async () => fixture(async (harness, directory) => {
+  const id = '2f2f2f2f-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Made', lastSessionId: id, launchWorktree: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  const worktree = join(directory, 'project.worktrees', 'made')
+  await mkdir(worktree, { recursive: true })
+  await mkdir(join(directory, 'session-state', id), { recursive: true })
+  await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: worktree } } })}\n`)
+  await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${worktree}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(harness.spawns.length, 1)
+  let release!: () => void
+  let stopping!: () => void
+  const stopStarted = new Promise<void>((done) => { stopping = done })
+  harness.blockSessionStop(tab.id, new Promise<void>((done) => { release = done }), () => stopping())
+  const restarted = harness.request('desktop:restart-tab', tab.id)
+  const refused = assert.rejects(async () => restarted)
+  try {
+    await stopStarted
+    await rm(worktree, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 1, 'nothing starts in the project folder instead')
+  const after = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.deepEqual(after.folderMissing, { kind: 'folder', path: worktree, reason: 'missing', sessions: 1 })
+  assert.equal(after.lastSessionId, id, 'the session binding is kept')
+}))
+
 test('a session repaired to the project folder keeps its worktree binding when the project folder is gone by the write', async () => fixture(async (harness, directory) => {
   const gone = join(directory, 'gone-worktree')
   const { project } = configureMovable(harness, directory, [{ title: 'Gone', lastSessionId: null, launchWorktree: false, launchWorktreePath: gone }])
