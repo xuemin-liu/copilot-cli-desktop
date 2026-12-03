@@ -11,16 +11,18 @@ export interface SessionTerminalProps {
   focused?: boolean
   onRestart: () => void
   onShowLog: () => void
+  /** Picks a replacement for the session's missing folder. */
+  onChooseFolder?: (() => void) | undefined
 }
 
 /** A session's terminal with the notice that explains it when the session has no process. The terminal stays
  * mounted under the notice, so output from before the session stopped is kept. */
-export function SessionTerminal({ tab, active, focused = active, onRestart, onShowLog }: SessionTerminalProps): JSX.Element {
+export function SessionTerminal({ tab, active, focused = active, onRestart, onShowLog, onChooseFolder }: SessionTerminalProps): JSX.Element {
   const [hasText, setHasText] = useState(false)
   const notice = stoppedNoticeContent(tab) !== null && !(tab.status === 'starting' && hasText)
   return <div className={`session-terminal${notice && hasText ? ' session-terminal-with-bar' : ''}`}>
     <TerminalPane tabId={tab.id} active={active} focused={focused} sessionProcessId={tab.processId}
       stopped={sessionStopped(tab)} onHasTextChange={setHasText} />
-    <SessionStoppedNotice tab={tab} hasText={hasText} focused={active && focused} onRestart={onRestart} onShowLog={onShowLog} />
+    <SessionStoppedNotice tab={tab} hasText={hasText} focused={active && focused} onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
   </div>
 }

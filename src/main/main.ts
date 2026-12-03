@@ -209,7 +209,7 @@ import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
-import { listStoredSessions, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
+import { listStoredSessions, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
 import { isValidSessionId } from './session-id.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
@@ -233,8 +233,9 @@ import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
-import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree } from './git-discovery.js'
-import type { DesktopSessionTab, FanOutResult, SessionWorktreeInfo } from './types.js'
+import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
+import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
+import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
 import { realPathNative } from './real-path.js'
 import { loopbackPeerPid } from './loopback-peer.js'
 import { MeetingGrants, type GrantAnswer, type GrantQuestion } from './meeting-grants.js'
@@ -569,6 +570,8 @@ const managedTabs = new Map<string, ManagedTab>()
 // replacement process starts successfully, including across failed attempts.
 const profilesWithSessionTabs = new Set<string>()
 const unrestoredProfileTabs = new Map<string, RestoredTab[]>()
+/** Tabs whose folder was just repaired: their next Copilot resume moves the session to the new folder. */
+const repairedLaunches = new Set<string>()
 /** The one pending activity broadcast, for every tab: see `scheduleActivityBroadcast`. */
 let activityBroadcastTimer: NodeJS.Timeout | null = null
 /** Per dormant tab: the read of the folder its saved session started in, until it settles. Until then the tab may still
@@ -1926,6 +1929,12 @@ async function persistConfig(change?: () => void, onFailure?: () => void): Promi
  * when this runs.
  */
 function persistProfileTabs(): void {
+  writeProfileTabsIntoConfig()
+  void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
+}
+
+/** Copies the open tabs into their profiles' saved tabs, ready for the next config write. */
+function writeProfileTabsIntoConfig(): void {
   const rawActive = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
   const activeForPersist = rawActive?.tempReviewer
     ? (visibleSessionTabs(tabsState).main?.id ?? null)
@@ -1963,7 +1972,6 @@ function persistProfileTabs(): void {
         }
       }).concat(unrestoredProfileTabs.get(profile.id) ?? [])
   }
-  void persistConfig().catch((error) => void writeAppLog(`Failed to save session tabs: ${String(error)}`))
 }
 
 function loginItemOptions(): { path: string; args: string[] } {
@@ -2293,6 +2301,8 @@ interface SessionSpawnPlan {
   nameSession?: boolean
   /** A fresh launch takes this id instead of a new one: a session that was never stored keeps its id. */
   sessionId?: string
+  /** A resume moves the session to this folder (`-C`) instead of the one Copilot last ran it in: set after a repair. */
+  changeDirectory?: string
 }
 
 /**
@@ -2467,6 +2477,7 @@ function finalizeSessionArgs(
     // continue to work even if the CLI's default or saved setting is off.
     '--mouse=on',
     ...identity,
+    ...(plan.changeDirectory && !freshSession && !plan.connectSessionId ? ['-C', plan.changeDirectory] : []),
     ...plan.attachmentPaths.map((path) => `--attachment=${path}`),
     ...launchArgs.map((argument) => argument === '--worktree' && worktreeName ? `--worktree=${worktreeName}` : argument),
     ...(plan.connectSessionId
@@ -2865,6 +2876,7 @@ async function startSessionTab(
   onCreated: ((tabId: string) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
+  if (!sideOptions.reviewer) await requireWorkspaceFolder(profile)
   if (sideOptions.reviewer && (sideOptions.sideChat || sideOptions.cli || sideOptions.worktreePath || connectSessionId || attachmentPaths.length)) throw new Error('A review session takes no other session options')
   if (sideOptions.sideChat) profile = sideChatProfile(profile, copilotCapabilities)
   // An existing worktree: chosen now, it must still be one of the project's, or nothing starts.
@@ -3297,6 +3309,66 @@ function setOtherCliBlocked(tabId: string, fields: IncompatibleField[] | null): 
   broadcastState()
 }
 
+/** A saved session was not started because the folder it would start in is missing: it is never started elsewhere. */
+class SessionFolderMissingError extends Error {
+  constructor(readonly problem: SessionFolderMissing) { super(sessionFolderMissingMessage(problem)) }
+}
+
+function sessionFolderMissingMessage(problem: SessionFolderMissing): string {
+  const next = 'Restore it and use Check again, or choose a replacement folder.'
+  if (problem.kind === 'workspace') return `The workspace folder ${problem.path} no longer exists. ${next}`
+  if (problem.kind === 'folder') return `The folder this session last ran in, ${problem.path}, no longer exists. ${next}`
+  if (problem.reason === 'unusable') {
+    return `${problem.path} cannot be used as a worktree of this project${problem.issue ? ` (${problem.issue})` : ''}. If the project or the worktree moved, run "git worktree repair" in the project folder, then use Check again.`
+  }
+  return `This session's worktree folder ${problem.path} no longer exists. ${next}`
+}
+
+const sessionFolderChecks: ReplacementChecks = {
+  isDirectory: async (path) => { try { return (await stat(path)).isDirectory() } catch { return false } },
+  linkedWorktree: (projectPath, path) => resolveLinkedWorktree(projectPath, path),
+  worktreeIssue: async (path) => (await inspectSessionWorktree(path, () => true).catch(() => null))?.issue ?? null,
+  sameFolder: sameFolderOnDisk,
+}
+
+/** A new session starts only in a workspace folder that exists; it is never started somewhere else instead. */
+async function requireWorkspaceFolder(profile: WorkspaceProfile): Promise<void> {
+  if (await sessionFolderChecks.isDirectory(profile.path)) return
+  throw new Error(`The workspace folder ${profile.path} no longer exists. Restore it, or open one of this workspace's saved sessions to choose a replacement folder.`)
+}
+
+/** The saved sessions of a workspace, shown or not yet restored: a repair of its folder applies to all of them. */
+function savedSessionsIn(profileId: string): number {
+  return tabsState.tabs.filter((tab) => tab.workspaceProfileId === profileId && !tab.tempReviewer && !tab.reviewer && !tab.remote).length
+    + (unrestoredProfileTabs.get(profileId)?.length ?? 0)
+}
+
+/** Why this tab cannot start where it would start, or null when it can. Checked before a start stops anything. */
+async function tabFolderProblem(tab: DesktopSessionTab, profile: WorkspaceProfile): Promise<SessionFolderMissing | null> {
+  if (tab.remote) return null
+  // A worktree the desktop made is known only from where Copilot last ran the session.
+  const sessionId = managedTabs.get(tab.id)?.session.lastSessionId ?? tab.lastSessionId
+  const recordedCwd = !tab.cli && !tab.sideChat && tab.launchWorktree && !tab.launchWorktreePath && sessionId
+    ? await storedSessionCwd(copilotSessionRoot(process.env), sessionId).catch(() => null)
+    : null
+  return sessionFolderProblem({
+    profilePath: profile.path, launchWorktreePath: tab.launchWorktreePath, sideChat: Boolean(tab.sideChat), recordedCwd,
+    sessions: savedSessionsIn(profile.id),
+  }, sessionFolderChecks)
+}
+
+function setFolderMissing(tabId: string, problem: SessionFolderMissing | null): void {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+  if (!tab || (!problem && !tab.folderMissing)) return
+  tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+    if (candidate.id !== tabId) return candidate
+    const { folderMissing: _previous, ...rest } = candidate
+    return problem ? { ...rest, folderMissing: problem } : rest
+  }) }
+  syncTabState()
+  broadcastState()
+}
+
 /**
  * The environment of another CLI's processes. A side chat gets no PR workflow helpers: like a Copilot side chat, it only
  * reads and discusses.
@@ -3480,6 +3552,7 @@ async function startOtherCliTab(
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
   const side = options.side
+  await requireWorkspaceFolder(profile)
   // Snapshot the workspace's settings for this CLI now, so a later profile edit never changes how this tab relaunches.
   // A side chat keeps only its parent's model and effort.
   const otherCliConfig = side ? side.config : profile.otherCli?.[cli]
@@ -8200,6 +8273,11 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     const workspaceProfileId = tab.workspaceProfileId
     const savedProfile = desktopConfig.profiles.find((candidate) => candidate.id === workspaceProfileId)
     if (!savedProfile) throw new Error('This session\'s workspace profile no longer exists')
+    // A missing folder is never swapped for another one: the session stays where it is (a running process keeps
+    // running) and its tab offers Check again or a replacement folder.
+    const folderProblem = await tabFolderProblem(tab, savedProfile)
+    setFolderMissing(tabId, folderProblem)
+    if (folderProblem) throw new SessionFolderMissingError(folderProblem)
     if (tab.cli) {
       // Another CLI: the same program in the same folder, resuming its own session when it stored one.
       const cli = tab.cli
@@ -8213,8 +8291,12 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       if (resolution.version === null) throw new Error(resolution.error ?? `${sessionCliLabel(cli)} is not available`)
       const sideFolder = sideCli ? await otherCliSideChatFolder(savedProfile, tab.launchWorktreePath) : null
       const linked = !sideFolder && tab.launchWorktreePath ? await resolveLinkedWorktree(savedProfile.path, tab.launchWorktreePath) : null
-      const gone = !sideFolder && !linked && !!tab.launchWorktreePath
-      if (gone) void writeAppLog(`A session's worktree is no longer one of the project's; it restarts in the project folder: ${tab.launchWorktreePath}`).catch(() => {})
+      // Checked above; a worktree that stopped resolving since then is refused rather than swapped for the project folder.
+      if (!sideFolder && !linked && tab.launchWorktreePath) {
+        const problem: SessionFolderMissing = { kind: 'worktree', path: tab.launchWorktreePath, reason: 'unusable', sessions: 1 }
+        setFolderMissing(tabId, problem)
+        throw new SessionFolderMissingError(problem)
+      }
       const cwd = sideFolder?.cwd ?? linked?.root ?? savedProfile.path
       // Build the permission/model args from the tab's own saved snapshot (never the profile's current settings) and
       // check them against the resolved binary BEFORE stopping the live process, so a saved value this installation
@@ -8333,9 +8415,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       managedTabs.set(tabId, { session: replacement })
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId) return candidate
-        const { launchWorktreePath: _gone, ...rest } = candidate
-        return { ...rest, ...(gone || !candidate.launchWorktreePath ? {} : { launchWorktreePath: candidate.launchWorktreePath }),
-          activity: null, activityDetail: null, sessionCwd: null, worktree: null }
+        const { folderMissing: _found, ...rest } = candidate
+        return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
       }) }
       sessionWorktreeGitDirs.delete(tabId)
       tabsState = setTabStatus(tabsState, tabId, 'starting')
@@ -8399,8 +8480,15 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     // A session started in an existing worktree runs there again while it is still one of the project's worktrees.
     const existingWorktree = tab.launchWorktreePath && !tab.sideChat ? await resolveLinkedWorktree(savedProfile.path, tab.launchWorktreePath) : null
     if (existingWorktree) plan.cwd = existingWorktree.root
-    const worktreeGone = !existingWorktree && !!tab.launchWorktreePath && !tab.sideChat
-    if (worktreeGone) void writeAppLog(`A session's worktree is no longer one of the project's; it restarts in the project folder: ${tab.launchWorktreePath}`).catch(() => {})
+    // Checked above; a worktree that stopped resolving since then is refused rather than swapped for the project folder.
+    if (!existingWorktree && tab.launchWorktreePath && !tab.sideChat) {
+      const problem: SessionFolderMissing = { kind: 'worktree', path: tab.launchWorktreePath, reason: 'unusable', sessions: 1 }
+      setFolderMissing(tabId, problem)
+      throw new SessionFolderMissingError(problem)
+    }
+    // Copilot resumes in the folder it last ran the session in while that folder exists: after a repair, move it to the
+    // chosen folder for good.
+    if (repairedLaunches.has(tabId) && copilotCapabilities.changeDirectory) plan.changeDirectory = plan.cwd
     plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, plan.env, logBrowserError)
     plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
     const desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
@@ -8470,10 +8558,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     trackSessionName(tabId, { ...process.env, ...plan.env }, false)
     tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
       if (candidate.id !== tabId) return candidate
-      const { launchWorktreePath: _gone, ...rest } = candidate
-      // It runs in the project folder now, so it is no longer a session of that worktree.
-      return { ...rest, ...(worktreeGone || !candidate.launchWorktreePath ? {} : { launchWorktreePath: candidate.launchWorktreePath }),
-        activity: null, activityDetail: null, sessionCwd: null, worktree: null }
+      const { folderMissing: _found, ...rest } = candidate
+      return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
     }) }
     sessionCwdGenerations.set(tabId, (sessionCwdGenerations.get(tabId) ?? 0) + 1)
     sessionWorktreeGitDirs.delete(tabId)
@@ -8499,6 +8585,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       await projectTools().startBridge(tabId, tab.workspaceProfileId, browserSessionPaths(browserSessionRoot(), tabId).endpoint)
       if (desktopEnvironment) await desktopControl!.register(tabId)
       await session.start()
+      repairedLaunches.delete(tabId)
       scheduleCopilotResolutionRefresh()
     } catch (error) {
       await desktopControl?.unregister(tabId, 'Turned off: the session failed to start.')
@@ -8636,6 +8723,137 @@ async function useCliSettingsForTab(tabId: string, keys: string[]): Promise<Desk
   return restartSessionTab(tabId)
 }
 
+/** Folder repairs of one workspace run one at a time, so two dialogs open on sibling tabs cannot both commit. */
+const profileRepairs = new Map<string, Promise<unknown>>()
+function queueProfileRepair<T>(profileId: string, work: () => Promise<T>): Promise<T> {
+  const next = (profileRepairs.get(profileId) ?? Promise.resolve()).catch(() => {}).then(work)
+  profileRepairs.set(profileId, next)
+  void next.catch(() => {}).finally(() => { if (profileRepairs.get(profileId) === next) profileRepairs.delete(profileId) })
+  return next
+}
+
+/**
+ * The recovery for a tab whose folder is missing: the person picks a replacement folder and confirms what it changes, and
+ * only then is the binding changed and the tab started. A workspace folder is changed for every saved session of the
+ * workspace (which keeps its id, so its tabs, browser and tools stay with it); a worktree only for this session. Nothing is
+ * moved, created or removed, and a cancelled or refused choice changes nothing.
+ */
+async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Promise<DesktopState> {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+  if (!tab) throw new Error('This session tab no longer exists')
+  if (tab.remote || tab.tempReviewer || tab.reviewer) throw new Error('This session has no folder of its own to replace')
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId)
+  if (!profile) throw new Error('This session\'s workspace profile no longer exists')
+  if (configWritesBlocked) throw new Error('Settings cannot be saved right now, so the folder cannot be changed. Restart the app and try again.')
+  const problem = await tabFolderProblem(tab, profile)
+  setFolderMissing(tabId, problem)
+  // The folder is back: start the tab the usual way.
+  if (!problem) return restartSessionTab(tabId)
+  const oldPath = profile.path
+  const window = owner ?? mainWindow
+  const pickerOptions: Electron.OpenDialogOptions = {
+    title: problem.kind === 'workspace' ? `Choose the new folder of ${profile.name}` : 'Choose the folder this session runs in',
+    properties: ['openDirectory'],
+    defaultPath: await nearestExistingParent(problem.kind === 'workspace' ? problem.path : profile.path, sessionFolderChecks.isDirectory) ?? app.getPath('home'),
+  }
+  const picked = window ? await dialog.showOpenDialog(window, pickerOptions) : await dialog.showOpenDialog(pickerOptions)
+  const chosenRaw = picked.filePaths[0]
+  if (picked.canceled || !chosenRaw) return snapshot()
+  const chosen = resolve(chosenRaw)
+  const otherWorkspacePaths = (): string[] => desktopConfig.profiles.filter((candidate) => candidate.id !== profile.id).map((candidate) => candidate.path)
+  const choice = await validateReplacement(problem, chosen, { profilePath: profile.path, otherWorkspacePaths: otherWorkspacePaths() }, sessionFolderChecks)
+  if (!choice.ok) throw new Error(choice.error)
+  // Copilot resumes in the folder it last ran the session in while that folder exists; without -C it cannot be moved.
+  const launchFolder = choice.kind === 'workspace' ? (tab.launchWorktreePath ?? choice.path) : (choice.worktree ?? profile.path)
+  const copilotSession = !tab.cli && !tab.sideChat ? managedTabs.get(tabId)?.session.lastSessionId ?? tab.lastSessionId : null
+  if (copilotSession && !copilotCapabilities.changeDirectory) {
+    const recorded = await storedSessionCwd(copilotSessionRoot(process.env), copilotSession).catch(() => null)
+    if (recorded && await sessionFolderChecks.isDirectory(recorded) && !samePath(recorded, launchFolder) && !await sameFolderOnDisk(recorded, launchFolder)) {
+      throw new Error(`This Copilot version resumes the conversation in its recorded folder ${recorded} while that folder exists. Update Copilot, or fix that folder (for a worktree: "git worktree repair") and use Check again.`)
+    }
+  }
+  const worktreeHint = 'Linked worktrees still point at the old location: run "git worktree repair <worktree folders>" in the new folder, then use Check again on their sessions (or choose their new folders).'
+  const confirmation: Electron.MessageBoxOptions = choice.kind === 'workspace'
+    ? {
+        type: 'question', buttons: ['Use this folder', 'Cancel'], defaultId: 0, cancelId: 1, noLink: true,
+        title: 'Replace the workspace folder',
+        message: `Use ${choice.path} as the folder of ${profile.name}?`,
+        detail: `It replaces ${oldPath} for all ${problem.sessions} saved session${problem.sessions === 1 ? '' : 's'} of this workspace. Worktrees are not changed, and no files are moved. ${worktreeHint}`,
+      }
+    : {
+        type: 'question', buttons: ['Use this folder', 'Cancel'], defaultId: 0, cancelId: 1, noLink: true,
+        title: 'Replace this session\'s folder',
+        message: `Run "${tab.title}" in ${choice.worktree ?? `the project folder ${profile.path}`}?`,
+        detail: `It replaces ${problem.path} for this session only. The project folder and other worktrees are not changed, and no files are moved.`,
+      }
+  const answer = window ? await dialog.showMessageBox(window, confirmation) : await dialog.showMessageBox(confirmation)
+  if (answer.response !== 0) return snapshot()
+  await queueProfileRepair(profile.id, async () => {
+    // Everything may have changed while the dialogs were open: check it all again before changing anything.
+    const current = tabsState.tabs.find((candidate) => candidate.id === tabId)
+    if (!current) throw new Error('This session tab was closed while the dialog was open')
+    const currentProfile = desktopConfig.profiles.find((candidate) => candidate.id === current.workspaceProfileId)
+    if (!currentProfile || currentProfile.id !== profile.id || currentProfile.path !== oldPath) throw new Error('This workspace was changed while the dialog was open. Try again.')
+    const still = await tabFolderProblem(current, currentProfile)
+    if (!still || still.kind !== problem.kind || still.path !== problem.path) throw new Error('This session\'s folder changed while the dialog was open. Try again.')
+    const again = await validateReplacement(problem, chosen, { profilePath: currentProfile.path, otherWorkspacePaths: otherWorkspacePaths() }, sessionFolderChecks)
+    if (!again.ok) throw new Error(again.error)
+    if (configWritesBlocked) throw new Error('Settings cannot be saved right now, so the folder cannot be changed. Restart the app and try again.')
+    if (again.kind === 'workspace') {
+      const previous = { path: currentProfile.path, name: currentProfile.name }
+      await persistConfig(() => {
+        currentProfile.path = again.path
+        currentProfile.name = repairedWorkspaceName(previous.name, previous.path, again.path)
+      }, () => {
+        currentProfile.path = previous.path
+        currentProfile.name = previous.name
+      })
+      // A write that could not be made durable must not leave the repair in memory only.
+      if (configWritesBlocked) {
+        currentProfile.path = previous.path
+        currentProfile.name = previous.name
+        throw new Error('Settings cannot be saved right now, so the folder was not changed. Restart the app and try again.')
+      }
+      tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+        if (candidate.workspaceProfileId !== currentProfile.id || candidate.folderMissing?.kind !== 'workspace') return candidate
+        const { folderMissing: _repaired, ...rest } = candidate
+        return rest
+      }) }
+      syncWorkspaceState()
+      refreshMenus()
+      void writeAppLog(`Workspace ${currentProfile.id} folder replaced: ${previous.path} -> ${again.path}`).catch(() => {})
+    } else if (again.kind === 'worktree') {
+      const previousTab = { launchWorktree: current.launchWorktree, launchWorktreePath: current.launchWorktreePath }
+      const apply = (fields: { launchWorktree?: boolean | undefined; launchWorktreePath?: string | undefined }): void => {
+        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+          if (candidate.id !== tabId) return candidate
+          const { launchWorktree: _made, launchWorktreePath: _chosen, folderMissing: _missing, ...rest } = candidate
+          return { ...rest, ...(fields.launchWorktree !== undefined ? { launchWorktree: fields.launchWorktree } : {}),
+            ...(fields.launchWorktreePath ? { launchWorktreePath: fields.launchWorktreePath } : {}) }
+        }) }
+      }
+      // The session now runs in the folder chosen: it is no longer one the desktop made a worktree for.
+      apply(again.worktree ? { launchWorktreePath: again.worktree } : {})
+      const rollBack = (): void => { apply(previousTab); writeProfileTabsIntoConfig() }
+      try {
+        await persistConfig(() => writeProfileTabsIntoConfig(), rollBack)
+      } catch (error) {
+        rollBack()
+        throw error
+      }
+      if (configWritesBlocked) {
+        rollBack()
+        throw new Error('Settings cannot be saved right now, so the folder was not changed. Restart the app and try again.')
+      }
+      void writeAppLog(`Session ${tabId} folder replaced: ${problem.path} -> ${again.worktree ?? currentProfile.path}`).catch(() => {})
+    }
+    if (!current.cli && !current.sideChat) repairedLaunches.add(tabId)
+    syncTabState()
+    broadcastState()
+  })
+  return restartSessionTab(tabId)
+}
+
 function startDormantTab(tabId: string): Promise<void> {
   const pending = wakingTabs.get(tabId)
   if (pending) return pending
@@ -8647,6 +8865,8 @@ function startDormantTab(tabId: string): Promise<void> {
     // Saved settings the installed CLI cannot apply stopped it before any process started: it stays Not running, with
     // its notice naming the fields, rather than being shown as a session that stopped unexpectedly.
     if (error instanceof OtherCliSettingsError) return
+    // Likewise a missing folder: the tab stays Not running and offers Check again or a replacement folder.
+    if (error instanceof SessionFolderMissingError) return
     tabsState = setTabStatus(tabsState, tabId, 'crashed')
     syncTabState()
     broadcastState()
@@ -10302,6 +10522,11 @@ ipcMain.handle('desktop:restart-tab', (event, tabId: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
   return restartSessionTab(tabId)
+})
+ipcMain.handle('desktop:choose-tab-folder', (event, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof tabId !== 'string') throw new Error('Invalid session tab')
+  return chooseTabFolder(tabId, BrowserWindow.fromWebContents(event.sender))
 })
 ipcMain.handle('desktop:use-cli-settings', (event, tabId: unknown, keys: unknown) => {
   assertTrustedIpcSender(event)

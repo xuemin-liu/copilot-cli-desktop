@@ -670,3 +670,52 @@ test('a workspace dropped at the limit is reported, and the limit names what kee
   assert.equal(evicted.length, 1)
   assert.equal(config.profiles.length, MAX_PROFILES)
 })
+
+test('a repaired workspace keeps its id, is found by its new folder, and its old folder gets a new profile', () => {
+  const config: DesktopConfig = structuredClone(DEFAULT_DESKTOP_CONFIG)
+  const oldPath = fixturePath('work', 'old-name')
+  const newPath = fixturePath('work', 'new-name')
+  const repaired = activateWorkspaceProfile(config, oldPath)
+  const id = repaired.id
+  assert.equal(id, workspaceProfileId(oldPath))
+  repaired.path = newPath
+
+  // Opening the new folder reuses the repaired profile instead of listing it twice.
+  assert.equal(activateWorkspaceProfile(config, newPath).id, id)
+  assert.equal(config.profiles.length, 1)
+  // Opening the old folder again makes a separate profile, with an id of its own.
+  const recreated = activateWorkspaceProfile(config, oldPath)
+  assert.notEqual(recreated.id, id)
+  assert.equal(config.profiles.length, 2)
+  assert.equal(new Set(config.profiles.map((profile) => profile.id)).size, 2)
+  assert.equal(activateWorkspaceProfile(config, newPath).id, id)
+  assert.equal(config.profiles.length, 2)
+
+  // The ids survive a save and a load.
+  const loaded = normalizeDesktopConfig(JSON.parse(JSON.stringify(config)))
+  assert.deepEqual(loaded.profiles.map((profile) => [profile.id, profile.path]), config.profiles.map((profile) => [profile.id, profile.path]))
+})
+
+test('a stored profile id is kept only when valid and unused; a repeated folder is dropped', () => {
+  const a = fixturePath('work', 'a')
+  const b = fixturePath('work', 'b')
+  const c = fixturePath('work', 'c')
+  const loaded = normalizeDesktopConfig({ profiles: [
+    // b keeps the id a's folder would have, as a profile repaired from a to b does.
+    { id: workspaceProfileId(a), path: b },
+    // a's own id is taken, so it gets the next one derived from its folder.
+    { id: workspaceProfileId(a), path: a },
+    { id: 'NOT-AN-ID', path: c },
+    // The same folder spelled in another case is the same workspace.
+    { id: '0123456789abcdef', path: b.toUpperCase() },
+  ] })
+  assert.equal(loaded.profiles.length, 3)
+  const [first, second, third] = loaded.profiles
+  assert.equal(first!.id, workspaceProfileId(a))
+  assert.equal(first!.path, b)
+  assert.notEqual(second!.id, workspaceProfileId(a))
+  assert.match(second!.id, /^[0-9a-f]{16}$/)
+  assert.equal(third!.id, workspaceProfileId(c))
+  // Loading again gives the same ids: the fallback is deterministic.
+  assert.deepEqual(normalizeDesktopConfig(JSON.parse(JSON.stringify(loaded))).profiles.map((profile) => profile.id), loaded.profiles.map((profile) => profile.id))
+})

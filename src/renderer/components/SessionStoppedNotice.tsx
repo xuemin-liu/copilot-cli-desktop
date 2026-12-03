@@ -1,16 +1,45 @@
 import { useEffect, useRef } from 'react'
 import type { JSX } from 'react'
-import type { DesktopSessionTab } from '../../main/types.js'
+import type { DesktopSessionTab, SessionFolderMissing } from '../../main/types.js'
 
 export interface StoppedNoticeContent {
   heading: string
   text: string | null
   /** The label of the button that starts the session again, or null where it cannot be started from here. */
   action: string | null
+  /** The label of the button that picks a replacement for a missing folder. */
+  chooseFolder?: string
   showLog: boolean
 }
 
-type NoticeTab = Pick<DesktopSessionTab, 'status' | 'remote' | 'tempReviewer' | 'reviewer'>
+type NoticeTab = Pick<DesktopSessionTab, 'status' | 'remote' | 'tempReviewer' | 'reviewer'> & Partial<Pick<DesktopSessionTab, 'folderMissing'>>
+
+/** What a tab says when the folder it would start in is missing: Check again once it is back, or replace it, and what a
+ * replacement changes. The session is never started in another folder by itself. */
+export function folderMissingContent(problem: SessionFolderMissing): StoppedNoticeContent {
+  const scope = problem.kind === 'workspace'
+    ? `Choosing a replacement changes this workspace's folder for ${problem.sessions === 1 ? 'its saved session' : `all ${problem.sessions} of its saved sessions`}. Worktrees are not changed.`
+    : 'Choosing a replacement changes only this session. The project folder and other worktrees are not changed.'
+  const buttons = { action: 'Check again', chooseFolder: 'Choose replacement folder…', showLog: false }
+  if (problem.kind === 'workspace') {
+    return { heading: 'This session\'s workspace folder is missing', text: `${problem.path} no longer exists. Restore it and use Check again, or choose its new location. ${scope}`, ...buttons }
+  }
+  if (problem.kind === 'folder') {
+    return { heading: 'The folder this session last ran in is missing', text: `${problem.path} no longer exists. Restore it and use Check again, or choose the project folder or one of its worktrees. ${scope}`, ...buttons }
+  }
+  if (problem.reason === 'unusable') {
+    return {
+      heading: 'This session\'s folder cannot be used as a worktree of this project',
+      text: `${problem.path}${problem.issue ? ` (${problem.issue})` : ''}. If the project or the worktree moved, run "git worktree repair" in the project folder, then use Check again. ${scope}`,
+      ...buttons,
+    }
+  }
+  return {
+    heading: 'This session\'s worktree folder is missing',
+    text: `${problem.path} no longer exists. If the worktree moved, run "git worktree repair <its new folder>" in the project folder, then choose its new folder; if it was removed, choose the project folder or another worktree. ${scope}`,
+    ...buttons,
+  }
+}
 
 /** A session without a process: its terminal takes no input until it is resumed or restarted. */
 export function sessionStopped(tab: NoticeTab): boolean {
@@ -40,6 +69,7 @@ export function stoppedNoticeContent(tab: NoticeTab): StoppedNoticeContent | nul
       showLog: tab.status === 'crashed',
     }
   }
+  if (tab.folderMissing) return folderMissingContent(tab.folderMissing)
   if (tab.status === 'dormant') return { heading: 'This session is not running', text: 'Resume to start it again.', action: 'Resume session', showLog: false }
   if (tab.status === 'crashed') return { heading: 'This session stopped unexpectedly', text: 'Restart to start it again.', action: 'Restart session', showLog: true }
   return { heading: 'This session has ended', text: 'Restart to start it again.', action: 'Restart session', showLog: false }
@@ -53,9 +83,11 @@ export interface SessionStoppedNoticeProps {
   focused: boolean
   onRestart: () => void
   onShowLog: () => void
+  /** Picks a replacement for a missing folder; without it, the notice offers only Check again. */
+  onChooseFolder?: (() => void) | undefined
 }
 
-export function SessionStoppedNotice({ tab, hasText, focused, onRestart, onShowLog }: SessionStoppedNoticeProps): JSX.Element | null {
+export function SessionStoppedNotice({ tab, hasText, focused, onRestart, onShowLog, onChooseFolder }: SessionStoppedNoticeProps): JSX.Element | null {
   const content = stoppedNoticeContent(tab)
   const rootRef = useRef<HTMLDivElement | null>(null)
   const buttonRef = useRef<HTMLButtonElement | null>(null)
@@ -74,8 +106,10 @@ export function SessionStoppedNotice({ tab, hasText, focused, onRestart, onShowL
   }, [focused, action])
   // A session that is starting says so only over an empty terminal; a bar would resize a restarting one twice.
   if (!content || (tab.status === 'starting' && hasText)) return null
-  const buttons = (content.action || content.showLog) && <div className="session-stopped-actions">
+  const chooseFolder = content.chooseFolder && onChooseFolder ? content.chooseFolder : null
+  const buttons = (content.action || content.showLog || chooseFolder) && <div className="session-stopped-actions">
     {content.action && <button ref={buttonRef} type="button" className="primary-button" onClick={onRestart}>{content.action}</button>}
+    {chooseFolder && <button type="button" onClick={onChooseFolder}>{chooseFolder}</button>}
     {content.showLog && <button type="button" onClick={onShowLog}>Show log</button>}
   </div>
   return <div ref={rootRef} className={`session-stopped-notice ${hasText ? 'session-stopped-bar' : 'session-stopped-overlay'}`} role="status">

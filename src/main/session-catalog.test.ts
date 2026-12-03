@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MAX_PROMPT_CHARS, listStoredSessions, promptText, promptsIn, type SessionCatalogCache } from './session-catalog.js'
+import { MAX_PROMPT_CHARS, listStoredSessions, promptText, promptsIn, storedSessionCwd, type SessionCatalogCache } from './session-catalog.js'
 
 const ids = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333', '44444444-4444-4444-8444-444444444444']
 const prompt = (content: string): string => JSON.stringify({ type: 'user.message', data: { content } })
@@ -87,3 +87,15 @@ test('prompts are shown as one bounded line without control characters, and cut 
   assert.deepEqual(promptsIn(`${prompt('kept')}\n{"type":"user.message","data":{"content":"cut off`), ['kept'])
   assert.deepEqual(promptsIn(JSON.stringify({ type: 'assistant.message', data: { content: 'mentions "user.message"' } })), [])
 })
+
+test('the folder Copilot resumes a session in is the latest one it keeps, else where the session started', async () => store(async (root) => {
+  const moved = '11111111-1111-4111-8111-111111111111'
+  const started = '22222222-2222-4222-8222-222222222222'
+  const start = (cwd: string): string => JSON.stringify({ type: 'session.start', data: { startTime: '2026-12-01T00:00:00.000Z', context: { cwd } } })
+  await session(root, moved, [start('/work/old')], 'cwd: /work/new\nname: x\n')
+  await session(root, started, [start('/work/first')])
+  assert.equal(await storedSessionCwd(root, moved), '/work/new')
+  assert.equal(await storedSessionCwd(root, started), '/work/first')
+  assert.equal(await storedSessionCwd(root, '33333333-3333-4333-8333-333333333333'), null)
+  assert.equal(await storedSessionCwd(root, '../escape'), null)
+}))

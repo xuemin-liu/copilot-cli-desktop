@@ -10,7 +10,7 @@ import test from 'node:test'
 import { build } from 'esbuild'
 import { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, type DesktopConfig } from './desktop-config.js'
 import { EMPTY_COPILOT_CAPABILITIES, type CopilotCapabilities } from './copilot-command.js'
-import type { DesktopState, SessionHistoryEntry, WorkspaceProfile } from './types.js'
+import type { DesktopState, RestoredTab, SessionHistoryEntry, WorkspaceProfile } from './types.js'
 import { MigrationService } from './migration-service.js'
 import { readMigrationArchive, writeMigrationArchive } from './migration-archive.js'
 import { fileEntry } from './migration-inventory.js'
@@ -4356,7 +4356,7 @@ test('a chosen worktree stays valid when more worktrees than the start-in list s
   })
 })
 
-test('a restored tab starts in its existing worktree, or in the project folder once that worktree is gone', async () => fixture(async (harness, directory) => {
+test('a restored tab whose worktree is gone is not started elsewhere, keeps its binding, and a replacement changes only that session', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   profile.defaultResumeMode = 'new'
   const feature = await linkedWorktree(directory, 'feature', 'feature')
@@ -4367,15 +4367,184 @@ test('a restored tab starts in its existing worktree, or in the project folder o
     { title: 'Gone', lastSessionId: null, launchWorktree: false, launchWorktreePath: gone },
   ]
   harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, capabilities)
+  harness.createTestWindow()
   await harness.restoreSaved()
-  // The last saved tab is shown, so it starts first; the other starts when it is resumed.
-  assert.ok(sameFolderText(harness.spawns[0]!.cwd, directory), `a worktree that is gone falls back to the project: ${harness.spawns[0]!.cwd}`)
+  // The shown tab would have started first: it is not started in the project folder instead.
+  assert.equal(harness.spawns.length, 0)
+  let goneTab = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Gone')!
+  assert.equal(goneTab.status, 'dormant')
+  assert.ok(sameFolderText(goneTab.launchWorktreePath ?? '', gone), 'the saved binding is kept')
+  assert.equal(goneTab.folderMissing?.kind, 'worktree')
+  assert.equal(goneTab.folderMissing?.reason, 'unusable')
+  // Check again refuses the same way, and nothing starts.
+  await assert.rejects(async () => harness.request('desktop:restart-tab', goneTab.id), /cannot be used as a worktree of this project/)
+  assert.equal(harness.spawns.length, 0)
   const featureTab = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Feature')!
   await harness.request('desktop:restart-tab', featureTab.id)
+  assert.ok(sameFolderText(harness.spawns[0]!.cwd, feature), harness.spawns[0]!.cwd)
+
+  // A folder that is not a worktree of the project is refused; a cancelled confirmation changes nothing.
+  await mkdir(join(directory, 'plain'))
+  harness.chooseFolder(join(directory, 'plain'))
+  await assert.rejects(async () => harness.request('desktop:choose-tab-folder', goneTab.id), /cannot be used as a worktree of this project/)
+  harness.chooseFolder(feature)
+  const cancelled = harness.answerMessageBoxes(1)
+  await harness.request('desktop:choose-tab-folder', goneTab.id)
+  assert.equal(cancelled.length, 1)
+  assert.match(cancelled[0]!.detail, /for this session only/)
+  goneTab = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Gone')!
+  assert.ok(sameFolderText(goneTab.launchWorktreePath ?? '', gone), 'a cancelled choice keeps the binding')
+  assert.equal(harness.spawns.length, 1)
+
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', goneTab.id)
   assert.equal(harness.spawns.length, 2)
-  assert.ok(sameFolderText(harness.spawns[1]!.cwd, feature), harness.spawns[1]!.cwd)
+  assert.ok(sameFolderText(harness.spawns[1]!.cwd, feature), `it starts in the chosen worktree: ${harness.spawns[1]!.cwd}`)
   const tabs = (await harness.request('desktop:get-state')).tabs
-  assert.equal(tabs.find((tab) => tab.title === 'Gone')?.launchWorktreePath, undefined)
+  goneTab = tabs.find((tab) => tab.title === 'Gone')!
+  assert.ok(sameFolderText(goneTab.launchWorktreePath ?? '', feature))
+  assert.equal(goneTab.folderMissing, undefined)
+  assert.ok(sameFolderText(tabs.find((tab) => tab.title === 'Feature')!.launchWorktreePath ?? '', feature), 'the sibling is unchanged')
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(saved.profiles[0]!.path, directory), 'the project folder is unchanged')
+  assert.ok(sameFolderText(saved.profiles[0]!.tabs.find((entry) => entry.title === 'Gone')?.launchWorktreePath ?? '', feature))
+}))
+
+/** A workspace whose folder is `project` inside the fixture, which the test removes and restores. */
+function configureMovable(harness: Harness, directory: string, tabs: RestoredTab[], extra: Partial<typeof EMPTY_COPILOT_CAPABILITIES> = {}) {
+  const project = join(directory, 'project')
+  const profile = createWorkspaceProfile(project, 'default')
+  profile.defaultResumeMode = 'new'
+  profile.tabs = tabs
+  const capabilities = { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
+    supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export'], ...extra }
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id }, capabilities)
+  return { project, profile }
+}
+
+test('a workspace whose folder is missing starts nothing, and Check again starts it once the folder is back without changing settings', async () => fixture(async (harness, directory) => {
+  const { project, profile } = configureMovable(harness, directory, [
+    { title: 'One', lastSessionId: null, launchWorktree: false },
+    { title: 'Two', lastSessionId: null, launchWorktree: false },
+  ])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.equal(harness.spawns.length, 0, 'nothing starts in another folder')
+  const state = await harness.request('desktop:get-state')
+  const shown = state.tabs.find((tab) => tab.title === 'Two')!
+  assert.equal(shown.status, 'dormant')
+  assert.deepEqual(shown.folderMissing, { kind: 'workspace', path: project, reason: 'missing', sessions: 2 })
+  // A new session in that workspace is refused too.
+  await assert.rejects(async () => harness.request('desktop:create-tab', null, profile.id, 'New', {}), /no longer exists/)
+  assert.equal(harness.spawns.length, 0)
+
+  await harness.flushConfig()
+  const before = await readFile(join(directory, 'desktop.json'), 'utf8').catch(() => null)
+  await mkdir(project)
+  await harness.request('desktop:restart-tab', shown.id)
+  assert.equal(harness.spawns.length, 1)
+  assert.ok(sameFolderText(harness.spawns[0]!.cwd, project))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === shown.id)?.folderMissing, undefined)
+  await harness.flushConfig()
+  const after = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(after.profiles[0]!.path, project))
+  assert.equal(after.profiles[0]!.id, profile.id)
+  if (before) assert.equal((JSON.parse(before) as DesktopConfig).profiles[0]!.path, after.profiles[0]!.path)
+}))
+
+test('a replacement workspace folder repairs every session of the workspace, keeps its id, and moves a Copilot session there with -C', async () => fixture(async (harness, directory) => {
+  const sessionId = '0f0f0f0f-1111-4222-8333-444444444444'
+  const { project, profile } = configureMovable(harness, directory, [
+    { title: 'Other', lastSessionId: null, launchWorktree: false },
+    { title: 'Stored', lastSessionId: sessionId, launchWorktree: false },
+  ], { changeDirectory: true, supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  // Copilot keeps the folder it last ran the session in.
+  await mkdir(join(directory, 'session-state', sessionId), { recursive: true })
+  await writeFile(join(directory, 'session-state', sessionId, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: project } } })}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.equal(harness.spawns.length, 0)
+  const stored = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Stored')!
+  assert.equal(stored.folderMissing?.kind, 'workspace')
+
+  // A folder that does not exist is refused and changes nothing.
+  harness.chooseFolder(join(directory, 'nowhere'))
+  await assert.rejects(async () => harness.request('desktop:choose-tab-folder', stored.id), /not a folder that exists/)
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  const asked = harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', stored.id)
+  assert.match(asked[0]!.detail, /all 2 saved sessions of this workspace/)
+  assert.match(asked[0]!.detail, /git worktree repair/)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, renamed), started.cwd)
+  assert.ok(started.args.includes(`--resume=${sessionId}`), started.args.join(' '))
+  const moved = started.args.indexOf('-C')
+  assert.ok(moved >= 0 && sameFolderText(started.args[moved + 1]!, renamed), `the session is moved to the new folder: ${started.args.join(' ')}`)
+
+  const state = await harness.request('desktop:get-state')
+  assert.equal(state.profiles[0]!.id, profile.id, 'the workspace keeps its id')
+  assert.ok(sameFolderText(state.profiles[0]!.path, renamed))
+  assert.equal(state.profiles[0]!.name, 'renamed')
+  assert.equal(state.tabs.find((tab) => tab.title === 'Other')?.folderMissing, undefined, 'its other session is repaired too')
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.id, profile.id)
+  assert.ok(sameFolderText(saved.profiles[0]!.path, renamed))
+  assert.deepEqual(saved.profiles[0]!.tabs.map((tab) => tab.lastSessionId), [null, sessionId], 'the sessions keep their identity')
+
+  // Moved once: the next restart resumes without -C.
+  await harness.request('desktop:restart-tab', stored.id)
+  assert.ok(!harness.spawns.at(-1)!.args.includes('-C'), harness.spawns.at(-1)!.args.join(' '))
+}))
+
+test('a session in a worktree the desktop made is not resumed in the project folder once that worktree is gone', async () => fixture(async (harness, directory) => {
+  const sessionId = '1a1a1a1a-2222-4333-8444-555555555555'
+  const { profile, capabilities } = configure(harness, directory)
+  profile.defaultResumeMode = 'new'
+  profile.tabs = [{ title: 'Made', lastSessionId: sessionId, launchWorktree: true }]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id },
+    { ...capabilities, changeDirectory: true, supportedOptions: [...capabilities.supportedOptions, '--resume'] })
+  // Copilot last ran it in a worktree that has since been removed.
+  const removed = join(directory, '..', `${profile.name}.worktrees`, 'made')
+  await mkdir(join(directory, 'session-state', sessionId), { recursive: true })
+  await writeFile(join(directory, 'session-state', sessionId, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: removed } } })}\n`)
+  await writeFile(join(directory, 'session-state', sessionId, 'workspace.yaml'), `cwd: ${removed}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  assert.equal(harness.spawns.length, 0)
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.deepEqual(tab.folderMissing, { kind: 'folder', path: removed, reason: 'missing', sessions: 1 })
+  // Choosing the project folder runs it there on purpose, moved with -C, and it is no longer a desktop-made worktree session.
+  harness.chooseFolder(directory)
+  harness.answerMessageBoxes(0)
+  await harness.request('desktop:choose-tab-folder', tab.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, directory), started.cwd)
+  assert.ok(started.args.includes(`--resume=${sessionId}`) && started.args.includes('-C'), started.args.join(' '))
+  const after = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(after.launchWorktree, undefined)
+  assert.equal(after.lastSessionId, sessionId)
+}))
+
+test('two replacement dialogs of one workspace cannot both change it', async () => fixture(async (harness, directory) => {
+  configureMovable(harness, directory, [
+    { title: 'One', lastSessionId: null, launchWorktree: false },
+    { title: 'Two', lastSessionId: null, launchWorktree: false },
+  ])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const [one, two] = (await harness.request('desktop:get-state')).tabs
+  const first = join(directory, 'first')
+  await mkdir(first)
+  harness.chooseFolder(first)
+  harness.answerMessageBoxes(0)
+  const results = await Promise.allSettled([harness.request('desktop:choose-tab-folder', one!.id), harness.request('desktop:choose-tab-folder', two!.id)])
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1, JSON.stringify(results.map((result) => result.status === 'rejected' ? String(result.reason) : 'ok')))
+  assert.match(String((results.find((result) => result.status === 'rejected') as PromiseRejectedResult).reason), /changed while the dialog was open/)
+  assert.ok(sameFolderText((await harness.request('desktop:get-state')).profiles[0]!.path, first))
 }))
 
 test('saved tool tab metadata skips malformed entries while restoring valid tabs', async()=>fixture(async(harness,directory)=>{
