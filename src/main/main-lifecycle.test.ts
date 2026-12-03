@@ -4698,6 +4698,99 @@ test('a pending move is decided again when the same session first gets a stored 
   assert.equal(harness.spawns.length, 0, 'the session is not resumed in its old folder')
 }))
 
+test('a pending move is decided again when the old folder comes back while the running session stops', async () => fixture(async (harness, directory) => {
+  const id = '1e1e1e1e-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Moved', lastSessionId: id, launchWorktree: false, moveOnResume: true, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(project)
+  const old = join(directory, 'old-project')
+  await mkdir(join(directory, 'session-state', id), { recursive: true })
+  await writeFile(join(directory, 'session-state', id, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: old } } })}\n`)
+  await writeFile(join(directory, 'session-state', id, 'workspace.yaml'), `cwd: ${old}\n`)
+  harness.createTestWindow()
+  // The old folder is gone: Copilot falls back to the folder it is started in, and the move stays pending.
+  await harness.restoreSaved()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(harness.spawns.length, 1)
+  assert.equal(tab.moveOnResume, true)
+  let release!: () => void
+  let stopping!: () => void
+  const stopStarted = new Promise<void>((done) => { stopping = done })
+  harness.blockSessionStop(tab.id, new Promise<void>((done) => { release = done }), () => stopping())
+  const restarted = harness.request('desktop:restart-tab', tab.id)
+  const refused = assert.rejects(async () => restarted, /resumes the conversation in its recorded folder/)
+  try {
+    await stopStarted
+    await mkdir(old)
+  } finally {
+    release()
+  }
+  await refused
+  assert.equal(harness.spawns.length, 1, 'the session is not resumed in its old folder')
+}))
+
+test('a session repaired to the project folder keeps its worktree binding when the project folder is gone by the write', async () => fixture(async (harness, directory) => {
+  const gone = join(directory, 'gone-worktree')
+  const { project } = configureMovable(harness, directory, [{ title: 'Gone', lastSessionId: null, launchWorktree: false, launchWorktreePath: gone }])
+  await mkdir(project)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  await harness.flushConfig()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  assert.equal(tab.folderMissing?.kind, 'worktree')
+  harness.chooseFolder(project)
+  const asked = harness.answerMessageBoxes(0)
+  let release!: () => void
+  harness.holdConfigWrite(new Promise<void>((done) => { release = done }))
+  const repaired = harness.request('desktop:choose-tab-folder', tab.id)
+  const refused = assert.rejects(async () => repaired, /no longer exists, so the folder was not changed/)
+  try {
+    await waitFor(async () => asked.length, (count) => count === 1, 'the repair is confirmed')
+    await pause(500)
+    await rm(project, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.ok(sameFolderText(saved.profiles[0]!.tabs[0]!.launchWorktreePath ?? '', gone), JSON.stringify(saved.profiles[0]!.tabs[0]))
+}))
+
+test('a failed repair does not undo a workspace name saved while it waited', async () => fixture(async (harness, directory) => {
+  const { profile } = configureMovable(harness, directory, [{ title: 'One', lastSessionId: null, launchWorktree: false }])
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  await harness.flushConfig()
+  const tab = (await harness.request('desktop:get-state')).tabs[0]!
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  const asked = harness.answerMessageBoxes(0)
+  let release!: () => void
+  harness.holdConfigWrite(new Promise<void>((done) => { release = done }))
+  const repaired = harness.request('desktop:choose-tab-folder', tab.id)
+  const refused = assert.rejects(async () => repaired, /no longer exists/)
+  let named: Promise<unknown> = Promise.resolve()
+  try {
+    await waitFor(async () => asked.length, (count) => count === 1, 'the repair is confirmed')
+    await pause(500)
+    // The person renames the workspace in Settings while the repair waits.
+    named = harness.requestSettings('desktop-settings:update-workspace-profile', profile.id, 'Kept name', profile.permissionPreset, profile.defaultResumeMode, profile.launch, undefined)
+    await pause(200)
+    await rm(renamed, { recursive: true })
+  } finally {
+    release()
+  }
+  await refused
+  await named
+  assert.equal((await harness.request('desktop:get-state')).profiles[0]!.name, 'Kept name')
+  await harness.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.name, 'Kept name')
+}))
+
 test('a repaired folder that is gone by the time the settings are written leaves the saved folder as it was', async () => fixture(async (harness, directory) => {
   const { project } = configureMovable(harness, directory, [{ title: 'One', lastSessionId: null, launchWorktree: false }])
   harness.createTestWindow()

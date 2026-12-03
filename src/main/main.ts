@@ -8527,9 +8527,9 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
     noteTurn((turns) => turns.tabClosed(tabId))
     managed?.session.removeAllListeners()
-    // Decided again unless it was decided for exactly this session's stored record: another id, or the same id whose
-    // record first appeared while the old process stopped.
-    if (movePending && resumeSessionId && resumeSessionId !== decidedFor) {
+    // Decided again on the final record and folders: the session id, its record or the old folder may have changed while
+    // the old process stopped. The check before the stop only keeps a running session from being stopped for nothing.
+    if (movePending && resumeSessionId) {
       try {
         moveDecision = await decideMove(resumeSessionId)
       } catch (error) {
@@ -8854,12 +8854,15 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
     if (!again.ok) throw new Error(again.error)
     if (configWritesBlocked) throw new Error('Settings cannot be saved right now, so the folder cannot be changed. Restart the app and try again.')
     // What the repair changes, put back if the change cannot be saved; everything else about the tabs is left as it is then.
+    // Taken when the write runs, and put back only once the repair was applied, so nothing saved meanwhile is undone.
     type RepairedFields = { [K in 'moveOnResume' | 'launchWorktree' | 'launchWorktreePath' | 'folderMissing']: DesktopSessionTab[K] | undefined }
-    const fieldsBefore = new Map<string, RepairedFields>(tabsState.tabs.filter((candidate) => candidate.workspaceProfileId === currentProfile.id)
-      .map((candidate) => [candidate.id, { moveOnResume: candidate.moveOnResume, launchWorktree: candidate.launchWorktree, launchWorktreePath: candidate.launchWorktreePath, folderMissing: candidate.folderMissing }]))
-    const unrestoredBefore = unrestoredProfileTabs.get(currentProfile.id)
-    const profileBefore = { path: currentProfile.path, name: currentProfile.name }
+    let fieldsBefore = new Map<string, RepairedFields>()
+    let unrestoredBefore: ReturnType<typeof unrestoredProfileTabs.get>
+    let profileBefore = { path: currentProfile.path, name: currentProfile.name }
+    let applied = false
     const rollBack = (): void => {
+      if (!applied) return
+      applied = false
       currentProfile.path = profileBefore.path
       currentProfile.name = profileBefore.name
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
@@ -8874,15 +8877,20 @@ async function chooseTabFolder(tabId: string, owner: BrowserWindow | null): Prom
     // Applied as the settings are written, after one last check, so nothing else is written in between.
     const change = (): void => {
       // The chosen folder may have gone while the write waited its turn: the saved binding is then left as it was.
-      const target = again.kind === 'workspace' ? again.path : again.worktree
-      let present = target === null
-      try { present ||= statSync(target!).isDirectory() } catch { present = false }
+      const target = again.kind === 'workspace' ? again.path : (again.worktree ?? currentProfile.path)
+      let present = false
+      try { present = statSync(target).isDirectory() } catch { present = false }
       if (!present) throw new Error(`${target} no longer exists, so the folder was not changed.`)
+      // The folder may have become another workspace's meanwhile: two workspaces never share one folder.
+      if (again.kind === 'workspace' && desktopConfig.profiles.some((candidate) => candidate.id !== currentProfile.id && profilePathKey(candidate.path) === profilePathKey(again.path))) {
+        throw new Error(`${again.path} is already the folder of another workspace.`)
+      }
+      fieldsBefore = new Map(tabsState.tabs.filter((candidate) => candidate.workspaceProfileId === currentProfile.id)
+        .map((candidate) => [candidate.id, { moveOnResume: candidate.moveOnResume, launchWorktree: candidate.launchWorktree, launchWorktreePath: candidate.launchWorktreePath, folderMissing: candidate.folderMissing }]))
+      unrestoredBefore = unrestoredProfileTabs.get(currentProfile.id)
+      profileBefore = { path: currentProfile.path, name: currentProfile.name }
+      applied = true
       if (again.kind === 'workspace') {
-        // The folder may have become another workspace's meanwhile: two workspaces never share one folder.
-        if (desktopConfig.profiles.some((candidate) => candidate.id !== currentProfile.id && profilePathKey(candidate.path) === profilePathKey(again.path))) {
-          throw new Error(`${again.path} is already the folder of another workspace.`)
-        }
         currentProfile.path = again.path
         currentProfile.name = repairedWorkspaceName(profileBefore.name, profileBefore.path, again.path)
         // Every session that runs in the workspace folder moves with it; one in its own worktree stays there.
