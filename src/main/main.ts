@@ -3439,7 +3439,7 @@ interface OtherCliSideChatStart {
   launchArgs: string[]
   /** The side chat's own session: the new id a Claude Code fork takes, or the id of the Codex fork already made. */
   sessionId: string
-  /** Claude Code only: the stored session it forks from at launch. */
+  /** Claude Code only: the stored session it forks from at launch. Left out, the side chat starts empty. */
   forkFrom?: string
   /** The parent's model and effort. */
   config?: PerCliConfig
@@ -3455,14 +3455,22 @@ function assertSideChatParent(parentTabId: string): void {
  * Forks a Claude Code or Codex main tab's stored session into a side chat beside it. The source must be stored and have
  * run in the folder the side chat runs in (its parent's worktree, when it has one). A Codex fork is made first, through
  * its app server, so the side chat knows its session id before it starts; Claude Code forks at launch into an id the
- * desktop gives it.
+ * desktop gives it. Claude Code stores a session only with its first prompt, so a Claude Code main tab's own session
+ * that has none yet has no history to copy: its side chat starts empty in that folder instead.
  */
 async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOtherCli, sourceSessionId: string, title: string): Promise<DesktopState> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === parent.workspaceProfileId)
   if (!profile) throw new Error('This session workspace is no longer available')
   const label = sessionCliLabel(cli)
   const { cwd, worktree } = await otherCliSideChatFolder(profile, parent.launchWorktreePath)
-  if (!await otherCliSessionInFolder(cli, sourceSessionId, cwd, 'session')) {
+  // The parent's own Claude Code session is looked up as the desktop spelled it at launch: Claude Code names its file by
+  // that spelling, which a case-sensitive file system would not find in another case.
+  const parentSession = cli === 'claude' && parent.lastSessionId?.toLowerCase() === sourceSessionId.toLowerCase()
+  const source = parentSession ? parent.lastSessionId! : sourceSessionId
+  const stored = await otherCliSessionInFolder(cli, source, cwd, 'session')
+  // Only the parent's own unstored session starts an empty side chat. Any other unstored id is refused: it may be mistyped.
+  const startEmpty = !stored && parentSession
+  if (!stored && !startEmpty) {
     throw new Error(`${label} has not stored session ${sourceSessionId} yet. Send a prompt in it first.`)
   }
   const resolution = await otherCliLaunchResolution(cli)
@@ -3490,7 +3498,7 @@ async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOthe
   try {
     return await startOtherCliTab(profile, cli, sessionTitle, worktree, {
       privateOverrides: parent.privateOverrides === true,
-      side: { parentTabId: parent.id, resolution, launchArgs, sessionId, ...(cli === 'claude' ? { forkFrom: sourceSessionId } : {}), ...(config ? { config } : {}) },
+      side: { parentTabId: parent.id, resolution, launchArgs, sessionId, ...(cli === 'claude' && !startEmpty ? { forkFrom: source } : {}), ...(config ? { config } : {}) },
     }, null)
   } catch (error) {
     if (cli !== 'codex') throw error
@@ -3623,11 +3631,11 @@ async function startOtherCliTab(
   }
 
   // Claude Code takes the id of a new session. The other CLIs pick their own ids. A Codex side chat resumes the fork it
-  // was given; a Claude Code one forks at launch into its own new id.
+  // was given; a Claude Code one forks at launch into its own new id, or starts empty under it when it has no source.
   let session: PtySession
   try {
     session = side
-      ? createOtherCliSession(cli, resolution, cwd, side.sessionId, side.forkFrom === undefined, configArgs, {
+      ? createOtherCliSession(cli, resolution, cwd, side.sessionId, cli === 'codex', configArgs, {
         inlineCodex, side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {},
       })
       : createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, {
@@ -8338,14 +8346,15 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       let stored: boolean
       let forkFrom: string | undefined
       if (sideCli === 'claude') {
-        // A Claude Code side chat that was never used forks again into the same id; once stored, it resumes it. Its
-        // session must have run here: forking into an id that is stored elsewhere would not be a resume.
+        // A Claude Code side chat that was never used forks again into the same id, or starts empty under it again when it
+        // was opened empty (with no source); once stored, it resumes it. Its session must have run here: forking into an id
+        // that is stored elsewhere would not be a resume.
         try {
           if (!sessionId) throw new Error('This Claude Code side chat has no session id. Close it and fork a new one.')
           stored = await otherCliSessionInFolder('claude', sessionId, cwd, 'this side chat\'s session')
-          if (!stored) {
-            const source = tab.sideForkSourceId
-            if (!source || !await otherCliSessionInFolder('claude', source, cwd, 'its source session')) {
+          const source = tab.sideForkSourceId
+          if (!stored && source) {
+            if (!await otherCliSessionInFolder('claude', source, cwd, 'its source session')) {
               throw new Error('This Claude Code side chat was never used and its source session is no longer stored. Close it and fork a new one.')
             }
             forkFrom = source

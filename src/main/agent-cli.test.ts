@@ -410,6 +410,20 @@ test('claudeSessionCwd reads the folder from the first record that has one, in w
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('claudeSessionCwd counts only a missing session as not stored, never one it cannot read', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-claude-'))
+  try {
+    const env = { CLAUDE_CONFIG_DIR: root }
+    await mkdir(join(root, 'projects'), { recursive: true })
+    // A stray file among the project folders is not a project: nothing is filed under it.
+    await writeFile(join(root, 'projects', 'stray.txt'), 'not a folder')
+    assert.equal(await claudeSessionCwd(ID, env), undefined)
+    // A session path that exists but cannot be read as a file is stored, with no folder to read.
+    await mkdir(join(root, 'projects', 'D--work-project', `${ID}.jsonl`), { recursive: true })
+    assert.equal(await claudeSessionCwd(ID, env), null)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('codexSessionCwd finds a rollout by id in any day folder and reads its first record only', async () => {
   const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
   try {
