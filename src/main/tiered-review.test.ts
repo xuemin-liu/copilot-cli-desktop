@@ -92,6 +92,13 @@ test('findings at one location that cite the same calls stay distinct when the d
   assert.deepEqual(groups.map(group => [group.sources.length, group.quorum]), [[1, false], [1, false]])
 })
 
+test('reversing the source and destination cannot satisfy the vote threshold', () => {
+  const first = { ...finding, failure: 'Restore overwrites the primary file with the backup', trigger: 'A recovery starts' }
+  const second = { ...first, failure: 'Restore overwrites the backup file with the primary' }
+  const groups = groupFindings([{ seat: 'first', findings: [first] }, { seat: 'second', findings: [second] }], 2)
+  assert.deepEqual(groups.map(group => group.quorum), [false, false])
+})
+
 test('checker confirmation and rejection require a quote in pinned cross-file context', () => {
   const groups = groupFindings([{ seat: 'one', findings: [finding] }], 1)
   const context = { 'head:src/helpers.ts': 'return value.trim()' }
@@ -239,7 +246,7 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     exec(['init', '-b', 'main', '--quiet'])
     exec(['config', 'user.email', 'review@example.invalid'])
     exec(['config', 'user.name', 'Test fixture'])
-    const tail = Array.from({ length: 500 }, (_, index) => `// fixture line ${index + 2}\n`).join('')
+    const tail = Array.from({ length: 500 }, (_, index) => `// fixture line ${index + 2}${index < 38 ? ' '+ 'x'.repeat(550) : ''}\n`).join('')
     await writeFile(join(root, 'send.ts'), 'validate(value)\n' + tail)
     await writeFile(join(root, 'helper.ts'), 'export function validate(value: string) { return value.trim() }\n')
     exec(['add', '.'])

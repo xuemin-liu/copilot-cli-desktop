@@ -7,6 +7,28 @@ import { parseGithubPullUrl, type GithubApi } from './workflow-github.js'
 const SHA = /^[\da-f]{40}$/
 const DIFF_LIMIT = 110_000
 const CONTEXT_LIMIT = 95_000
+const EXCERPT_LIMIT = 14_000
+
+interface SourceWindow { start: number; end: number; anchors: number[]; priority: number }
+
+/** Add context around the lines every decision for this window needs to be able to quote. */
+function anchoredExcerpt(lines: readonly string[], window: SourceWindow, room: number) {
+  if (!window.anchors.length) {
+    return { start: window.start, end: window.end, text: lines.slice(window.start, window.end).join('\n').slice(0, Math.min(room, EXCERPT_LIMIT)) }
+  }
+  let start = Math.min(...window.anchors), end = Math.max(...window.anchors) + 1
+  let size = lines.slice(start, end).join('\n').length
+  if (size > room) return null
+  const budget = Math.min(room, Math.max(size, EXCERPT_LIMIT))
+  while (start > window.start || end < window.end) {
+    const above = start > window.start ? lines[start - 1]!.length + 1 : Infinity
+    const below = end < window.end ? lines[end]!.length + 1 : Infinity
+    if (size + Math.min(above, below) > budget) break
+    if (above <= below) { size += above; start-- }
+    else { size += below; end++ }
+  }
+  return { start, end, text: lines.slice(start, end).join('\n') }
+}
 
 /** A prior app crash can leave behind a bare clone or an unfinished provider session. */
 export async function openTieredReviewStorage(userData: string): Promise<string> {
@@ -147,24 +169,34 @@ export async function prepareTieredInput(options: {
           if (!gitSucceeded(result) || result.stdout.includes(0)) continue
           const text = result.stdout.toString('utf8')
           const lines = text.split('\n')
-          const windows: { start: number; end: number; priority: number }[] = []
+          const windows: SourceWindow[] = []
           for (const { line, priority } of anchors.map((line, priority) => ({ line, priority })).sort((a, b) => a.line - b.line)) {
+            const anchor = line - 1
+            if (anchor >= lines.length) continue
             const start = Math.max(0, line - 90), end = Math.min(lines.length, line + 100)
             const previous = windows.at(-1)
-            if (previous && start <= previous.end && end - previous.start <= 220) {
+            if (previous && start <= previous.end && end - previous.start <= 220 &&
+              lines.slice(previous.anchors[0], anchor + 1).join('\n').length <= EXCERPT_LIMIT) {
               previous.end = Math.max(previous.end, end)
               previous.priority = Math.min(previous.priority, priority)
+              previous.anchors.push(anchor)
             } else {
-              windows.push({ start, end, priority })
+              windows.push({ start, end, anchors: [anchor], priority })
             }
           }
-          if (!windows.length) windows.push({ start: 0, end: Math.min(220, lines.length), priority: 0 })
-          for (const { start, end } of windows.sort((a, b) => a.priority - b.priority)) {
+          if (!windows.length) windows.push({ start: 0, end: Math.min(220, lines.length), anchors: [], priority: 0 })
+          const pending = windows.sort((a, b) => a.priority - b.priority)
+          for (let index = 0; index < pending.length; index++) {
             if (size >= CONTEXT_LIMIT) break
-            const citation = windows.length === 1 ? key : `${key} (lines ${start + 1}–${end})`
-            const excerpt = lines.slice(start, end).join('\n')
-            context[citation] = excerpt.slice(0, Math.min(14_000, CONTEXT_LIMIT - size))
-            size += context[citation].length
+            const window = pending[index]!
+            const excerpt = anchoredExcerpt(lines, window, CONTEXT_LIMIT - size)
+            if (!excerpt) {
+              if (window.anchors.length > 1) pending.splice(index + 1, 0, ...window.anchors.map(anchor => ({ ...window, anchors: [anchor] })))
+              continue
+            }
+            const citation = pending.length === 1 ? key : `${key} (lines ${excerpt.start + 1}–${excerpt.end})`
+            context[citation] = excerpt.text
+            size += excerpt.text.length
           }
         }
         return context

@@ -145,21 +145,14 @@ export function parseFindings(message: string, input: Pick<ReviewInput, 'locate'
   return { findings: accepted, discarded: findings.length - accepted.length }
 }
 
-const canonical = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}<>=!]+/gu, ' ').trim()
-
-function similar(first: string, second: string): boolean {
-  const a = new Set(canonical(first).split(' ')), b = new Set(canonical(second).split(' '))
-  const common = [...a].filter(word => b.has(word)).length
-  return common > 0 && common / (a.size + b.size - common) >= 0.74
-}
+// Keep word order and operators. Reversing the same words can describe the opposite defect.
+const canonical = (text: string): string => text.toLowerCase().trim().replace(/[`“”'‘’"]/g, '').replace(/\.$/, '').replace(/\s+/g, ' ')
 
 function equivalent(a: ReviewFinding, b: ReviewFinding): boolean {
   if (a.path !== b.path || a.side !== b.side || Math.abs(a.line - b.line) > 3) return false
   // Findings with opposite assertions must survive at the same anchor for the checker.
   const negated = (text: string) => /\b(?:not|never|cannot|can.t|fails? to|without|missing)\b/i.test(text)
-  const agreement = (left: string, right: string): boolean =>
-    canonical(left) === canonical(right) || (negated(left) === negated(right) && similar(left, right))
-  if (!agreement(a.failure, b.failure) || !agreement(a.trigger, b.trigger)) return false
+  if (canonical(a.failure) !== canonical(b.failure) || canonical(a.trigger) !== canonical(b.trigger)) return false
   if (negated(a.description) !== negated(b.description)) return false
   return !(a.symbol && b.symbol && a.symbol !== b.symbol)
 }
