@@ -4500,9 +4500,20 @@ test('a replacement workspace folder repairs every session of the workspace, kee
   assert.ok(sameFolderText(saved.profiles[0]!.path, renamed))
   assert.deepEqual(saved.profiles[0]!.tabs.map((tab) => tab.lastSessionId), [null, sessionId], 'the sessions keep their identity')
 
-  // Moved once: the next restart resumes without -C.
+  // Until Copilot records the new folder (it may exit first), the move stays pending and the next resume moves it again.
+  await harness.request('desktop:restart-tab', stored.id)
+  assert.ok(harness.spawns.at(-1)!.args.includes('-C'), `still moved: ${harness.spawns.at(-1)!.args.join(' ')}`)
+  await harness.flushConfig()
+  const pending = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(pending.profiles[0]!.tabs.find((tab) => tab.title === 'Stored')?.moveOnResume, true)
+  // Once Copilot records the new folder, the move is done: the next restart resumes without -C.
+  await writeFile(join(directory, 'session-state', sessionId, 'workspace.yaml'), `cwd: ${renamed}\n`)
   await harness.request('desktop:restart-tab', stored.id)
   assert.ok(!harness.spawns.at(-1)!.args.includes('-C'), harness.spawns.at(-1)!.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Stored')?.moveOnResume, undefined)
+  await harness.flushConfig()
+  const done = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(done.profiles[0]!.tabs.find((tab) => tab.title === 'Stored')?.moveOnResume, undefined)
 }))
 
 test('a session in a worktree the desktop made is not resumed in the project folder once that worktree is gone', async () => fixture(async (harness, directory) => {
@@ -4571,8 +4582,42 @@ test('a workspace repair moves the sessions that run in the workspace folder, an
   const sib = harness.spawns.at(-1)!
   const moved = sib.args.indexOf('-C')
   assert.ok(moved >= 0 && sameFolderText(sib.args[moved + 1]!, renamed), sib.args.join(' '))
-  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Sibling')?.moveOnResume, undefined, 'moved once')
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Sibling')?.moveOnResume, true, 'pending until Copilot records the folder')
+  await writeFile(join(directory, 'session-state', sibling, 'workspace.yaml'), `cwd: ${renamed}\n`)
+  await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id)
+  assert.ok(!harness.spawns.at(-1)!.args.includes('-C'), harness.spawns.at(-1)!.args.join(' '))
+  assert.equal((await harness.request('desktop:get-state')).tabs.find((tab) => tab.title === 'Sibling')?.moveOnResume, undefined, 'moved')
   assert.equal(profile.id, (await harness.request('desktop:get-state')).profiles[0]!.id)
+}))
+
+test('without -C, a moved session is not resumed while the folder Copilot recorded for it exists again', async () => fixture(async (harness, directory) => {
+  const sibling = '5e5e5e5e-1111-4222-8333-444444444444'
+  const { project } = configureMovable(harness, directory, [
+    { title: 'Sibling', lastSessionId: sibling, launchWorktree: false },
+    { title: 'Fresh', lastSessionId: null, launchWorktree: false, active: true },
+  ], { supportedOptions: ['--mode', '--agent', '--worktree', '--remote', '--remote-export', '--no-remote', '--no-remote-export', '--resume'] })
+  await mkdir(join(directory, 'session-state', sibling), { recursive: true })
+  await writeFile(join(directory, 'session-state', sibling, 'events.jsonl'), `${JSON.stringify({ type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: project } } })}\n`)
+  await writeFile(join(directory, 'session-state', sibling, 'workspace.yaml'), `cwd: ${project}\n`)
+  harness.createTestWindow()
+  await harness.restoreSaved()
+  const tabs = (await harness.request('desktop:get-state')).tabs
+  const renamed = join(directory, 'renamed')
+  await mkdir(renamed)
+  harness.chooseFolder(renamed)
+  harness.answerMessageBoxes(0)
+  // Repaired from a session with nothing stored, so the picker had no recorded folder to refuse.
+  await harness.request('desktop:choose-tab-folder', tabs.find((tab) => tab.title === 'Fresh')!.id)
+  const spawned = harness.spawns.length
+  // The old folder is back: Copilot would resume the sibling there, so the restart is refused before anything starts.
+  await mkdir(project)
+  await assert.rejects(async () => harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id), /resumes the conversation in its recorded folder/)
+  assert.equal(harness.spawns.length, spawned)
+  // With the old folder gone again, Copilot falls back to the folder it is started in.
+  await rm(project, { recursive: true })
+  await harness.request('desktop:restart-tab', tabs.find((tab) => tab.title === 'Sibling')!.id)
+  const started = harness.spawns.at(-1)!
+  assert.ok(sameFolderText(started.cwd, renamed) && started.args.includes(`--resume=${sibling}`) && !started.args.includes('-C'), started.args.join(' '))
 }))
 
 test('a session repaired to the project folder never starts in a new worktree, even where the project makes one for each session', async () => fixture(async (harness, directory) => {

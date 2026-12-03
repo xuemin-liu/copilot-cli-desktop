@@ -8488,8 +8488,24 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       throw new SessionFolderMissingError(problem)
     }
     // Copilot resumes in the folder it last ran the session in while that folder exists: after a repair, move it to the
-    // chosen folder for good.
-    if (tab.moveOnResume && copilotCapabilities.changeDirectory) plan.changeDirectory = plan.cwd
+    // chosen folder for good. The move stays pending until Copilot's own record shows the chosen folder, and a Copilot
+    // that cannot move a session is refused while the recorded folder exists elsewhere.
+    if (tab.moveOnResume && bestKnownStored) {
+      const recorded = await storedSessionCwd(copilotSessionRoot({ ...process.env, ...plan.env }), bestKnownSessionId!).catch(() => null)
+      if (recorded && (samePath(recorded, plan.cwd) || await sameFolderOnDisk(recorded, plan.cwd))) {
+        tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
+          if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
+          const { moveOnResume: _moved, ...rest } = candidate
+          return rest
+        }) }
+        tab = tabsState.tabs.find((candidate) => candidate.id === tabId) ?? tab
+        syncTabState()
+      } else if (copilotCapabilities.changeDirectory) {
+        plan.changeDirectory = plan.cwd
+      } else if (recorded && await sessionFolderChecks.isDirectory(recorded)) {
+        throw new Error(`This Copilot version resumes the conversation in its recorded folder ${recorded} while that folder exists. Update Copilot, or remove or rename that folder, then restart the session.`)
+      }
+    }
     plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, plan.env, logBrowserError)
     plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
     const desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
@@ -8586,8 +8602,8 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       await projectTools().startBridge(tabId, tab.workspaceProfileId, browserSessionPaths(browserSessionRoot(), tabId).endpoint)
       if (desktopEnvironment) await desktopControl!.register(tabId)
       await session.start()
-      // Moved: from now on Copilot records the repaired folder itself.
-      if (plan.changeDirectory || !resumeSessionId) {
+      // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
+      if (!resumeSessionId) {
         tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
           if (candidate.id !== tabId || !candidate.moveOnResume) return candidate
           const { moveOnResume: _moved, ...rest } = candidate
