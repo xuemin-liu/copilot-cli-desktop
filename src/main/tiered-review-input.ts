@@ -145,11 +145,19 @@ export async function prepareTieredInput(options: {
         const context: Record<string, string> = Object.create(null) as Record<string, string>
         const candidates = new Set<string>()
         const anchored = new Map<string, number[]>()
+        let size = 0
+        // Reserve citable patch lines in finding priority order across files before spending on surrounding code.
         for (const { finding } of groups) {
           const key = `${finding.side}:${finding.path}`
           const lines = anchored.get(key) ?? []
           lines.push(finding.line)
           anchored.set(key, lines)
+          const citation = `${key} (line ${finding.line})`
+          const line = patch[finding.side].get(finding.path)?.get(finding.line)
+          if (line && size + line.length <= CONTEXT_LIMIT && !Object.hasOwn(context, citation)) {
+            context[citation] = line
+            size += line.length
+          }
           for (const path of finding.relatedPaths) candidates.add(path)
         }
         const symbols = [...new Set(groups.map(group => group.finding.symbol).filter(Boolean))].slice(0, 12)
@@ -164,7 +172,6 @@ export async function prepareTieredInput(options: {
         if (gitSucceeded(tree)) for (const path of tree.stdout.toString('utf8').split('\0')) {
           if (reviewPath(path) && /(?:^|\/)(?:tsconfig[^/]*\.json|package\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/.test(path)) candidates.add(path)
         }
-        let size = 0
         const sources = new Map(anchored)
         for (const path of candidates) if (!sources.has(`head:${path}`)) sources.set(`head:${path}`, [])
         for (const [key, anchors] of [...sources].slice(0, 45)) {

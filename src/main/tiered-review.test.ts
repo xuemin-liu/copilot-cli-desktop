@@ -76,16 +76,28 @@ test('nearby findings agreeing on the trigger and failure are consolidated despi
 test('matching grounded defect roles consolidate paraphrases while swapped roles stay distinct', () => {
   const match = {
     defect: 'missing-validation' as const, condition: 'invalid-input' as const, operation: 'send',
-    source: 'value', destination: 'send', triggerValue: 'invalid',
+    invariant: 'value', source: 'value', destination: 'send', triggerValue: 'invalid',
   }
   const first = { ...finding, failure: 'send forwards unvalidated value', trigger: 'Caller passes invalid value', match }
-  const second = { ...finding, failure: 'Unvalidated value reaches send', trigger: 'An invalid value is passed', symbol: 'send', match }
+  const second = { ...finding, failure: 'Unvalidated value reaches send', trigger: 'An invalid value is passed',
+    description: 'The request is sent without checking the input', symbol: 'send', match }
   const third = { ...second, match: { ...match, source: 'send', destination: 'value' } }
   const groups = groupFindings([
     { seat: 'first', findings: [first] }, { seat: 'second', findings: [second] }, { seat: 'third', findings: [third] },
   ], 2)
   assert.deepEqual(groups.map(group => [group.sources.length, group.quorum]), [[2, true], [1, false]])
   assert.deepEqual(parseFindings(JSON.stringify({ findings: [first] }), input()).findings[0]?.match, match)
+})
+
+test('two different invalid fields cannot share votes even with the same operation and trigger literal', () => {
+  const match = {
+    defect: 'missing-validation' as const, condition: 'invalid-input' as const, operation: 'send',
+    invariant: 'options.timeoutMs', source: 'options', destination: 'send', triggerValue: '0',
+  }
+  const first = { ...finding, failure: 'Requests expire immediately', trigger: 'options.timeoutMs is 0', match }
+  const second = { ...first, failure: 'Batching stalls', trigger: 'options.batchSize is 0', match: { ...match, invariant: 'options.batchSize' } }
+  const groups = groupFindings([{ seat: 'one', findings: [first] }, { seat: 'two', findings: [second] }], 2)
+  assert.deepEqual(groups.map(group => [group.sources.length, group.quorum]), [[1, false], [1, false]])
 })
 
 test('equivalent findings get one vote per reviewer and conflicting or minority critical findings are kept', () => {
@@ -287,12 +299,17 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     const huge = Array.from({ length: 3000 }, (_, index) => `// source line ${index + 1} ${'-'.repeat(90)}`)
     huge[2600] = 'const receipt = priorReceipt'
     await writeFile(join(root, 'huge.ts'), huge.join('\n'))
+    const wide = Array.from({ length: 1760 }, (_, index) => `// source line ${index + 1} ${'-'.repeat(80)}`)
+    const anchors = Array.from({ length: 8 }, (_, index) => 100 + 220 * index)
+    await writeFile(join(root, 'wide.ts'), wide.join('\n'))
     exec(['add', '.'])
     exec(['commit', '-qm', 'common parent'])
     exec(['switch', '-qc', 'change'])
     await writeFile(join(root, 'send.ts'), 'send(value)\n' + tail)
     huge[2600] = 'const receipt = await chargeAgain()'
     await writeFile(join(root, 'huge.ts'), huge.join('\n'))
+    for (const line of anchors) wide[line - 1] = `const fixture${line} = call(${line})`
+    await writeFile(join(root, 'wide.ts'), wide.join('\n'))
     exec(['commit', '-qam', 'change'])
     const head = exec(['rev-parse', 'HEAD'])
     exec(['update-ref', 'refs/pull/12/head', head])
@@ -321,6 +338,13 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       const key = Object.keys(fallback).find(key => key.startsWith('head:huge.ts (diff lines '))
       assert.ok(key, 'the large pinned blob should still have citable lines from its hunk')
       assert.match(fallback[key] ?? '', /const receipt = await chargeAgain\(\)/)
+      const crowded = groupFindings([{ seat: 'one', findings: [
+        ...anchors.map((line, index): ReviewFinding => ({ ...finding, path: 'wide.ts', line, severity: index ? 'low' : 'critical' })),
+        { ...finding, path: 'huge.ts', line: 2601 },
+      ] }], 1)
+      const prioritized = await prepared.checkerContext(crowded, signal)
+      assert.equal(prioritized['head:huge.ts (line 2601)'], 'const receipt = await chargeAgain()')
+      assert.ok(Object.values(prioritized).reduce((size, excerpt) => size + excerpt.length, 0) <= 95_000)
     } finally { await prepared.dispose() }
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }
 })
