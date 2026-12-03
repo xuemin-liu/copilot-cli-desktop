@@ -8,6 +8,8 @@ const SHA = /^[\da-f]{40}$/
 const DIFF_LIMIT = 110_000
 const CONTEXT_LIMIT = 95_000
 const EXCERPT_LIMIT = 14_000
+const CONTEXT_FILE_LIMIT = 45
+const SYMBOL_LIMIT = 12
 
 interface SourceWindow { start: number; end: number; anchors: number[]; priority: number }
 
@@ -126,6 +128,20 @@ function patchAnchor(hunk: Map<number, string> | undefined, anchor: number) {
   return { start, end, excerpt }
 }
 
+function collectHints(groups: readonly (readonly string[])[], limit: number): Set<string> {
+  const selected = new Set<string>()
+  const rounds = Math.max(0, ...groups.map(hints => hints.length))
+  // Give each finding a chance to contribute before taking additional hints from it.
+  for (let index = 0; index < rounds; index++) {
+    for (const hints of groups) {
+      const hint = hints[index]
+      if (hint) selected.add(hint)
+      if (selected.size === limit) return selected
+    }
+  }
+  return selected
+}
+
 async function findRelatedSource(options: {
   runner: GitRunner; cwd: string; head: string; symbols: readonly string[]; preferred: ReadonlySet<string>
   signal: AbortSignal; budget: number
@@ -143,7 +159,7 @@ async function findRelatedSource(options: {
   const keepAnchors = (): void => {
     if (!quotable.length && !short.length) return
     const candidates = preferred.has(currentPath) ? preferredPaths : quotable.length ? quotablePaths : shortPaths
-    if (candidates.size < 45) candidates.set(currentPath, [...quotable, ...short])
+    if (candidates.size < CONTEXT_FILE_LIMIT) candidates.set(currentPath, [...quotable, ...short])
   }
   const readMatch = (): void => {
     const [ref, number, source] = pending.split('\0', 3)
@@ -189,7 +205,7 @@ async function findRelatedSource(options: {
   })
   signal.throwIfAborted()
   keepAnchors()
-  const paths = new Map([...preferredPaths, ...quotablePaths, ...shortPaths].slice(0, 45))
+  const paths = new Map([...preferredPaths, ...quotablePaths, ...shortPaths].slice(0, CONTEXT_FILE_LIMIT))
   return { paths, citations, incomplete: result.timedOut || (result.exitCode !== 0 && result.exitCode !== 1) }
 }
 
@@ -225,8 +241,8 @@ export async function prepareTieredInput(options: {
       revision, diff, locate: (path, side, line) => patch[side].get(path)?.has(line) ?? false, dispose,
       async checkerContext(groups, signal, warn) {
         const context: Record<string, string> = Object.create(null) as Record<string, string>
-        const candidates = new Set<string>()
-        const symbols = new Set<string>()
+        const pathHints: string[][] = []
+        const symbolHints: string[][] = []
         const anchored = new Map<string, number[]>()
         let size = 0
         // Reserve citable patch lines in finding priority order across files before spending on surrounding code.
@@ -244,12 +260,13 @@ export async function prepareTieredInput(options: {
               size += anchor.excerpt.length
             }
           }
-          for (const hint of [finding, ...sources.map(source => source.finding)]) {
-            for (const path of hint.relatedPaths) candidates.add(path)
-            if (hint.symbol) symbols.add(hint.symbol)
-          }
+          const reports = [finding, ...sources.map(source => source.finding)]
+          pathHints.push([...new Set(reports.flatMap(report => report.relatedPaths))])
+          symbolHints.push([...new Set(reports.map(report => report.symbol).filter(Boolean))])
         }
-        const related = await findRelatedSource({ runner, cwd, head, symbols: [...symbols].slice(0, 12), preferred: new Set([...candidates].slice(0, 45)),
+        const candidates = collectHints(pathHints, CONTEXT_FILE_LIMIT)
+        const symbols = collectHints(symbolHints, SYMBOL_LIMIT)
+        const related = await findRelatedSource({ runner, cwd, head, symbols: [...symbols], preferred: candidates,
           signal, budget: Math.min(12_000, CONTEXT_LIMIT - size) })
         if (related.incomplete) warn?.('Related symbol lookup did not complete')
         for (const [key, source] of related.citations) {
@@ -266,7 +283,7 @@ export async function prepareTieredInput(options: {
           const key = `head:${path}`
           sources.set(key, [...new Set([...(sources.get(key) ?? []), ...(related.paths.get(path) ?? [])])])
         }
-        for (const [key, anchors] of [...sources].slice(0, 45)) {
+        for (const [key, anchors] of [...sources].slice(0, CONTEXT_FILE_LIMIT)) {
           if (size >= CONTEXT_LIMIT) break
           const side = key.slice(0, 4), path = key.slice(5)
           const result = await git(['cat-file', 'blob', `${side === 'base' ? mergeBase : head}:${path}`], signal, 220_000)

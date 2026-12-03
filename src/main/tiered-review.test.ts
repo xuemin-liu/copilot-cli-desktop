@@ -396,6 +396,19 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       assert.match(combined['head:helper.ts (match line 401)'] ?? '', /function validate/)
       assert.ok(hasGuard(combined), 'evidence hints from the second reviewer must reach the checker')
       assert.match(combined['head:options.ts'] ?? '', /allowNull = false/)
+      const reported: ReviewFinding[] = Array.from({ length: 7 }, (_, index) => ({
+        ...finding, path: 'send.ts', line: 1, relatedPaths: [], symbol: index === 6 ? 'validate' : `firstHint${index}`,
+        match: { defect: 'missing-validation', condition: 'invalid-input', operation: 'send',
+          invariant: `argument${index}`, source: 'value', destination: 'send', triggerValue: 'invalid' },
+      }))
+      const shared = groupFindings([
+        { seat: 'one', findings: reported },
+        { seat: 'two', findings: reported.map((entry, index) => index === 6 ? entry : { ...entry, symbol: `otherHint${index}` }) },
+      ], 2)
+      assert.equal(shared.length, 7)
+      assert.ok(shared.every(group => group.quorum))
+      const distributed = await prepared.checkerContext(shared, signal)
+      assert.ok(hasGuard(distributed), 'earlier extra symbols must leave room for the final finding’s only symbol')
       const distant = groupFindings([{ seat: 'one', findings: [
         { ...finding, path: 'send.ts', line: 40, symbol: '' }, { ...finding, path: 'send.ts', line: 390, symbol: '' },
       ] }], 1)
