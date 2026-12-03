@@ -126,6 +126,28 @@ test('reversing the source and destination cannot satisfy the vote threshold', (
   assert.deepEqual(groups.map(group => group.quorum), [false, false])
 })
 
+test('the prose fallback preserves string literals and case-sensitive fields', () => {
+  const report = (trigger: string) => parseFindings(JSON.stringify({ findings: [{ ...finding, trigger }] }), input()).findings
+  for (const [left, right] of [["delay === '0'", 'delay === 0'], ['options.timeoutMs is 0', 'options.timeoutMS is 0']]) {
+    const groups = groupFindings([{ seat: 'first', findings: report(left!) }, { seat: 'second', findings: report(right!) }], 2)
+    assert.deepEqual(groups.map(group => group.quorum), [false, false])
+  }
+})
+
+test('structured matching preserves the concrete literal type of a trigger', () => {
+  const match = {
+    defect: 'missing-validation' as const, condition: 'invalid-input' as const, operation: 'send',
+    invariant: 'delay', source: 'delay', destination: 'send', triggerValue: '0',
+  }
+  const retained = (triggerValue: string) => parseFindings(JSON.stringify({
+    findings: [{ ...finding, match: { ...match, triggerValue } }],
+  }), input()).findings
+  const numeric = retained('0'), string = retained("'0'")
+  assert.equal(string[0]?.match?.triggerValue, "'0'")
+  const groups = groupFindings([{ seat: 'first', findings: numeric }, { seat: 'second', findings: string }], 2)
+  assert.deepEqual(groups.map(group => group.quorum), [false, false])
+})
+
 test('checker confirmation and rejection require a quote in pinned cross-file context', () => {
   const groups = groupFindings([{ seat: 'one', findings: [finding] }], 1)
   const context = { 'head:src/helpers.ts': 'return value.trim()' }
@@ -302,6 +324,9 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     const wide = Array.from({ length: 1760 }, (_, index) => `// source line ${index + 1} ${'-'.repeat(80)}`)
     const anchors = Array.from({ length: 8 }, (_, index) => 100 + 220 * index)
     await writeFile(join(root, 'wide.ts'), wide.join('\n'))
+    const guard = '  if (amount === 0) {'
+    const short = ['function receipt(amount: number) {', guard, '    return defaultReceipt()', '  }', '}']
+    await writeFile(join(root, 'short.ts'), short.join('\n'))
     exec(['add', '.'])
     exec(['commit', '-qm', 'common parent'])
     exec(['switch', '-qc', 'change'])
@@ -310,6 +335,8 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
     await writeFile(join(root, 'huge.ts'), huge.join('\n'))
     for (const line of anchors) wide[line - 1] = `const fixture${line} = call(${line})`
     await writeFile(join(root, 'wide.ts'), wide.join('\n'))
+    short[2] = '    return'
+    await writeFile(join(root, 'short.ts'), short.join('\n'))
     exec(['commit', '-qam', 'change'])
     const head = exec(['rev-parse', 'HEAD'])
     exec(['update-ref', 'refs/pull/12/head', head])
@@ -341,9 +368,17 @@ test('isolated Git preparation uses the merge-base diff and reads pinned surroun
       const crowded = groupFindings([{ seat: 'one', findings: [
         ...anchors.map((line, index): ReviewFinding => ({ ...finding, path: 'wide.ts', line, severity: index ? 'low' : 'critical' })),
         { ...finding, path: 'huge.ts', line: 2601 },
+        { ...finding, path: 'short.ts', line: 3 },
       ] }], 1)
       const prioritized = await prepared.checkerContext(crowded, signal)
       assert.equal(prioritized['head:huge.ts (line 2601)'], 'const receipt = await chargeAgain()')
+      const shortKey = 'head:short.ts (patch lines 2–3)'
+      assert.ok(prioritized[shortKey]?.includes(guard.trim()))
+      const shortFinding = crowded.find(group => group.finding.path === 'short.ts')!
+      const decisions = checkDecisions(JSON.stringify({ decisions: [{
+        id: shortFinding.id, verdict: 'confirmed', reason: 'The guard has an early return', path: shortKey, quote: guard.trim(),
+      }] }), [shortFinding], prioritized)
+      assert.equal(decisions.decisions.get(shortFinding.id)?.verdict, 'confirmed')
       assert.ok(Object.values(prioritized).reduce((size, excerpt) => size + excerpt.length, 0) <= 95_000)
     } finally { await prepared.dispose() }
   } finally { await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }

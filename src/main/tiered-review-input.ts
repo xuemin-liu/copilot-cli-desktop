@@ -1,7 +1,7 @@
 import { lstat, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { gitSucceeded, type GitRunner } from './git-runner.js'
-import { reviewPath, type ReviewInput, type ReviewRevision } from './tiered-review.js'
+import { MIN_CHECKER_QUOTE, reviewPath, type ReviewInput, type ReviewRevision } from './tiered-review.js'
 import { parseGithubPullUrl, type GithubApi } from './workflow-github.js'
 
 const SHA = /^[\da-f]{40}$/
@@ -111,6 +111,21 @@ export function reviewDiffLocations(diff: string): ReviewInput['locate'] {
   return (path, side, line) => source[side].get(path)?.has(line) ?? false
 }
 
+function patchAnchor(hunk: Map<number, string> | undefined, anchor: number) {
+  const line = hunk?.get(anchor)
+  if (!hunk || line === undefined) return null
+  let start = anchor, end = anchor, excerpt = line.trim()
+  // Short anchors such as `return` can only be cited with adjacent source text.
+  while (excerpt.length < MIN_CHECKER_QUOTE && end - start < 6) {
+    const above = hunk.has(start - 1), below = hunk.has(end + 1)
+    if (above && (!below || anchor - start <= end - anchor)) start--
+    else if (below) end++
+    else break
+    excerpt = Array.from({ length: end - start + 1 }, (_, index) => hunk.get(start + index)!).join('\n').trim()
+  }
+  return { start, end, excerpt }
+}
+
 export async function prepareTieredInput(options: {
   runner: GitRunner; root: string; origin: string; revision: ReviewRevision; signal: AbortSignal
 }): Promise<ReviewInput> {
@@ -152,11 +167,14 @@ export async function prepareTieredInput(options: {
           const lines = anchored.get(key) ?? []
           lines.push(finding.line)
           anchored.set(key, lines)
-          const citation = `${key} (line ${finding.line})`
-          const line = patch[finding.side].get(finding.path)?.get(finding.line)
-          if (line && size + line.length <= CONTEXT_LIMIT && !Object.hasOwn(context, citation)) {
-            context[citation] = line
-            size += line.length
+          const anchor = patchAnchor(patch[finding.side].get(finding.path), finding.line)
+          if (anchor && anchor.excerpt && size + anchor.excerpt.length <= CONTEXT_LIMIT) {
+            const suffix = anchor.start === anchor.end ? `line ${anchor.start}` : `patch lines ${anchor.start}–${anchor.end}`
+            const citation = `${key} (${suffix})`
+            if (!Object.hasOwn(context, citation)) {
+              context[citation] = anchor.excerpt
+              size += anchor.excerpt.length
+            }
           }
           for (const path of finding.relatedPaths) candidates.add(path)
         }
