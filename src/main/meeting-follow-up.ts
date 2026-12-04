@@ -51,13 +51,12 @@ const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|only\s+if|un
 const ALWAYS_UNPROVEN = /\b(?:unless|until|in\s+case|before|prior\s+to)\b/i
 const CONDITION = /\b(?:if|once|when|whenever|after|as\s+soon\s+as|provided|assuming|unless|until|in\s+case|before|prior\s+to)\b/i
 const CONDITION_GLOBAL = new RegExp(CONDITION.source, 'gi')
-const LEADING_CONDITION = new RegExp(String.raw`^(?:${CONDITION.source})`, 'i')
-const MET_AT_AGREED_CLOSE = new RegExp([
-  String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?reviewers|(?:the|this|that|our)\s+(?:[\w-]+\s+){0,3}?(?:meeting|review|plan))\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|close[sd]?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|done|finished|over)\b`,
-  String.raw`(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:implemented|tested|done|finished|complete|completed|written|passing|pass|green|ready)\b`,
-  String.raw`(?:you(?:['’]ve|\s+have)?\s+)?(?:implemented|tested|finished|done|implementing|testing|finishing)\b`,
-  String.raw`(?:that|this)\b\s*(?:,|$|(?:is|['’]s)\s+done\b)`,
-].map((alternative) => `^\\s*(?:${alternative})`).join('|'), 'i')
+const MET_AT_AGREED_CLOSE = new RegExp(`^\\s*(?:${[
+  String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?reviewers|(?:the|this|that|our)\s+(?:[\w-]+\s+){0,3}?(?:meeting|review|plan))\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|close[sd]?\s+(?:with\s+agreement|as\s+agreed))`,
+  String.raw`(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:implemented|tested|done|finished|complete|completed|written|passing|pass|green|ready)`,
+  String.raw`(?:you(?:['’]ve|\s+have)?\s+)?(?:implemented|tested|finished|done|implementing|testing|finishing)(?:\s+(?:it|them|this|that|(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)))?`,
+  String.raw`(?:that|this)(?:\s+(?:is|['’]s)\s+done)?`,
+].join('|')})\\s*[.!?]?$`, 'i')
 const ONE_MEETING = /\b(?:only\s+one\s+meeting|single\s+meeting|one\s+meeting\s+only|no\s+(?:second|other|another|separate|follow[- ]?up|more)\s+meetings?)\b/i
 /** The person keeps the decision for later: nothing in the message authorizes the follow-up now. */
 const FRESH_APPROVAL = new RegExp([
@@ -68,20 +67,59 @@ const FRESH_APPROVAL = new RegExp([
   String.raw`(?:if|once|when|whenever|after|until|unless|before|as\s+soon\s+as)\s+i(?:['’](?:ve|m|ll|d))?\b`, String.raw`say\s+yes`,
 ].map((alternative) => String.raw`\b${alternative}`).join('|'), 'i')
 
+const isWord = (char: string | undefined): boolean => char !== undefined && /[\w'’]/.test(char)
+const isAlphaNum = (char: string | undefined): boolean => char !== undefined && /\w/.test(char)
+
+/** Linear-time removal of paired quoted spans, preserving intra-word apostrophes and skipping inch marks like 5". */
+function stripQuoted(text: string, open: string, close: string, apostrophe: boolean): string {
+  let out = ''
+  let cursor = 0
+  while (cursor < text.length) {
+    const start = text.indexOf(open, cursor)
+    if (start === -1) return out + text.slice(cursor)
+    if (open === close && (apostrophe ? isWord(text[start - 1]) : isAlphaNum(text[start - 1]))) {
+      out += text.slice(cursor, start + 1)
+      cursor = start + 1
+      continue
+    }
+    let end = text.indexOf(close, start + 1)
+    while (end !== -1 && (
+      (apostrophe && isAlphaNum(text[end - 1]) && isAlphaNum(text[end + 1]))
+      || (open === close && (apostrophe ? isWord(text[end + 1]) : isAlphaNum(text[end + 1])))
+    )) end = text.indexOf(close, end + 1)
+    if (end === -1) return out + text.slice(cursor)
+    out += `${text.slice(cursor, start)} `
+    cursor = end + 1
+  }
+  return out
+}
+
 /** Quoted or code material is an example, not an instruction, even when it spans multiple lines. */
 function instructionText(prompt: string): string {
-  return prompt
+  let text = prompt
     .replace(/\r\n?/g, '\n')
     .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, ' ')
     .replace(/`[^`\n]*`/g, ' ')
-    .replace(/“[^”]*”/g, ' ')
-    .replace(/(?<!\w)"[^"]*"(?!\w)/g, ' ')
-    .replace(/‘(?:[^’]|(?<=\w)’(?=\w))*’/g, ' ')
-    .replace(/(?<![\w'’])'(?:[^']|(?<=\w)'(?=\w))*'(?![\w'’])/g, ' ')
-    .split('\n').filter((line) => !/^\s*>/.test(line)).join('\n')
+  text = stripQuoted(text, '“', '”', false)
+  text = stripQuoted(text, '"', '"', false)
+  text = stripQuoted(text, '‘', '’', true)
+  text = stripQuoted(text, "'", "'", true)
+  return text
+    .split('\n')
+    .map((line) => (/^\s*>/.test(line) ? ' ' : line))
+    .join('\n')
 }
 
-const sentencesOf = (text: string): string[] => text.split(/(?<=[.!?;])\s+|\n+/).map((sentence) => sentence.trim()).filter(Boolean)
+function sentencesOf(text: string): string[] {
+  // Keep soft line wraps inside the same sentence so conditions and prohibitions before a line break stay attached.
+  const unwrapped = text
+    .replace(/([,:\-—]|\b(?:and|or|but|if|once|when|after|before|until|unless|not|never|don['’]?t))\s*\n+/gi, '$1 ')
+    .replace(/\n(?!\s*\n|\s*(?:[-*+]|\d+[.)])\s)/g, ' ')
+  return unwrapped
+    .split(/(?<=[.!?;])\s+|\n+/)
+    .map((sentence) => sentence.replace(/^(?:[-*+]|\d+[.)])\s+/, '').trim())
+    .filter(Boolean)
+}
 
 function splitActionClauses(segment: string): string[] {
   const clauses: string[] = []
@@ -112,6 +150,13 @@ function unprovenCondition(clause: string): boolean {
   return false
 }
 
+/** A trailing clause after the follow-up meeting that clearly governs only a separate post-meeting step. */
+function safePostMeetingClause(clause: string): boolean {
+  const gitStep = /^(?:do\s+not|don['’]?t|never)\s+(?:commit|push|merge|open\s+a\s+pr|create\s+a\s+pr)\b(?:\s+until\s+(.+))?$/i.exec(clause)
+  if (gitStep) return gitStep[1] === undefined || (!NEGATION.test(gitStep[1]) && MET_AT_AGREED_CLOSE.test(gitStep[1]))
+  return /^(?:fix|address|resolve|handle)\s+(?:(?:its|the|any)\s+)?(?:review\s+)?(?:findings|comments|feedback|issues)\b(?:\s+if\s+(?:needed|necessary))?[.!]?$/i.test(clause)
+}
+
 /**
  * Whether the person's own prompt asks, as an instruction, for a separate meeting after the one being started now. Read like
  * `prLoopRequest`: conservative, so a missed request only means the agent asks the person again.
@@ -131,6 +176,9 @@ export function followUpMeetingRequested(prompt: string | null): boolean {
   for (const sentence of sentencesOf(text)) {
     const conditional = sentence.endsWith('?') || SENTENCE_CONDITION.test(sentence)
     const clauses = clausesOf(sentence)
+    const mentionIndex = clauses.findIndex((clause) => MENTION.test(clause))
+    const hasUnproven = clauses.some((other, otherIndex) =>
+      !(mentionIndex !== -1 && otherIndex > mentionIndex && safePostMeetingClause(other)) && unprovenCondition(other))
     for (let index = 0; index < clauses.length; index++) {
       const clause = clauses[index]!
       const prior = clauses.slice(0, index)
@@ -138,12 +186,14 @@ export function followUpMeetingRequested(prompt: string | null): boolean {
       if (mention) {
         const lead = clause.slice(0, mention.index + mention[0].length)
         const gated = clauses.some((other, otherIndex) =>
-          (otherIndex <= index || LEADING_CONDITION.test(other)) && unprovenCondition(other))
-        const vetoedBefore = prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other))
+          !(otherIndex > index && safePostMeetingClause(other)) && unprovenCondition(other))
+        const vetoedBefore = prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other) || CLAUSE_HEDGE.test(other))
         if (conditional || gated || vetoedBefore || CLAUSE_HEDGE.test(clause) || NEGATION.test(lead) || SUBORDINATE.test(lead)) return false
         if (PLURAL.test(clause) || (firstRequested && SINGULAR.test(clause))) requested = true
-      } else if (!conditional && !prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other))
-        && !clauses.slice(0, index + 1).some(unprovenCondition)
+      } else if (!conditional
+        && !prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other) || CLAUSE_HEDGE.test(other))
+        && !clauses.slice(0, index + 1).some((other) => CONDITION.test(other) || CLAUSE_HEDGE.test(other))
+        && (mentionIndex !== -1 ? !hasUnproven : !clauses.some((other) => CONDITION.test(other) || CLAUSE_HEDGE.test(other)))
         && FIRST.some((pattern) => pattern.test(clause))) firstRequested = true
     }
   }
