@@ -14,6 +14,7 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
     'Start two review meetings: one for the plan, and after it agrees, one for the patch.',
     '/review-meeting for the plan. Then implement it, start another hidden-reviewer meeting for the diff and fix its findings if needed.',
     'Start a plan review meeting. If the meeting agrees, start a separate meeting for the patch.',
+    'Start a plan review meeting. After it agrees, open a separate review meeting for the patch.',
   ]) assert.equal(followUpMeetingRequested(prompt), true, prompt)
 
   for (const prompt of [
@@ -105,6 +106,11 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
     'Start a plan review meeting. Wait for CI to pass, then start a separate meeting for the patch.',
     'Start a plan review meeting. <code>Start a separate meeting for the patch.</code>',
     'Start a plan review meeting. Example: “Start a separate meeting for the patch.',
+    'Start a plan review meeting.\n\n```text\nThe delimiter is ``` here.\nStart a separate meeting for the patch.\n```',
+    'Start a plan review meeting. <blockquote><blockquote>inner</blockquote>Start a separate meeting for the patch.</blockquote>',
+    'Start a plan review meeting with the architecture council. Once it signs off, start a separate meeting for the patch.',
+    'Start a plan review meeting. Send the plan to the audit reviewers. Once the reviewers sign off, start a separate meeting for the patch.',
+    'Start a plan review meeting. Then open a separate tab for the meeting.',
     `${ISSUE_PROMPT} ${'x'.repeat(8_000)}`,
   ]) assert.equal(followUpMeetingRequested(prompt), false, String(prompt))
 })

@@ -19,23 +19,26 @@ const MAX_PROMPT_CHARS = 8_000
 
 const QUALIFIER = String.raw`(?:second|separate|another|follow[- ]?up)`
 const START = String.raw`(?:start|open|host|run|hold|begin|launch|set\s+up|kick\s+off)`
-/** Up to four words between the qualifier and the noun: "a separate hidden-reviewer meeting". */
-const WORDS = String.raw`(?:[\w'’-]+\s+){0,4}?`
+/** Modifiers that can sit between the start verb / qualifier and "meeting": never arbitrary nouns like "tab for the". */
+const MODIFIER = String.raw`(?:hidden[- ]?reviewer|hidden|reviewer|review|plan|code|patch|diff|pr|design|follow[- ]?up|followup|separate|second|another|final|quick|short|brief|full|dedicated|standalone|independent|local|uncommitted|implementation|initial|first)`
+const MODIFIERS = String.raw`(?:${MODIFIER}\s+){0,3}`
 /** An instruction opens its clause: "then start …", "please start …", not "I previously planned to start …". */
 const LEAD = String.raw`^(?:(?:please|then|now|also|next|first|finally|lastly|afterwards|so|and|you\s+can|can\s+you|could\s+you|would\s+you)\s+)*`
 
 /** "then start a separate hidden-reviewer meeting": an instruction that governs a qualified meeting. */
-const SINGULAR = new RegExp(String.raw`${LEAD}${START}\s+(?:(?:a|an|the)\s+)?${QUALIFIER}\s+${WORDS}meeting\b`, 'i')
+const SINGULAR = new RegExp(String.raw`${LEAD}${START}\s+(?:(?:a|an|the)\s+)?${QUALIFIER}\s+${MODIFIERS}meeting\b`, 'i')
 /** "start two review meetings": the whole request in one instruction. */
-const PLURAL = new RegExp(String.raw`${LEAD}(?:start|open|host|run|hold)\s+two\s+${WORDS}meetings\b`, 'i')
+const PLURAL = new RegExp(String.raw`${LEAD}(?:start|open|host|run|hold)\s+two\s+${MODIFIERS}meetings\b`, 'i')
 /** Any mention of a qualified (or "two") meeting, to check what the clause says about it. */
-const MENTION = new RegExp(String.raw`\b(?:${QUALIFIER}|two)\s+${WORDS}meetings?\b`, 'i')
+const MENTION = new RegExp(String.raw`\b(?:${QUALIFIER}|two)\s+${MODIFIERS}meetings?\b`, 'i')
 /** The first meeting the same prompt asks for: "start a hidden-reviewer meeting", "review the plan in a meeting", "/review-meeting". */
 const FIRST = [
-  new RegExp(String.raw`${LEAD}${START}\s+(?:(?:a|an|the|one)\s+)?${WORDS}meeting\b`, 'i'),
-  new RegExp(String.raw`${LEAD}review\b(?:\s+[\w'’-]+){0,6}?\s+in\s+a\s+(?:[\w-]+\s+){0,2}?meeting\b`, 'i'),
+  new RegExp(String.raw`${LEAD}${START}\s+(?:(?:a|an|the|one)\s+)?${MODIFIERS}meeting\b`, 'i'),
+  new RegExp(String.raw`${LEAD}review\b(?:\s+[\w'’-]+){0,6}?\s+in\s+a\s+${MODIFIERS}meeting\b`, 'i'),
   new RegExp(String.raw`${LEAD}(?:use\s+)?[/$]review-meeting\b`, 'i'),
 ]
+/** Tail allowed after a first-meeting match when a later "it" or "the reviewers" refers back to it without ambiguity. */
+const CLEAN_FIRST_TAIL = /^\s*(?:(?:to\s+review|for)\s+(?:(?:the|this|my|our)\s+)?(?:plan|proposal|design|changes|change|patch|diff|pr|code|implementation))?\s*[.!:]?$/i
 
 /** Negations, including negated auxiliaries: "won't", "shouldn't", "cannot". */
 const NEGATION = /\b(?:no|not|never|without|skip|avoid|cannot|instead\s+of|rather\s+than|don['’]?t|do\s+not|[a-z]+n['’]t)\b/i
@@ -52,11 +55,14 @@ const ALWAYS_UNPROVEN = /\b(?:unless|until|in\s+case|before|prior\s+to|upon|awai
 const CONDITION = new RegExp(String.raw`\b(?:if|once|when|whenever|after|as\s+soon\s+as|provided|assuming)\b|${ALWAYS_UNPROVEN.source}`, 'i')
 const CONDITION_GLOBAL = new RegExp(CONDITION.source, 'gi')
 const AGREEMENT_VERB = String.raw`(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|close[sd]?\s+(?:with\s+agreement|as\s+agreed))`
-const EXPLICIT_MEETING_SUBJECT = String.raw`(?:the\s+)?(?:hidden[- ]?)?reviewers|all\s+(?:the\s+)?(?:hidden[- ]?)?reviewers|(?:the|this|that|our)\s+(?:(?:first|initial|plan(?:[- ]review)?|hidden[- ]?reviewer)\s+)?meeting|(?:the|this|that|our)\s+(?:first|initial|plan)\s+review|(?:the|this|that)\s+plan`
+/** Unambiguous reference to the meeting itself, valid even after another sentence. */
+const EXPLICIT_MEETING_SUBJECT = String.raw`(?:the|this|that|our)\s+(?:(?:first|initial|plan(?:[- ]review)?|hidden[- ]?reviewer)\s+)?meeting|(?:the|this|that|our)\s+(?:first|initial|plan)\s+review`
+/** Pronouns and group references that are unambiguous only right after a clean first-meeting sentence or clause. */
+const CONTEXTUAL_MEETING_SUBJECT = String.raw`it|(?:the\s+)?(?:hidden[- ]?)?reviewers|all\s+(?:the\s+)?(?:hidden[- ]?)?reviewers|(?:the|this|that)\s+plan`
 const MET_EXPLICIT_AGREED_CLOSE = new RegExp(String.raw`^\s*(?:${EXPLICIT_MEETING_SUBJECT})\s+${AGREEMENT_VERB}\s*[.!?]?$`, 'i')
-const MET_IT_AGREED_CLOSE = new RegExp(String.raw`^\s*it\s+${AGREEMENT_VERB}\s*[.!?]?$`, 'i')
-/** Another entity mentioned inside the first-meeting clause makes a later bare "it" ambiguous. */
-const OTHER_ENTITY = /\b(?:team|manager|committee|board|group|lead|owner|service|pipeline|job|build|ci|qa|security|legal|release)\b/i
+const MET_CONTEXTUAL_AGREED_CLOSE = new RegExp(String.raw`^\s*(?:${CONTEXTUAL_MEETING_SUBJECT})\s+${AGREEMENT_VERB}\s*[.!?]?$`, 'i')
+/** Block-level markup, multi-backtick spans, or escaped quotes make example boundaries uncertain. */
+const UNSAFE_MARKUP = /`{2,}|~~~|\\["'`]|<!--|<\/?(?:pre|code|blockquote)\b|(?:^|\n)(?:\s*>| {4}|\t)/i
 /** Example or hypothetical framing means the prompt is illustrating wording, not authorizing a follow-up. */
 const EXAMPLE_FRAMING = /\b(?:for\s+example|for\s+instance|e\.g\.|such\s+as|(?:example|sample)\s+wording|hypothetical(?:ly)?|imagine|suppose|pretend|what\s+if)\b|(?:^|\n)\s*(?:example|sample|demo)\s*:/i
 /** Verbs that start the post-agreement action step rather than continuing a comma-separated prerequisite list. */
@@ -76,8 +82,8 @@ const FRESH_APPROVAL = new RegExp([
 const isWord = (char: string | undefined): boolean => char !== undefined && /[\w'’]/.test(char)
 const isAlphaNum = (char: string | undefined): boolean => char !== undefined && /\w/.test(char)
 
-/** Linear-time removal of paired quoted spans, preserving intra-word apostrophes and skipping inch marks like 5". */
-function stripQuoted(text: string, open: string, close: string, apostrophe: boolean): string {
+/** Linear-time removal of paired inline spans; returns null if a span is unclosed or quotes a meeting reference. */
+function stripInlineSpans(text: string, open: string, close: string, apostrophe: boolean): string | null {
   let out = ''
   let cursor = 0
   while (cursor < text.length) {
@@ -93,29 +99,34 @@ function stripQuoted(text: string, open: string, close: string, apostrophe: bool
       (apostrophe && isAlphaNum(text[end - 1]) && isAlphaNum(text[end + 1]))
       || (open === close && (apostrophe ? isWord(text[end + 1]) : isAlphaNum(text[end + 1])))
     )) end = text.indexOf(close, end + 1)
-    if (end === -1) return open === close ? out + text.slice(cursor) : `${out}${text.slice(cursor, start)} `
+    if (end === -1) return null
+    const inside = text.slice(start + 1, end)
+    if (/\bmeetings?\b/i.test(inside)) return null
     out += `${text.slice(cursor, start)} `
     cursor = end + 1
   }
   return out
 }
 
-/** Quoted or code material is an example, not an instruction, even when it spans multiple lines or uses indented blocks. */
-function instructionText(prompt: string): string {
-  let text = prompt
-    .replace(/\r\n?/g, '\n')
-    .replace(/(~{3,})[\s\S]*?(?:\1|$)/g, ' ')
-    .replace(/(`+)[\s\S]*?(?:\1|$)/g, ' ')
-    .replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
-    .replace(/<(pre|code|blockquote)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, ' ')
-  text = stripQuoted(text, '“', '”', false)
-  text = stripQuoted(text, '"', '"', false)
-  text = stripQuoted(text, '‘', '’', true)
-  text = stripQuoted(text, "'", "'", true)
+/**
+ * Strip benign inline quotes/code (such as `` `npm test` `` or `"my-plan"`), or return null when the prompt contains
+ * block-level code/HTML/quotes, unclosed delimiters, or quoted meeting examples whose boundaries are uncertain.
+ */
+function instructionText(prompt: string): string | null {
+  const normalized = prompt.replace(/\r\n?/g, '\n')
+  if (UNSAFE_MARKUP.test(normalized)) return null
+  let text: string | null = normalized
+  for (const [open, close, apostrophe] of [
+    ['`', '`', false],
+    ['“', '”', false],
+    ['"', '"', false],
+    ['‘', '’', true],
+    ["'", "'", true],
+  ] as const) {
+    text = stripInlineSpans(text, open, close, apostrophe)
+    if (text === null) return null
+  }
   return text
-    .split('\n')
-    .map((line) => (/^\s*>|^(?: {4}|\t)/.test(line) ? ' ' : line))
-    .join('\n')
 }
 
 function sentencesOf(text: string): string[] {
@@ -153,17 +164,17 @@ const clausesOf = (sentence: string): Clause[] =>
   sentence.split(/[,:]|\s(?:but|then)\s/i).flatMap((segment) => splitActionClauses(segment.trim()))
 
 /** Whether every conjunct of a condition predicate is guaranteed by the first meeting's agreed close. */
-function provenPredicate(predicate: string, allowIt: boolean): boolean {
+function provenPredicate(predicate: string, allowContextual: boolean): boolean {
   const conjuncts = predicate.split(/\s+(?:and|or)\s+/i).map((part) => part.trim()).filter(Boolean)
   return conjuncts.length > 0 && conjuncts.every((part) =>
-    !NEGATION.test(part) && (MET_EXPLICIT_AGREED_CLOSE.test(part) || (allowIt && MET_IT_AGREED_CLOSE.test(part))))
+    !NEGATION.test(part) && (MET_EXPLICIT_AGREED_CLOSE.test(part) || (allowContextual && MET_CONTEXTUAL_AGREED_CLOSE.test(part))))
 }
 
 /** A condition in a clause that the first meeting's agreed close does not prove. */
-function unprovenCondition(clause: string, allowIt: boolean): boolean {
+function unprovenCondition(clause: string, allowContextual: boolean): boolean {
   for (const condition of clause.matchAll(CONDITION_GLOBAL)) {
     if (ALWAYS_UNPROVEN.test(condition[0])) return true
-    if (!provenPredicate(clause.slice(condition.index + condition[0].length), allowIt)) return true
+    if (!provenPredicate(clause.slice(condition.index + condition[0].length), allowContextual)) return true
   }
   return false
 }
@@ -187,6 +198,7 @@ function safePostMeetingClause(clause: string): boolean {
 export function followUpMeetingRequested(prompt: string | null): boolean {
   if (typeof prompt !== 'string' || prompt.length > MAX_PROMPT_CHARS) return false
   const text = instructionText(prompt)
+  if (text === null) return false
   // A restriction the person wrote counts wherever it is, quoted or not.
   if ([text, prompt].some((candidate) => ONE_MEETING.test(candidate) || FRESH_APPROVAL.test(candidate))) return false
   if (EXAMPLE_FRAMING.test(text)) return false
@@ -202,40 +214,47 @@ export function followUpMeetingRequested(prompt: string | null): boolean {
     const clauses = clausesOf(sentence)
     const hasMention = clauses.some(({ text: clause }) => MENTION.test(clause))
     let inCondition = false
-    let allowItInCondition = false
+    let allowContextualInCondition = false
     let onlyFirstContextInSentence = false
     for (let index = 0; index < clauses.length; index++) {
       const { text: clause, conj } = clauses[index]!
       if (safePostMeetingClause(clause)) { inCondition = false; onlyFirstContextInSentence = false; continue }
       const scrubbed = clause.replace(SAFE_TRAILING_WITHOUT, '')
       if (NEGATION.test(scrubbed) || SUBORDINATE.test(clause) || CLAUSE_HEDGE.test(clause)) return false
-      // "it" refers unambiguously to the first meeting only when the immediately preceding sentence ended on that
-      // meeting (with no later non-meeting clause or other entity) or right after the first-meeting clause in this sentence.
-      const allowIt = (index === 0 && prevSentenceEndedOnFirstMeeting) || onlyFirstContextInSentence
+      // "it", "the reviewers", and "the plan" refer unambiguously to the first meeting only right after a clean
+      // first-meeting sentence or clause with no intervening non-meeting clause or outside approver.
+      const allowContextual = (index === 0 && prevSentenceEndedOnFirstMeeting) || onlyFirstContextInSentence
       if (CONDITION.test(clause)) {
-        if (unprovenCondition(clause, allowIt)) return false
+        if (unprovenCondition(clause, allowContextual)) return false
         // A trailing condition on the meeting clause ("start a follow-up once ...") does not carry forward.
         inCondition = !MENTION.test(clause)
-        allowItInCondition = allowIt
+        allowContextualInCondition = allowContextual
       } else if (inCondition) {
         const startsMeeting = SINGULAR.test(clause) || PLURAL.test(clause)
         if (!startsMeeting && (conj || !IMPERATIVE_WORK.test(clause))) {
-          if (!provenPredicate(clause, allowItInCondition)) return false
+          if (!provenPredicate(clause, allowContextualInCondition)) return false
           continue
         }
         inCondition = false
       }
       if (MENTION.test(clause)) {
-        if (PLURAL.test(clause)) { requested = true; onlyFirstContextInSentence = !OTHER_ENTITY.test(clause) }
-        else if (firstRequested && SINGULAR.test(clause)) { requested = true; onlyFirstContextInSentence = false }
+        if (PLURAL.test(clause)) {
+          const match = PLURAL.exec(clause)!
+          requested = true
+          onlyFirstContextInSentence = CLEAN_FIRST_TAIL.test(clause.slice(match.index + match[0].length))
+        } else if (firstRequested && SINGULAR.test(clause)) { requested = true; onlyFirstContextInSentence = false }
         else onlyFirstContextInSentence = false
-      } else if (!clauses.slice(0, index + 1).some(({ text: prior }) => CONDITION.test(prior))
-        && (hasMention || !clauses.some(({ text: other }) => CONDITION.test(other)))
-        && FIRST.some((pattern) => pattern.test(clause))) {
-        firstRequested = true
-        onlyFirstContextInSentence = !OTHER_ENTITY.test(clause)
-      } else if (!/^one\s+for\s+(?:the\s+)?plan\b/i.test(clause)) {
-        onlyFirstContextInSentence = false
+      } else {
+        const firstMatch = !clauses.slice(0, index + 1).some(({ text: prior }) => CONDITION.test(prior))
+          && (hasMention || !clauses.some(({ text: other }) => CONDITION.test(other)))
+          ? FIRST.map((pattern) => pattern.exec(clause)).find((match) => match !== null) ?? null
+          : null
+        if (firstMatch) {
+          firstRequested = true
+          onlyFirstContextInSentence = CLEAN_FIRST_TAIL.test(clause.slice(firstMatch.index + firstMatch[0].length))
+        } else if (!/^one\s+for\s+(?:the\s+)?plan\b/i.test(clause)) {
+          onlyFirstContextInSentence = false
+        }
       }
     }
     prevSentenceEndedOnFirstMeeting = onlyFirstContextInSentence
