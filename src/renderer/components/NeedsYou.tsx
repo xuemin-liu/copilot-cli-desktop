@@ -1,3 +1,5 @@
+import { clockTime } from '../keep-going-format.js'
+import { heldPromptError, sendHeldPrompt } from '../held-prompt.js'
 import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { AttentionItem } from '../../main/workflow-attention.js'
@@ -40,6 +42,13 @@ export function NeedsYou({ items, compact, onExpand, onActivate, onOpenSession }
   return <section className="needs-you" aria-label="Needs you">
     <button type="button" className="needs-you-heading" aria-expanded={open} onClick={() => setOpen(!open)}>Needs you · {items.length}{unread ? ` · ${unread} new` : ''}</button>
     {failure&&<p role="status">{failure}</p>}
-    {open && <ul>{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button></li>)}</ul>}
+    {open && <ul>{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button>
+      {item.held?.map(prompt => <span key={prompt.id} className="needs-you-actions">
+        <span className="needs-you-held" title={prompt.preview}>{prompt.preview} · {prompt.hold === 'missed' ? 'missed' : 'due'} {clockTime(prompt.dueAt)}</span>
+        <button type="button" className="meeting-bar-button" aria-label={`Send now: ${prompt.preview}`}
+          onClick={() => { setFailure(null); void sendHeldPrompt(prompt.id).catch((error: unknown) => setFailure(heldPromptError(error))) }}>Send now</button>
+        <button type="button" className="meeting-bar-button" aria-label={`Discard: ${prompt.preview}`}
+          onClick={() => { setFailure(null); void window.copilotDesktop.scheduleOccurrenceAction(prompt.id, 'discard').catch((error: unknown) => setFailure(heldPromptError(error))) }}>Discard</button>
+      </span>)}</li>)}</ul>}
   </section>
 }

@@ -546,6 +546,7 @@ export function App(): JSX.Element {
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
     return tab ? <SessionWindow tab={tab} error={operationError}
+      keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
       onDismissError={() => setOperationError(null)}
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
@@ -596,6 +597,8 @@ export function App(): JSX.Element {
         tieredReviews={state.tieredReviews}
         workflowFollowups={state.workflowFollowups ?? []}
         workflowPrPosts={state.workflowPrPosts ?? []}
+        keepGoing={state.keepGoing ?? []}
+        schedules={state.schedules ?? []}
         workflowPrPostsError={state.workflowPrPostsError ?? null}
         workflowFollowupDefaults={state.workflowFollowupDefaults??[]}
         workflowFollowupError={state.workflowFollowupError ?? null}
@@ -711,6 +714,9 @@ export function App(): JSX.Element {
             desktopControlAllowed={state.desktopControlAllowed === true}
             desktopControlReadyTabIds={state.desktopControlReadyTabIds ?? []}
             desktopControl={state.desktopControl ?? {}}
+            keepGoing={state.keepGoing ?? []}
+            schedules={state.schedules ?? []}
+            scheduleError={state.scheduleError ?? null}
             onPopOut={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}
             onActivate={handleActivateTab}
             onClose={requestCloseTab}

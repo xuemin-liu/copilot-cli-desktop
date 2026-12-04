@@ -98,6 +98,9 @@ export interface SidebarProps {
   workflowFollowups?: readonly import('../../main/workflow-followups.js').FollowupGrant[]
   workflowPrPosts?: readonly import('../../main/types.js').PrPostView[]
   workflowPrPostsError?: string | null
+  /** Keep going loops and scheduled prompts that may need the person (Needs you). */
+  keepGoing?: readonly import('../../main/keep-going.js').KeepGoingView[]
+  schedules?: readonly import('../../main/workflow-schedules.js').ScheduleView[]
   workflowFollowupError?: string | null
   workflowDeliveries?: readonly WorkflowDelivery[]
   workflowDeliveryError?: string | null
@@ -142,7 +145,7 @@ export interface SidebarProps {
 
 export function Sidebar({
   workflowAutomation={rules:[],previews:[]},workflowAutomaticPaused=false,workflowPausedProjects=[],workflowAutomationError,
-  workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,
+  workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,keepGoing=[],schedules=[],
   workflowDeliveries = [], workflowDeliveryError,
   workflowTasks = [], workflowError,
   tieredReviewDefault, tieredReviews = [],
@@ -666,7 +669,7 @@ export function Sidebar({
         ))}
       </div>, document.body)}
 
-      <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts)} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
+      <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
       {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
         profiles={profiles} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
       {!collapsed && <WorkflowAutomations profiles={profiles} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}

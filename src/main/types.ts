@@ -300,6 +300,11 @@ export interface DesktopControlTabView {
 }
 
 export interface DesktopState {
+  /** Keep going loops of open tabs (keep-going.ts). Runtime-only. */
+  keepGoing?: import('./keep-going.js').KeepGoingView[]
+  /** Scheduled prompts and their pending occurrences (workflow-schedules.ts). */
+  schedules?: import('./workflow-schedules.js').ScheduleView[]
+  scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]
   workflowDeliveryError?: string | null
   workflowTasks?: import('./workflow-types.js').WorkflowTask[]

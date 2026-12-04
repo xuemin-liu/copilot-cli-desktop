@@ -2316,3 +2316,23 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   text-align: left;
   padding: 10px 12px;
 }
+
+/* Keep going and scheduled prompts (KeepGoingBar.tsx). */
+.keep-going-bar { display: flex; flex-direction: column; gap: 6px; margin: 0 8px 6px; padding: 6px 10px; border: 1px solid #23415a; border-radius: 6px; background: #0f1a24; color: #dbe7f3; font-size: 12px; }
+.keep-going-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.keep-going-title { font-weight: 600; }
+.keep-going-status { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
+.keep-going-note { flex: 1 1 240px; margin: 0; color: #a9b2c0; }
+.keep-going-field { display: inline-flex; align-items: center; gap: 4px; }
+.keep-going-bar select, .keep-going-bar input, .keep-going-bar textarea { padding: 2px 6px; border: 1px solid #34404f; border-radius: 4px; background: #0b121c; color: inherit; font: inherit; }
+.keep-going-bar input[type="number"] { width: 64px; }
+.keep-going-message { flex: 1 1 200px; min-width: 120px; }
+.keep-going-schedules { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.keep-going-schedules li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.keep-going-preview { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c7d3e0; }
+.keep-going-form { display: flex; flex-direction: column; gap: 6px; }
+.keep-going-form textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.keep-going-error { margin: 0; color: #f1a0a0; }
+.needs-you .needs-you-actions { display: flex; align-items: center; gap: 6px; padding: 2px 0 4px 8px; }
+.needs-you .needs-you-held { display: inline; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c7d3e0; }
+.needs-you .needs-you-actions button { width: auto; }
