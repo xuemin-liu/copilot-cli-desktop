@@ -56,8 +56,10 @@ export function ReviewPrForm({ profiles = [], activeProfileId, defaults }: {
       {tier === 'existing'
         ? <p>The existing workflow runs in Copilot's sandbox and posts reviews through Desktop. It reviews again when the author replies or pushes.</p>
         : <p>{REVIEW_TIER_LABEL[tier]} review runs once. Assigned providers receive the diff and, during verification, relevant source code. Results appear here in Tasks.</p>}
-      <label><input type="checkbox" checked={confirmed} onChange={event => { setConsent(event.target.checked); setAcceptedMode(mode) }} />
-        {tier === 'existing' ? "Allow the reviewer to run the PR’s code in Copilot’s sandbox with network access" : 'Allow the assigned providers to analyze this PR'}</label>
+      <label className="workflow-review-consent">
+        <input type="checkbox" checked={confirmed} onChange={event => { setConsent(event.target.checked); setAcceptedMode(mode) }} />
+        <span>{tier === 'existing' ? "Allow the reviewer to run the PR’s code in Copilot’s sandbox with network access" : 'Allow the assigned providers to analyze this PR'}</span>
+      </label>
       <p>Use an open PR you authored in the workspace's GitHub repository.</p>
       <button disabled={pending||!confirmed} type="submit">{tier === 'existing' ? 'Start the review loop' : `Start ${REVIEW_TIER_LABEL[tier]} review`}</button>
     </form>

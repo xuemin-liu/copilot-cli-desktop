@@ -1929,6 +1929,22 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
   min-width: 0;
   box-sizing: border-box;
 }
+.workflow-review-start label.workflow-review-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+.workflow-review-consent > input[type=checkbox] {
+  flex: none;
+  width: auto;
+  margin: 2px 0 0;
+}
+.workflow-review-start .workflow-review-consent > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: inherit;
+  opacity: 1;
+}
 .workflow-review-run { overflow-wrap: anywhere; }
 .needs-you-heading { width: 100%; text-align: left; font-weight: 600; }
 .needs-you ul { list-style: none; margin: 4px 0; padding: 0; }
