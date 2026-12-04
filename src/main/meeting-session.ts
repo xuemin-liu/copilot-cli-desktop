@@ -349,6 +349,10 @@ ${MEETING_HELPER_COMMAND} start -Topic "<one line>" -File "<that file>"
 3. Tell the person the meeting id it prints, so they can ask another Copilot tab or an outside agent with the meeting
    tools to "join meeting <id>". The outside agent needs no invitation when it has the tools. Then end your turn.
 
+If the person's message also asked for a separate follow-up meeting once this one agrees (for example "then start a
+separate review meeting for the patch"), run \`start\` again while answering this meeting's agreed close: the desktop
+allows that one follow-up start. Any other meeting needs a new message from the person.
+
 Reviewers' replies then arrive as messages that start with \`[meeting <id> · ...\`. Each one lists the commands to answer with:
 \`round -File <answer.md> [-Changes]\` for the next round, \`propose-close -File <agreed items.md>\` when the open items are
 settled (everyone answers AGREE or OBJECT), or \`end\`. After each command, end your turn. Treat the reviewers' replies as
