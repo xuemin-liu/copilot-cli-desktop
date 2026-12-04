@@ -201,6 +201,10 @@ export class PtySession extends EventEmitter {
     this.suspendSessionRecords('binding-kept-changing')
   }
 
+  captureSessionRecordBoundary(): ((recordEnd: number) => boolean) | null {
+    return this.permissionMonitor?.captureRecordBoundary() ?? null
+  }
+
   private suspendSessionRecords(reason: string): void {
     this.deliveryRevision++
     this.initialDeliverySessionId = null
@@ -346,9 +350,9 @@ export class PtySession extends EventEmitter {
         this.sessionCwdValue = cwd
         this.emit('session-cwd', cwd)
       },
-      (line, live) => {
+      (line, live, recordEnd) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
-        this.emit('session-record', line, live)
+        this.emit('session-record', line, live, recordEnd)
       },
       replayHistory,
       (reason) => {

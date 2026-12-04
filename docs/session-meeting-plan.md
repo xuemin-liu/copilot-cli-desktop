@@ -285,9 +285,10 @@ two hours. The follow-up must come from that meeting's positively identified agr
 session, process, and workspace. `/deliver-pr` uses its own continuation. A follow-up cannot enable another one.
 
 Desktop validates and reserves the request under the tab's meeting command queue, then releases the queue while the
-person answers. Concurrent starts fail during the confirmation, and queued requests from the old delivery expire
-when the conversation moves on. On approval, Desktop refreshes the session log in the queue and checks the same
-delivery, reservation, session, and checkout before starting. The usual reviewer approval setting applies.
+person answers. Concurrent starts fail during the confirmation. A start received during an agreed delivery can use
+a fresh user turn only if the complete prompt was already in the session log when the request arrived. On approval,
+Desktop refreshes the session log in the queue and checks the same delivery, reservation, session, and checkout
+before starting. The usual reviewer approval setting applies.
 
 The confirmation has up to two minutes for an answer. A decline, disconnect, expiry, session reset, turn end, or
 shutdown ends the attempt. To recover, the person can ask for another meeting in a new message.

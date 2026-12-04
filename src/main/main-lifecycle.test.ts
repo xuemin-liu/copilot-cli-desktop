@@ -6105,12 +6105,35 @@ for (const [label, request, outcome] of [
       assert.match(next.message, outcome === 'approved' ? /already in meeting/ : /Desktop-generated turn/)
     }
     if (outcome === 'declined') {
-      await appendFile(sessionPath(hostSessionId),
-        line('user.message', { content: 'Start a new meeting after all.', interactionId: 'host-recovery' }) +
-        line('assistant.turn_start', { turnId: 'host-recovery' }))
-      // There has been no monitor refresh. The start command must observe the new person prompt itself.
-      const recovered = await h.meetingCommand(hostId, 'start', hostSessionId, 'New request after decline')
-      assert.equal(recovered.ok, true, recovered.message)
+      let statusReading!: () => void, finishReading!: () => void
+      const statusStarted = new Promise<void>(resolve => { statusReading = resolve })
+      const resumeStatus = new Promise<void>(resolve => { finishReading = resolve })
+      const binding = h.bindingReader(hostId)
+      const read = binding.read.bind(binding)
+      binding.read = async (...args) => {
+        if (args[1] === hostSessionId) {
+          statusReading()
+          await resumeStatus
+        }
+        return read(...args)
+      }
+      try {
+        const status = h.meetingCommand(hostId, 'status', hostSessionId)
+        await statusStarted
+        const stale = h.meetingCommand(hostId, 'start', hostSessionId, 'Old request before the user prompt')
+        await appendFile(sessionPath(hostSessionId),
+          line('user.message', { content: 'Start a new meeting after all.', interactionId: 'host-recovery' }) +
+          line('assistant.turn_start', { turnId: 'host-recovery' }))
+        const fresh = h.meetingCommand(hostId, 'start', hostSessionId, 'New request after decline')
+        finishReading()
+        assert.equal((await status).ok, true)
+        assert.match((await stale).message, /no longer current/, 'the earlier command cannot use the later prompt')
+        const recovered = await fresh
+        assert.equal(recovered.ok, true, recovered.message)
+      } finally {
+        finishReading()
+        binding.read = read
+      }
     }
     assert.equal(boxes.length, 1)
   }))

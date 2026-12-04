@@ -1,4 +1,5 @@
 import { open, stat } from 'node:fs/promises'
+import { statSync } from 'node:fs'
 import { parsePermissionChangedEvent, type SessionPermissionMode } from './permission-modes.js'
 import { sameActivityDetail, type ActivityDetail } from './activity-label.js'
 import { SessionActivityTracker, type SessionActivity } from './session-activity.js'
@@ -25,6 +26,7 @@ export class SessionPermissionMonitor {
   private seeding = true
   private historyBoundary = 0
   private fileIdentity: string | null = null
+  private logRevision = 0
   private replayingTruncation = false
   private seededMode: SessionPermissionMode | null = null
   private readonly activity = new SessionActivityTracker()
@@ -41,7 +43,7 @@ export class SessionPermissionMonitor {
     private readonly onCwd: (cwd: string | null) => void = () => {},
     /** Each complete record, before activity sees it (meetings read the turns and usage). `live` is false while the history
      * the session already had is read, true for records appended since. */
-    private readonly onRecord: (line: string, live: boolean) => void = () => {},
+    private readonly onRecord: (line: string, live: boolean, recordEnd: number) => void = () => {},
     /** true: snapshot existing history; false: a new owned log is live; a byte offset: replay only bytes before it. */
     private readonly replayHistory: boolean | number = true,
     private readonly onReset: (reason: string) => void = () => {},
@@ -51,6 +53,17 @@ export class SessionPermissionMonitor {
   get position(): number { return this.offset }
   get checkpoint(): { position: number; identity: string } | null {
     return this.fileIdentity === null ? null : { position: this.offset, identity: this.fileIdentity }
+  }
+
+  /** Test whether a complete record was already on disk when a control request arrived. */
+  captureRecordBoundary(): ((recordEnd: number) => boolean) | null {
+    if (this.stopped || this.fileIdentity === null) return null
+    try {
+      const info = statSync(this.path)
+      if (!info.isFile() || `${info.dev}:${info.ino}` !== this.fileIdentity || info.size < this.offset) return null
+      const revision = this.logRevision
+      return (recordEnd) => !this.stopped && revision === this.logRevision && recordEnd <= info.size
+    } catch { return null }
   }
 
   start(): Promise<void> {
@@ -154,6 +167,7 @@ export class SessionPermissionMonitor {
     const replaced = this.fileIdentity !== null && this.fileIdentity !== identity
     this.fileIdentity = identity
     if (replaced || size < this.offset) {
+      this.logRevision++
       this.offset = 0
       this.pending = Buffer.alloc(0)
       this.discardPartialRecord = false
@@ -199,7 +213,7 @@ export class SessionPermissionMonitor {
       const line = buffer.subarray(start, end).toString('utf8').trim()
       const live = bufferStart + start >= this.historyBoundary
       if (live) this.finishSeeding()
-      if (line) this.onRecord(line, live)
+      if (line) this.onRecord(line, live, bufferStart + end + 1)
       // A record that was partial at attachment is still history when its newline arrives later.
       if (!live && !this.seeding && !this.replayingTruncation) { start = end + 1; continue }
       const activity = this.activity.consume(line)
@@ -218,6 +232,7 @@ export class SessionPermissionMonitor {
     }
     this.pending = Buffer.from(buffer.subarray(start))
     if (this.pending.length > MAX_PENDING_RECORD_BYTES) {
+      this.logRevision++
       this.pending = Buffer.alloc(0)
       this.discardPartialRecord = true
       this.activity.reset()

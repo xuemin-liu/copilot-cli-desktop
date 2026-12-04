@@ -2652,9 +2652,9 @@ function wireSessionEvents(id: string, session: PtySession): void {
       }
     }
   })
-  session.on('session-record', (line: string, live: boolean) => {
+  session.on('session-record', (line: string, live: boolean, recordEnd: number) => {
     if (managedTabs.get(id)?.session !== session) return
-    onMeetingRecord(id, line, live)
+    onMeetingRecord(id, line, live, recordEnd)
   })
   session.on('activity-detail', () => {
     if (managedTabs.get(id)?.session !== session) return
@@ -7577,10 +7577,20 @@ function queueMeetingCommand<T>(tabId: string, run: () => Promise<T>): Promise<T
 const FOLLOW_UP_CONFIRMATION_PENDING: MeetingResponse = { ok: false, message: 'Desktop is already asking about a follow-up meeting.' }
 const FOLLOW_UP_CONFIRMATION_EXPIRED: MeetingResponse = { ok: false, message: 'The follow-up confirmation is no longer current. Start a new meeting from a new message from the person.' }
 
+interface AgreedStartReceipt {
+  wake: MeetingDelivery
+  promptWasOnDisk: ((recordEnd: number) => boolean) | null
+}
+
 function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
-  // Reject duplicate starts at ingress. Pin a queued start to the agreed delivery it waited behind.
+  // A new person prompt can already be on disk while the reader still shows the agreed wake.
   if (command === 'start' && followUpConfirmations.isConfirming(tabId)) return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
-  const wake = command === 'start' && meetingCommands.has(tabId) ? meetingOutbox.inTurn(tabId) : null
+  const session = command === 'start' ? managedTabs.get(tabId)?.session : undefined
+  const wake = session && (request.sessionId === undefined || request.sessionId === session.lastSessionId)
+    ? meetingOutbox.inTurn(tabId) : null
+  const agreedStart: AgreedStartReceipt | null = wake?.kind === 'agreed'
+    ? { wake, promptWasOnDisk: session?.captureSessionRecordBoundary() ?? null }
+    : null
   // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
   // the queue so status/stop commands in the same tab are never blocked behind an open wait.
   if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
@@ -7590,7 +7600,7 @@ function handleMeetingCommand(tabId: string, command: MeetingCommand, request: M
     })
   }
   // A refresh can stage a new binding. Keep its validation and publication atomic with respect to other helpers in this tab.
-  return queueMeetingCommand(tabId, () => runMeetingCommand(tabId, command, request, signal, wake?.kind === 'agreed' ? wake : null))
+  return queueMeetingCommand(tabId, () => runMeetingCommand(tabId, command, request, signal, agreedStart))
     .then((result) => 'confirm' in result ? result.confirm() : result)
 }
 
@@ -7722,7 +7732,7 @@ async function confirmFollowUpStart(tabId: string, session: PtySession, request:
   }
 }
 
-async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal: AbortSignal | undefined, agreedWake: MeetingDelivery | null): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
+async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal: AbortSignal | undefined, agreedStart: AgreedStartReceipt | null): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
   const validated = await validateMeetingCallerBinding(tabId, command, request)
   if (!validated.ok) return validated.response
   const { currentTab, callerSession } = validated
@@ -7913,7 +7923,13 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         const reader = meetingReader(tabId)
         const rejection = reader.startRejection
         if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
-        if (agreedWake && (meetingOutbox.inTurn(tabId) !== agreedWake || !rejection)) return FOLLOW_UP_CONFIRMATION_EXPIRED
+        if (agreedStart) {
+          const promptEnd = reader.activePersonPromptEnd
+          const identifiedTurn = rejection
+            ? meetingOutbox.inTurn(tabId) === agreedStart.wake
+            : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
+          if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
+        }
         if (rejection) {
           const context = followUpContext(tabId, session)
           if (context?.wake?.kind === 'agreed') {
@@ -8021,9 +8037,9 @@ function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<ty
  * A record of a session's event log. Live ones may be a prompt the person typed asking to join a meeting, and usage totals
  * add to the session's meeting cost. History supplies usage and diagnostic metadata, never authorization or joins.
  */
-function onMeetingRecord(tabId: string, line: string, live: boolean): void {
+function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: number): void {
   const reader = meetingReader(tabId)
-  const prompt = reader.consume(line, live)
+  const prompt = reader.consume(line, live, recordEnd)
   const usage = reader.takeUsageChange()
   // Every prompt the CLI records is one the terminal sent, whatever conversation the tab is bound to; it may prove the last
   // command started a turn. This holds while a switch waits for a helper call too, and whether that call is accepted or not.
