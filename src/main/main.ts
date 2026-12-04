@@ -7578,9 +7578,9 @@ const FOLLOW_UP_CONFIRMATION_PENDING: MeetingResponse = { ok: false, message: 'D
 const FOLLOW_UP_CONFIRMATION_EXPIRED: MeetingResponse = { ok: false, message: 'The follow-up confirmation is no longer current. Start a new meeting from a new message from the person.' }
 
 function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
-  // Reject duplicate starts at ingress. Capture the agreed delivery so a queued start cannot inherit a later person turn.
+  // Reject duplicate starts at ingress. Pin a queued start to the agreed delivery it waited behind.
   if (command === 'start' && followUpConfirmations.isConfirming(tabId)) return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
-  const wake = command === 'start' ? meetingOutbox.inTurn(tabId) : null
+  const wake = command === 'start' && meetingCommands.has(tabId) ? meetingOutbox.inTurn(tabId) : null
   // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
   // the queue so status/stop commands in the same tab are never blocked behind an open wait.
   if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
@@ -7630,13 +7630,18 @@ async function askFollowUpConfirmation(tabId: string, meetingId: string, checkou
     owner.focus()
     if (!owner.isFocused()) owner.flashFrame(true)
     const display = (value: string): string => cleanTopic(value.replace(/\p{Bidi_Control}/gu, ''))
+    // Keep valid paths intact. Quote and escape a path if it contains characters that can alter the dialog layout.
+    const pathControls = /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u
+    const displayedCheckout = checkout && pathControls.test(checkout)
+      ? JSON.stringify(checkout).replaceAll(new RegExp(pathControls, 'gu'), (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+      : checkout
     const { response } = await dialog.showMessageBox(owner, {
       type: 'question',
       title: 'Follow-up review meeting',
       message: `Start a follow-up to meeting ${meetingId}?`,
       detail: [
         `Session: ${display(meetingParty(tabId).title) || 'Untitled session'}`,
-        `Workspace: ${checkout ? display(checkout) : 'No workspace folder'}`,
+        `Workspace: ${displayedCheckout ?? 'No workspace folder'}`,
         `Topic proposed by the agent: ${display(request.topic) || 'Untitled meeting'}`,
         request.reviewers
           ? 'This request starts the configured hidden reviewers. Desktop applies your reviewer approval setting.'
@@ -7910,8 +7915,8 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
         if (agreedWake && (meetingOutbox.inTurn(tabId) !== agreedWake || !rejection)) return FOLLOW_UP_CONFIRMATION_EXPIRED
         if (rejection) {
-          const context = agreedWake ? followUpContext(tabId, session) : null
-          if (context) {
+          const context = followUpContext(tabId, session)
+          if (context?.wake?.kind === 'agreed') {
             if (followUpConfirmations.isConfirming(tabId)) return FOLLOW_UP_CONFIRMATION_PENDING
             meetingHub.validateStart(tabId, request.text)
             const attempt = followUpConfirmations.begin(tabId, context)

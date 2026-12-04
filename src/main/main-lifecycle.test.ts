@@ -5941,7 +5941,9 @@ for (const [label, request, outcome] of [
     "Start a plan review meeting. After the first meeting agrees, start a separate review meeting for the patch during tomorrow's release window.", 'disconnected'],
 ] as const) {
   test(label, async () => fixture(async (h, directory) => {
-    const { profile } = configure(h, directory)
+    const checkout = join(directory, 'Workspace  for follow-up')
+    await mkdir(checkout)
+    const { profile } = configure(h, checkout)
     h.createTestWindow()
     profile.defaultResumeMode = 'new'
     const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
@@ -6059,6 +6061,7 @@ for (const [label, request, outcome] of [
     assert.equal(boxes[0]!.defaultId, 0)
     assert.equal(boxes[0]!.cancelId, 0)
     assert.match(boxes[0]!.message, new RegExp(meetingId))
+    assert.ok(boxes[0]!.detail.split('\n\n').includes(`Workspace: ${checkout}`))
     assert.match(boxes[0]!.detail, /Patch review for the agreed plan/)
     assert.match(boxes[0]!.detail, /patch will be shared with meeting reviewers/)
     assert.match(boxes[0]!.detail, outcome === 'disconnected' ? /configured hidden reviewers/ : /No hidden reviewers requested/)
@@ -6100,6 +6103,14 @@ for (const [label, request, outcome] of [
     } else {
       assert.equal(next.ok, false, 'a spent attempt cannot start a meeting or prompt again')
       assert.match(next.message, outcome === 'approved' ? /already in meeting/ : /Desktop-generated turn/)
+    }
+    if (outcome === 'declined') {
+      await appendFile(sessionPath(hostSessionId),
+        line('user.message', { content: 'Start a new meeting after all.', interactionId: 'host-recovery' }) +
+        line('assistant.turn_start', { turnId: 'host-recovery' }))
+      // There has been no monitor refresh. The start command must observe the new person prompt itself.
+      const recovered = await h.meetingCommand(hostId, 'start', hostSessionId, 'New request after decline')
+      assert.equal(recovered.ok, true, recovered.message)
     }
     assert.equal(boxes.length, 1)
   }))
