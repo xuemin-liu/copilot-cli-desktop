@@ -7451,11 +7451,13 @@ test('a Claude Code tab forks a side chat that keeps its restrictions, its fork 
   assert.equal(main.canFork, true)
   assert.ok(h.spawns[0]!.args.includes('--dangerously-skip-permissions'))
 
-  await assert.rejects(h.request('desktop:fork-side-chat', mainId, source, 'Side'), /has not stored session .* yet/)
+  // An unstored id that is not the tab's own may be mistyped: it is refused, never opened empty.
+  await assert.rejects(h.request('desktop:fork-side-chat', mainId, CODEX_FORK, 'Side'), /has not stored session .* yet/)
   folders.set(`claude:${source}`, join(directory, 'elsewhere'))
   await assert.rejects(h.request('desktop:fork-side-chat', mainId, source, 'Side'), /ran in .*elsewhere, not in/)
   folders.set(`claude:${source}`, directory)
-  const opened = await h.request('desktop:fork-side-chat', mainId, source, 'Side')
+  // The tab's own id in another case is looked up, and forked, as the desktop spelled it.
+  const opened = await h.request('desktop:fork-side-chat', mainId, source.toUpperCase(), 'Side')
   const side = opened.tabs.find((tab) => tab.sideChat)!
   const child = side.lastSessionId!
   assert.notEqual(child, source)
@@ -7500,6 +7502,71 @@ test('a Claude Code tab forks a side chat that keeps its restrictions, its fork 
   folders.set(`claude:${child}`, null)
   await assert.rejects(h.request('desktop:restart-tab', side.id), /Could not read which folder/)
   assert.equal(h.spawns.length, spawned)
+
+  // Never used, and its source is gone: it is refused, never started empty.
+  folders.delete(`claude:${child}`)
+  folders.delete(`claude:${source}`)
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /never used and its source session is no longer stored/)
+  assert.equal(h.spawns.length, spawned)
+}))
+
+test('a Claude Code tab with no prompt yet forks an empty side chat that stays empty until used', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const { folders } = h.mockOtherCliSideChat()
+  profile.otherCli = { claude: { approval: 'allow-all', model: 'opus' } }
+  const created = await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'claude' })
+  const mainId = created.activeTabId!
+  const source = created.tabs.find((tab) => tab.id === mainId)!.lastSessionId!
+
+  const opened = await h.request('desktop:fork-side-chat', mainId, source, 'Side')
+  const side = opened.tabs.find((tab) => tab.sideChat)!
+  const child = side.lastSessionId!
+  assert.notEqual(child, source)
+  assert.equal(side.sideParentTabId, mainId)
+  assert.equal(side.sideForkSourceId, undefined, 'an empty side chat never forks the parent later')
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only; no MCP servers/)
+  const emptyArgs = ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--session-id', child]
+  assert.deepEqual(h.spawns.at(-1)!.args, emptyArgs)
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+
+  // Never used: it starts empty again under the same id, even once the parent has stored its session.
+  folders.set(`claude:${source}`, directory)
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, emptyArgs)
+  assertSideChatEnvironment(h.spawns.at(-1)!.env)
+  // Once used, it resumes its own session, and only one stored in its folder.
+  folders.set(`claude:${child}`, directory)
+  await h.request('desktop:restart-tab', side.id)
+  assert.deepEqual(h.spawns.at(-1)!.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--resume', child])
+  const spawned = h.spawns.length
+  folders.set(`claude:${child}`, join(directory, 'elsewhere'))
+  await assert.rejects(h.request('desktop:restart-tab', side.id), /ran in .*elsewhere/)
+  assert.equal(h.spawns.length, spawned)
+
+  await h.flushConfig()
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  const savedSide = saved.profiles[0]!.tabs.find((tab) => tab.sideChat)!
+  assert.equal(savedSide.sideParentSessionId, source)
+  assert.equal('sideForkSourceId' in savedSide, false)
+}))
+
+test('a restored Claude Code side chat that was opened empty starts empty again beside its parent', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockOtherCliSideChat()
+  profile.tabs = [
+    { title: 'Claude', lastSessionId: SOURCE, cli: 'claude' },
+    { title: 'Side', lastSessionId: FORK, cli: 'claude', sideChat: true, sideParentSessionId: SOURCE, otherCliConfig: { model: 'opus' } },
+  ]
+  await h.restore()
+  const state = await h.request('desktop:get-state')
+  const main = state.tabs.find((tab) => tab.lastSessionId === SOURCE)!
+  const side = state.tabs.find((tab) => tab.sideChat)!
+  assert.equal(side.sideParentTabId, main.id)
+  assert.equal(side.lastSessionId, FORK)
+  assert.match(side.permissionWarning ?? '', /Read, Grep and Glob only/)
+  const sideSpawn = h.spawns.find((spawn) => spawn.args.includes(FORK))!
+  assert.deepEqual(sideSpawn.args, ['--model', 'opus', ...CLAUDE_RESTRICTIONS, '--session-id', FORK])
+  assertSideChatEnvironment(sideSpawn.env)
 }))
 
 for (const inlineHelp of ['supported', 'missing', 'unavailable'] as const) {
