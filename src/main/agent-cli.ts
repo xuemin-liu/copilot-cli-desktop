@@ -295,21 +295,23 @@ const SESSION_HEAD_BYTES = 1024 * 1024
 /**
  * The folder a stored Claude Code session ran in: the `cwd` of the first record of `<id>.jsonl` that has one (records
  * such as `summary` have none). Undefined when the session is not stored; null when it is, but no folder could be read
- * from its first megabyte, including when the store or the file exists but cannot be read: only a missing one counts as
- * not stored. Everything read is data Claude Code wrote.
+ * from its first megabyte. A store, project or file that exists but cannot be read also gives null when no readable
+ * project has the session: only a missing one counts as not stored. Everything read is data Claude Code wrote.
  */
 export async function claudeSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
   if (!UUID.test(sessionId)) return undefined
   const projects = join(claudeConfigRoot(env), 'projects')
   let folders: string[]
   try { folders = await readdir(projects) } catch (error) { return isMissingPathError(error) ? undefined : null }
+  let unreadable = false
   for (const folder of folders) {
     let head: string
     try {
       head = await readHeadOrThrow(join(projects, folder, `${sessionId}.jsonl`), SESSION_HEAD_BYTES)
     } catch (error) {
-      if (isMissingPathError(error)) continue
-      return null
+      // An unreadable project may hide the session, but a readable one later may still have it.
+      if (!isMissingPathError(error)) unreadable = true
+      continue
     }
     for (const line of head.split('\n')) {
       let record: unknown
@@ -319,7 +321,7 @@ export async function claudeSessionCwd(sessionId: string, env: NodeJS.ProcessEnv
     }
     return null
   }
-  return undefined
+  return unreadable ? null : undefined
 }
 
 /** Whether a file system error says the path, or a folder on it, does not exist. */

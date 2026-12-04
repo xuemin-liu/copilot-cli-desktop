@@ -418,9 +418,13 @@ test('claudeSessionCwd counts only a missing session as not stored, never one it
     // A stray file among the project folders is not a project: nothing is filed under it.
     await writeFile(join(root, 'projects', 'stray.txt'), 'not a folder')
     assert.equal(await claudeSessionCwd(ID, env), undefined)
-    // A session path that exists but cannot be read as a file is stored, with no folder to read.
-    await mkdir(join(root, 'projects', 'D--work-project', `${ID}.jsonl`), { recursive: true })
+    // A session path that exists but cannot be read as a file may be the session: no folder can be read for it.
+    await mkdir(join(root, 'projects', 'A--unreadable', `${ID}.jsonl`), { recursive: true })
     assert.equal(await claudeSessionCwd(ID, env), null)
+    // A readable project listed after it still answers.
+    await mkdir(join(root, 'projects', 'B--work-project'), { recursive: true })
+    await writeFile(join(root, 'projects', 'B--work-project', `${ID}.jsonl`), `${JSON.stringify({ type: 'user', cwd: 'D:\\work\\project' })}\n`)
+    assert.equal(await claudeSessionCwd(ID, env), 'D:\\work\\project')
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
