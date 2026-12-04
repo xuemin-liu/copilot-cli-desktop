@@ -52,6 +52,8 @@ export function confirmedMeetingReply(turn: CompletedTurn | null): string | null
 
 interface Interaction extends PromptSeen {
   id: string | null
+  /** The expected Desktop delivery id positively matched by this prompt (not the generic meeting-marker fallback). */
+  confirmedDeliveryId: string | null
   final: string | null
   last: string | null
   failure: string | null
@@ -86,6 +88,7 @@ export class MeetingTurnReader {
   private current: Interaction | null = null
   private expectingDesktop = false
   private expectedSignature: string | null = null
+  private expectedDeliveryId: string | null = null
   private desktopPrompts = 0
   private usageValue: MeetingUsage | null = null
   private usageChanged = false
@@ -119,6 +122,7 @@ export class MeetingTurnReader {
     this.current = null
     this.expectingDesktop = false
     this.expectedSignature = null
+    this.expectedDeliveryId = null
     this.usageValue = null
     this.usageChanged = false
     this.activity.reset()
@@ -138,15 +142,21 @@ export class MeetingTurnReader {
    * The desktop is about to type `text`. Only a recorded prompt that matches it is the desktop's: typed input can be lost,
    * and the person's next, unrelated message must not be taken as the answer to it.
    */
-  expectDesktopPrompt(text?: string): void {
+  expectDesktopPrompt(text?: string, deliveryId?: string): void {
     this.expectingDesktop = true
     this.expectedSignature = text === undefined ? null : promptSignature(text)
+    this.expectedDeliveryId = typeof deliveryId === 'string' && deliveryId.length > 0 ? deliveryId : null
   }
   /** A cancelled paste must not consume the next prompt the person sends. */
-  cancelExpectedDesktopPrompt():void { this.expectingDesktop=false; this.expectedSignature=null }
+  cancelExpectedDesktopPrompt():void { this.expectingDesktop=false; this.expectedSignature=null; this.expectedDeliveryId=null }
 
   /** How many prompts were recorded as the desktop's; a delivery is confirmed when this grows. */
   get desktopPromptCount(): number { return this.desktopPrompts }
+
+  /** The expected delivery id positively matched by the live Desktop turn being answered, or null on marker fallback or idle. */
+  get confirmedDesktopDeliveryId(): string | null {
+    return this.current?.desktop ? this.current.confirmedDeliveryId : null
+  }
 
   private matchesExpected(content: string): boolean {
     if (!this.expectingDesktop) return false
@@ -188,11 +198,13 @@ export class MeetingTurnReader {
     if (!live) return null
     if (record.type === 'user.message') {
       if (typeof data.content !== 'string') return null
-      const desktop = this.matchesExpected(data.content) || data.content.startsWith(MEETING_MARKER_PREFIX)
+      const matched = this.matchesExpected(data.content)
+      const confirmedDeliveryId = matched ? this.expectedDeliveryId : null
+      const desktop = matched || data.content.startsWith(MEETING_MARKER_PREFIX)
       // A recorded prompt settles the expectation either way: an unmatched one means the typed input never arrived.
       this.cancelExpectedDesktopPrompt()
       if (desktop) this.desktopPrompts++
-      this.current = { id: typeof data.interactionId === 'string' ? data.interactionId : null, content: data.content, desktop, final: null, last: null, failure: null, chunks: new Map() }
+      this.current = { id: typeof data.interactionId === 'string' ? data.interactionId : null, content: data.content, desktop, confirmedDeliveryId, final: null, last: null, failure: null, chunks: new Map() }
       return { content: data.content, desktop }
     }
     if (record.type === 'session.error') {

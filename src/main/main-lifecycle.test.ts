@@ -6019,11 +6019,13 @@ for (const [label, request, allowed] of [
     hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
     await pause(2100)
     await h.pumpMeetingDelivery()
-    assert.ok(hostSpawn.written.slice(beforeClose).some(chunk => chunk.includes('All 1 reviewers agreed.')), 'the agreed close reaches the host')
+    const deliveredCloseChunk = hostSpawn.written.slice(beforeClose).find(chunk => chunk.includes('All 1 reviewers agreed.'))
+    assert.ok(deliveredCloseChunk, 'the agreed close reaches the host')
+    const deliveredCloseText = deliveredCloseChunk.replace(/^\x1b\[200~/, '').replace(/\x1b\[201~$/, '')
     h.flushTaskEnter()
-    // The host's CLI records the agreed close it was given, and is answering it.
+    // The host's CLI records the exact agreed close text it was given, and is answering it.
     await appendFile(sessionPath(hostSessionId),
-      line('user.message', { content: `[meeting ${meetingId} · closed · from the desktop]\nAll 1 reviewers agreed.`, interactionId: 'host-agreed' }) +
+      line('user.message', { content: deliveredCloseText, interactionId: 'host-agreed' }) +
       line('assistant.turn_start', { turnId: 'host-agreed' }))
     await h.refreshRecords(hostId)
 

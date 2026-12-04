@@ -53,9 +53,7 @@ const CONDITION = /\b(?:if|once|when|whenever|after|as\s+soon\s+as|provided|assu
 const CONDITION_GLOBAL = new RegExp(CONDITION.source, 'gi')
 const MET_AT_AGREED_CLOSE = new RegExp(`^\\s*(?:${[
   String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?(?:hidden[- ]?)?reviewers|(?:the|this|that|our)\s+(?:(?:first|initial|plan(?:[- ]review)?|hidden[- ]?reviewer)\s+)?meeting|(?:the|this|that|our)\s+(?:first|initial|plan)\s+review|(?:the|this|that)\s+plan)\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|close[sd]?\s+(?:with\s+agreement|as\s+agreed))`,
-  String.raw`(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:implemented|tested|done|finished|complete|completed|written|passing|pass|green|ready)`,
-  String.raw`(?:you(?:['’]ve|\s+have)?\s+)?(?:implemented|tested|finished|done|implementing|testing|finishing)(?:\s+(?:it|them|this|that|(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)))?`,
-  String.raw`(?:that|this)(?:\s+(?:is|['’]s)\s+done)?`,
+  String.raw`(?:that|this)`,
 ].join('|')})\\s*[.!?]?$`, 'i')
 /** Verbs that start the post-agreement action step rather than continuing a comma-separated prerequisite list. */
 const IMPERATIVE_WORK = /^(?:(?:please|then|now|also|next|finally|afterwards)\s+)*(?:implement|code|apply|write|edit|update|make|build|test|fix|refactor|prepare|start|open|host|run|hold|begin|launch|set\s+up|kick\s+off|use\s+[/$]|review|address|resolve|handle|one\s+for)\b/i
@@ -165,7 +163,7 @@ function unprovenCondition(clause: string): boolean {
 
 /** A trailing clause after the follow-up meeting that clearly governs only a separate post-meeting step. */
 function safePostMeetingClause(clause: string): boolean {
-  const gitStep = /^(?:do\s+not|don['’]?t|never)\s+(?:commit|push|merge|open\s+a\s+pr|create\s+a\s+pr)\b(?:\s+until\s+(.+))?$/i.exec(clause)
+  const gitStep = /^(?:do\s+not|don['’]?t|never)\s+(?:commit|push|merge|open\s+a\s+pr|create\s+a\s+pr)\b(?:\s+until\s+(.+)|[.!?]?)$/i.exec(clause)
   if (gitStep) return gitStep[1] === undefined || (!NEGATION.test(gitStep[1]) && MET_AT_AGREED_CLOSE.test(gitStep[1]))
   return /^(?:fix|address|resolve|handle)\s+(?:(?:its|the|any)\s+)?(?:review\s+)?(?:findings|comments|feedback|issues)\b(?:\s+if\s+(?:needed|necessary))?[.!]?$/i.test(clause)
 }
@@ -250,6 +248,8 @@ export interface FollowUpMatchContext {
     deliveryId?: string | undefined
   } | null
   desktopPromptCount: number
+  /** The delivery id positively confirmed by the live turn's prompt (not the generic meeting-marker fallback). */
+  confirmedDeliveryId: string | null
   /** The session is answering the person, not the desktop. */
   personPromptActive: boolean
   /** The meeting delivery whose turn is running. */
@@ -277,7 +277,7 @@ export class FollowUpMeetingGrants {
     if (journal.promptsBefore === undefined || !(context.desktopPromptCount > journal.promptsBefore)) return null
     if (context.personPromptActive) return null
     if (!wake || wake.kind !== 'agreed' || wake.meetingId !== grant.meetingId) return null
-    if (typeof wake.id !== 'string' || wake.id.length === 0 || journal.deliveryId !== wake.id) return null
+    if (typeof wake.id !== 'string' || wake.id.length === 0 || journal.deliveryId !== wake.id || context.confirmedDeliveryId !== wake.id) return null
     return grant
   }
 

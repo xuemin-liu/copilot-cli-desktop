@@ -4442,7 +4442,7 @@ const meetingOutbox = new MeetingOutbox({
     const run=meetingJournalTurns.get(tabId)
     if(run)deliveryJournal?.submitted(run.id)
     const reader=meetingReader(tabId)
-    reader.expectDesktopPrompt(delivery.text)
+    reader.expectDesktopPrompt(delivery.text, delivery.id)
     if(run){run.promptsBefore=reader.desktopPromptCount;confirmMeetingPrompt(tabId,run.id,reader.desktopPromptCount)}
     broadcastState()
   },
@@ -7795,6 +7795,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
             journal: journal ? { sameSession: journal.session === session, sessionId: journal.sessionId, meetingId: journal.meetingId,
               stopping: journal.stopping, promptsBefore: journal.promptsBefore, deliveryId: journal.deliveryId } : null,
             desktopPromptCount: reader.desktopPromptCount,
+            confirmedDeliveryId: reader.confirmedDesktopDeliveryId,
             personPromptActive: reader.activePersonPrompt !== null,
             wake: meetingOutbox.inTurn(tabId),
           })

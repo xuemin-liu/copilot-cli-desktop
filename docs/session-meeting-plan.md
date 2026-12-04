@@ -285,8 +285,9 @@ A `/deliver-pr` start records no grant: it already has its own continuation.
 - The grant latches the meeting's agreement when it closes, because the hub forgets closed meetings after 30 minutes. A
   close without agreement removes the grant. It expires after 2 hours.
 - It matches only while the same native session answers that meeting's agreed close. The journal run must belong to the
-  same process, session, meeting and delivery, the run must not be stopping, the Desktop prompt must have been recorded,
-  and no person prompt can be active.
+  same process, session, meeting and delivery, the run must not be stopping, the expected agreed-close prompt must have
+  been positively confirmed for that delivery (not via the generic meeting-marker fallback), and no person prompt can be
+  active.
 - It is consumed when the follow-up meeting is created, so a validation error can be retried in the same turn. A
   follow-up start never records another grant.
 - It is cleared by a new person prompt, process replacement or record reset, `end`, forgetting the session, and the end
@@ -297,7 +298,8 @@ A `/deliver-pr` start records no grant: it already has its own continuation.
 - The recognizer is conservative. Quoted (double- or single-quoted) or code examples, questions, negations (including
   "won't" or "cannot"), a start inside a subordinate clause ("before you start a separate meeting, …"), conditions on
   the person ("if I approve", "ask me first", "ask for my permission", "after I reply", "wait for my approval") or on
-  outcomes other than the first meeting agreeing ("if the plan is rejected"), a past, negated or hypothetical first
+  outcomes other than the first meeting agreeing ("if the plan is rejected", "if the tests pass", "once the architecture
+  review signs off"), a past, negated or hypothetical first
   meeting, and a standalone "start a follow-up meeting" are not requests. These requests
   are also missed: two-phase wording without a qualifier ("then start a code review meeting"), requests pasted inside
   quotes, and sentences with an unrelated `whether` or `unless`.

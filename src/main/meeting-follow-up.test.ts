@@ -8,9 +8,10 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
   for (const prompt of [
     ISSUE_PROMPT,
     'Start a hidden-reviewer meeting to review the plan. After it agrees, implement the change, then start a separate review meeting for the patch, but do not commit until it agrees.',
-    'Start the plan review meeting, then start a follow-up code review meeting once the change is tested.',
+    'Start a plan review meeting. Then start a separate meeting for the patch, but do not commit.',
+    'Start the plan review meeting. Once it agrees, implement and test the change, then start a follow-up code review meeting.',
     'Review the plan in a meeting. When it agrees, implement it and start a second meeting for the patch without pushing.',
-    'Start two review meetings: one for the plan, and after it agrees and the change is tested, one for the patch.',
+    'Start two review meetings: one for the plan, and after it agrees, one for the patch.',
     '/review-meeting for the plan. Then implement it, start another hidden-reviewer meeting for the diff and fix its findings if needed.',
     'Start a plan review meeting. If the meeting agrees, start a separate meeting for the patch.',
   ]) assert.equal(followUpMeetingRequested(prompt), true, prompt)
@@ -85,6 +86,9 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
     'Start a plan review meeting. Once the architecture review signs off, start a separate meeting for the patch.',
     'Start a plan review meeting. Then start a separate meeting for the patch. Do not start it until CI passes.',
     'Start a plan review meeting. Then start a separate meeting for the patch. Do not start it.',
+    'Start the plan review meeting, then start a follow-up code review meeting once the change is tested.',
+    'Start a plan review meeting. Once the tests pass, start a separate meeting for the patch.',
+    'Start a plan review meeting. If the tests are green, start a separate meeting for the patch.',
     `${ISSUE_PROMPT} ${'x'.repeat(8_000)}`,
   ]) assert.equal(followUpMeetingRequested(prompt), false, String(prompt))
 })
@@ -98,6 +102,7 @@ function agreedContext(overrides: Partial<FollowUpMatchContext> = {}): FollowUpM
     profileId: 'profile-1',
     journal: { sameSession: true, sessionId: 'session-1', meetingId: 'M1', stopping: false, promptsBefore: 3, deliveryId: 'delivery-1' },
     desktopPromptCount: 4,
+    confirmedDeliveryId: 'delivery-1',
     personPromptActive: false,
     wake: { meetingId: 'M1', kind: 'agreed', id: 'delivery-1' },
     ...overrides,
@@ -144,6 +149,8 @@ test('a grant matches only the exact agreed wake, session and journal run it was
     ['stopping', agreedContext({ journal: { ...journal, stopping: true } })],
     ['prompt never primed', agreedContext({ journal: { ...journal, promptsBefore: undefined } })],
     ['prompt not confirmed', agreedContext({ desktopPromptCount: 3 })],
+    ['marker fallback without delivery confirmation', agreedContext({ confirmedDeliveryId: null })],
+    ['confirmed for another delivery', agreedContext({ confirmedDeliveryId: 'delivery-2' })],
     ['answering the person', agreedContext({ personPromptActive: true })],
     ['no wake', agreedContext({ wake: null })],
     ['a round post', agreedContext({ wake: { meetingId: 'M1', kind: 'post', id: 'delivery-1' } })],
