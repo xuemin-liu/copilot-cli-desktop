@@ -118,6 +118,12 @@ interface Harness {
   openFollowupsForTest():Promise<import('./workflow-followups.js').WorkflowFollowups>
   seedHeldInputForTest(tabId:string,items:string[]):void
   readHeldInputForTest(tabId:string):string[]|undefined
+  /** One pass of the keep-going and schedule timer, which the app runs every second. */
+  desktopSendTick():void
+  /** The tab's keep-going loop is due now instead of after its wait. */
+  keepGoingDue(tabId:string):void
+  /** The tab's desktop send waited its full confirmation time without being recorded. */
+  expireDesktopSend(tabId:string):void
   reviewerTaskHas(taskId:string):boolean
   reservationList():import('./pr-review-reservations.js').ReviewReservation[]
   setupHiddenMeetingReviewerForTest(options: { profileId: string; projectPath: string; commit: string | null; cli?: 'claude' | 'codex' }): Promise<{
@@ -603,6 +609,9 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           },
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
           readHeldInputForTest: (tabId) => heldInput.get(tabId),
+          desktopSendTick: () => desktopSendTick(),
+          keepGoingDue: (tabId) => { const loop = keepGoingLoops.get(tabId); if (loop) loop.dueAt = Date.now(); },
+          expireDesktopSend: (tabId) => { const run = desktopSendTurns.get(tabId); if (run) desktopSendConfirmExpired(tabId, run.deliveryId); },
           reviewerTaskHas: (taskId) => reviewerTasks.has(taskId),
           reservationList: () => { app.isReady = () => true; return reviewReservations()?.list() ?? []; },
           meetingIsGathering: (meetingId) => meetingHub.isGathering(meetingId),
@@ -911,7 +920,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           browserStorageClears,
           blockBrowserDispose,
           request: (name, ...args) => ipcMain.invoke(name, { senderFrame: { url: shellUrl() }, sender: mainWindow?.webContents }, ...args),
-          async cleanup() { workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
+          async cleanup() { workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();workflowError = 'test cleanup'; for(const run of automaticTurns.values())clearTimeout(run.timer);automaticTurns.clear();if(prPostTimer){clearInterval(prPostTimer);prPostTimer=null;}if(reviewQueueTimer){clearInterval(reviewQueueTimer);reviewQueueTimer=null;}reviewQueue=null;followups?.close();followups=null;prPosts?.close();prPosts=null;while(sweeping)await new Promise(r=>setTimeout(r,20));automations?.close();automations=null;workflowStore?.close(); workflowStore = null; clearTimeout(updateQuitTimer); await stopAllSessions();await desktopControl?.dispose();await projectToolService?.dispose();deliveryJournal?.close();deliveryJournal=null; scheduleError='test cleanup';scheduleStore?.close();scheduleStore=null;keepGoingLoops.clear();for(const timer of desktopSendChecks.values())clearTimeout(timer);desktopSendChecks.clear(); clearTimeout(meetingPumpTimer); await Promise.allSettled(meetingWrites.values()); await configWriteQueue; await quitCleanupForTest; await quitWorkForTest; await Promise.allSettled(diagnosticWrites); },
         };
       `, resolveDir: dirname(mainPath), loader: 'js' },
       bundle: true, platform: 'node', format: 'esm', packages: 'external', write: false,
@@ -7648,4 +7657,127 @@ test('a restored Claude Code side chat keeps its restrictions and pairing, and A
   assertSideChatEnvironment(sideSpawn.env)
   await assert.rejects(h.request('desktop:fork-side-chat', agy.id, CODEX_FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
   await assert.rejects(h.request('desktop:fork-side-chat', side.id, FORK, 'Side'), /Select a local main Copilot, Claude Code or Codex session/)
+}))
+
+// Keep going and scheduled prompts (docs/keep-going.md, docs/scheduled-prompts.md).
+async function desktopSendSession(h:Harness,directory:string){
+  const {profile}=configure(h,directory);profile.tabs=[{title:'Worker',lastSessionId:SOURCE}]
+  const line=(type:string,data:object)=>JSON.stringify({type,data})+'\n'
+  const log=join(directory,'session-state',SOURCE,'events.jsonl');await mkdir(dirname(log),{recursive:true})
+  await writeFile(log,line('session.start',{sessionId:SOURCE,startTime:new Date().toISOString(),context:{cwd:directory}}))
+  await h.restoreSaved();const tab=(await h.request('desktop:get-state')).activeTabId!,spawn=h.spawns[0]!
+  h.configureBinding(tab,7700,[7700]);await writeFile(join(dirname(log),'inuse.7700.lock'),'');await h.refreshRecords(tab)
+  h.enableTasks(tab)
+  /** One recorded turn: the prompt as the CLI saw it, an optional tool, and the final answer. */
+  const turn=async(id:string,prompt:string,answer:string,tool=false)=>{
+    await appendFile(log,line('user.message',{content:prompt,interactionId:id})+line('assistant.turn_start',{turnId:id})
+      +(tool?line('tool.execution_start',{toolCallId:`${id}-tool`,toolName:'bash'}):'')
+      +line('assistant.message',{interactionId:id,phase:'final_answer',content:answer,toolRequests:[]})+line('assistant.turn_end',{turnId:id}))
+    await h.refreshRecords(tab)
+  }
+  const ready=async()=>{spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n');await pause(1600)}
+  /** The pasted desktop text whose first line names `kind`, as it went to the terminal. */
+  const typed=(kind:string):string[]=>spawn.written.filter(chunk=>chunk.startsWith(`\x1b[200~[Copilot CLI Desktop · ${kind} · `)).map(chunk=>chunk.slice(6,-6))
+  return {tab,spawn,turn,ready,typed}
+}
+const promptLine=(text:string)=>text.split('\n')[0]
+
+test('keep going nudges a bound idle session with a nonce, continues after tool work, and stops on the done marker',async()=>fixture(async(h,directory)=>{
+  const {tab,spawn,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20,budget:10})
+  let loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.state,'waiting');assert.ok(loop.dueAt!>Date.now()+15_000,'the first nudge waits its delay')
+  h.desktopSendTick();assert.equal(typed('keep going').length,0,'nothing is typed before the delay')
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the first nudge is pasted')
+  await waitFor(()=>spawn.written,written=>written.at(-1)==='\r','and submitted')
+  const first=typed('keep going')[0]!
+  assert.match(first,/^\[Copilot CLI Desktop · keep going · [0-9a-f]{12}\]\n/);assert.match(first,/KEEP-GOING: DONE/)
+  let rows=(await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:'))
+  assert.deepEqual(rows.map(d=>d.state),['submitted'])
+  await turn('n1',first,'Item two is done.',true);await ready()
+  loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.state,'waiting');assert.equal(loop.used,1)
+  rows=(await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:'))
+  assert.deepEqual(rows.map(d=>d.state),['answered'])
+  // The app ticks every second; a nudge that finds the prompt still settling backs off and is tried again.
+  await waitFor(()=>{h.keepGoingDue(tab);h.desktopSendTick();return typed('keep going')},texts=>texts.length===2,'the second nudge is pasted')
+  await pause(400)
+  const second=typed('keep going')[1]!
+  assert.notEqual(promptLine(second),promptLine(first),'each nudge has its own nonce')
+  await turn('n2',second,'Everything on the list is finished.\nKEEP-GOING: DONE',true);await ready()
+  loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.state,'stopped');assert.equal(loop.stopReason,'marker');assert.equal(loop.needsAttention,true,'the person learns the list is finished')
+  h.keepGoingDue(tab);h.desktopSendTick();await pause(400)
+  assert.equal(typed('keep going').length,2,'a stopped loop never nudges again')
+  assert.equal((await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).length,0,'its answered scope is retired')
+}))
+
+test('keep going stops for the person: typing turns it off, and a person prompt during a nudge takes it over',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  await h.request('desktop:write-tab',tab,'x')
+  let loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.stopReason,'person-typed');assert.equal(loop.needsAttention,false)
+  h.keepGoingDue(tab);h.desktopSendTick();await pause(400);assert.equal(typed('keep going').length,0)
+  await h.request('desktop:write-tab',tab,'\x03');await pause(2100)
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the nudge is pasted')
+  await pause(400)
+  // The person's own prompt is what the session records and answers: the nudge is theirs to have replaced.
+  await turn('p1','Actually, stop and summarise','Summary.')
+  loop=(await h.request('desktop:get-state')).keepGoing![0]!
+  assert.equal(loop.stopReason,'person-typed')
+  const rows=(await h.request('desktop:get-state')).workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:'))
+  assert.equal(rows.length,0,'the replaced nudge is discarded and its scope retired, not left uncertain')
+}))
+
+test('a keep-going nudge the session never records becomes uncertain and stops the loop for the person',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the nudge is pasted');await pause(400)
+  h.expireDesktopSend(tab)
+  const state=await h.request('desktop:get-state')
+  const loop=state.keepGoing![0]!
+  assert.equal(loop.stopReason,'lost');assert.equal(loop.needsAttention,true)
+  assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).map(d=>d.state),['uncertain'])
+  await assert.rejects(async()=>h.request('desktop:delivery-action',state.workflowDeliveries!.find(d=>d.scope.startsWith('keep-going:'))!.id,'retry'),/Discard/)
+}))
+
+test('a scheduled prompt is sent once at its time into the idle session and ends as sent',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Check the build token=fixture-secret',kind:'once',at:Date.now()})
+  let schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'active');assert.doesNotMatch(JSON.stringify(schedule),/fixture-secret/)
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const sent=typed('scheduled')[0]!
+  assert.match(sent,/^\[Copilot CLI Desktop · scheduled · [0-9a-f]{12}\]\n/);assert.match(sent,/Check the build/)
+  await turn('s1',sent,'The build is green.',true);await ready()
+  schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'sent');assert.equal(schedule.sent,1)
+  h.desktopSendTick();await pause(400);assert.equal(typed('scheduled').length,1,'a one-shot is sent once')
+}))
+
+test('a scheduled prompt for a closed session waits for the person in Needs you, who can discard it',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  await h.request('desktop:close-tab',tab)
+  h.desktopSendTick();h.desktopSendTick();await pause(200)
+  const state=await h.request('desktop:get-state')
+  assert.equal(state.schedules![0]!.pending?.hold,'target')
+  const {workflowAttention}=await import('./workflow-attention.js')
+  const items=workflowAttention(state.tabs,state.meetings??[],state.workflowTasks??[],[],state.workflowDeliveries??[],[],Date.now(),{keepGoing:state.keepGoing??[],schedules:state.schedules??[]})
+  const item=items.find(candidate=>candidate.reasons.includes('Scheduled prompt not sent'))
+  assert.ok(item,'the held prompt is listed');assert.deepEqual(item.actions!.map(action=>action.label),['Send now','Discard'])
+  await h.request('desktop:schedule-occurrence',state.schedules![0]!.pending!.id,'discard')
+  const after=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(after.pending,null);assert.equal(after.state,'ended');assert.equal(typed('scheduled').length,0)
 }))

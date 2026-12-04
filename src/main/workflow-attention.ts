@@ -5,26 +5,45 @@ import type { WorkflowTask } from './workflow-types.js'
 import type { FollowupGrant } from './workflow-followups.js'
 import type { WorkflowDelivery } from './workflow-deliveries.js'
 import type { PrPostView } from './types.js'
+import type { KeepGoingView } from './keep-going.js'
+import type { ScheduleView } from './workflow-schedules.js'
 
-export type AttentionReason = 'Session stopped unexpectedly' | 'Needs approval' | 'Review meeting paused' | 'Task needs input' | 'Ready for review' | 'Task blocked or failed' | 'Follow-ups need attention' | 'Handoff needs reconciliation' | 'Task resource unavailable' | 'Task outcome needs review' | 'PR post needs checking'
-export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string }
+export const ATTENTION_REASONS = ['Session stopped unexpectedly', 'Needs approval', 'Review meeting paused', 'Task needs input', 'Ready for review', 'Task blocked or failed',
+  'Follow-ups need attention', 'Handoff needs reconciliation', 'Task resource unavailable', 'Task outcome needs review', 'PR post needs checking',
+  'Keep going stopped', 'Scheduled prompt missed', 'Scheduled prompt not sent'] as const
+export type AttentionReason = typeof ATTENTION_REASONS[number]
+/** A control shown beside an item: a held scheduled prompt is sent now or discarded right there. */
+export interface AttentionAction { label: string; kind: 'schedule-send-now' | 'schedule-discard'; id: string }
+export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; actions?: AttentionAction[] }
+/** Desktop sends that may need the person: a loop that stopped by itself, a scheduled prompt held for them. */
+export interface AttentionExtras { keepGoing?: readonly KeepGoingView[]; schedules?: readonly ScheduleView[] }
+const heldOccurrences=(schedules:readonly ScheduleView[],sessionId:string|null|undefined,hold:'missed'|'target'):ScheduleView[]=>
+  schedules.filter(schedule=>schedule.sessionId===sessionId&&schedule.pending?.hold===hold)
+function scheduleActions(held:readonly ScheduleView[]):AttentionAction[]{
+  return held.flatMap(schedule=>[{label:'Send now',kind:'schedule-send-now' as const,id:schedule.pending!.id},{label:'Discard',kind:'schedule-discard' as const,id:schedule.pending!.id}])
+}
 export function attentionTitle(value: string): string {
   return redactDiagnosticText(value.replace(/[\p{Cc}\p{Cf}]/gu, '')).slice(0, 120).trim() || 'Copilot session'
 }
-function evidence(subject:string,reasons:readonly AttentionReason[],task:WorkflowTask|undefined,paused:readonly MeetingView[],grant:FollowupGrant|undefined,uncertain:readonly WorkflowDelivery[]):string[]{
+function evidence(subject:string,reasons:readonly AttentionReason[],task:WorkflowTask|undefined,paused:readonly MeetingView[],grant:FollowupGrant|undefined,uncertain:readonly WorkflowDelivery[],
+  loop?:KeepGoingView,missed:readonly ScheduleView[]=[],unsent:readonly ScheduleView[]=[]):string[]{
   return reasons.map(reason=>JSON.stringify([subject,reason,
     ['Ready for review','Task needs input','Task blocked or failed','Task outcome needs review'].includes(reason)?[task?.id,task?.outcome,task?.reports?.at(-1)?.reportedAt??task?.createdAt??task?.updatedAt]
       :reason==='Review meeting paused'?paused.map(meeting=>[meeting.id,meeting.round,meeting.pauseReason])
       :reason==='Follow-ups need attention'?[grant?.id,grant?.health]
       :reason==='Handoff needs reconciliation'?uncertain.map(delivery=>delivery.id).sort()
       :reason==='PR post needs checking'?grant?.id??null
-      :reason==='Task resource unavailable'?task?.id:null]))
+      :reason==='Task resource unavailable'?task?.id
+      :reason==='Keep going stopped'?[loop?.id,loop?.stopReason,loop?.stopSeq]
+      :reason==='Scheduled prompt missed'?missed.map(schedule=>schedule.pending?.id).sort()
+      :reason==='Scheduled prompt not sent'?unsent.map(schedule=>schedule.pending?.id).sort():null]))
 }
 /** Activity is not an outcome: idle/completed/dormant processes never imply a reviewable result. */
 /** A PR-loop post whose landing is unknown blocks the loop's next post: uncertain, or an intent not settled for five minutes. */
 const POST_STUCK_MS = 5 * 60_000
 const SETTLED_HEALTH = ['watching', 'paused', 'closed', 'approved']
-export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: readonly MeetingView[], tasks: readonly WorkflowTask[] = [],grants:readonly FollowupGrant[]=[],deliveries:readonly WorkflowDelivery[]=[],posts:readonly PrPostView[]=[],now=Date.now()): AttentionItem[] {
+export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: readonly MeetingView[], tasks: readonly WorkflowTask[] = [],grants:readonly FollowupGrant[]=[],deliveries:readonly WorkflowDelivery[]=[],posts:readonly PrPostView[]=[],now=Date.now(),extras:AttentionExtras={}): AttentionItem[] {
+  const schedules=extras.schedules??[]
   const result: AttentionItem[] = []
   const stuck=new Set(posts.filter(post=>post.state==='uncertain'||now-post.createdAt>=POST_STUCK_MS).map(post=>post.grantId))
   const unsettled=(sessionId:string|null|undefined):FollowupGrant|undefined=>grants.find(g=>g.sessionId===sessionId&&stuck.has(g.id))
@@ -46,8 +65,13 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     if(postGrant)reasons.push('PR post needs checking')
     const uncertain=deliveries.filter(d=>d.sessionId===tab.lastSessionId&&d.state==='uncertain')
     if(uncertain.length)reasons.push('Handoff needs reconciliation')
-    if(reasons.length){const subject=tab.lastSessionId??tab.id,facts=evidence(subject,reasons,task,paused,grant??postGrant,uncertain)
-      result.push({tabId:tab.id,subjectId:subject,title:attentionTitle(tab.title),reasons,evidence:facts,key:JSON.stringify(facts)})}
+    const loop=extras.keepGoing?.find(view=>view.tabId===tab.id&&view.needsAttention)
+    if(loop)reasons.push('Keep going stopped')
+    const missed=heldOccurrences(schedules,tab.lastSessionId,'missed'),unsent=heldOccurrences(schedules,tab.lastSessionId,'target')
+    if(missed.length)reasons.push('Scheduled prompt missed')
+    if(unsent.length)reasons.push('Scheduled prompt not sent')
+    if(reasons.length){const subject=tab.lastSessionId??tab.id,facts=evidence(subject,reasons,task,paused,grant??postGrant,uncertain,loop,missed,unsent),actions=scheduleActions([...missed,...unsent])
+      result.push({tabId:tab.id,subjectId:subject,title:attentionTitle(tab.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{actions}:{})})}
 
   }
   const represented=new Set(tabs.map(tab=>tab.lastSessionId))
@@ -67,8 +91,11 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     if(postGrant)reasons.push('PR post needs checking')
     const uncertain=deliveries.filter(delivery=>delivery.sessionId===task.sessionId&&delivery.state==='uncertain')
     if(uncertain.length)reasons.push('Handoff needs reconciliation')
-    if(reasons.length){const facts=evidence(task.sessionId,reasons,task,[],grant??postGrant,uncertain)
-      result.push({tabId:`task:${task.id}`,sessionId:task.sessionId,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts)})}
+    const missed=heldOccurrences(schedules,task.sessionId,'missed'),unsent=heldOccurrences(schedules,task.sessionId,'target')
+    if(missed.length)reasons.push('Scheduled prompt missed')
+    if(unsent.length)reasons.push('Scheduled prompt not sent')
+    if(reasons.length){const facts=evidence(task.sessionId,reasons,task,[],grant??postGrant,uncertain,undefined,missed,unsent),actions=scheduleActions([...missed,...unsent])
+      result.push({tabId:`task:${task.id}`,sessionId:task.sessionId,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{actions}:{})})}
 
   }
   for(const delivery of deliveries){
@@ -78,8 +105,17 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     const reasons:AttentionReason[]=['Handoff needs reconciliation'],facts=evidence(delivery.sessionId,reasons,undefined,[],undefined,uncertain)
     result.push({tabId:`handoff:${delivery.sessionId}`,sessionId:delivery.sessionId,subjectId:delivery.sessionId,title:'Workflow handoff',reasons,evidence:facts,key:JSON.stringify(facts)})
   }
+  // A held scheduled prompt whose session has no tab and no task is still the person's to send or discard.
+  for(const schedule of schedules){
+    if(!schedule.pending?.hold||represented.has(schedule.sessionId))continue
+    represented.add(schedule.sessionId)
+    const missed=heldOccurrences(schedules,schedule.sessionId,'missed'),unsent=heldOccurrences(schedules,schedule.sessionId,'target')
+    const reasons:AttentionReason[]=[...(missed.length?['Scheduled prompt missed' as const]:[]),...(unsent.length?['Scheduled prompt not sent' as const]:[])]
+    const facts=evidence(schedule.sessionId,reasons,undefined,[],undefined,[],undefined,missed,unsent)
+    result.push({tabId:`schedule:${schedule.sessionId}`,sessionId:schedule.sessionId,subjectId:schedule.sessionId,title:attentionTitle(schedule.title),reasons,evidence:facts,key:JSON.stringify(facts),actions:scheduleActions([...missed,...unsent])})
+  }
   const rank = (item: AttentionItem): number => item.reasons.includes('Session stopped unexpectedly') ? 0 : item.reasons.includes('Needs approval') ? 1
     : item.reasons.some(reason=>reason==='Task blocked or failed'||reason==='Handoff needs reconciliation'||reason==='Follow-ups need attention'||reason==='Task resource unavailable'||reason==='PR post needs checking')?2
-    : item.reasons.some(reason=>reason==='Task needs input'||reason==='Review meeting paused'||reason==='Task outcome needs review')?3:4
+    : item.reasons.some(reason=>reason==='Task needs input'||reason==='Review meeting paused'||reason==='Task outcome needs review'||reason==='Keep going stopped'||reason==='Scheduled prompt missed'||reason==='Scheduled prompt not sent')?3:4
   return result.sort((a, b) => rank(a) - rank(b))
 }

@@ -2,6 +2,11 @@ import { useState } from 'react'
 import type { JSX } from 'react'
 import type { WorkflowDelivery } from '../../main/workflow-deliveries.js'
 
+/** Keep-going nudges and scheduled prompts are never sent again from here: Discard, then turn keep going on or use Send now. */
+export function desktopSendDelivery(delivery: Pick<WorkflowDelivery, 'scope'>): boolean {
+  return delivery.scope.startsWith('keep-going:') || delivery.scope.startsWith('schedule:')
+}
+
 export function DeliveryQueue({ deliveries, error }: { deliveries: readonly WorkflowDelivery[]; error: string | null }): JSX.Element | null {
   const [failure, setFailure] = useState<string | null>(null)
   const pending = deliveries.filter(d => !['answered','cancelled'].includes(d.state))
@@ -14,11 +19,15 @@ export function DeliveryQueue({ deliveries, error }: { deliveries: readonly Work
     {(error || failure) && <p role="status">{error || failure}</p>}
     <ul>{pending.map(d => <li key={d.id}><strong>{d.source}</strong><span>{d.state}</span>
       <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(d.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>
-      {d.state === 'uncertain' && <>
+      {d.state === 'uncertain' && (desktopSendDelivery(d) ? <>
+        <p>This {d.scope.startsWith('schedule:') ? 'scheduled prompt' : 'keep-going nudge'} may have already run. Inspect the linked session, then discard it here.
+          {d.scope.startsWith('schedule:') ? ' Its schedule goes on.' : ' Turn keep going on again to continue.'}</p>
+        <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
+      </> : <>
         <p>This input may have already run. Inspect the linked session before choosing to send it again.</p>
         <button type="button" onClick={() => act(d.id, 'retry')}>Send again</button>
         <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
-      </>}
+      </>)}
       {d.state==='queued'&&<button type="button" onClick={()=>act(d.id,'discard')}>Discard queued handoff</button>}
     </li>)}</ul>
   </details>

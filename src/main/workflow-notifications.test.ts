@@ -38,3 +38,26 @@ test('closing a task tab and clearing an approval do not notify an already known
   assert.equal(notices.length,0,'the task evidence is stable across a presentation change')
   observer.close()
 })
+
+test('every attention reason may be named in a notification',async()=>{
+  const {ATTENTION_REASONS}=await import('./workflow-attention.js'),{NOTIFICATION_REASONS}=await import('./workflow-notifications.js')
+  assert.deepEqual([...NOTIFICATION_REASONS].sort(),[...ATTENTION_REASONS].sort())
+})
+
+test('a stopped keep-going loop and held scheduled prompts need the person; a stop they caused does not',async()=>{
+  const {keepGoingView,KeepGoingLoop}=await import('./keep-going.js')
+  const tab={id:'tab',lastSessionId:'11111111-1111-4111-8111-111111111111',title:'Session',status:'running'} as DesktopSessionTab
+  const loop=new KeepGoingLoop({tabId:'tab',sessionId:tab.lastSessionId!,snapshot:'s',delaySeconds:60,budget:10,message:'',assignment:null,now:0})
+  loop.stop('no-progress')
+  let items=workflowAttention([tab],[],[],[],[],[],0,{keepGoing:[keepGoingView(loop)]})
+  assert.deepEqual(items[0]?.reasons,['Keep going stopped'])
+  const person=new KeepGoingLoop({tabId:'tab',sessionId:tab.lastSessionId!,snapshot:'s',delaySeconds:60,budget:10,message:'',assignment:null,now:0})
+  person.stop('person-typed')
+  assert.equal(workflowAttention([tab],[],[],[],[],[],0,{keepGoing:[keepGoingView(person)]}).length,0)
+  const held=(id:string,sessionId:string,hold:'missed'|'target')=>({id,sessionId,title:'Nightly',preview:'Nightly',kind:'once',everyMinutes:null,end:{kind:'none'},state:'active',endReason:null,nextAt:null,sent:0,
+    pending:{id:`occ-${id}`,dueAt:0,state:'minted',hold}}) as unknown as import('./workflow-schedules.js').ScheduleView
+  items=workflowAttention([tab],[],[],[],[],[],0,{schedules:[held('a',tab.lastSessionId!,'missed'),held('b','22222222-2222-4222-8222-222222222222','target')]})
+  assert.deepEqual(items.map(item=>item.reasons),[['Scheduled prompt missed'],['Scheduled prompt not sent']])
+  assert.deepEqual(items[0]!.actions,[{label:'Send now',kind:'schedule-send-now',id:'occ-a'},{label:'Discard',kind:'schedule-discard',id:'occ-a'}])
+  assert.equal(items[1]!.tabId,'schedule:22222222-2222-4222-8222-222222222222','a held prompt of a closed session is still listed')
+})

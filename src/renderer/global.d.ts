@@ -164,6 +164,13 @@ export interface CopilotDesktopBridge {
   automationAction(id:string,action:'off'|'preview'|'automatic'|'start'|'delete'):Promise<void>
   pauseAutomatic(paused:boolean,projectId?:string):Promise<void>
   deliveryAction(id: string, action: 'retry' | 'discard'): Promise<void>
+  /** Keep going for one Copilot tab (docs/keep-going.md). */
+  setKeepGoing(tabId: string, enabled: boolean, options?: { delaySeconds?: number; budget?: number; message?: string }): Promise<void>
+  keepGoingAction(tabId: string, action: 'more' | 'dismiss'): Promise<void>
+  /** Scheduled prompts (docs/scheduled-prompts.md). `at`: epoch ms of the one shot or the first repeat. */
+  createSchedule(tabId: string, input: { text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
+  deleteSchedule(id: string): Promise<void>
+  scheduleOccurrenceAction(id: string, action: 'send-now' | 'discard'): Promise<void>
   meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): Promise<void>
   /** Invite an outside agent to review: returns the invitation to paste into it, also put on the clipboard. `short`: the
    * agent has the meeting tools, so the invitation names only them (refused when the tools are not served). */

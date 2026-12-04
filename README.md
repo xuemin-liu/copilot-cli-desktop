@@ -24,6 +24,11 @@ handle, only input/output/resize events.
   helper folder and are removed by the helper. Side chats, read-only/remote sessions, and unsupported CLI versions do
   not receive reporting instructions or create tracked tasks.
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
+- **Keep going** (⟳ in a Copilot session's header) nudges an agent that stops after one item of its task list to
+  continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
+  nudges; typing in the session turns it off. **Scheduled prompts** send a message of yours to the session at a set
+  time, once or every N minutes, while Desktop runs and the session is idle; a time missed while Desktop was closed
+  waits for you in Needs you. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
 - **Needs you** collects approvals, crashed sessions, and paused review meetings across open projects. Open an item
   to reach its session; seeing it does not dismiss the underlying approval or question.
 - **Export and import your setup** from Settings → Migration: move CLI settings,

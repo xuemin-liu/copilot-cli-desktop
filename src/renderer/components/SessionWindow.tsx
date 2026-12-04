@@ -6,9 +6,16 @@ import { SessionTerminal } from './SessionTerminal.js'
 import { OperationError } from './OperationError.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
+import { KeepGoingBar } from './KeepGoingBar.js'
+import { keepGoingAvailable } from '../keep-going-format.js'
+import type { KeepGoingView } from '../../main/keep-going.js'
+import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl }: {
+export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, schedules = [], scheduleError = null }: {
   tab: DesktopSessionTab
+  scheduleError?: string | null
+  keepGoing?: KeepGoingView | undefined
+  schedules?: readonly ScheduleView[]
   desktopControl?: { allowed: boolean; ready: boolean; view: DesktopControlTabView | undefined }
   error: string | null
   onReturn: () => void
@@ -19,6 +26,9 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
 }): JSX.Element {
   const [browserError, setBrowserError] = useState<string | null>(null)
   const [desktopPanel, setDesktopPanel] = useState(false)
+  const [keepGoingPanel, setKeepGoingPanel] = useState(false)
+  const keepGoingShown = keepGoingAvailable(tab) && (keepGoingPanel || keepGoing !== undefined
+    || schedules.some(view => view.sessionId === tab.lastSessionId && (view.state === 'active' || view.pending !== null)))
   const showDesktop = desktopControl !== undefined && !tab.sideChat && !tab.remote && !tab.cli && (desktopControl.allowed || desktopControl.view?.enabled === true)
   const status = tab.status === 'running' ? (tab.activity === 'working' ? 'Working' : tab.activity === 'idle' ? 'Idle' : 'Open') : tab.status === 'dormant' ? 'Not running' : tab.status
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
@@ -27,6 +37,8 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
       <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setBrowserError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} />}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
+      {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
+        aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}
       <span role="status">{status}</span>
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>Read/search only</span>}
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
@@ -34,6 +46,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
       <button type="button" onClick={onReturn} title="Return without stopping the session (Ctrl+W)">Return to main window</button>
     </header>
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
+    {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} schedules={schedules} storeError={scheduleError} />}
     {browserError && <OperationError message={browserError} onDismiss={() => setBrowserError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
     <SessionTerminal tab={tab} active onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />

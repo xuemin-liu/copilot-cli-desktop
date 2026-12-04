@@ -40,6 +40,9 @@ export function NeedsYou({ items, compact, onExpand, onActivate, onOpenSession }
   return <section className="needs-you" aria-label="Needs you">
     <button type="button" className="needs-you-heading" aria-expanded={open} onClick={() => setOpen(!open)}>Needs you · {items.length}{unread ? ` · ${unread} new` : ''}</button>
     {failure&&<p role="status">{failure}</p>}
-    {open && <ul>{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button></li>)}</ul>}
+    {open && <ul>{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button>
+      {item.actions?.length ? <span className="needs-you-actions">{item.actions.map(action => <button key={`${action.kind}:${action.id}`} type="button" className="meeting-bar-button"
+        onClick={() => { setFailure(null); void window.copilotDesktop.scheduleOccurrenceAction(action.id, action.kind === 'schedule-send-now' ? 'send-now' : 'discard')
+          .catch(() => setFailure('The scheduled prompt changed or could not be updated.')) }}>{action.label}</button>)}</span> : null}</li>)}</ul>}
   </section>
 }
