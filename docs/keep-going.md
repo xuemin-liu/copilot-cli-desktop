@@ -15,8 +15,8 @@ Open the ⟳ control in a Copilot session's header and choose **Start**. Choose:
 
 It works in local Copilot CLI sessions on the verified CLI version (1.0.105) whose conversation the desktop has bound. It
 is not offered in side chats, remote sessions, temporary reviewers, other CLIs, or sessions in a review meeting, and it
-waits while automatic work is paused. A session is nudged only after a turn it finished while keep going was on: turning
-it on in a fresh session sends nothing until the first answer.
+waits while automatic work is paused. If the session is idle when you start it, the first nudge goes after one wait; a
+session that has not started a conversation cannot use it.
 
 ## What is sent
 

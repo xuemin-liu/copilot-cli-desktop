@@ -102,8 +102,11 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     if(delivery.state!=='uncertain'||represented.has(delivery.sessionId))continue
     represented.add(delivery.sessionId)
     const uncertain=deliveries.filter(candidate=>candidate.sessionId===delivery.sessionId&&candidate.state==='uncertain')
-    const reasons:AttentionReason[]=['Handoff needs reconciliation'],facts=evidence(delivery.sessionId,reasons,undefined,[],undefined,uncertain)
-    result.push({tabId:`handoff:${delivery.sessionId}`,sessionId:delivery.sessionId,subjectId:delivery.sessionId,title:'Workflow handoff',reasons,evidence:facts,key:JSON.stringify(facts)})
+    // A closed conversation may also have a prompt held for the person: its reasons and controls join this item.
+    const missed=heldOccurrences(schedules,delivery.sessionId,'missed'),unsent=heldOccurrences(schedules,delivery.sessionId,'target')
+    const reasons:AttentionReason[]=['Handoff needs reconciliation',...(missed.length?['Scheduled prompt missed' as const]:[]),...(unsent.length?['Scheduled prompt not sent' as const]:[])]
+    const facts=evidence(delivery.sessionId,reasons,undefined,[],undefined,uncertain,undefined,missed,unsent),actions=scheduleActions([...missed,...unsent])
+    result.push({tabId:`handoff:${delivery.sessionId}`,sessionId:delivery.sessionId,subjectId:delivery.sessionId,title:'Workflow handoff',reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{actions}:{})})
   }
   // A held scheduled prompt whose session has no tab and no task is still the person's to send or discard.
   for(const schedule of schedules){

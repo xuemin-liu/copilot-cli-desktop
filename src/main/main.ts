@@ -2611,6 +2611,8 @@ async function refreshWorktreeBranches(): Promise<void> {
  * id but is backed by a brand-new `PtySession` instance. */
 function wireSessionEvents(id: string, session: PtySession): void {
   deliveryGrants.delete(id)
+  // A new process (a restart): no keep-going loop goes on, and a send of the old one is uncertain.
+  endDesktopSends(id, 'closed')
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (wiredTab && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
@@ -2733,6 +2735,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
       cancelHeldInput(id,true)
+      endDesktopSends(id, 'changed')
       endAutomatic(id,false);endMeetingJournal(id,false)
       sessionLastOutputAt.delete(id)
       meetingHub.leave(id)
@@ -4227,7 +4230,7 @@ function desktopSendSnapshot(tabId: string): string | null {
   return createHash('sha256').update(JSON.stringify([tab.lastSessionId, session.sessionCwd, tab.cliVersion, tab.sessionPermissionPreset, tab.sessionPermissionMode])).digest('hex')
 }
 
-type DesktopSendBlock = { reason: string; kind: 'kind' | 'meeting' | 'version' | 'stopped' | 'unbound' | 'store' | 'paused' }
+type DesktopSendBlock = { reason: string; kind: 'kind' | 'meeting' | 'version' | 'starting' | 'stopped' | 'unbound' | 'store' | 'paused' }
 /** Why this tab cannot take keep going or scheduled prompts now; null when it can. */
 function desktopSendBlocker(tabId: string): DesktopSendBlock | null {
   const tab = tabsState.tabs.find(t => t.id === tabId), session = managedTabs.get(tabId)?.session
@@ -4238,6 +4241,7 @@ function desktopSendBlocker(tabId: string): DesktopSendBlock | null {
     return { kind: 'kind', reason: 'An automatic investigation cannot take keep going or scheduled prompts.' }
   if (meetingHub.meetingOf(tabId)) return { kind: 'meeting', reason: 'This session is in a review meeting.' }
   if (!isWorkflowCliVersion(tab.cliVersion)) return { kind: 'version', reason: `Keep going and scheduled prompts are verified with Copilot CLI ${WORKFLOW_CLI_VERSION} only.` }
+  if (tab.status === 'starting') return { kind: 'starting', reason: 'The session is still starting.' }
   if (tab.status !== 'running' && tab.status !== 'approval-needed') return { kind: 'stopped', reason: 'This session is not running. Start or resume it first.' }
   if (!tab.lastSessionId || !session.sessionCwd) return { kind: 'unbound', reason: 'The session has not started a conversation yet.' }
   if (!deliveryJournal || deliveryError) return { kind: 'store', reason: 'Handoff history is unavailable.' }
@@ -4427,12 +4431,13 @@ function noteDesktopSendInput(tabId: string, data: string): void {
   if (isPassiveTerminalInput(data)) return
   const interrupt = data === '\x03' || data === '\x1b'
   if (tabsState.tabs.find(t => t.id === tabId)?.status === 'approval-needed' && !interrupt) return
+  let changed = false
   const loop = keepGoingLoops.get(tabId)
-  if (loop?.active) stopKeepGoing(loop, interrupt ? 'interrupted' : 'person-typed')
+  if (loop?.active) { stopKeepGoing(loop, interrupt ? 'interrupted' : 'person-typed'); changed = true }
   const run = desktopSendTurns.get(tabId)
   // Between the paste and its Enter: the person takes the prompt over, so Enter is not pressed.
-  if (run && heldInput.has(tabId)) run.takenOver = true
-  broadcastState()
+  if (run && !run.takenOver && heldInput.has(tabId)) { run.takenOver = true; changed = true }
+  if (changed) broadcastState()
 }
 
 /** The session went idle. Settles the desktop send it answered, if any; otherwise starts a loop's delay. */
@@ -4449,6 +4454,9 @@ function settleDesktopSend(tabId: string, turn: CompletedTurn | null, bindingPen
   const same = !bindingPending && managedTabs.get(tabId)?.session === run.session && tabsState.tabs.find(t => t.id === tabId)?.lastSessionId === run.sessionId
     && run.session.bindingDiagnostic.kind === 'bound'
   if (!journal || !turn || !matched || !same || journal.get(run.deliveryId)?.state !== 'submitted') { settleDesktopSendLost(tabId, run); return }
+  // A schedule's outcome, done marker included, is saved before the journal acknowledges the answer: a crash between the
+  // two leaves an uncertain row for the person, never an answered one whose marker was lost.
+  if (run.kind === 'schedule' && run.occurrenceId) workflowSchedules()?.settle(run.occurrenceId, turn.end === 'final' ? 'answered' : 'skipped', turn.end === 'final' && markerInFinal(turn.finalMessage))
   if (turn.end === 'abort') { journal.uncertain(run.deliveryId); journal.discard(run.deliveryId) }
   else journal.answered(run.deliveryId)
   if (run.kind === 'keep-going') {
@@ -4457,16 +4465,15 @@ function settleDesktopSend(tabId: string, turn: CompletedTurn | null, bindingPen
       loop.settle({ matched: true, end: turn.end, rootTool: turn.rootTool, finalMessage: turn.finalMessage }, now, run.reporting)
       if (!loop.active) finishKeepGoing(loop)
     } else retireDesktopSendScope(run.scope)
-  } else if (run.occurrenceId) {
-    workflowSchedules()?.settle(run.occurrenceId, turn.end === 'final' ? 'answered' : 'skipped', turn.end === 'final' && markerInFinal(turn.finalMessage))
-    retireDesktopSendScope(run.scope)
-  }
+  } else if (run.occurrenceId) retireDesktopSendScope(run.scope)
 }
 
 /** The session stopped, was closed, restarted or switched: no loop goes on, and an unanswered send is uncertain. */
 function endDesktopSends(tabId: string, reason: KeepGoingStop): void {
   const loop = keepGoingLoops.get(tabId)
   const run = desktopSendTurns.get(tabId)
+  // The session's reason is what the person sees; the nudge it cut short is then settled as lost.
+  loop?.stop(reason)
   if (run && !run.takenOver) settleDesktopSendLost(tabId, run)
   else if (run) forgetDesktopSendTurn(tabId)
   if (loop) stopKeepGoing(loop, reason)
@@ -4512,20 +4519,25 @@ async function nudgeKeepGoing(loop: KeepGoingLoop): Promise<void> {
   broadcastState()
 }
 
-function scheduleWaitsFor(block: DesktopSendBlock): boolean { return block.kind === 'paused' || block.kind === 'store' || block.kind === 'meeting' || block.kind === 'unbound' }
+function scheduleWaitsFor(block: DesktopSendBlock): boolean { return block.kind === 'paused' || block.kind === 'store' || block.kind === 'meeting' || block.kind === 'unbound' || block.kind === 'starting' }
+/** Saved sessions are still being restored just after startup: a missing or changed recipient may only be late. */
+const SCHEDULE_TARGET_GRACE_MS = 2 * 60_000
+let desktopSendsStartedAt = 0
+function scheduleTargetSettling(): boolean { return Date.now() - desktopSendsStartedAt < SCHEDULE_TARGET_GRACE_MS }
 
 /** One occurrence that is due and not held: sent at the next safe moment, or held for the person when its session cannot take it. */
 async function sendOccurrence(store: WorkflowSchedules, occurrence: import('./workflow-schedules.js').Occurrence): Promise<void> {
   const schedule = store.get(occurrence.scheduleId)
   if (!schedule) return
-  if (schedule.state !== 'active') { store.settle(occurrence.id, 'skipped'); return }
+  if (schedule.state !== 'active') { store.settle(occurrence.id, 'skipped'); broadcastState(); return }
   const tabs = tabsState.tabs.filter(t => t.lastSessionId === schedule.sessionId)
-  if (tabs.length !== 1) { store.hold(occurrence.id, 'target'); return }
+  const holdForPerson = (): void => { if (!scheduleTargetSettling()) { store.hold(occurrence.id, 'target'); broadcastState() } }
+  if (tabs.length !== 1) { holdForPerson(); return }
   const tabId = tabs[0]!.id
   if (desktopSendsStarting.has(tabId) || desktopSendTurns.has(tabId)) return
   const block = desktopSendBlocker(tabId)
-  if (block) { if (!scheduleWaitsFor(block)) store.hold(occurrence.id, 'target'); return }
-  if (desktopSendSnapshot(tabId) !== schedule.snapshot) { store.hold(occurrence.id, 'target'); return }
+  if (block) { if (!scheduleWaitsFor(block)) holdForPerson(); return }
+  if (desktopSendSnapshot(tabId) !== schedule.snapshot) { holdForPerson(); return }
   if (!desktopSendBound(tabId, schedule.sessionId) || !desktopSendQuiet(tabId, schedule.sessionId)) return
   const nonce = newNonce()
   await startDesktopSend({
@@ -4557,7 +4569,7 @@ function desktopSendTick(): void {
         const action = scheduleTick(schedule, store.pending(schedule.id) !== null, now)
         if (action.kind !== 'none') { store.apply(schedule.id, action); changed = true }
       }
-      for (const occurrence of store.occurrences()) if (occurrence.state === 'minted' && occurrence.hold === null && occurrence.dueAt <= now) void sendOccurrence(store, occurrence)
+      for (const occurrence of store.unsettled()) if (occurrence.state === 'minted' && occurrence.hold === null && occurrence.dueAt <= now) void sendOccurrence(store, occurrence)
     } catch { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.'; changed = true }
   }
   if (changed) broadcastState()
@@ -4575,7 +4587,7 @@ function reconcileDesktopSends(): void {
   const store = workflowSchedules()
   if (!store) return
   const now = Date.now()
-  const rank = (state: string): number => ['submitting', 'submitted', 'uncertain', 'queued'].includes(state) ? 0 : state === 'answered' ? 1 : 2
+  const rank = (state: string): number => ['submitting', 'submitted', 'uncertain'].includes(state) ? 0 : state === 'queued' ? 1 : state === 'answered' ? 2 : 3
   try {
     for (const occurrence of store.occurrences()) {
       const schedule = store.get(occurrence.scheduleId)
@@ -4601,8 +4613,13 @@ function reconcileDesktopSends(): void {
   } catch { scheduleError = 'Scheduled prompts could not be reconciled. Restart Desktop to recover.' }
 }
 
+/** At startup, before sessions are restored: settle what the journal and the schedules recorded. */
 function startDesktopSends(): void {
   try { reconcileDesktopSends() } catch { /* stores report their own errors */ }
+}
+/** Once saved tabs and meetings are restored: from now on a due prompt finds its session if it is there. */
+function startDesktopSendTimer(): void {
+  desktopSendsStartedAt = Date.now()
   desktopSendTimer ??= setInterval(desktopSendTick, 1_000)
   desktopSendTimer.unref?.()
 }
@@ -4643,7 +4660,7 @@ function keepGoingViews(): KeepGoingView[] {
 function scheduleViewsNow(): ScheduleView[] {
   const store = workflowSchedules()
   if (!store) return []
-  try { return scheduleViews(store.list(), store.occurrences()) }
+  try { return scheduleViews(store.list(), store.unsettled()) }
   catch { scheduleError = 'Scheduled prompts are unavailable: their history could not be read.'; return [] }
 }
 
@@ -11247,6 +11264,8 @@ ipcMain.handle('desktop:keep-going-action', (event, tabId: unknown, action: unkn
   const loop = keepGoingLoops.get(tabId)
   if (!loop) return
   if (action === 'more') {
+    const blocker = keepGoingCheck(loop)
+    if (blocker) throw new Error(desktopSendBlocker(tabId)?.reason ?? 'The session changed since keep going started. Turn keep going on again.')
     if (!loop.allowMore()) throw new Error('No more nudges can be allowed for this run. Turn keep going on again.')
     if (loop.active && managedTabs.get(tabId)?.session.activity === 'idle') loop.idle(Date.now())
   } else if (!loop.active && loop.inFlight === null) {
@@ -11263,6 +11282,7 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
   if (block && block.kind !== 'paused') throw new Error(block.reason)
   const tab = tabsState.tabs.find(t => t.id === tabId)!, snapshot = desktopSendSnapshot(tabId)
   if (!tab.lastSessionId || !snapshot) throw new Error('The session has not started a conversation yet.')
+  if (!desktopSendBound(tabId, tab.lastSessionId)) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
   const store = workflowSchedules()
   if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
   try {
@@ -11291,6 +11311,22 @@ ipcMain.handle('desktop:schedule-delete', (event, id: unknown): void => {
   } else store.remove(id)
   broadcastState()
 })
+/**
+ * Send now for a prompt held because its session could not take it: the person's click confirms the conversation as it is
+ * now (its folder, CLI version and permissions) as the recipient. One that still cannot take it says why and stays held.
+ */
+function retargetSchedule(store: WorkflowSchedules, scheduleId: string): void {
+  const schedule = store.get(scheduleId)
+  if (!schedule) throw new Error('This schedule no longer exists.')
+  const tabs = tabsState.tabs.filter(t => t.lastSessionId === schedule.sessionId)
+  if (tabs.length !== 1) throw new Error(tabs.length ? 'Its conversation is open in more than one tab. Close the others first.' : 'Open its conversation first, then use Send now.')
+  const tabId = tabs[0]!.id
+  const block = desktopSendBlocker(tabId)
+  if (block && block.kind !== 'paused') throw new Error(block.reason)
+  const snapshot = desktopSendSnapshot(tabId)
+  if (!snapshot || !desktopSendBound(tabId, schedule.sessionId)) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
+  if (snapshot !== schedule.snapshot) store.retarget(scheduleId, snapshot)
+}
 ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown): void => {
   assertTrustedIpcSender(event)
   if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'send-now' && action !== 'discard')) throw new Error('Invalid scheduled prompt action')
@@ -11299,6 +11335,7 @@ ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unkno
   const occurrence = store.occurrence(id)
   if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
   if (action === 'send-now') {
+    if (occurrence.hold === 'target') retargetSchedule(store, occurrence.scheduleId)
     if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
   } else {
     const scope = scheduleScope(occurrence.scheduleId, id)
@@ -12701,8 +12738,6 @@ if (!app.requestSingleInstanceLock()) {
     if(existsSync(join(app.getPath('userData'),'workflow-automations.sqlite')))try{openAutomations()}catch{automationError='Automation history is unavailable; automatic work is disabled.'}
     setInterval(()=>{for(const run of automaticTurns.values())if(!run.authorized())interruptAutomatic(run.grant)},1000).unref()
     startDesktopSends()
-    // A schedule's slot that passed while the computer slept is missed, not sent late: the tick sees how late it is.
-    powerMonitor.on('resume', () => desktopSendTick())
     // Snapshot persisted reviewer session IDs synchronously before sweepReviewerAreas() can release reservations.
     collectKnownReviewerSessionIds()
     const reopen=startupReopens(name=>existsSync(join(app.getPath('userData'),name)))
@@ -12892,6 +12927,9 @@ if (!app.requestSingleInstanceLock()) {
     if (!guestsReady) {
       await restoreMeetings().catch((error) => writeAppLog(`Could not restore meetings: ${String(error)}`))
     }
+    startDesktopSendTimer()
+    // A schedule's slot that passed while the computer slept is missed, not sent late: the tick sees how late it is.
+    powerMonitor.on('resume', () => desktopSendTick())
     workflowNotifications.prime(attentionItems());workflowAttentionReady=true
     scheduleAutomaticUpdateCheck()
   }).catch((error) => {

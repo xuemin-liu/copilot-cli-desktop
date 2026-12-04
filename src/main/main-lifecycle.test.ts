@@ -124,6 +124,8 @@ interface Harness {
   keepGoingDue(tabId:string):void
   /** The tab's desktop send waited its full confirmation time without being recorded. */
   expireDesktopSend(tabId:string):void
+  /** Each time the journal acknowledges an answer: how each schedule had ended by then. */
+  watchJournalAnswers():(string|null)[][]
   reviewerTaskHas(taskId:string):boolean
   reservationList():import('./pr-review-reservations.js').ReviewReservation[]
   setupHiddenMeetingReviewerForTest(options: { profileId: string; projectPath: string; commit: string | null; cli?: 'claude' | 'codex' }): Promise<{
@@ -612,6 +614,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           desktopSendTick: () => desktopSendTick(),
           keepGoingDue: (tabId) => { const loop = keepGoingLoops.get(tabId); if (loop) loop.dueAt = Date.now(); },
           expireDesktopSend: (tabId) => { const run = desktopSendTurns.get(tabId); if (run) desktopSendConfirmExpired(tabId, run.deliveryId); },
+          watchJournalAnswers: () => { const seen = []; const journal = deliveryJournal, answered = journal.answered.bind(journal); journal.answered = (id) => { seen.push(scheduleStore?.list().map(s => s.endReason) ?? []); return answered(id); }; return seen; },
           reviewerTaskHas: (taskId) => reviewerTasks.has(taskId),
           reservationList: () => { app.isReady = () => true; return reviewReservations()?.list() ?? []; },
           meetingIsGathering: (meetingId) => meetingHub.isGathering(meetingId),
@@ -7780,4 +7783,33 @@ test('a scheduled prompt for a closed session waits for the person in Needs you,
   await h.request('desktop:schedule-occurrence',state.schedules![0]!.pending!.id,'discard')
   const after=(await h.request('desktop:get-state')).schedules![0]!
   assert.equal(after.pending,null);assert.equal(after.state,'ended');assert.equal(typed('scheduled').length,0)
+}))
+
+test('a repeating prompt ends on the done marker, saved before the journal acknowledges the answer',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Pull and rerun the failing tests',kind:'every',at:Date.now(),everyMinutes:30,end:{kind:'marker'}})
+  const answers=h.watchJournalAnswers()
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const sent=typed('scheduled')[0]!
+  assert.match(sent,/KEEP-GOING: DONE/,'a marker-ended schedule asks for the marker')
+  await turn('s1',sent,'All tests pass.\nKEEP-GOING: DONE',true);await ready()
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'done')
+  assert.deepEqual(answers,[['done']],'a crash after the journal write could not lose the marker')
+}))
+
+test('restarting the session ends keep going, and an unanswered nudge of the old process becomes uncertain',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Work through the list','Item one is done.');await ready()
+  await h.request('desktop:keep-going-set',tab,true,{delaySeconds:20})
+  h.keepGoingDue(tab);h.desktopSendTick()
+  await waitFor(()=>typed('keep going'),texts=>texts.length===1,'the nudge is pasted');await pause(400)
+  await h.request('desktop:restart-tab',tab)
+  const state=await h.request('desktop:get-state')
+  assert.equal(state.keepGoing![0]!.stopReason,'closed')
+  assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('keep-going:')).map(d=>d.state),['uncertain'])
+  h.keepGoingDue(tab);h.desktopSendTick();await pause(400)
+  assert.equal(typed('keep going').length,1,'nothing is sent to the new process')
 }))

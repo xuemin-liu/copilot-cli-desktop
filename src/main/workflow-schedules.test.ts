@@ -195,3 +195,40 @@ test('views carry a short preview and the pending occurrence; the typed text has
   assert.match(scheduledText('[nonce]', every, 'KEEP-GOING: DONE'), /exactly KEEP-GOING: DONE\.$/)
   assert.doesNotMatch(scheduledText('[nonce]', { ...every, end: { kind: 'none' } }, 'KEEP-GOING: DONE'), /KEEP-GOING/)
 }))
+
+test('a held occurrence keeps its controls when the last repeat slot is skipped, and ends the schedule when it settles', () => fixture((store, clock) => {
+  const schedule = store.create(base(clock, { kind: 'every', everyMinutes: 5, at: clock.now, end: { kind: 'until', at: clock.now + 9 * MIN } }))
+  tick(store, clock.now)
+  const first = store.pending(schedule.id)!
+  store.hold(first.id, 'target')
+  clock.now += 5 * MIN + 1_000
+  tick(store, clock.now)
+  assert.equal(store.get(schedule.id)!.state, 'active', 'the schedule waits for its held occurrence')
+  assert.equal(store.get(schedule.id)!.nextAt, null, 'no slot is left')
+  assert.equal(store.pending(schedule.id)?.hold, 'target', 'the held occurrence is still the person\'s to send or discard')
+  store.settle(first.id, 'discarded')
+  assert.equal(store.get(schedule.id)!.state, 'ended')
+  assert.equal(store.get(schedule.id)!.endReason, 'until')
+}))
+
+test('a long repeat keeps only its latest settled occurrences and never blocks new schedules', () => fixture((store, clock) => {
+  const schedule = store.create(base(clock, { kind: 'every', everyMinutes: 5, at: clock.now }))
+  for (let n = 0; n < 1_100; n++) {
+    tick(store, clock.now)
+    const pending = store.pending(schedule.id)!
+    store.settle(pending.id, 'answered')
+    clock.now += 5 * MIN
+  }
+  assert.equal(store.occurrences().filter(occurrence => occurrence.scheduleId === schedule.id).length, 20)
+  assert.equal(store.get(schedule.id)!.sent, 1_100, 'the count survives the trimming')
+  assert.doesNotThrow(() => store.create(base(clock, { at: clock.now + MIN })))
+}))
+
+test('Send now can take the session as it is now as the recipient', () => fixture((store, clock) => {
+  const schedule = store.create(base(clock, { at: clock.now }))
+  store.retarget(schedule.id, 'snap-2')
+  assert.equal(store.get(schedule.id)!.snapshot, 'snap-2')
+  store.end(schedule.id, 'deleted')
+  store.retarget(schedule.id, 'snap-3')
+  assert.equal(store.get(schedule.id)!.snapshot, 'snap-2', 'an ended schedule is left as it was')
+}))

@@ -23,6 +23,8 @@ export const SCHEDULE_MAX_AHEAD_MS = 30 * 24 * 60 * 60_000
 export const SCHEDULE_LATE_MS = 2 * 60_000
 export const SCHEDULE_MAX_ACTIVE = 50
 export const SCHEDULE_MAX_PER_SESSION = 10
+/** Settled occurrences kept per schedule (the latest). */
+export const SCHEDULE_KEPT_OCCURRENCES = 20
 const MAX_ROWS = 1_000
 
 export type ScheduleEnd = { kind: 'none' } | { kind: 'count'; count: number } | { kind: 'until'; at: number } | { kind: 'marker' }
@@ -220,6 +222,10 @@ export class WorkflowSchedules {
   occurrences(): Occurrence[] {
     return (this.db.prepare('SELECT * FROM occurrences ORDER BY created_at').all() as Record<string, unknown>[]).map(row => this.decodeOccurrence(row))
   }
+  /** Occurrences that are not settled yet: what the timer and the views need. */
+  unsettled(): Occurrence[] {
+    return (this.db.prepare("SELECT * FROM occurrences WHERE state!='settled' ORDER BY created_at").all() as Record<string, unknown>[]).map(row => this.decodeOccurrence(row))
+  }
   occurrence(occurrenceId: string): Occurrence | null {
     const row = this.db.prepare('SELECT * FROM occurrences WHERE id=?').get(occurrenceId) as Record<string, unknown> | undefined
     return row ? this.decodeOccurrence(row) : null
@@ -238,7 +244,8 @@ export class WorkflowSchedules {
     if (action.kind === 'end') { this.end(scheduleId, action.reason); return null }
     if (action.kind === 'skip') {
       this.db.prepare('UPDATE schedules SET next_at=? WHERE id=?').run(action.nextAt, scheduleId)
-      if (action.nextAt === null) this.end(scheduleId, 'until')
+      // No slot is left. A pending occurrence (held for the person, say) still decides how the schedule ends when it settles.
+      if (action.nextAt === null && !this.pending(scheduleId)) this.end(scheduleId, 'until')
       return null
     }
     this.db.exec('BEGIN IMMEDIATE')
@@ -266,6 +273,10 @@ export class WorkflowSchedules {
     this.db.prepare("UPDATE occurrences SET hold=? WHERE id=? AND state='minted'").run(hold, occurrenceId)
   }
   /** Send now: the person releases a held occurrence; it goes at the next safe moment, as if due now. */
+  /** Send now after the session changed: the person confirms the conversation as it is now as the schedule's recipient. */
+  retarget(scheduleId: string, snapshot: string): void {
+    this.db.prepare("UPDATE schedules SET snapshot=? WHERE id=? AND state='active'").run(snapshot, scheduleId)
+  }
   release(occurrenceId: string): boolean {
     return this.db.prepare("UPDATE occurrences SET hold=NULL, due_at=? WHERE id=? AND state='minted' AND hold IS NOT NULL").run(this.clock(), occurrenceId).changes === 1
   }
@@ -293,7 +304,13 @@ export class WorkflowSchedules {
       }
       this.db.exec('COMMIT')
     } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    this.trimHistory(occurrence.scheduleId)
     return this.get(occurrence.scheduleId)
+  }
+  /** A schedule keeps its latest settled occurrences only, so a long repeat never fills the history. */
+  private trimHistory(scheduleId: string): void {
+    this.db.prepare(`DELETE FROM occurrences WHERE schedule=? AND state='settled' AND id NOT IN
+      (SELECT id FROM occurrences WHERE schedule=? AND state='settled' ORDER BY created_at DESC LIMIT ${SCHEDULE_KEPT_OCCURRENCES})`).run(scheduleId, scheduleId)
   }
 
   /** Ends a schedule. Its occurrence that never began is settled as skipped; one that began waits for its journal. */
@@ -321,8 +338,9 @@ export class WorkflowSchedules {
     return true
   }
 
+  /** Schedules only: each keeps at most one pending and SCHEDULE_KEPT_OCCURRENCES settled occurrences. */
   private count(): number {
-    return (this.db.prepare('SELECT (SELECT COUNT(*) FROM schedules)+(SELECT COUNT(*) FROM occurrences) AS n').get() as { n: number }).n
+    return (this.db.prepare('SELECT COUNT(*) AS n FROM schedules').get() as { n: number }).n
   }
   /** Settled occurrences of ended schedules older than a week, and those schedules, are no longer needed. */
   private prune(): void {
