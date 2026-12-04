@@ -5941,6 +5941,8 @@ for (const [label, request, outcome] of [
     'Start a plan review meeting. I already have a design review meeting scheduled for Friday. Once that meeting agrees, start a separate review meeting for the patch.', 'superseded'],
   ['a disconnected helper cannot start a follow-up even if the dialog returns approval',
     "Start a plan review meeting. After the first meeting agrees, start a separate review meeting for the patch during tomorrow's release window.", 'disconnected'],
+  ['a verified conversation switch can start a meeting after declining a follow-up',
+    'Start a plan review meeting, then ask me to confirm the patch review after the plan agrees.', 'switched'],
 ] as const) {
   test(label, async () => fixture(async (h, directory) => {
     const checkout = join(directory, 'Workspace  for follow-up')
@@ -6048,7 +6050,8 @@ for (const [label, request, outcome] of [
     let answerDialog!: () => void
     const shown = new Promise<void>(resolve => { dialogShown = resolve })
     const answer = new Promise<void>(resolve => { answerDialog = resolve })
-    const boxes = h.answerMessageBoxes(outcome === 'declined' ? 0 : 1, () => { dialogShown(); return answer })
+    const declined = outcome === 'declined' || outcome === 'switched'
+    const boxes = h.answerMessageBoxes(declined ? 0 : 1, () => { dialogShown(); return answer })
     const invalid = await h.meetingCommand(hostId, 'start', hostSessionId, ' ')
     assert.match(invalid.message, /A meeting needs something to discuss/)
     assert.equal(boxes.length, 0, 'an invalid request never opens the dialog or spends the attempt')
@@ -6095,7 +6098,7 @@ for (const [label, request, outcome] of [
       assert.match(result.message, /Meeting [A-Z0-9]+ is open/)
     } else {
       assert.equal(started, undefined, 'without current approval there is no follow-up or patch publication')
-      assert.match(result.message, outcome === 'declined' ? /did not approve/ : /no longer current/)
+      assert.match(result.message, declined ? /did not approve/ : /no longer current/)
     }
     assert.equal(boxes.length, 1)
 
@@ -6140,6 +6143,26 @@ for (const [label, request, outcome] of [
         finishReading()
         binding.read = read
       }
+    }
+    if (outcome === 'switched') {
+      const receipt = h.captureMeetingStart(hostId)
+      assert.equal(receipt.agreed?.sessionId, hostSessionId)
+      assert.equal(receipt.agreed?.wake.meetingId, meetingId)
+      await mkdir(dirname(sessionPath(FORK)), { recursive: true })
+      await writeFile(sessionPath(FORK),
+        line('session.start', { sessionId: FORK, startTime: '2026-10-29T00:00:00Z' }) +
+        line('user.message', { content: 'Start an old meeting.', interactionId: 'resumed-history' }))
+      await writeFile(join(dirname(sessionPath(FORK)), 'inuse.7700.lock'), '')
+      const history = await h.meetingCommand(hostId, 'start', FORK, 'Historical request', { startReceipt: receipt })
+      assert.equal(history.ok, false, 'the earlier conversation cannot authorize a start in resumed history')
+      await appendFile(sessionPath(FORK),
+        line('session.resume', { resumeTime: new Date().toISOString() }) +
+        line('user.message', { content: 'Start a meeting for this conversation.', interactionId: 'resumed-live' }))
+      const resumed = await h.meetingCommand(hostId, 'start', FORK, 'New meeting in resumed conversation', { startReceipt: receipt })
+      assert.equal(resumed.ok, true, resumed.message)
+      const state = await h.request('desktop:get-state')
+      assert.equal(state.tabs.find(tab => tab.id === hostId)?.lastSessionId, FORK)
+      assert.equal(state.meetings!.filter(meeting => meeting.stage !== 'closed').length, 1)
     }
     assert.equal(boxes.length, 1)
   }))

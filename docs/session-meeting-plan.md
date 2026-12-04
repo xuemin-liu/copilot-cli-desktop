@@ -286,9 +286,10 @@ session, process, and workspace. `/deliver-pr` uses its own continuation. A foll
 
 Desktop validates and reserves the request under the tab's meeting command queue, then releases the queue while the
 person answers. Concurrent starts fail during the confirmation. A start received during an agreed delivery can use
-a fresh user turn only if the complete prompt was already in the session log when Desktop authenticated the
-request headers. On approval, Desktop refreshes the session log in the queue and checks the same delivery,
-reservation, session, and checkout before starting. The usual reviewer approval setting applies.
+a fresh user turn in the same conversation only if the complete prompt was already in the session log when
+Desktop authenticated the request headers. A verified switch to another conversation can use its own live user
+turn. On approval, Desktop refreshes the session log in the queue and checks the same delivery, reservation,
+session, and checkout before starting. The usual reviewer approval setting applies.
 
 The confirmation has up to two minutes for an answer. A decline, disconnect, expiry, session reset, turn end, or
 shutdown ends the attempt. To recover, the person can ask for another meeting in a new message.

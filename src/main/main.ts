@@ -7927,12 +7927,17 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         const rejection = reader.startRejection
         if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
         if (agreedStart) {
-          if (request.sessionId !== undefined && request.sessionId !== agreedStart.sessionId) return FOLLOW_UP_CONFIRMATION_EXPIRED
-          const promptEnd = reader.activePersonPromptEnd
-          const identifiedTurn = rejection
-            ? meetingOutbox.inTurn(tabId) === agreedStart.wake
-            : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
-          if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
+          const switchedSession = request.sessionId !== undefined && request.sessionId !== agreedStart.sessionId
+          if (switchedSession) {
+            // Caller validation verified the new session. Only its own live person turn can start a meeting.
+            if (rejection) return FOLLOW_UP_CONFIRMATION_EXPIRED
+          } else {
+            const promptEnd = reader.activePersonPromptEnd
+            const identifiedTurn = rejection
+              ? meetingOutbox.inTurn(tabId) === agreedStart.wake
+              : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
+            if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
+          }
         }
         if (rejection) {
           const context = followUpContext(tabId, session)
