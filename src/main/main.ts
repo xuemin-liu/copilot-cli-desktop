@@ -4187,7 +4187,7 @@ function confirmMeetingPrompt(tabId: string, deliveryId: string, seen: number): 
     if (run?.id !== deliveryId || meetingReader(tabId).desktopPromptCount !== seen) return
     void writeAppLog(`Meeting ${run.meetingId}: session ${tabId} did not record the typed message within ${MEETING_PROMPT_CONFIRM_MS / 1000} s; the handoff is uncertain.`).catch(() => {})
     endMeetingJournal(tabId, false)
-    meetingOutbox.turnEnded(tabId)
+    followUpGrants.wakeEnded(tabId, meetingOutbox.turnEnded(tabId))
     meetingReader(tabId).cancelExpectedDesktopPrompt()
     broadcastState()
     scheduleMeetingPump(0)
@@ -4426,7 +4426,7 @@ const meetingOutbox = new MeetingOutbox({
           if(meetingJournalTurns.get(tabId)?.id!==item.id)return
           clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
           endMeetingJournal(tabId,false)
-          meetingOutbox.turnEnded(tabId)
+          followUpGrants.wakeEnded(tabId,meetingOutbox.turnEnded(tabId))
           meetingReader(tabId).cancelExpectedDesktopPrompt()
           broadcastState()
           scheduleMeetingPump(0)

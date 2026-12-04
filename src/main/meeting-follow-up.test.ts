@@ -39,6 +39,15 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
     'Start a plan review meeting. Example:\n```\nthen start a separate meeting for the patch\n```',
     'Start a plan review meeting. Example: `then start a separate meeting for the patch`.',
     'Start a plan review meeting, then implement it and start a code review meeting.',
+    'Start a hidden-reviewer meeting to review the plan. After it agrees, implement it; we won\'t start a separate meeting for the patch.',
+    'Start a plan review meeting. You shouldn\'t start a second meeting afterwards.',
+    'Start a plan review meeting. We cannot start a second meeting.',
+    'Don\'t start a plan review meeting; start a separate meeting for the patch.',
+    'We did not start a plan review meeting; start a separate meeting for the patch.',
+    'Should we start a plan review meeting? Never mind, start a separate meeting for the patch.',
+    'Start a plan review meeting. Before you start a separate review meeting for the patch, ask for my permission.',
+    'Start a plan review meeting. Implement it, then get my permission and start a separate review meeting for the patch.',
+    'Start a plan review meeting. Wait until you start a separate meeting for the patch to push.',
     `${ISSUE_PROMPT} ${'x'.repeat(8_000)}`,
   ]) assert.equal(followUpMeetingRequested(prompt), false, String(prompt))
 })

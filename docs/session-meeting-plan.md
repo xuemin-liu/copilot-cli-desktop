@@ -294,8 +294,10 @@ A `/deliver-pr` start records no grant: it already has its own continuation.
   again, so a new message from the person is the way to recover.
 - Meeting messages, reviewer replies and the closure text are never read for authorization. Hidden reviewers and attached
   changes follow the ordinary settings.
-- The recognizer is conservative. Quoted or code examples, questions, negations, conditions on the person ("if I approve",
-  "ask me first", "wait for my approval") and a standalone "start a follow-up meeting" are not requests. These requests
+- The recognizer is conservative. Quoted or code examples, questions, negations (including "won't" or "cannot"), a start
+  inside a subordinate clause ("before you start a separate meeting, …"), conditions on the person ("if I approve", "ask
+  me first", "ask for my permission", "wait for my approval"), a negated or hypothetical first meeting, and a standalone
+  "start a follow-up meeting" are not requests. These requests
   are also missed: two-phase wording without a qualifier ("then start a code review meeting"), requests pasted inside
   quotes, and sentences with an unrelated `whether` or `unless`.
 

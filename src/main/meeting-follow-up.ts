@@ -35,12 +35,15 @@ const FIRST = [
   /(?:^|\s)[/$]review-meeting\b/i,
 ]
 
-const NEGATION = /\b(?:no|not|never|without|skip|avoid|instead\s+of|rather\s+than|don['’]?t|do\s+not)\b/i
+/** Negations, including negated auxiliaries: "won't", "shouldn't", "cannot". */
+const NEGATION = /\b(?:no|not|never|without|skip|avoid|cannot|instead\s+of|rather\s+than|don['’]?t|do\s+not|[a-z]+n['’]t)\b/i
+/** A start inside a subordinate clause ("before you start a separate meeting, …") is not an instruction to start it. */
+const SUBORDINATE = /\b(?:before|until|unless|whether|in\s+case|prior\s+to)\b/i
 const CLAUSE_HEDGE = /\b(?:if\s+needed|if\s+necessary|maybe|perhaps)\b/i
 const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|if\s+(?:i|we|you)|once\s+i|when\s+i|unless|only\s+if)\b/i
 const ONE_MEETING = /\b(?:only\s+one\s+meeting|single\s+meeting|one\s+meeting\s+only|no\s+(?:second|other|another|separate|follow[- ]?up|more)\s+meetings?)\b/i
 /** The person keeps the decision for later: nothing in the message authorizes the follow-up now. */
-const FRESH_APPROVAL = /\b(?:ask\s+me|check\s+with\s+me|wait\s+for\s+(?:me|my)|my\s+(?:approval|ok|okay|go-ahead|confirmation|sign-off)|(?:if|once|when|after|until)\s+i\s+(?:approve|confirm|say|agree|review|give)|say\s+yes)\b/i
+const FRESH_APPROVAL = /\b(?:ask\s+me|check\s+with\s+me|confirm\s+with\s+me|let\s+me\s+(?:know|decide|confirm|approve)|wait\s+for\s+(?:me|my)|my\s+(?:approval|ok|okay|go-ahead|confirmation|sign-off|permission|consent)|(?:ask|get|need|obtain|request)\s+(?:for\s+)?(?:my\s+|the\s+person['’]s\s+)?(?:permission|approval|consent|sign-off|go-ahead)|(?:if|once|when|after|until)\s+i\s+(?:approve|confirm|say|agree|review|give)|say\s+yes)\b/i
 
 /** Quoted or code material is an example, not an instruction. */
 function instructionText(prompt: string): string {
@@ -75,9 +78,14 @@ export function followUpMeetingRequested(prompt: string | null): boolean {
     for (const clause of clausesOf(sentence)) {
       const mention = MENTION.exec(clause)
       if (mention) {
-        if (conditional || CLAUSE_HEDGE.test(clause) || NEGATION.test(clause.slice(0, mention.index + mention[0].length))) return false
+        const lead = clause.slice(0, mention.index + mention[0].length)
+        if (conditional || CLAUSE_HEDGE.test(clause) || NEGATION.test(lead) || SUBORDINATE.test(lead)) return false
         if (PLURAL.test(clause) || (firstRequested && SINGULAR.test(clause))) requested = true
-      } else if (FIRST.some((pattern) => pattern.test(clause))) firstRequested = true
+      } else if (!conditional && FIRST.some((pattern) => {
+        // A negated or hypothetical earlier meeting is not a first request.
+        const first = pattern.exec(clause)
+        return first !== null && !NEGATION.test(clause.slice(0, first.index + first[0].length))
+      })) firstRequested = true
     }
   }
   return requested
