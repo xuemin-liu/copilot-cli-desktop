@@ -33,7 +33,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   keepGoingAction: (tabId, action) => ipcRenderer.invoke('desktop:keep-going-action', tabId, action),
   createSchedule: (tabId, input) => ipcRenderer.invoke('desktop:schedule-create', tabId, input),
   deleteSchedule: (id) => ipcRenderer.invoke('desktop:schedule-delete', id),
-  scheduleOccurrenceAction: (id, action) => ipcRenderer.invoke('desktop:schedule-occurrence', id, action),
+  scheduleOccurrenceAction: (id, action, token) => ipcRenderer.invoke('desktop:schedule-occurrence', id, action, token),
   scheduleRecipient: (id) => ipcRenderer.invoke('desktop:schedule-recipient', id),
   getState: () => ipcRenderer.invoke('desktop:get-state'),
   toolsState: (width) => ipcRenderer.invoke('desktop:tools-state', width),

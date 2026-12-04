@@ -57,6 +57,8 @@ export interface Occurrence {
   /** Waiting for the person: missed its time, or its session could not take it. Send now or Discard. */
   hold: OccurrenceHold | null
   createdAt: number
+  /** The session recorded its prompt (by its nonce line): it counts towards the schedule, whatever happens next. */
+  recorded: boolean
 }
 export interface ScheduleInput {
   sessionId: string
@@ -166,16 +168,17 @@ export class WorkflowSchedules {
     this.db = new DatabaseSync(path)
     try {
       const version = (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
-      if (version !== 0 && version !== 1) throw new Error('Unsupported schedule schema')
+      if (version !== 0 && version !== 1 && version !== 2) throw new Error('Unsupported schedule schema')
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS schedules(id TEXT PRIMARY KEY, session TEXT NOT NULL, project TEXT NOT NULL, title TEXT NOT NULL,
           body TEXT NOT NULL, kind TEXT NOT NULL, every_ms INTEGER, end_json TEXT NOT NULL, created_at INTEGER NOT NULL,
           next_at INTEGER, sent INTEGER NOT NULL, state TEXT NOT NULL, end_reason TEXT, snapshot TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS occurrences(id TEXT PRIMARY KEY, schedule TEXT NOT NULL, due_at INTEGER NOT NULL,
-          state TEXT NOT NULL, outcome TEXT, hold TEXT, created_at INTEGER NOT NULL);
+          state TEXT NOT NULL, outcome TEXT, hold TEXT, created_at INTEGER NOT NULL, recorded INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS occurrences_schedule ON occurrences(schedule, state);
-        PRAGMA user_version=1; COMMIT;`)
+        ${version === 1 ? 'ALTER TABLE occurrences ADD COLUMN recorded INTEGER NOT NULL DEFAULT 0;' : ''}
+        PRAGMA user_version=2; COMMIT;`)
     } catch (error) { this.db.close(); throw error }
   }
   close(): void { this.db.close() }
@@ -251,7 +254,7 @@ export class WorkflowSchedules {
     this.db.exec('BEGIN IMMEDIATE')
     try {
       if (this.pending(scheduleId)) { this.db.exec('COMMIT'); return null }
-      const occurrence: Occurrence = { id: randomUUID(), scheduleId, dueAt: action.dueAt, state: 'minted', outcome: null, hold: action.missed ? 'missed' : null, createdAt: this.clock() }
+      const occurrence: Occurrence = { id: randomUUID(), scheduleId, dueAt: action.dueAt, state: 'minted', outcome: null, hold: action.missed ? 'missed' : null, createdAt: this.clock(), recorded: false }
       this.db.prepare('INSERT INTO occurrences(id,schedule,due_at,state,outcome,hold,created_at) VALUES(?,?,?,?,?,?,?)')
         .run(occurrence.id, scheduleId, occurrence.dueAt, 'minted', null, occurrence.hold, occurrence.createdAt)
       const next = schedule.kind === 'once' ? null : nextSlot(schedule, action.dueAt, action.dueAt + 1)
@@ -273,6 +276,18 @@ export class WorkflowSchedules {
     this.db.prepare("UPDATE occurrences SET hold=? WHERE id=? AND state='minted'").run(hold, occurrenceId)
   }
   /** Send now: the person releases a held occurrence; it goes at the next safe moment, as if due now. */
+  /** The session recorded this occurrence's prompt: it counts towards its schedule once, before any answer. */
+  recorded(occurrenceId: string): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const occurrence = this.occurrence(occurrenceId)
+      if (occurrence && occurrence.state === 'begun' && !occurrence.recorded) {
+        this.db.prepare('UPDATE occurrences SET recorded=1 WHERE id=?').run(occurrenceId)
+        this.db.prepare("UPDATE schedules SET sent=sent+1 WHERE id=? AND state='active'").run(occurrence.scheduleId)
+      }
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+  }
   /** Send now after the session changed: the person confirms the conversation as it is now as the schedule's recipient. */
   retarget(scheduleId: string, snapshot: string): void {
     this.db.prepare("UPDATE schedules SET snapshot=? WHERE id=? AND state='active'").run(snapshot, scheduleId)
@@ -291,10 +306,11 @@ export class WorkflowSchedules {
     if (!occurrence || occurrence.state === 'settled') return occurrence ? this.get(occurrence.scheduleId) : null
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      this.db.prepare("UPDATE occurrences SET state='settled', outcome=?, hold=NULL WHERE id=?").run(outcome, occurrenceId)
+      this.db.prepare("UPDATE occurrences SET state='settled', outcome=?, hold=NULL, recorded=? WHERE id=?").run(outcome, recorded || occurrence.recorded ? 1 : 0, occurrenceId)
       const schedule = this.get(occurrence.scheduleId)
       if (schedule && schedule.state === 'active') {
-        const sent = schedule.sent + (recorded ? 1 : 0)
+        // Counted once: when the session recorded it, or here.
+        const sent = schedule.sent + (recorded && !occurrence.recorded ? 1 : 0)
         this.db.prepare('UPDATE schedules SET sent=? WHERE id=?').run(sent, schedule.id)
         let reason: ScheduleEndReason | null = null
         if (schedule.kind === 'once') reason = outcome === 'answered' ? 'sent' : outcome
@@ -365,6 +381,7 @@ export class WorkflowSchedules {
     return {
       id: row.id, scheduleId: row.schedule, dueAt: Number(row.due_at), state: row.state as Occurrence['state'],
       outcome: (row.outcome ?? null) as Occurrence['outcome'], hold: (row.hold ?? null) as OccurrenceHold | null, createdAt: Number(row.created_at),
+      recorded: Number(row.recorded ?? 0) === 1,
     }
   }
 }

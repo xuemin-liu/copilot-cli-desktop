@@ -243,3 +243,38 @@ test('a prompt the session recorded counts towards the limit even when its answe
   tick(store, clock.now)
   assert.equal(store.pending(schedule.id), null, 'no further prompt is minted')
 }))
+
+test('a prompt counts once, from the moment the session recorded it', () => fixture((store, clock) => {
+  const schedule = store.create(base(clock, { kind: 'every', everyMinutes: 5, at: clock.now, end: { kind: 'count', count: 1 } }))
+  tick(store, clock.now)
+  const occurrence = store.pending(schedule.id)!
+  assert.equal(store.begun(occurrence.id), true)
+  store.recorded(occurrence.id)
+  store.recorded(occurrence.id)
+  assert.equal(store.get(schedule.id)!.sent, 1, 'recorded twice, counted once')
+  // Its process ended before the answer; the person discards the uncertain handoff.
+  store.settle(occurrence.id, 'discarded')
+  assert.equal(store.get(schedule.id)!.sent, 1)
+  assert.equal(store.get(schedule.id)!.endReason, 'count', 'the recorded prompt used its slot')
+}))
+
+test('a version 1 schedule file gains the recorded column', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const dir = mkdtempSync(join(tmpdir(), 'schedules-v1-'))
+  const path = join(dir, 'workflow-schedules.sqlite')
+  const db = new DatabaseSync(path)
+  db.exec(`CREATE TABLE schedules(id TEXT PRIMARY KEY, session TEXT NOT NULL, project TEXT NOT NULL, title TEXT NOT NULL,
+    body TEXT NOT NULL, kind TEXT NOT NULL, every_ms INTEGER, end_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+    next_at INTEGER, sent INTEGER NOT NULL, state TEXT NOT NULL, end_reason TEXT, snapshot TEXT NOT NULL);
+    CREATE TABLE occurrences(id TEXT PRIMARY KEY, schedule TEXT NOT NULL, due_at INTEGER NOT NULL,
+    state TEXT NOT NULL, outcome TEXT, hold TEXT, created_at INTEGER NOT NULL);
+    PRAGMA user_version=1;`)
+  db.close()
+  const clock = { now: 1_700_000_000_000 }
+  const store = new WorkflowSchedules(path, () => clock.now)
+  try {
+    const schedule = store.create(base(clock, { at: clock.now }))
+    tick(store, clock.now)
+    assert.equal(store.pending(schedule.id)?.recorded, false)
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
+})

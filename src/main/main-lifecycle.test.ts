@@ -7829,3 +7829,22 @@ test('a scheduled prompt the person typed over before Enter is discarded when th
   assert.deepEqual(state.workflowDeliveries!.filter(d=>d.scope.startsWith('schedule:')).map(d=>d.state),[],'no submitted row is left to block the conversation')
   assert.equal(state.schedules![0]!.state,'ended');assert.equal(state.schedules![0]!.endReason,'skipped')
 }))
+
+test('a scheduled prompt the session recorded counts even when its process ends before the answer',async()=>fixture(async(h,directory)=>{
+  const {tab,ready,typed}=await desktopSendSession(h,directory)
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:'Start',interactionId:'w1'}})+'\n'+JSON.stringify({type:'assistant.turn_start',data:{turnId:'w1'}})+'\n'+JSON.stringify({type:'assistant.message',data:{interactionId:'w1',phase:'final_answer',content:'Started.',toolRequests:[]}})+'\n'+JSON.stringify({type:'assistant.turn_end',data:{turnId:'w1'}})+'\n')
+  await h.refreshRecords(tab);await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:{kind:'count',count:1}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  // The CLI records the prompt, then the process restarts before any answer.
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:typed('scheduled')[0]!,interactionId:'s1'}})+'\n'+JSON.stringify({type:'assistant.turn_start',data:{turnId:'s1'}})+'\n')
+  await h.refreshRecords(tab)
+  assert.equal((await h.request('desktop:get-state')).schedules![0]!.sent,1,'counted when the session recorded it')
+  await h.request('desktop:restart-tab',tab)
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'uncertain')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
+}))

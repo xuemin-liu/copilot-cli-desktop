@@ -4412,6 +4412,13 @@ function abortDesktopSend(tabId: string, deliveryId: string): void {
   broadcastState()
 }
 
+/** The session recorded a desktop send's prompt: a scheduled one counts towards its schedule from now on. */
+function desktopSendRecorded(tabId: string, content: string): void {
+  const run = desktopSendTurns.get(tabId)
+  if (run?.kind !== 'schedule' || !run.occurrenceId || promptFirstLine(content) !== run.nonceLine) return
+  try { workflowSchedules()?.recorded(run.occurrenceId) } catch { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.' }
+}
+
 /** A prompt of the person's own arrived while a desktop send was being answered: what follows is theirs. */
 function desktopSendTakenOver(tabId: string): void {
   const loop = keepGoingLoops.get(tabId)
@@ -8376,6 +8383,7 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
   // Every live prompt starts a turn, the desktop's and a meeting's too: any of them can end in edited files.
   if (prompt) noteTurn((turns) => turns.promptStarted(tabId, prompt.content))
   if (prompt && !prompt.desktop) { deliveryGrants.delete(tabId); desktopSendTakenOver(tabId) }
+  if (prompt?.desktop) desktopSendRecorded(tabId, prompt.content)
   if (!prompt || prompt.desktop || prompt.content.startsWith(MEETING_MARKER_PREFIX)) return
   endAutomatic(tabId,false)
   const journalRun=meetingJournalTurns.get(tabId)
@@ -11334,21 +11342,25 @@ function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot
   const snapshot = desktopSendSnapshot(tabId)
   if (!snapshot || !desktopSendBound(tabId, schedule.sessionId)) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
   if (snapshot === schedule.snapshot) return { snapshot, change: null }
+  // `snapshot` is a digest of the conversation, folder, CLI version and permissions: the confirmation token.
   const permissions = [tab.sessionPermissionPreset ?? 'default permissions', tab.sessionPermissionMode].filter(Boolean).join(', ')
   return { snapshot, change: `Folder ${managedTabs.get(tabId)?.session.sessionCwd ?? 'unknown'} · Copilot CLI ${tab.cliVersion ?? 'unknown'} · ${permissions}` }
 }
 /** What Send now would change for a held prompt: the session as it is now, if it differs from the scheduled one. */
-ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): string | null => {
+ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): { change: string; token: string } | null => {
   assertTrustedIpcSender(event)
   if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid scheduled prompt')
   const store = workflowSchedules()
   if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
   const occurrence = store.occurrence(id)
   if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
-  return occurrence.hold === 'target' ? heldRecipient(store, occurrence.scheduleId).change : null
+  if (occurrence.hold !== 'target') return null
+  const recipient = heldRecipient(store, occurrence.scheduleId)
+  return recipient.change === null ? null : { change: recipient.change, token: recipient.snapshot }
 })
-ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown): void => {
+ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown, token: unknown): void => {
   assertTrustedIpcSender(event)
+  if (action === 'send-now-here' && (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token))) throw new Error('Invalid scheduled prompt action')
   if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'send-now' && action !== 'send-now-here' && action !== 'discard')) throw new Error('Invalid scheduled prompt action')
   const store = workflowSchedules()
   if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
@@ -11358,7 +11370,8 @@ ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unkno
     if (occurrence.hold === 'target') {
       const recipient = heldRecipient(store, occurrence.scheduleId)
       if (recipient.change !== null && action !== 'send-now-here') throw new Error('The session changed since this prompt was scheduled. Confirm the change to send it.')
-      // The person saw the change and confirmed it: this prompt and the later repeats go to the session as it is now.
+      // Only the recipient the person saw and confirmed: one that changed again since needs a fresh confirmation.
+      if (recipient.change !== null && recipient.snapshot !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
       if (recipient.change !== null) store.retarget(occurrence.scheduleId, recipient.snapshot)
     }
     if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
