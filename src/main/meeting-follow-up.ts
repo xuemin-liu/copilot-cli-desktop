@@ -21,18 +21,20 @@ const QUALIFIER = String.raw`(?:second|separate|another|follow[- ]?up)`
 const START = String.raw`(?:start|open|host|run|hold|begin|launch|set\s+up|kick\s+off)`
 /** Up to four words between the qualifier and the noun: "a separate hidden-reviewer meeting". */
 const WORDS = String.raw`(?:[\w'’-]+\s+){0,4}?`
+/** An instruction opens its clause: "then start …", "please start …", not "I previously planned to start …". */
+const LEAD = String.raw`^(?:(?:please|then|now|also|next|first|finally|lastly|afterwards|so|and|you\s+can|can\s+you|could\s+you|would\s+you)\s+)*`
 
-/** "start a separate hidden-reviewer meeting": an instruction that governs a qualified meeting. */
-const SINGULAR = new RegExp(String.raw`\b${START}\s+(?:(?:a|an|the)\s+)?${QUALIFIER}\s+${WORDS}meeting\b`, 'i')
+/** "then start a separate hidden-reviewer meeting": an instruction that governs a qualified meeting. */
+const SINGULAR = new RegExp(String.raw`${LEAD}${START}\s+(?:(?:a|an|the)\s+)?${QUALIFIER}\s+${WORDS}meeting\b`, 'i')
 /** "start two review meetings": the whole request in one instruction. */
-const PLURAL = new RegExp(String.raw`\b(?:start|open|host|run|hold)\s+two\s+${WORDS}meetings\b`, 'i')
+const PLURAL = new RegExp(String.raw`${LEAD}(?:start|open|host|run|hold)\s+two\s+${WORDS}meetings\b`, 'i')
 /** Any mention of a qualified (or "two") meeting, to check what the clause says about it. */
 const MENTION = new RegExp(String.raw`\b(?:${QUALIFIER}|two)\s+${WORDS}meetings?\b`, 'i')
 /** The first meeting the same prompt asks for: "start a hidden-reviewer meeting", "review the plan in a meeting", "/review-meeting". */
 const FIRST = [
-  new RegExp(String.raw`\b${START}\s+(?:(?:a|an|the|one)\s+)?${WORDS}meeting\b`, 'i'),
-  /\breview\b(?:\s+[\w'’-]+){0,6}?\s+in\s+a\s+(?:[\w-]+\s+){0,2}?meeting\b/i,
-  /(?:^|\s)[/$]review-meeting\b/i,
+  new RegExp(String.raw`${LEAD}${START}\s+(?:(?:a|an|the|one)\s+)?${WORDS}meeting\b`, 'i'),
+  new RegExp(String.raw`${LEAD}review\b(?:\s+[\w'’-]+){0,6}?\s+in\s+a\s+(?:[\w-]+\s+){0,2}?meeting\b`, 'i'),
+  new RegExp(String.raw`${LEAD}(?:use\s+)?[/$]review-meeting\b`, 'i'),
 ]
 
 /** Negations, including negated auxiliaries: "won't", "shouldn't", "cannot". */
@@ -40,10 +42,28 @@ const NEGATION = /\b(?:no|not|never|without|skip|avoid|cannot|instead\s+of|rathe
 /** A start inside a subordinate clause ("before you start a separate meeting, …") is not an instruction to start it. */
 const SUBORDINATE = /\b(?:before|until|unless|whether|in\s+case|prior\s+to)\b/i
 const CLAUSE_HEDGE = /\b(?:if\s+needed|if\s+necessary|maybe|perhaps)\b/i
-const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|if\s+(?:i|we|you)|once\s+i|when\s+i|unless|only\s+if)\b/i
+const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|only\s+if)\b/i
+/**
+ * The only conditions a follow-up may carry: the first meeting agreeing, or the work being done. Anything else ("if the plan
+ * is rejected", "after I reply") is a condition the agreed close cannot prove, so the prompt grants nothing.
+ */
+const CONDITION = /\b(?:if|once|when|whenever|after|until|unless|as\s+soon\s+as|provided|assuming|in\s+case)\b/gi
+const MET_AT_AGREED_CLOSE = new RegExp([
+  String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?reviewers|(?:the|this|that|our)\s+(?:[\w-]+\s+){0,3}?(?:meeting|review|plan))\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|close[sd]?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|done|finished|over)\b`,
+  String.raw`(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:implemented|tested|done|finished|complete|completed|written|passing|pass|green|ready)\b`,
+  String.raw`(?:you(?:['’]ve|\s+have)?\s+)?(?:implemented|tested|finished|done|implementing|testing|finishing)\b`,
+  String.raw`(?:that|this)\b\s*(?:,|$|(?:is|['’]s)\s+done\b)`,
+].map((alternative) => `^\\s*(?:${alternative})`).join('|'), 'i')
+const LEADING_CONDITION = /^(?:if|once|when|whenever|after|until|unless|as\s+soon\s+as|provided|assuming|in\s+case)\b/i
 const ONE_MEETING = /\b(?:only\s+one\s+meeting|single\s+meeting|one\s+meeting\s+only|no\s+(?:second|other|another|separate|follow[- ]?up|more)\s+meetings?)\b/i
 /** The person keeps the decision for later: nothing in the message authorizes the follow-up now. */
-const FRESH_APPROVAL = /\b(?:ask\s+me|check\s+with\s+me|confirm\s+with\s+me|let\s+me\s+(?:know|decide|confirm|approve)|wait\s+for\s+(?:me|my)|my\s+(?:approval|ok|okay|go-ahead|confirmation|sign-off|permission|consent)|(?:ask|get|need|obtain|request)\s+(?:for\s+)?(?:my\s+|the\s+person['’]s\s+)?(?:permission|approval|consent|sign-off|go-ahead)|(?:if|once|when|after|until)\s+i\s+(?:approve|confirm|say|agree|review|give)|say\s+yes)\b/i
+const FRESH_APPROVAL = new RegExp([
+  String.raw`ask\s+me`, String.raw`check\s+with\s+me`, String.raw`confirm\s+with\s+me`, String.raw`hear\s+from\s+me`, String.raw`from\s+me\b`,
+  String.raw`let\s+me\s+(?:know|decide|confirm|approve)`, String.raw`wait\s+for\s+(?:me|my)`,
+  String.raw`my\s+(?:approval|ok|okay|go-ahead|confirmation|sign-off|permission|consent|reply|answer|response|decision|word)`,
+  String.raw`(?:ask|get|need|obtain|request)\s+(?:for\s+)?(?:my\s+|the\s+person['’]s\s+)?(?:permission|approval|consent|sign-off|go-ahead)`,
+  String.raw`(?:if|once|when|whenever|after|until|unless|before|as\s+soon\s+as)\s+i(?:['’](?:ve|m|ll|d))?\b`, String.raw`say\s+yes`,
+].map((alternative) => String.raw`\b${alternative}`).join('|'), 'i')
 
 /** Quoted or code material is an example, not an instruction. */
 function instructionText(prompt: string): string {
@@ -53,39 +73,53 @@ function instructionText(prompt: string): string {
     .replace(/`[^`\n]*`/g, ' ')
     .replace(/"[^"\n]*"/g, ' ')
     .replace(/“[^”\n]*”/g, ' ')
+    .replace(/‘(?:[^’\n]|(?<=\w)’(?=\w))*’/g, ' ')
+    .replace(/(?<![\w'’])'(?:[^'\n]|(?<=\w)'(?=\w))*'(?![\w'’])/g, ' ')
     .split('\n').filter((line) => !/^\s*>/.test(line)).join('\n')
 }
 
 const sentencesOf = (text: string): string[] => text.split(/(?<=[.!?;])\s+|\n+/).map((sentence) => sentence.trim()).filter(Boolean)
 const clausesOf = (sentence: string): string[] => sentence.split(/[,:]|\s(?:but|and|then)\s/i).map((clause) => clause.trim()).filter(Boolean)
 
+/** A condition in a clause that the first meeting's agreed close does not prove. */
+function unprovenCondition(clause: string): boolean {
+  for (const condition of clause.matchAll(CONDITION)) {
+    const tail = clause.slice(condition.index + condition[0].length)
+    if (NEGATION.test(tail) || !MET_AT_AGREED_CLOSE.test(tail)) return true
+  }
+  return false
+}
+
 /**
  * Whether the person's own prompt asks, as an instruction, for a separate meeting after the one being started now. Read like
  * `prLoopRequest`: conservative, so a missed request only means the agent asks the person again.
  *
  * Not a request: a standalone "start a follow-up meeting" (that is the one meeting being started now), a mention of a past
- * meeting, a question, a condition on the person ("if I approve", "ask me first"), a negation, quoted or code examples, and
- * two-phase phrasing without a qualifier ("then start a code review meeting").
+ * meeting, a question, a condition on the person ("if I approve", "ask me first") or on anything but the first meeting
+ * agreeing ("if the plan is rejected"), a negation, quoted or code examples, and two-phase phrasing without a qualifier
+ * ("then start a code review meeting").
  */
 export function followUpMeetingRequested(prompt: string | null): boolean {
   if (typeof prompt !== 'string' || prompt.length > MAX_PROMPT_CHARS) return false
   const text = instructionText(prompt)
-  if (ONE_MEETING.test(text) || FRESH_APPROVAL.test(text)) return false
+  // A restriction the person wrote counts wherever it is, quoted or not.
+  if ([text, prompt].some((candidate) => ONE_MEETING.test(candidate) || FRESH_APPROVAL.test(candidate))) return false
   let firstRequested = false
   let requested = false
   for (const sentence of sentencesOf(text)) {
     const conditional = sentence.endsWith('?') || SENTENCE_CONDITION.test(sentence)
-    for (const clause of clausesOf(sentence)) {
+    const clauses = clausesOf(sentence)
+    for (let index = 0; index < clauses.length; index++) {
+      const clause = clauses[index]!
       const mention = MENTION.exec(clause)
       if (mention) {
         const lead = clause.slice(0, mention.index + mention[0].length)
-        if (conditional || CLAUSE_HEDGE.test(clause) || NEGATION.test(lead) || SUBORDINATE.test(lead)) return false
+        const gated = clauses.some((other, otherIndex) =>
+          (otherIndex <= index || LEADING_CONDITION.test(other)) && unprovenCondition(other))
+        if (conditional || gated || CLAUSE_HEDGE.test(clause) || NEGATION.test(lead) || SUBORDINATE.test(lead)) return false
         if (PLURAL.test(clause) || (firstRequested && SINGULAR.test(clause))) requested = true
-      } else if (!conditional && FIRST.some((pattern) => {
-        // A negated or hypothetical earlier meeting is not a first request.
-        const first = pattern.exec(clause)
-        return first !== null && !NEGATION.test(clause.slice(0, first.index + first[0].length))
-      })) firstRequested = true
+      } else if (!conditional && !clauses.slice(0, index + 1).some(unprovenCondition)
+        && FIRST.some((pattern) => pattern.test(clause))) firstRequested = true
     }
   }
   return requested
