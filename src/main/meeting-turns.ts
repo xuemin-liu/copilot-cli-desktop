@@ -71,6 +71,9 @@ export function confirmedMeetingReply(turn: CompletedTurn | null): string | null
 
 interface Interaction extends PromptSeen {
   id: string | null
+  recordEnd: number | null
+  /** The expected Desktop delivery id positively matched by this prompt (not the generic meeting-marker fallback). */
+  confirmedDeliveryId: string | null
   final: string | null
   last: string | null
   /** The latest root message, whatever it was, and whether it asked for tools. */
@@ -117,6 +120,7 @@ export class MeetingTurnReader {
   private expectedSignature: string | null = null
   /** An exact desktop send: only a prompt whose whole first line is this counts, never a placeholder or a prefix. */
   private expectedExact: string | null = null
+  private expectedDeliveryId: string | null = null
   private desktopPrompts = 0
   private usageValue: MeetingUsage | null = null
   private usageChanged = false
@@ -139,7 +143,7 @@ export class MeetingTurnReader {
   get startRejection(): string | null {
     if (this.answeringPerson) return null
     return this.current?.desktop
-      ? 'Cannot start a meeting while answering a Desktop-generated turn. Start a meeting only when the person asks for one in their own message.'
+      ? 'Cannot start a meeting while answering this Desktop-generated turn. A requested follow-up needs Desktop confirmation during the original meeting\'s agreed close. Ask the person for a new message to start another meeting.'
       : 'Cannot start a meeting: no active user turn observed in the monitored session. Start a meeting only when the person asks for one in their own message.'
   }
 
@@ -151,6 +155,7 @@ export class MeetingTurnReader {
     this.expectingDesktop = false
     this.expectedSignature = null
     this.expectedExact = null
+    this.expectedDeliveryId = null
     this.usageValue = null
     this.usageChanged = false
     this.activity.reset()
@@ -170,10 +175,11 @@ export class MeetingTurnReader {
    * The desktop is about to type `text`. Only a recorded prompt that matches it is the desktop's: typed input can be lost,
    * and the person's next, unrelated message must not be taken as the answer to it.
    */
-  expectDesktopPrompt(text?: string): void {
+  expectDesktopPrompt(text?: string, deliveryId?: string): void {
     this.expectingDesktop = true
     this.expectedSignature = text === undefined ? null : promptSignature(text)
     this.expectedExact = null
+    this.expectedDeliveryId = typeof deliveryId === 'string' && deliveryId.length > 0 ? deliveryId : null
   }
   /**
    * The desktop is about to type a prompt whose first line is `firstLine`, a line with a nonce of its own. Only a recorded prompt
@@ -183,12 +189,18 @@ export class MeetingTurnReader {
     this.expectingDesktop = true
     this.expectedSignature = null
     this.expectedExact = firstLine.trim()
+    this.expectedDeliveryId = null
   }
   /** A cancelled paste must not consume the next prompt the person sends. */
-  cancelExpectedDesktopPrompt():void { this.expectingDesktop=false; this.expectedSignature=null; this.expectedExact=null }
+  cancelExpectedDesktopPrompt():void { this.expectingDesktop=false; this.expectedSignature=null; this.expectedExact=null; this.expectedDeliveryId=null }
 
   /** How many prompts were recorded as the desktop's; a delivery is confirmed when this grows. */
   get desktopPromptCount(): number { return this.desktopPrompts }
+
+  /** The expected delivery id positively matched by the live Desktop turn being answered, or null on marker fallback or idle. */
+  get confirmedDesktopDeliveryId(): string | null {
+    return this.current?.desktop ? this.current.confirmedDeliveryId : null
+  }
 
   private matchesExpected(content: string): boolean {
     if (!this.expectingDesktop) return false
@@ -208,11 +220,15 @@ export class MeetingTurnReader {
     return this.current && !this.current.desktop ? this.current.content : null
   }
 
+  get activePersonPromptEnd(): number | null {
+    return this.current && !this.current.desktop ? this.current.recordEnd : null
+  }
+
   /**
    * Returns the prompt when the record is a new one, so joins can be read from what the person typed. History read when the
    * session (re)starts is not `live`: it only tells the usage so far, never a prompt to act on.
    */
-  consume(line: string, live = true): PromptSeen | null {
+  consume(line: string, live = true, recordEnd: number | null = null): PromptSeen | null {
     let record: TurnRecord
     try { record = JSON.parse(line) } catch { return null }
     if (!record || typeof record !== 'object' || record.agentId || record.data?.parentToolCallId) return null
@@ -233,11 +249,12 @@ export class MeetingTurnReader {
       if (typeof data.content !== 'string') return null
       const exact = this.expectedExact
       const matched = this.matchesExpected(data.content)
+      const confirmedDeliveryId = matched ? this.expectedDeliveryId : null
       const desktop = matched || data.content.startsWith(MEETING_MARKER_PREFIX)
       // A recorded prompt settles the expectation either way: an unmatched one means the typed input never arrived.
       this.cancelExpectedDesktopPrompt()
       if (desktop) this.desktopPrompts++
-      this.current = { id: typeof data.interactionId === 'string' ? data.interactionId : null, content: data.content, desktop, final: null, last: null,
+      this.current = { id: typeof data.interactionId === 'string' ? data.interactionId : null, recordEnd, content: data.content, desktop, confirmedDeliveryId, final: null, last: null,
         latest: null, failure: null, aborted: false, rootTool: false, nonce: matched && exact !== null ? exact : null, chunks: new Map() }
       return { content: data.content, desktop }
     }

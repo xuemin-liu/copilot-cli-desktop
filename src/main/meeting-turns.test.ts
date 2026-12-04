@@ -186,6 +186,7 @@ test('rejection diagnostics distinguish history, Desktop turns and idle without 
   reader.expectDesktopPrompt()
   reader.consume(user('PRIVATE desktop prompt', 'desktop'))
   assert.match(reader.startRejection!, /Desktop-generated turn/)
+  assert.match(reader.startRejection!, /requested follow-up needs Desktop confirmation during the original meeting's agreed close/)
   assert.equal(reader.diagnostic.currentInteractionId, 'desktop')
   assert.equal(reader.diagnostic.currentDesktop, true)
   reader.consume(record('assistant.turn_end', { turnId: 't', interactionId: 'desktop' }))
@@ -266,4 +267,31 @@ test('an interaction reports how it ended, whether the session ran a tool, and i
 
   reader.consume(record('user.message', { content: 'no id' }))
   assert.equal(reader.finish()?.interactionId, null)
+})
+
+test('confirmedDesktopDeliveryId requires a positive match for the expected delivery, not the generic meeting marker', () => {
+  const reader = new MeetingTurnReader()
+  const closeText = '[meeting M1 · closed · from the desktop]\nAll 1 reviewers agreed.'
+
+  // A different prompt that merely starts with the meeting marker is still classified as Desktop,
+  // but must not confirm the expected delivery id.
+  reader.expectDesktopPrompt(closeText, 'delivery-1')
+  reader.consume(user('[meeting OTHER · round 1 · from the desktop]\nUnrelated', 'm1'))
+  assert.equal(reader.desktopPromptCount, 1)
+  assert.equal(reader.confirmedDesktopDeliveryId, null)
+  reader.finish()
+
+  // A matching prompt positively confirms the expected delivery id until the turn finishes or resets.
+  reader.expectDesktopPrompt(closeText, 'delivery-2')
+  reader.consume(user(closeText, 'm2'))
+  assert.equal(reader.confirmedDesktopDeliveryId, 'delivery-2')
+  reader.finish()
+  assert.equal(reader.confirmedDesktopDeliveryId, null)
+
+  // A CLI paste placeholder while expecting that delivery also confirms it, and reset clears it.
+  reader.expectDesktopPrompt(closeText, 'delivery-3')
+  reader.consume(user('[Pasted text #1]', 'm3'))
+  assert.equal(reader.confirmedDesktopDeliveryId, 'delivery-3')
+  reader.reset('monitor-attached')
+  assert.equal(reader.confirmedDesktopDeliveryId, null)
 })

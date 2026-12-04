@@ -220,13 +220,14 @@ import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnS
 import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
+import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
 import { MeetingTurnReader, confirmedMeetingReply, promptFirstLine, type CompletedTurn } from './meeting-turns.js'
-import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, roundPaths } from './meeting-messages.js'
+import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, cleanTopic, roundPaths } from './meeting-messages.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_ID_PATTERN, GUEST_MCP_SERVER_NAME, GUEST_SEATS_FILE, GuestMailbox, guestHelperCommand, guestHostInvitation, guestInvitation,
   cleanGuestName, guestDeliveryText, guestSeatFolder, handleGuestRequest, type GuestDeps, type GuestSeat,
@@ -234,7 +235,7 @@ import {
 import { DEFAULT_GUEST_MCP_PORT, GuestMcpServer } from './meeting-guest-mcp.js'
 import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
-import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse } from './meeting-session.js'
+import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
 import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
 import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
@@ -2613,6 +2614,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   deliveryGrants.delete(id)
   // A new process (a restart): no keep-going loop goes on, and a send of the old one is uncertain.
   endDesktopSends(id, 'closed')
+  followUpConfirmations.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (wiredTab && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
@@ -2625,6 +2627,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     if (managedTabs.get(id)?.session !== session) return
     deliveryGrants.delete(id)
     endDesktopSends(id, 'changed')
+    followUpConfirmations.clear(id)
     meetingReader(id).reset(reason)
   })
   session.on('activity', () => {
@@ -2657,9 +2660,9 @@ function wireSessionEvents(id: string, session: PtySession): void {
       }
     }
   })
-  session.on('session-record', (line: string, live: boolean) => {
+  session.on('session-record', (line: string, live: boolean, recordEnd: number) => {
     if (managedTabs.get(id)?.session !== session) return
-    onMeetingRecord(id, line, live)
+    onMeetingRecord(id, line, live, recordEnd)
   })
   session.on('activity-detail', () => {
     if (managedTabs.get(id)?.session !== session) return
@@ -4145,14 +4148,16 @@ function meetingRoot(): string { return join(app.getPath('userData'), 'meetings'
 const meetingReaders = new Map<string, MeetingTurnReader>()
 const meetingWrites = new Map<string, Promise<void>>()
 const meetingWriteFailures=new Map<string,Set<string>>()
-const meetingCommands = new Map<string, Promise<MeetingResponse>>()
+const meetingCommands = new Map<string, Promise<unknown>>()
 const deliveryGrants = new Map<string, DeliveryGrant>()
 const DELIVERY_GRANT_MS = 2 * 60 * 60_000
+/** A one-time Desktop confirmation for a follow-up from a native meeting's agreed close. */
+const followUpConfirmations = new FollowUpMeetingConfirmations()
 let meetingPumpTimer: NodeJS.Timeout | null = null
 let meetingPumpPromise: Promise<void> | null = null
 let meetingPumpAgain = false
 const meetingDeliveryChecks = new Map<string, () => boolean>()
-const meetingJournalTurns=new Map<string,{id:string;session:PtySession;sessionId:string;meetingId:string;stopping:boolean;promptsBefore?:number}>()
+const meetingJournalTurns=new Map<string,{id:string;session:PtySession;sessionId:string;meetingId:string;deliveryId?:string|undefined;stopping:boolean;promptsBefore?:number}>()
 /** A meeting's message the session recorded, then the person typed in it during that turn: what it answers now is theirs. */
 const meetingTurnsTakenOver=new Map<string,MeetingDelivery>()
 function endMeetingJournal(tabId:string,answered:boolean):void {
@@ -4191,7 +4196,7 @@ function confirmMeetingPrompt(tabId: string, deliveryId: string, seen: number): 
     if (run?.id !== deliveryId || meetingReader(tabId).desktopPromptCount !== seen) return
     void writeAppLog(`Meeting ${run.meetingId}: session ${tabId} did not record the typed message within ${MEETING_PROMPT_CONFIRM_MS / 1000} s; the handoff is uncertain.`).catch(() => {})
     endMeetingJournal(tabId, false)
-    meetingOutbox.turnEnded(tabId)
+    followUpConfirmations.wakeEnded(tabId, meetingOutbox.turnEnded(tabId))
     meetingReader(tabId).cancelExpectedDesktopPrompt()
     broadcastState()
     scheduleMeetingPump(0)
@@ -4940,14 +4945,14 @@ const meetingOutbox = new MeetingOutbox({
         maximumChars:MAX_MEETING_POST_CHARS+MAX_MEETING_REPLY_CHARS*MAX_MEETING_PARTICIPANTS,
         beforePaste:()=>{
           if(!meetingPromptShown(tabId)||!journal.begin(item.id,()=>!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingPromptShown(tabId)))return false
-          meetingJournalTurns.set(tabId,{id:item.id,session,sessionId,meetingId:delivery.meetingId,stopping:false});return true
+          meetingJournalTurns.set(tabId,{id:item.id,session,sessionId,meetingId:delivery.meetingId,deliveryId:delivery.id,stopping:false});return true
         },
         beforeEnter:()=>session.sessionBindingReady&&!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingJournalTurns.get(tabId)?.stopping===false&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===sessionId,
         aborted:()=>{
           if(meetingJournalTurns.get(tabId)?.id!==item.id)return
           clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
           endMeetingJournal(tabId,false)
-          meetingOutbox.turnEnded(tabId)
+          followUpConfirmations.wakeEnded(tabId,meetingOutbox.turnEnded(tabId))
           meetingReader(tabId).cancelExpectedDesktopPrompt()
           broadcastState()
           scheduleMeetingPump(0)
@@ -4963,7 +4968,7 @@ const meetingOutbox = new MeetingOutbox({
     const run=meetingJournalTurns.get(tabId)
     if(run)deliveryJournal?.submitted(run.id)
     const reader=meetingReader(tabId)
-    reader.expectDesktopPrompt(delivery.text)
+    reader.expectDesktopPrompt(delivery.text, delivery.id)
     if(run){run.promptsBefore=reader.desktopPromptCount;confirmMeetingPrompt(tabId,run.id,reader.desktopPromptCount)}
     broadcastState()
   },
@@ -5008,6 +5013,7 @@ const meetingHub = new MeetingHub(meetingRoot, {
         else grant.agreedPost = post
       }
     }
+    followUpConfirmations.meetingChanged(Date.now(), (id) => meetingHub.isOpen(id), (id, tabId) => meetingHub.agreedPost(id, tabId))
     // Hidden reviewers the desktop started for a meeting end with it, however it closed.
     reapMeetingReviewers()
     broadcastState()
@@ -7936,7 +7942,7 @@ const meetingControl = new MeetingControlServer(handleMeetingCommand, {
     try { return await handleGuestRequest(guestMailbox, guestDeps, seat, command, fields, signal) } finally { broadcastState() }
   },
   release: () => guestMailbox.release(),
-}, writeGuestEndpoint, handleTempSeatReceipt)
+}, writeGuestEndpoint, handleTempSeatReceipt, captureMeetingStart)
 
 // Start MCP before tabs can connect. The meeting hub tracks when restored meetings are ready to join.
 const guestMcp = new GuestMcpServer(guestMailbox, guestDeps, () => broadcastState(), antigravityMeetingTabTag)
@@ -8085,31 +8091,179 @@ async function validateMeetingCallerBinding(
   }
 }
 
-function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
-  // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
-  // the queue so status/stop commands in the same tab are never blocked behind an open wait.
-  if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
-    const previous = meetingCommands.get(tabId) ?? Promise.resolve()
-    const check = previous.catch(() => {}).then(() => validateMeetingCallerBinding(tabId, command, request))
-    const gate = check.then(() => ({ ok: true, message: '' }))
-    meetingCommands.set(tabId, gate)
-    const release = (): void => { if (meetingCommands.get(tabId) === gate) meetingCommands.delete(tabId) }
-    void gate.then(release, release)
-    return check.then(async (checked) => {
-      if (!checked.ok) return checked.response
-      return waitHostTempReviewers(tabId, request.wait ?? 45, signal)
-    })
-  }
-  // A refresh can stage a new binding. Keep its validation and publication atomic with respect to other helpers in this tab.
+function queueMeetingCommand<T>(tabId: string, run: () => Promise<T>): Promise<T> {
   const previous = meetingCommands.get(tabId) ?? Promise.resolve()
-  const next = previous.catch(() => {}).then(() => runMeetingCommand(tabId, command, request, signal))
+  const next = previous.catch(() => {}).then(run)
   meetingCommands.set(tabId, next)
   const release = (): void => { if (meetingCommands.get(tabId) === next) meetingCommands.delete(tabId) }
   void next.then(release, release)
   return next
 }
 
-async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
+const FOLLOW_UP_CONFIRMATION_PENDING: MeetingResponse = { ok: false, message: 'Desktop is already asking about a follow-up meeting.' }
+const FOLLOW_UP_CONFIRMATION_EXPIRED: MeetingResponse = { ok: false, message: 'The follow-up confirmation is no longer current. Start a new meeting from a new message from the person.' }
+
+function captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt {
+  const session = managedTabs.get(tabId)?.session
+  const wake = meetingOutbox.inTurn(tabId)
+  const destinationSessionId = sessionHint ?? session?.lastSessionId ?? null
+  return {
+    confirmationPending: followUpConfirmations.isConfirming(tabId),
+    agreed: session && wake?.kind === 'agreed'
+      ? { wake, sessionId: meetingJournalTurns.get(tabId)?.sessionId ?? session.lastSessionId, destinationSessionId,
+        promptWasOnDisk: session.captureSessionRecordBoundary(destinationSessionId) }
+      : null,
+  }
+}
+
+function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
+  startReceipt = command === 'start' ? captureMeetingStart(tabId, request.sessionId) : null): Promise<MeetingResponse> {
+  if (command === 'start' && (startReceipt?.confirmationPending || followUpConfirmations.isConfirming(tabId))) {
+    return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
+  }
+  // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
+  // the queue so status/stop commands in the same tab are never blocked behind an open wait.
+  if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
+    return queueMeetingCommand(tabId, () => validateMeetingCallerBinding(tabId, command, request)).then(async (checked) => {
+      if (!checked.ok) return checked.response
+      return waitHostTempReviewers(tabId, request.wait ?? 45, signal)
+    })
+  }
+  // A refresh can stage a new binding. Keep its validation and publication atomic with respect to other helpers in this tab.
+  return queueMeetingCommand(tabId, () => runMeetingCommand(tabId, command, request, signal, startReceipt?.agreed ?? null))
+    .then((result) => 'confirm' in result ? result.confirm() : result)
+}
+
+function followUpContext(tabId: string, session: PtySession): FollowUpMatchContext | null {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+  if (!tab || tab.remote || shuttingDown() || managedTabs.get(tabId)?.session !== session || session.status !== 'running') return null
+  const binding = session.bindingDiagnostic
+  const journal = meetingJournalTurns.get(tabId)
+  const reader = meetingReader(tabId)
+  return {
+    now: Date.now(),
+    native: !tab.cli,
+    boundSessionId: binding.kind === 'bound' ? binding.sessionId : null,
+    bindingReady: session.sessionBindingReady,
+    profileId: tab.workspaceProfileId,
+    journal: journal ? { sameSession: journal.session === session, sessionId: journal.sessionId, meetingId: journal.meetingId,
+      stopping: journal.stopping, promptsBefore: journal.promptsBefore, deliveryId: journal.deliveryId } : null,
+    desktopPromptCount: reader.desktopPromptCount,
+    confirmedDeliveryId: reader.confirmedDesktopDeliveryId,
+    personPromptActive: reader.activePersonPrompt !== null,
+    wake: meetingOutbox.inTurn(tabId),
+  }
+}
+
+function followUpCheckout(tabId: string): string | null {
+  const host = resolveMeetingHostTab(tabId)
+  return host.ok ? host.checkoutFolder : meetingParty(tabId).folder
+}
+
+async function askFollowUpConfirmation(tabId: string, meetingId: string, checkout: string | null, request: MeetingRequest, signal: AbortSignal, stillCurrent: () => boolean): Promise<boolean> {
+  if (signal.aborted) return false
+  const answer = tempReviewerConsentChain.then(async () => {
+    const owner = sessionWindows.get(tabId) ?? mainWindow
+    if (!owner || owner.isDestroyed() || signal.aborted || !stillCurrent()) return false
+    if (owner.isMinimized()) owner.restore()
+    if (!owner.isVisible()) owner.show()
+    owner.focus()
+    if (!owner.isFocused()) owner.flashFrame(true)
+    const display = (value: string): string => cleanTopic(value.replace(/\p{Bidi_Control}/gu, ''))
+    // Keep valid paths intact. Quote and escape a path if it contains characters that can alter the dialog layout.
+    const pathControls = /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u
+    const displayedCheckout = checkout && pathControls.test(checkout)
+      ? JSON.stringify(checkout).replaceAll(new RegExp(pathControls, 'gu'), (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+      : checkout
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'question',
+      title: 'Follow-up review meeting',
+      message: `Start a follow-up to meeting ${meetingId}?`,
+      detail: [
+        `Session: ${display(meetingParty(tabId).title) || 'Untitled session'}`,
+        `Workspace: ${displayedCheckout ?? 'No workspace folder'}`,
+        `Topic proposed by the agent: ${display(request.topic) || 'Untitled meeting'}`,
+        request.reviewers
+          ? 'This request starts the configured hidden reviewers. Desktop applies your reviewer approval setting.'
+          : 'No hidden reviewers requested.',
+        request.changes?.trim()
+          ? 'The attached patch will be shared with meeting reviewers, including agents who join with the meeting ID.'
+          : 'No patch attached.',
+      ].join('\n\n'),
+      buttons: ['Cancel', 'Start follow-up'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      signal,
+    })
+    return response === 1
+  })
+  tempReviewerConsentChain = answer.then(() => {}, () => {})
+  let cancel!: () => void
+  const canceled = new Promise<boolean>((resolveCanceled) => { cancel = () => resolveCanceled(false) })
+  signal.addEventListener('abort', cancel, { once: true })
+  try { return await Promise.race([answer, canceled]) }
+  finally { signal.removeEventListener('abort', cancel) }
+}
+
+type NativeDelivery = Awaited<ReturnType<typeof prepareNativeDelivery>>
+
+async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, request: MeetingRequest, fromPerson: boolean, delivery?: NativeDelivery): Promise<MeetingResponse> {
+  const tabId = tab.id
+  session.commitSessionBinding()
+  const meeting = meetingHub.start(meetingParty(tabId), { topic: request.topic, post: request.text, changes: request.changes }, meetingReader(tabId).usage)
+  if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
+  const binding = session.bindingDiagnostic
+  if (fromPerson && !delivery && !tab.cli && binding.kind === 'bound' && session.sessionBindingReady) {
+    followUpConfirmations.record(tabId, { meetingId: meeting.id, sessionId: binding.sessionId, profileId: tab.workspaceProfileId, now: Date.now() })
+  } else followUpConfirmations.clear(tabId)
+  linkTaskContext(tabId,{meetingId:meeting.id})
+  const pause = meetingRecipientPause(session)
+  // No reply can arrive until the person acts or the desktop verifies the recipient.
+  const nextStep = (tell: string): string => pause
+    ? `${tell}, and tell them this: "${meetingPauseForPerson(pause)}" Then end your turn; the replies arrive as your next message once messages can be sent to this conversation.`
+    : `${tell}, then end your turn; the replies arrive as your next message.`
+  if (request.reviewers === true) {
+    // Hold the first round from the moment the meeting exists.
+    const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hasChanges: request.changes !== null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
+    return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
+  }
+  return { ok: true, message: `Meeting ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should review it`)}` }
+}
+
+/** Wait for the person outside the command queue, then refresh and start inside it. */
+async function confirmFollowUpStart(tabId: string, session: PtySession, request: MeetingRequest, attempt: FollowUpMeetingConfirmation,
+  scope: { cwd: string | null; checkout: string | null }, connection?: AbortSignal): Promise<MeetingResponse> {
+  const deadline = AbortSignal.timeout(Math.max(0, Math.min(120_000, attempt.expiresAt - Date.now())))
+  const signal = AbortSignal.any(connection ? [attempt.signal, deadline, connection] : [attempt.signal, deadline])
+  const stillCurrent = (): boolean => {
+    const context = followUpContext(tabId, session)
+    return context !== null && followUpConfirmations.isCurrent(tabId, attempt, context)
+      && session.sessionCwd === scope.cwd && followUpCheckout(tabId) === scope.checkout && !meetingHub.meetingOf(tabId)
+  }
+  try {
+    const approved = await askFollowUpConfirmation(tabId, attempt.meetingId, scope.checkout, request, signal, stillCurrent)
+    if (signal.aborted || !stillCurrent()) return FOLLOW_UP_CONFIRMATION_EXPIRED
+    if (!approved) return { ok: false, message: 'Desktop did not approve the follow-up meeting. Ask the person for a new message to start another meeting.' }
+    return await queueMeetingCommand(tabId, async () => {
+      if (signal.aborted) return FOLLOW_UP_CONFIRMATION_EXPIRED
+      await session.refreshSessionRecords(request.sessionId)
+      const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
+      if (!tab || signal.aborted || !stillCurrent()) {
+        return FOLLOW_UP_CONFIRMATION_EXPIRED
+      }
+      return startHostedMeeting(tab, session, request, false)
+    })
+  } catch (error) {
+    if (error instanceof MeetingError) return { ok: false, message: error.message }
+    return { ok: false, message: 'Desktop could not confirm the follow-up meeting. Ask the person for a new message to start another meeting.' }
+  } finally {
+    followUpConfirmations.finish(tabId, attempt)
+  }
+}
+
+async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal: AbortSignal | undefined,
+  agreedStart: MeetingStartReceipt['agreed']): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
   const validated = await validateMeetingCallerBinding(tabId, command, request)
   if (!validated.ok) return validated.response
   const { currentTab, callerSession } = validated
@@ -8298,10 +8452,29 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
             ? 'This tab has several retained CLI sessions, but the helper did not identify its session. Update Copilot CLI, or close the other running conversations in the Copilot CLI sidebar, then ask again.'
             : 'The helper did not identify its session, and the desktop has not verified this conversation yet. Update Copilot CLI, or ask again in a moment.' }
         }
-        // Only the person starts a meeting: the prompt this session is answering must be theirs, not a meeting message.
         const reader = meetingReader(tabId)
         const rejection = reader.startRejection
+        if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
+        if (agreedStart) {
+          const binding = session.bindingDiagnostic
+          if (binding.kind !== 'bound' || binding.sessionId !== agreedStart.destinationSessionId) return FOLLOW_UP_CONFIRMATION_EXPIRED
+          const promptEnd = reader.activePersonPromptEnd
+          const identifiedTurn = rejection
+            ? binding.sessionId === agreedStart.sessionId && meetingOutbox.inTurn(tabId) === agreedStart.wake
+            : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
+          if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
+        }
         if (rejection) {
+          const context = followUpContext(tabId, session)
+          if (context?.wake?.kind === 'agreed') {
+            if (followUpConfirmations.isConfirming(tabId)) return FOLLOW_UP_CONFIRMATION_PENDING
+            meetingHub.validateStart(tabId, request.text)
+            const attempt = followUpConfirmations.begin(tabId, context)
+            if (attempt) {
+              const scope = { cwd: session.sessionCwd, checkout: followUpCheckout(tabId) }
+              return { confirm: () => confirmFollowUpStart(tabId, session, request, attempt, scope, signal) }
+            }
+          }
           const diagnostic = JSON.stringify({ tabId, tabSessionId: tabsState.tabs.find(candidate => candidate.id === tabId)?.lastSessionId ?? null,
             sessionId: session.lastSessionId, monitor: session.monitorDiagnostic, binding: session.bindingDiagnostic,
             ownership: session.bindingOwnershipDiagnostic, ...reader.diagnostic })
@@ -8309,7 +8482,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           return { ok: false, message: `${rejection}\nDiagnostics: ${diagnostic}` }
         }
         const prompt = reader.activePersonPrompt
-        let delivery: Awaited<ReturnType<typeof prepareNativeDelivery>> | undefined
+        let delivery: NativeDelivery | undefined
         if (!currentTab.cli && isDeliverPrRequest(prompt)) {
           const target = readDeliveryTarget(request.text)
           const binding = session.bindingDiagnostic
@@ -8325,21 +8498,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
             return { ok: false, message: 'The session or user request changed during delivery preflight.' }
           }
         }
-        session.commitSessionBinding()
-        const meeting = meetingHub.start(meetingParty(tabId), { topic: request.topic, post: request.text, changes: request.changes }, meetingReader(tabId).usage)
-        if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
-        linkTaskContext(tabId,{meetingId:meeting.id})
-        const pause = meetingRecipientPause(session)
-        // No reply can arrive until the person acts (or the desktop verifies), and only the agent's answer reaches them now.
-        const nextStep = (tell: string): string => pause
-          ? `${tell}, and tell them this: "${meetingPauseForPerson(pause)}" Then end your turn; the replies arrive as your next message once messages can be sent to this conversation.`
-          : `${tell}, then end your turn; the replies arrive as your next message.`
-        if (request.reviewers === true) {
-          // Called at once, before anything is awaited: the first round is held from the moment the meeting exists.
-          const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hasChanges: request.changes !== null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
-          return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
-        }
-        return { ok: true, message: `Meeting ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should review it`)}` }
+        return await startHostedMeeting(currentTab, session, request, true, delivery)
       }
       case 'round':
       case 'propose-close': {
@@ -8371,8 +8530,13 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         return { ok: true, message }
       }
       case 'end':
+        if (followUpConfirmations.isConfirming(tabId)) {
+          followUpConfirmations.clear(tabId)
+          return { ok: true, message: 'The follow-up confirmation was cancelled.' }
+        }
         meetingHub.end(tabId)
         deliveryGrants.delete(tabId)
+        followUpConfirmations.clear(tabId)
         scheduleMeetingPump(0)
         return { ok: true, message: 'The meeting is closed.' }
       case 'status': {
@@ -8407,9 +8571,9 @@ function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<ty
  * A record of a session's event log. Live ones may be a prompt the person typed asking to join a meeting, and usage totals
  * add to the session's meeting cost. History supplies usage and diagnostic metadata, never authorization or joins.
  */
-function onMeetingRecord(tabId: string, line: string, live: boolean): void {
+function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: number): void {
   const reader = meetingReader(tabId)
-  const prompt = reader.consume(line, live)
+  const prompt = reader.consume(line, live, recordEnd)
   const usage = reader.takeUsageChange()
   // Every prompt the CLI records is one the terminal sent, whatever conversation the tab is bound to; it may prove the last
   // command started a turn. This holds while a switch waits for a helper call too, and whether that call is accepted or not.
@@ -8420,7 +8584,7 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
   if (prompt) promptDrafts.get(tabId)?.commandOpensNoDialog()
   // Every live prompt starts a turn, the desktop's and a meeting's too: any of them can end in edited files.
   if (prompt) noteTurn((turns) => turns.promptStarted(tabId, prompt.content))
-  if (prompt && !prompt.desktop) { deliveryGrants.delete(tabId); desktopSendTakenOver(tabId) }
+  if (prompt && !prompt.desktop) { deliveryGrants.delete(tabId); followUpConfirmations.clear(tabId); desktopSendTakenOver(tabId) }
   if (prompt?.desktop) desktopSendRecorded(tabId, prompt.content)
   if (!prompt || prompt.desktop || prompt.content.startsWith(MEETING_MARKER_PREFIX)) return
   endAutomatic(tabId,false)
@@ -8462,6 +8626,8 @@ function onMeetingIdle(tabId: string): void {
   if (turn && !turn.desktop && !turn.failure && turn.reply.trim()) { sessionAnswers.set(tabId, { text: turn.reply, at: Date.now() }); broadcastState() }
   if (managedTabs.get(tabId)?.session.sessionBindingPending) return
   const delivery = meetingOutbox.turnEnded(tabId)
+  // A closed meeting is never asked again: its agreed close's turn, however it ended, was the follow-up's only chance.
+  followUpConfirmations.wakeEnded(tabId, delivery)
   endAutomatic(tabId,Boolean(turn?.desktop)&&!turn?.failure)
   // Only a turn confirmed as the typed prompt answers it; otherwise the reviewer stays awaited and the handoff uncertain.
   const reply = confirmedMeetingReply(turn)
@@ -8481,6 +8647,7 @@ function onMeetingIdle(tabId: string): void {
 function forgetMeetingSession(tabId: string): void {
   endDesktopSends(tabId, 'closed')
   deliveryGrants.delete(tabId)
+  followUpConfirmations.clear(tabId)
   meetingTurnsTakenOver.delete(tabId)
   clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
   endAutomatic(tabId,false)
@@ -12540,6 +12707,7 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
   if (quittingAllSessions || explicitQuitRequested) throw new Error('The app is shutting down')
   if (!updateController?.snapshot.canInstall) throw new Error('No downloaded update is ready to install')
   installInProgress = true
+  followUpConfirmations.clearAll()
   preparingUpdate = true
   updatePreparationFailed = false
   refreshMenus()
@@ -13032,6 +13200,7 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   explicitQuitRequested = true
+  followUpConfirmations.clearAll()
   // npm may be replacing the package. Let it finish or reach its own deadline before releasing the process watchdog.
   if (codexUpdateState.status === 'updating' && codexStartupUpdate) {
     event.preventDefault()

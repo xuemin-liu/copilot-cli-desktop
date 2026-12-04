@@ -7,7 +7,7 @@ import { writeFileAtomic } from './atomic-file.js'
 import { isFormType, isJsonType, parseFormFields, readBody } from './form-body.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { HELPER_SHELL_FENCE, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, MAX_MEETING_PATCH_CHARS, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
-import { MEETING_ID_PATTERN } from './meeting.js'
+import { MEETING_ID_PATTERN, type MeetingDelivery } from './meeting.js'
 import { GUEST_COMMANDS, type GuestCommand } from './meeting-guests.js'
 
 /**
@@ -151,7 +151,8 @@ try {
   $meetingJson = $meetingBody | ConvertTo-Json -Compress
   $meetingBytes = [System.Text.Encoding]::UTF8.GetBytes($(if ($meetingJson) { $meetingJson } else { '{}' }))
   $meetingHeaders = @{ Authorization = 'Bearer ' + $meetingControl.token }
-  $meetingTimeout = $(if ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } else { 30 })
+  if ($Command -eq 'start' -and $meetingBody.sessionId) { $meetingHeaders['X-Copilot-Session-Id'] = $meetingBody.sessionId }
+  $meetingTimeout = $(if ($Command -eq 'start') { 180 } elseif ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } else { 30 })
   $meetingResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:' + $meetingControl.port + '/' + $Command) -Headers $meetingHeaders -ContentType 'application/json; charset=utf-8' -Body $meetingBytes -TimeoutSec $meetingTimeout -MaximumRedirection 0
   $meetingResult = [System.Text.Encoding]::UTF8.GetString($meetingResponse.RawContentStream.ToArray()) | ConvertFrom-Json
   [Console]::Out.WriteLine($meetingResult.message)
@@ -273,10 +274,15 @@ fi
 work=$(mktemp -d) || fail 'Could not create a temporary folder.'
 trap 'rm -rf "$work"; if [ -n "$task_report" ]; then rm -f -- "$task_report"; fi' EXIT
 max_time=30
-if [ "$command" = pr-reviewers ] && { [ "$action" = wait ] || [ "$action" = start ] || [ "$action" = round ]; }; then max_time=90; fi
+if [ "$command" = start ]; then max_time=180
+elif [ "$command" = pr-reviewers ] && { [ "$action" = wait ] || [ "$action" = start ] || [ "$action" = round ]; }; then max_time=90
+fi
 {
   printf 'noproxy = "*"\nsilent\nshow-error\nmax-time = %s\nmax-redirs = 0\n' "$max_time"
   printf 'header = "Authorization: Bearer %s"\n' "$token"
+  if [ "$command" = start ] && [ -n "$COPILOT_AGENT_SESSION_ID" ]; then
+    printf 'header = "X-Copilot-Session-Id: %s"\n' "$(quote "$COPILOT_AGENT_SESSION_ID")"
+  fi
   printf 'url = "http://127.0.0.1:%s/%s"\n' "$port" "$command"
   printf 'form-string = "helper=sh"\n'
   if [ -n "$COPILOT_AGENT_SESSION_ID" ]; then printf 'form-string = "sessionId=%s"\n' "$(quote "$COPILOT_AGENT_SESSION_ID")"; fi
@@ -348,6 +354,10 @@ ${MEETING_HELPER_COMMAND} start -Topic "<one line>" -File "<that file>"
    Add \`-Changes\` to attach a patch of the uncommitted changes in the current Git folder.${MEETING_HELPER_NOTE}
 3. Tell the person the meeting id it prints, so they can ask another Copilot tab or an outside agent with the meeting
    tools to "join meeting <id>". The outside agent needs no invitation when it has the tools. Then end your turn.
+
+If the person asked for a separate follow-up and their prerequisites are met, run \`start\` while answering this
+meeting's agreed close. Desktop asks the person to confirm that specific meeting. Keep the command open while they
+answer. If the confirmation ends without approval, ask the person for a new message before starting another meeting.
 
 Reviewers' replies then arrive as messages that start with \`[meeting <id> · ...\`. Each one lists the commands to answer with:
 \`round -File <answer.md> [-Changes]\` for the next round, \`propose-close -File <agreed items.md>\` when the open items are
@@ -439,7 +449,17 @@ export interface MeetingRequest { topic: string; text: string; changes: string |
   /** start: have the desktop start hidden reviewer sessions for the meeting. */
   reviewers?: boolean }
 export interface MeetingResponse { ok: boolean; message: string }
-export type MeetingRequestHandler = (tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal) => MeetingResponse | Promise<MeetingResponse>
+export interface MeetingStartReceipt {
+  confirmationPending: boolean
+  agreed: {
+    wake: MeetingDelivery
+    sessionId: string | null
+    destinationSessionId: string | null
+    promptWasOnDisk: ((recordEnd: number) => boolean) | null
+  } | null
+}
+export type MeetingRequestHandler = (tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
+  startReceipt?: MeetingStartReceipt | null) => MeetingResponse | Promise<MeetingResponse>
 export type SeatReceiptHandler = (payload: Record<string, unknown>) => MeetingResponse | Promise<MeetingResponse>
 
 /**
@@ -467,6 +487,7 @@ export class MeetingControlServer {
     private readonly guest?: GuestEndpoint,
     private readonly onListening?: (port: number) => void,
     private readonly onSeatReceipt?: SeatReceiptHandler,
+    private readonly captureStart?: (tabId: string, sessionId?: string) => MeetingStartReceipt,
   ) {}
 
   /** The port, starting the server if no session has yet; an invited guest needs it before its host restarts. */
@@ -518,11 +539,23 @@ export class MeetingControlServer {
         if (!tabId) { send(401, { ok: false, message: 'This session is not known to the desktop. Resume it from the desktop.' }); return }
         const command = (request.url ?? '').slice(1)
         if (request.method !== 'POST' || !(MEETING_COMMANDS as readonly string[]).includes(command)) { send(404, { ok: false, message: 'Unknown meeting command' }); return }
+        // The routing hint is available while the file or patch in the body is still arriving.
+        const startSessionId = command === 'start' ? request.headers['x-copilot-session-id'] : undefined
+        if (Array.isArray(startSessionId)) { send(400, { ok: false, message: 'The helper sent conflicting session hints.' }); return }
+        const startReceipt = command === 'start' ? this.captureStart?.(tabId, startSessionId) ?? null : null
         const gone = new AbortController()
         response.once('close', () => { if (!response.writableFinished) gone.abort() })
         void readFields(request).then(async (body) => {
           if (body === null) { send(400, { ok: false, message: 'The request is too large or not readable.' }); return }
+          if (command === 'start' && this.caller(request.headers.authorization ?? '') !== tabId) {
+            if (!request.socket.destroyed) send(401, { ok: false, message: 'This session is not known to the desktop. Resume it from the desktop.' })
+            return
+          }
           const text = (key: string): string => typeof body[key] === 'string' ? body[key] as string : ''
+          if (startSessionId !== undefined && startSessionId !== text('sessionId')) {
+            if (!request.socket.destroyed) send(400, { ok: false, message: 'The helper sent conflicting session hints.' })
+            return
+          }
           const rawWait = body.wait !== undefined ? Number(body.wait) : undefined
           const wait = rawWait !== undefined && Number.isSafeInteger(rawWait) && rawWait >= 1 && rawWait <= 60 ? rawWait : undefined
           const force = body.force === true || body.force === 'true' || body.force === '1'
@@ -533,7 +566,7 @@ export class MeetingControlServer {
             ...(body.action !== undefined ? { action: text('action') } : {}), ...(body.pr !== undefined ? { pr: text('pr') } : {}),
             ...(body.head !== undefined ? { head: text('head') } : {}), ...(body.base !== undefined ? { base: text('base') } : {}),
             ...(wait !== undefined ? { wait } : {}), ...(force ? { force: true } : {}),
-            ...(confirmedRemoteTags ? { confirmedRemoteTags: true } : {}), ...(reviewers ? { reviewers: true } : {}) }, gone.signal)
+            ...(confirmedRemoteTags ? { confirmedRemoteTags: true } : {}), ...(reviewers ? { reviewers: true } : {}) }, gone.signal, startReceipt)
           const rawJsonCommand = command === 'pr-read' || command === 'pr-reviewers'
           if (rawJsonCommand && body.format === 'pr-json' && answer.ok) {
             if (!request.socket.destroyed) {
