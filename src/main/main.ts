@@ -11413,8 +11413,15 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     const recorded = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : false
     const journal = deliveryJournal
     if (!journal) throw new Error('Handoff history is unavailable')
+    // The occurrence's outcome and count are saved first, in one write: if it fails, or Desktop exits before the journal
+    // write below, the handoff stays to be discarded again and the count is not lost. A settled occurrence ignores a repeat.
+    if (ref) {
+      const store = workflowSchedules()
+      if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable. Restart Desktop, then discard it.')
+      try { store.settle(ref.occurrenceId, 'discarded', false, recorded) }
+      catch { throw new Error('The scheduled prompt could not be updated. Try again in a moment.') }
+    }
     journal.discard(id)
-    if (ref) workflowSchedules()?.settle(ref.occurrenceId, 'discarded', false, recorded)
     retireDesktopSendScope(target.scope)
     broadcastState()
     return

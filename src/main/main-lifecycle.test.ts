@@ -7890,3 +7890,26 @@ test('Send now refuses a confirmation for a session other than the one it would 
     await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the confirmed prompt is pasted')
   }finally{db.close()}
 }))
+
+test('a scheduled handoff whose schedule cannot be saved stays to be discarded again, and its recorded prompt still counts',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:{kind:'count',count:1}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  await h.request('desktop:restart-tab',tab)
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:typed('scheduled')[0]!,interactionId:'s1'}})+'\n')
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    await assert.rejects(async()=>h.request('desktop:delivery-action',row.id,'discard'),/could not be updated/)
+    lock.exec('ROLLBACK')
+  }finally{lock.close()}
+  const kept=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.id===row.id)!
+  assert.equal(kept.state,'uncertain','the handoff is still there to discard')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.sent,1);assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
+}))
