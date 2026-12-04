@@ -282,10 +282,11 @@ export class WorkflowSchedules {
   }
 
   /**
-   * Records how an occurrence ended. An answer counts towards the schedule; a one-shot ends once its occurrence is answered
-   * or discarded; a `done` end (the marker) ends a recurring one.
+   * Records how an occurrence ended. A prompt the session recorded (`recorded`; by default an answered one) counts towards the
+   * schedule, even if its answer failed; a one-shot ends once its occurrence settles; a `done` end (the marker) ends a
+   * recurring one.
    */
-  settle(occurrenceId: string, outcome: NonNullable<Occurrence['outcome']>, done = false): Schedule | null {
+  settle(occurrenceId: string, outcome: NonNullable<Occurrence['outcome']>, done = false, recorded = outcome === 'answered'): Schedule | null {
     const occurrence = this.occurrence(occurrenceId)
     if (!occurrence || occurrence.state === 'settled') return occurrence ? this.get(occurrence.scheduleId) : null
     this.db.exec('BEGIN IMMEDIATE')
@@ -293,7 +294,7 @@ export class WorkflowSchedules {
       this.db.prepare("UPDATE occurrences SET state='settled', outcome=?, hold=NULL WHERE id=?").run(outcome, occurrenceId)
       const schedule = this.get(occurrence.scheduleId)
       if (schedule && schedule.state === 'active') {
-        const sent = schedule.sent + (outcome === 'answered' ? 1 : 0)
+        const sent = schedule.sent + (recorded ? 1 : 0)
         this.db.prepare('UPDATE schedules SET sent=? WHERE id=?').run(sent, schedule.id)
         let reason: ScheduleEndReason | null = null
         if (schedule.kind === 'once') reason = outcome === 'answered' ? 'sent' : outcome

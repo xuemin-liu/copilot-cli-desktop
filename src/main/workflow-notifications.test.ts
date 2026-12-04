@@ -58,11 +58,11 @@ test('a stopped keep-going loop and held scheduled prompts need the person; a st
     pending:{id:`occ-${id}`,dueAt:0,state:'minted',hold}}) as unknown as import('./workflow-schedules.js').ScheduleView
   items=workflowAttention([tab],[],[],[],[],[],0,{schedules:[held('a',tab.lastSessionId!,'missed'),held('b','22222222-2222-4222-8222-222222222222','target')]})
   assert.deepEqual(items.map(item=>item.reasons),[['Scheduled prompt missed'],['Scheduled prompt not sent']])
-  assert.deepEqual(items[0]!.actions,[{label:'Send now',kind:'schedule-send-now',id:'occ-a'},{label:'Discard',kind:'schedule-discard',id:'occ-a'}])
+  assert.deepEqual(items[0]!.held,[{id:'occ-a',preview:'Nightly',dueAt:0,hold:'missed'}],'each held prompt is named beside its controls')
   assert.equal(items[1]!.tabId,'schedule:22222222-2222-4222-8222-222222222222','a held prompt of a closed session is still listed')
   const uncertain={id:'d',sessionId:'22222222-2222-4222-8222-222222222222',state:'uncertain',scope:'schedule:x:y'} as unknown as import('./workflow-deliveries.js').WorkflowDelivery
   items=workflowAttention([tab],[],[],[],[uncertain],[],0,{schedules:[held('b','22222222-2222-4222-8222-222222222222','target')]})
   const merged=items.find(item=>item.sessionId==='22222222-2222-4222-8222-222222222222')!
   assert.deepEqual(merged.reasons,['Handoff needs reconciliation','Scheduled prompt not sent'],'an uncertain handoff and a held prompt share one item')
-  assert.equal(merged.actions?.length,2,'the held prompt keeps its controls')
+  assert.equal(merged.held?.length,1,'the held prompt keeps its controls')
 })

@@ -2333,5 +2333,6 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .keep-going-form { display: flex; flex-direction: column; gap: 6px; }
 .keep-going-form textarea { width: 100%; box-sizing: border-box; resize: vertical; }
 .keep-going-error { margin: 0; color: #f1a0a0; }
-.needs-you .needs-you-actions { display: flex; gap: 6px; padding: 2px 0 4px 8px; }
+.needs-you .needs-you-actions { display: flex; align-items: center; gap: 6px; padding: 2px 0 4px 8px; }
+.needs-you .needs-you-held { display: inline; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c7d3e0; }
 .needs-you .needs-you-actions button { width: auto; }

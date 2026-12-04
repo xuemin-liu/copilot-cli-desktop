@@ -4,6 +4,7 @@ import type { DesktopSessionTab } from '../../main/types.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleEnd, ScheduleView } from '../../main/workflow-schedules.js'
 import { keepGoingSignals, keepGoingStatus, nextTimeOfDay, scheduleLabel } from '../keep-going-format.js'
+import { sendHeldPrompt } from '../held-prompt.js'
 
 const message = (error: unknown): string => error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : String(error)
 
@@ -51,7 +52,7 @@ export function KeepGoingBar({ tab, loop, schedules, storeError = null, now: fix
         <input className="keep-going-message" type="text" maxLength={500} placeholder="Extra words for each nudge (optional)" aria-label="Extra words for each nudge"
           value={extra} onChange={event => setExtra(event.target.value)} />
         <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.setKeepGoing(tab.id, true, { delaySeconds: delay, budget, message: extra.trim() }))}>Start</button>
-        {loop?.stopReason === 'budget' && loop.budget < loop.ceiling
+        {loop?.canAllowMore
           && <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'more'))}>Allow {Math.min(10, loop.ceiling - loop.budget)} more</button>}
         {loop && <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'dismiss'))}>Dismiss</button>}
       </>}
@@ -62,7 +63,7 @@ export function KeepGoingBar({ tab, loop, schedules, storeError = null, now: fix
         <span className="keep-going-preview" title={schedule.preview}>{schedule.preview}</span>
         <span>{scheduleLabel(schedule)}</span>
         {schedule.pending?.hold && <>
-          <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.scheduleOccurrenceAction(schedule.pending!.id, 'send-now'))}>Send now</button>
+          <button type="button" className="meeting-bar-button" onClick={() => run(sendHeldPrompt(schedule.pending!.id))}>Send now</button>
           <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.scheduleOccurrenceAction(schedule.pending!.id, 'discard'))}>Discard</button>
         </>}
         <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.deleteSchedule(schedule.id))}>{schedule.state === 'active' ? 'Delete' : 'Remove'}</button>

@@ -4456,7 +4456,7 @@ function settleDesktopSend(tabId: string, turn: CompletedTurn | null, bindingPen
   if (!journal || !turn || !matched || !same || journal.get(run.deliveryId)?.state !== 'submitted') { settleDesktopSendLost(tabId, run); return }
   // A schedule's outcome, done marker included, is saved before the journal acknowledges the answer: a crash between the
   // two leaves an uncertain row for the person, never an answered one whose marker was lost.
-  if (run.kind === 'schedule' && run.occurrenceId) workflowSchedules()?.settle(run.occurrenceId, turn.end === 'final' ? 'answered' : 'skipped', turn.end === 'final' && markerInFinal(turn.finalMessage))
+  if (run.kind === 'schedule' && run.occurrenceId) workflowSchedules()?.settle(run.occurrenceId, turn.end === 'final' ? 'answered' : 'skipped', turn.end === 'final' && markerInFinal(turn.finalMessage), true)
   if (turn.end === 'abort') { journal.uncertain(run.deliveryId); journal.discard(run.deliveryId) }
   else journal.answered(run.deliveryId)
   if (run.kind === 'keep-going') {
@@ -4473,9 +4473,17 @@ function endDesktopSends(tabId: string, reason: KeepGoingStop): void {
   const loop = keepGoingLoops.get(tabId)
   const run = desktopSendTurns.get(tabId)
   // The session's reason is what the person sees; the nudge it cut short is then settled as lost.
-  loop?.stop(reason)
+  if (loop) { loop.stop(reason); loop.renewable = false }
   if (run && !run.takenOver) settleDesktopSendLost(tabId, run)
-  else if (run) forgetDesktopSendTurn(tabId)
+  else if (run) {
+    // The person typed over it before Enter, which then never went out: their action discarded it. Its paste callback,
+    // which would have settled it, no longer finds the run.
+    forgetDesktopSendTurn(tabId)
+    meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
+    const owner = run.kind === 'keep-going' ? keepGoingLoopOf(run.scope) : null
+    if (owner?.inFlight === run.deliveryId) owner.inFlight = null
+    discardDesktopSend(run)
+  }
   if (loop) stopKeepGoing(loop, reason)
 }
 
@@ -11312,30 +11320,47 @@ ipcMain.handle('desktop:schedule-delete', (event, id: unknown): void => {
   broadcastState()
 })
 /**
- * Send now for a prompt held because its session could not take it: the person's click confirms the conversation as it is
- * now (its folder, CLI version and permissions) as the recipient. One that still cannot take it says why and stays held.
+ * For Send now on a prompt held because its session could not take it: the session as it is now, verified, and how it
+ * differs from the one the schedule was made for (null when it does not). One that cannot take it says why.
  */
-function retargetSchedule(store: WorkflowSchedules, scheduleId: string): void {
+function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot: string; change: string | null } {
   const schedule = store.get(scheduleId)
   if (!schedule) throw new Error('This schedule no longer exists.')
   const tabs = tabsState.tabs.filter(t => t.lastSessionId === schedule.sessionId)
   if (tabs.length !== 1) throw new Error(tabs.length ? 'Its conversation is open in more than one tab. Close the others first.' : 'Open its conversation first, then use Send now.')
-  const tabId = tabs[0]!.id
+  const tab = tabs[0]!, tabId = tab.id
   const block = desktopSendBlocker(tabId)
   if (block && block.kind !== 'paused') throw new Error(block.reason)
   const snapshot = desktopSendSnapshot(tabId)
   if (!snapshot || !desktopSendBound(tabId, schedule.sessionId)) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
-  if (snapshot !== schedule.snapshot) store.retarget(scheduleId, snapshot)
+  if (snapshot === schedule.snapshot) return { snapshot, change: null }
+  const permissions = [tab.sessionPermissionPreset ?? 'default permissions', tab.sessionPermissionMode].filter(Boolean).join(', ')
+  return { snapshot, change: `Folder ${managedTabs.get(tabId)?.session.sessionCwd ?? 'unknown'} · Copilot CLI ${tab.cliVersion ?? 'unknown'} · ${permissions}` }
 }
-ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown): void => {
+/** What Send now would change for a held prompt: the session as it is now, if it differs from the scheduled one. */
+ipcMain.handle('desktop:schedule-recipient', (event, id: unknown): string | null => {
   assertTrustedIpcSender(event)
-  if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'send-now' && action !== 'discard')) throw new Error('Invalid scheduled prompt action')
+  if (typeof id !== 'string' || !isValidSessionId(id)) throw new Error('Invalid scheduled prompt')
   const store = workflowSchedules()
   if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
   const occurrence = store.occurrence(id)
   if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
-  if (action === 'send-now') {
-    if (occurrence.hold === 'target') retargetSchedule(store, occurrence.scheduleId)
+  return occurrence.hold === 'target' ? heldRecipient(store, occurrence.scheduleId).change : null
+})
+ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unknown): void => {
+  assertTrustedIpcSender(event)
+  if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'send-now' && action !== 'send-now-here' && action !== 'discard')) throw new Error('Invalid scheduled prompt action')
+  const store = workflowSchedules()
+  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+  const occurrence = store.occurrence(id)
+  if (!occurrence || occurrence.state !== 'minted') throw new Error('This scheduled prompt has already been sent or settled.')
+  if (action === 'send-now' || action === 'send-now-here') {
+    if (occurrence.hold === 'target') {
+      const recipient = heldRecipient(store, occurrence.scheduleId)
+      if (recipient.change !== null && action !== 'send-now-here') throw new Error('The session changed since this prompt was scheduled. Confirm the change to send it.')
+      // The person saw the change and confirmed it: this prompt and the later repeats go to the session as it is now.
+      if (recipient.change !== null) store.retarget(occurrence.scheduleId, recipient.snapshot)
+    }
     if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
   } else {
     const scope = scheduleScope(occurrence.scheduleId, id)

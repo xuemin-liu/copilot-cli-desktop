@@ -12,15 +12,15 @@ export const ATTENTION_REASONS = ['Session stopped unexpectedly', 'Needs approva
   'Follow-ups need attention', 'Handoff needs reconciliation', 'Task resource unavailable', 'Task outcome needs review', 'PR post needs checking',
   'Keep going stopped', 'Scheduled prompt missed', 'Scheduled prompt not sent'] as const
 export type AttentionReason = typeof ATTENTION_REASONS[number]
-/** A control shown beside an item: a held scheduled prompt is sent now or discarded right there. */
-export interface AttentionAction { label: string; kind: 'schedule-send-now' | 'schedule-discard'; id: string }
-export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; actions?: AttentionAction[] }
+/** A scheduled prompt held for the person, shown with its preview and due time beside Send now and Discard. */
+export interface HeldPrompt { id: string; preview: string; dueAt: number; hold: 'missed' | 'target' }
+export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; held?: HeldPrompt[] }
 /** Desktop sends that may need the person: a loop that stopped by itself, a scheduled prompt held for them. */
 export interface AttentionExtras { keepGoing?: readonly KeepGoingView[]; schedules?: readonly ScheduleView[] }
 const heldOccurrences=(schedules:readonly ScheduleView[],sessionId:string|null|undefined,hold:'missed'|'target'):ScheduleView[]=>
   schedules.filter(schedule=>schedule.sessionId===sessionId&&schedule.pending?.hold===hold)
-function scheduleActions(held:readonly ScheduleView[]):AttentionAction[]{
-  return held.flatMap(schedule=>[{label:'Send now',kind:'schedule-send-now' as const,id:schedule.pending!.id},{label:'Discard',kind:'schedule-discard' as const,id:schedule.pending!.id}])
+function scheduleActions(held:readonly ScheduleView[]):HeldPrompt[]{
+  return held.map(schedule=>({id:schedule.pending!.id,preview:schedule.preview,dueAt:schedule.pending!.dueAt,hold:schedule.pending!.hold!}))
 }
 export function attentionTitle(value: string): string {
   return redactDiagnosticText(value.replace(/[\p{Cc}\p{Cf}]/gu, '')).slice(0, 120).trim() || 'Copilot session'
@@ -71,7 +71,7 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     if(missed.length)reasons.push('Scheduled prompt missed')
     if(unsent.length)reasons.push('Scheduled prompt not sent')
     if(reasons.length){const subject=tab.lastSessionId??tab.id,facts=evidence(subject,reasons,task,paused,grant??postGrant,uncertain,loop,missed,unsent),actions=scheduleActions([...missed,...unsent])
-      result.push({tabId:tab.id,subjectId:subject,title:attentionTitle(tab.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{actions}:{})})}
+      result.push({tabId:tab.id,subjectId:subject,title:attentionTitle(tab.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
 
   }
   const represented=new Set(tabs.map(tab=>tab.lastSessionId))
@@ -95,7 +95,7 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     if(missed.length)reasons.push('Scheduled prompt missed')
     if(unsent.length)reasons.push('Scheduled prompt not sent')
     if(reasons.length){const facts=evidence(task.sessionId,reasons,task,[],grant??postGrant,uncertain,undefined,missed,unsent),actions=scheduleActions([...missed,...unsent])
-      result.push({tabId:`task:${task.id}`,sessionId:task.sessionId,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{actions}:{})})}
+      result.push({tabId:`task:${task.id}`,sessionId:task.sessionId,subjectId:task.sessionId,title:attentionTitle(task.title),reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})}
 
   }
   for(const delivery of deliveries){
@@ -106,7 +106,7 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     const missed=heldOccurrences(schedules,delivery.sessionId,'missed'),unsent=heldOccurrences(schedules,delivery.sessionId,'target')
     const reasons:AttentionReason[]=['Handoff needs reconciliation',...(missed.length?['Scheduled prompt missed' as const]:[]),...(unsent.length?['Scheduled prompt not sent' as const]:[])]
     const facts=evidence(delivery.sessionId,reasons,undefined,[],undefined,uncertain,undefined,missed,unsent),actions=scheduleActions([...missed,...unsent])
-    result.push({tabId:`handoff:${delivery.sessionId}`,sessionId:delivery.sessionId,subjectId:delivery.sessionId,title:'Workflow handoff',reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{actions}:{})})
+    result.push({tabId:`handoff:${delivery.sessionId}`,sessionId:delivery.sessionId,subjectId:delivery.sessionId,title:'Workflow handoff',reasons,evidence:facts,key:JSON.stringify(facts),...(actions.length?{held:actions}:{})})
   }
   // A held scheduled prompt whose session has no tab and no task is still the person's to send or discard.
   for(const schedule of schedules){
@@ -115,7 +115,7 @@ export function workflowAttention(tabs: readonly DesktopSessionTab[], meetings: 
     const missed=heldOccurrences(schedules,schedule.sessionId,'missed'),unsent=heldOccurrences(schedules,schedule.sessionId,'target')
     const reasons:AttentionReason[]=[...(missed.length?['Scheduled prompt missed' as const]:[]),...(unsent.length?['Scheduled prompt not sent' as const]:[])]
     const facts=evidence(schedule.sessionId,reasons,undefined,[],undefined,[],undefined,missed,unsent)
-    result.push({tabId:`schedule:${schedule.sessionId}`,sessionId:schedule.sessionId,subjectId:schedule.sessionId,title:attentionTitle(schedule.title),reasons,evidence:facts,key:JSON.stringify(facts),actions:scheduleActions([...missed,...unsent])})
+    result.push({tabId:`schedule:${schedule.sessionId}`,sessionId:schedule.sessionId,subjectId:schedule.sessionId,title:attentionTitle(schedule.title),reasons,evidence:facts,key:JSON.stringify(facts),held:scheduleActions([...missed,...unsent])})
   }
   const rank = (item: AttentionItem): number => item.reasons.includes('Session stopped unexpectedly') ? 0 : item.reasons.includes('Needs approval') ? 1
     : item.reasons.some(reason=>reason==='Task blocked or failed'||reason==='Handoff needs reconciliation'||reason==='Follow-ups need attention'||reason==='Task resource unavailable'||reason==='PR post needs checking')?2

@@ -18,8 +18,8 @@ characters; credentials are masked before it is saved), then choose:
   - **with no end**, until you delete it.
 
 A session can have 10 active schedules, and Desktop 50 in all; each schedule keeps the record of its latest 20
-prompts. Schedules belong to the conversation: they follow it if its tab is reopened, and are listed in the session's
-bar with **Delete**.
+prompts. A prompt the session recorded counts towards **a number of times** even if its answer failed. Schedules
+belong to the conversation: they follow it if its tab is reopened, and are listed in the session's bar with **Delete**.
 
 Scheduled prompts have the same requirements as [keep going](keep-going.md): a local Copilot session on the verified
 CLI version, whose conversation the desktop has bound. A schedule also stays tied to the folder, CLI version and
@@ -40,11 +40,12 @@ A prompt is held for you, in **Needs you** and the session's bar with **Send now
 - **Scheduled prompt not sent**: its conversation is not open in exactly one tab, or the session changed folder, CLI
   version or permissions, or can no longer take scheduled prompts.
 
-**Send now** sends it at the next safe moment. For a prompt that was not sent because the session changed, Send now
-takes the conversation as it is now (its folder, CLI version and permissions) as the schedule's recipient; if the
-conversation is not open in exactly one tab, or still cannot take prompts, it says why and the prompt stays held.
-**Discard** drops it; a repeating schedule goes on. For two minutes after Desktop starts, a prompt whose session is not
-open yet waits for the saved sessions to be restored instead of being held.
+Needs you names each held prompt by its first line and due time. **Send now** sends it at the next safe moment. If the
+session changed since the prompt was scheduled, Send now first shows its folder, CLI version and permissions as they
+are now and asks whether to send this prompt, and the later repeats, there; if the conversation is not open in exactly
+one tab, or still cannot take prompts, it says why and the prompt stays held. **Discard** drops it; a repeating
+schedule goes on. For two minutes after Desktop starts, a prompt whose session is not open yet waits for the saved
+sessions to be restored instead of being held.
 
 ## Restarts and uncertain prompts
 

@@ -128,3 +128,13 @@ test('Allow more lifts only a budget stop, by a step, up to the ceiling', () => 
   const other = loop(); other.stop('marker')
   assert.equal(other.allowMore(), false, 'any other stop is final')
 })
+
+test('a run whose process ended cannot be renewed with Allow more', () => {
+  const loop = new KeepGoingLoop({ tabId: 't', sessionId: 's', snapshot: 'x', delaySeconds: 60, budget: 10, message: '', assignment: null, now: 0 })
+  loop.stop('budget')
+  assert.equal(keepGoingView(loop).canAllowMore, true)
+  loop.renewable = false
+  assert.equal(keepGoingView(loop).canAllowMore, false)
+  assert.equal(loop.allowMore(), false)
+  assert.equal(loop.stopped, 'budget')
+})

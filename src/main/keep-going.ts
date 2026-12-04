@@ -196,8 +196,11 @@ export class KeepGoingLoop {
   }
 
   /** Allow more: raises the budget by a step, up to the ceiling, and lifts a budget stop. */
+  /** Its session's process ended or switched conversation: a run stopped earlier cannot be renewed with Allow more. */
+  renewable = true
+  get canAllowMore(): boolean { return this.renewable && this.budget < KEEP_GOING_BUDGET.ceiling && (this.stopped === null || this.stopped === 'budget') }
   allowMore(): boolean {
-    if (this.budget >= KEEP_GOING_BUDGET.ceiling || (this.stopped !== null && this.stopped !== 'budget')) return false
+    if (!this.canAllowMore) return false
     this.budget = Math.min(KEEP_GOING_BUDGET.ceiling, this.budget + KEEP_GOING_BUDGET.step)
     if (this.stopped === 'budget') this.stopped = null
     return true
@@ -222,6 +225,8 @@ export interface KeepGoingView {
   stopSeq: number
   /** A stop the person did not cause, which Needs you lists until they dismiss it. */
   needsAttention: boolean
+  /** Stopped by its budget, in the same process: Allow more continues it. */
+  canAllowMore: boolean
 }
 
 export function keepGoingView(loop: KeepGoingLoop): KeepGoingView {
@@ -235,5 +240,6 @@ export function keepGoingView(loop: KeepGoingLoop): KeepGoingView {
     stopSeq: loop.stopSeq,
     // The person stopped it, or its task report already shows in Needs you: nothing more to tell them.
     needsAttention: loop.stopped !== null && !PERSON_STOPS.includes(loop.stopped) && loop.stopped !== 'reported',
+    canAllowMore: loop.stopped === 'budget' && loop.canAllowMore,
   }
 }

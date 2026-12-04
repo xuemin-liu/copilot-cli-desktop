@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   createSchedule: (tabId, input) => ipcRenderer.invoke('desktop:schedule-create', tabId, input),
   deleteSchedule: (id) => ipcRenderer.invoke('desktop:schedule-delete', id),
   scheduleOccurrenceAction: (id, action) => ipcRenderer.invoke('desktop:schedule-occurrence', id, action),
+  scheduleRecipient: (id) => ipcRenderer.invoke('desktop:schedule-recipient', id),
   getState: () => ipcRenderer.invoke('desktop:get-state'),
   toolsState: (width) => ipcRenderer.invoke('desktop:tools-state', width),
   toolsAction: (profileId, action) => ipcRenderer.invoke('desktop:tools-action', profileId, action),

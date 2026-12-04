@@ -170,7 +170,10 @@ export interface CopilotDesktopBridge {
   /** Scheduled prompts (docs/scheduled-prompts.md). `at`: epoch ms of the one shot or the first repeat. */
   createSchedule(tabId: string, input: { text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
   deleteSchedule(id: string): Promise<void>
-  scheduleOccurrenceAction(id: string, action: 'send-now' | 'discard'): Promise<void>
+  /** `send-now-here`: the person confirmed sending it, and the later repeats, to the session as it is now. */
+  scheduleOccurrenceAction(id: string, action: 'send-now' | 'send-now-here' | 'discard'): Promise<void>
+  /** How the session of a held prompt changed since it was scheduled (folder, CLI, permissions), or null. */
+  scheduleRecipient(id: string): Promise<string | null>
   meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): Promise<void>
   /** Invite an outside agent to review: returns the invitation to paste into it, also put on the clipboard. `short`: the
    * agent has the meeting tools, so the invitation names only them (refused when the tools are not served). */

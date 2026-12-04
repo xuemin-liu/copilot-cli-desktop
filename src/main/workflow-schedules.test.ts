@@ -232,3 +232,14 @@ test('Send now can take the session as it is now as the recipient', () => fixtur
   store.retarget(schedule.id, 'snap-3')
   assert.equal(store.get(schedule.id)!.snapshot, 'snap-2', 'an ended schedule is left as it was')
 }))
+
+test('a prompt the session recorded counts towards the limit even when its answer failed', () => fixture((store, clock) => {
+  const schedule = store.create(base(clock, { kind: 'every', everyMinutes: 5, at: clock.now, end: { kind: 'count', count: 1 } }))
+  tick(store, clock.now)
+  store.settle(store.pending(schedule.id)!.id, 'skipped', false, true)
+  assert.equal(store.get(schedule.id)!.state, 'ended')
+  assert.equal(store.get(schedule.id)!.endReason, 'count')
+  clock.now += 5 * MIN
+  tick(store, clock.now)
+  assert.equal(store.pending(schedule.id), null, 'no further prompt is minted')
+}))
