@@ -89,6 +89,13 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
     'Start the plan review meeting, then start a follow-up code review meeting once the change is tested.',
     'Start a plan review meeting. Once the tests pass, start a separate meeting for the patch.',
     'Start a plan review meeting. If the tests are green, start a separate meeting for the patch.',
+    'Start a plan review meeting. Then start a separate meeting for the patch, contingent on CI passing.',
+    'Start a plan review meeting. Then start a separate meeting for the patch, dependent on CI passing.',
+    'Start a plan review meeting. Then start a separate meeting for the patch, subject to QA sign-off.',
+    'Start a plan review meeting. After it agrees, make sure CI is green. After that, start a separate meeting for the patch.',
+    'Start a plan review meeting. The release manager has final sign-off. Once they sign off, start a separate meeting for the patch.',
+    'Start a plan review meeting. The release team reviews the change. Once it approves, start a separate meeting for the patch.',
+    'Start a plan review meeting. Then start a separate meeting for the patch, but only on Friday.',
     `${ISSUE_PROMPT} ${'x'.repeat(8_000)}`,
   ]) assert.equal(followUpMeetingRequested(prompt), false, String(prompt))
 })

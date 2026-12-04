@@ -42,19 +42,19 @@ const NEGATION = /\b(?:no|not|never|without|skip|avoid|cannot|instead\s+of|rathe
 /** A start inside a subordinate clause ("before you start a separate meeting, …") is not an instruction to start it. */
 const SUBORDINATE = /\b(?:before|until|unless|whether|in\s+case|prior\s+to)\b/i
 const CLAUSE_HEDGE = /\b(?:if\s+needed|if\s+necessary|maybe|perhaps)\b/i
-const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|only\s+if|unless|otherwise|else)\b/i
+const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|only\s+(?:if|on|at|during|in|for|by|from)|unless|otherwise|else)\b/i
 /**
- * The only conditions a follow-up may carry: the first meeting agreeing, or the work being done. Anything else ("if the plan
- * is rejected", "after I reply", "unless it agrees", "until it agrees") is not satisfied by the agreed close, so the prompt
- * grants nothing.
+ * The only condition a follow-up may carry is agreement of the first meeting itself. Anything else ("if the plan is
+ * rejected", "after I reply", "unless it agrees", "until it agrees", "contingent on CI passing") is not established by the
+ * agreed close, so the prompt grants nothing.
  */
-const ALWAYS_UNPROVEN = /\b(?:unless|until|in\s+case|before|prior\s+to)\b/i
-const CONDITION = /\b(?:if|once|when|whenever|after|as\s+soon\s+as|provided|assuming|unless|until|in\s+case|before|prior\s+to)\b/i
+const ALWAYS_UNPROVEN = /\b(?:unless|until|in\s+case|before|prior\s+to|(?:contingent|dependent|depending|conditioned)\s+(?:on|upon)|subject\s+to|on\s+condition\s+that|as\s+long\s+as|so\s+long\s+as|given\s+that|pending)\b/i
+const CONDITION = new RegExp(String.raw`\b(?:if|once|when|whenever|after|as\s+soon\s+as|provided|assuming)\b|${ALWAYS_UNPROVEN.source}`, 'i')
 const CONDITION_GLOBAL = new RegExp(CONDITION.source, 'gi')
-const MET_AT_AGREED_CLOSE = new RegExp(`^\\s*(?:${[
-  String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?(?:hidden[- ]?)?reviewers|(?:the|this|that|our)\s+(?:(?:first|initial|plan(?:[- ]review)?|hidden[- ]?reviewer)\s+)?meeting|(?:the|this|that|our)\s+(?:first|initial|plan)\s+review|(?:the|this|that)\s+plan)\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|close[sd]?\s+(?:with\s+agreement|as\s+agreed))`,
-  String.raw`(?:that|this)`,
-].join('|')})\\s*[.!?]?$`, 'i')
+const AGREEMENT_VERB = String.raw`(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|close[sd]?\s+(?:with\s+agreement|as\s+agreed))`
+const EXPLICIT_MEETING_SUBJECT = String.raw`(?:the\s+)?(?:hidden[- ]?)?reviewers|all\s+(?:the\s+)?(?:hidden[- ]?)?reviewers|(?:the|this|that|our)\s+(?:(?:first|initial|plan(?:[- ]review)?|hidden[- ]?reviewer)\s+)?meeting|(?:the|this|that|our)\s+(?:first|initial|plan)\s+review|(?:the|this|that)\s+plan`
+const MET_EXPLICIT_AGREED_CLOSE = new RegExp(String.raw`^\s*(?:${EXPLICIT_MEETING_SUBJECT})\s+${AGREEMENT_VERB}\s*[.!?]?$`, 'i')
+const MET_IT_AGREED_CLOSE = new RegExp(String.raw`^\s*it\s+${AGREEMENT_VERB}\s*[.!?]?$`, 'i')
 /** Verbs that start the post-agreement action step rather than continuing a comma-separated prerequisite list. */
 const IMPERATIVE_WORK = /^(?:(?:please|then|now|also|next|finally|afterwards)\s+)*(?:implement|code|apply|write|edit|update|make|build|test|fix|refactor|prepare|start|open|host|run|hold|begin|launch|set\s+up|kick\s+off|use\s+[/$]|review|address|resolve|handle|one\s+for)\b/i
 /** Trailing git-safety qualifiers on an action clause ("without pushing") that do not negate starting a meeting. */
@@ -147,16 +147,17 @@ const clausesOf = (sentence: string): Clause[] =>
   sentence.split(/[,:]|\s(?:but|then)\s/i).flatMap((segment) => splitActionClauses(segment.trim()))
 
 /** Whether every conjunct of a condition predicate is guaranteed by the first meeting's agreed close. */
-function provenPredicate(predicate: string): boolean {
+function provenPredicate(predicate: string, allowIt: boolean): boolean {
   const conjuncts = predicate.split(/\s+(?:and|or)\s+/i).map((part) => part.trim()).filter(Boolean)
-  return conjuncts.length > 0 && conjuncts.every((part) => !NEGATION.test(part) && MET_AT_AGREED_CLOSE.test(part))
+  return conjuncts.length > 0 && conjuncts.every((part) =>
+    !NEGATION.test(part) && (MET_EXPLICIT_AGREED_CLOSE.test(part) || (allowIt && MET_IT_AGREED_CLOSE.test(part))))
 }
 
 /** A condition in a clause that the first meeting's agreed close does not prove. */
-function unprovenCondition(clause: string): boolean {
+function unprovenCondition(clause: string, allowIt: boolean): boolean {
   for (const condition of clause.matchAll(CONDITION_GLOBAL)) {
     if (ALWAYS_UNPROVEN.test(condition[0])) return true
-    if (!provenPredicate(clause.slice(condition.index + condition[0].length))) return true
+    if (!provenPredicate(clause.slice(condition.index + condition[0].length), allowIt)) return true
   }
   return false
 }
@@ -164,7 +165,7 @@ function unprovenCondition(clause: string): boolean {
 /** A trailing clause after the follow-up meeting that clearly governs only a separate post-meeting step. */
 function safePostMeetingClause(clause: string): boolean {
   const gitStep = /^(?:do\s+not|don['’]?t|never)\s+(?:commit|push|merge|open\s+a\s+pr|create\s+a\s+pr)\b(?:\s+until\s+(.+)|[.!?]?)$/i.exec(clause)
-  if (gitStep) return gitStep[1] === undefined || (!NEGATION.test(gitStep[1]) && MET_AT_AGREED_CLOSE.test(gitStep[1]))
+  if (gitStep) return gitStep[1] === undefined || provenPredicate(gitStep[1], true)
   return /^(?:fix|address|resolve|handle)\s+(?:(?:its|the|any)\s+)?(?:review\s+)?(?:findings|comments|feedback|issues)\b(?:\s+if\s+(?:needed|necessary))?[.!]?$/i.test(clause)
 }
 
@@ -182,37 +183,52 @@ export function followUpMeetingRequested(prompt: string | null): boolean {
   const text = instructionText(prompt)
   // A restriction the person wrote counts wherever it is, quoted or not.
   if ([text, prompt].some((candidate) => ONE_MEETING.test(candidate) || FRESH_APPROVAL.test(candidate))) return false
-  let firstRequested = false
+  let firstSentenceIndex = -1
   let requested = false
-  for (const sentence of sentencesOf(text)) {
+  const sentences = sentencesOf(text)
+  for (let sentenceIndex = 0; sentenceIndex < sentences.length; sentenceIndex++) {
+    const sentence = sentences[sentenceIndex]!
     // Prompt-wide conservatism: any question, sentence-level condition, unproven prerequisite, or non-exempt negation
     // anywhere in the prompt (including list headings and later sentences) vetoes the follow-up grant.
     if (sentence.endsWith('?') || SENTENCE_CONDITION.test(sentence)) return false
     const clauses = clausesOf(sentence)
     const hasMention = clauses.some(({ text: clause }) => MENTION.test(clause))
     let inCondition = false
+    let allowItInCondition = false
+    let onlyFirstContextInSentence = false
     for (let index = 0; index < clauses.length; index++) {
       const { text: clause, conj } = clauses[index]!
-      if (safePostMeetingClause(clause)) { inCondition = false; continue }
+      if (safePostMeetingClause(clause)) { inCondition = false; onlyFirstContextInSentence = false; continue }
       const scrubbed = clause.replace(SAFE_TRAILING_WITHOUT, '')
       if (NEGATION.test(scrubbed) || SUBORDINATE.test(clause) || CLAUSE_HEDGE.test(clause)) return false
+      // "it" refers unambiguously to the first meeting only right after the first-meeting sentence or first-meeting clause.
+      const allowIt = (index === 0 && firstSentenceIndex !== -1 && sentenceIndex === firstSentenceIndex + 1)
+        || onlyFirstContextInSentence
       if (CONDITION.test(clause)) {
-        if (unprovenCondition(clause)) return false
-        // A trailing condition on the meeting clause ("start a follow-up once the change is tested") does not carry forward.
+        if (unprovenCondition(clause, allowIt)) return false
+        // A trailing condition on the meeting clause ("start a follow-up once ...") does not carry forward.
         inCondition = !MENTION.test(clause)
+        allowItInCondition = allowIt
       } else if (inCondition) {
         const startsMeeting = SINGULAR.test(clause) || PLURAL.test(clause)
         if (!startsMeeting && (conj || !IMPERATIVE_WORK.test(clause))) {
-          if (!provenPredicate(clause)) return false
+          if (!provenPredicate(clause, allowItInCondition)) return false
           continue
         }
         inCondition = false
       }
       if (MENTION.test(clause)) {
-        if (PLURAL.test(clause) || (firstRequested && SINGULAR.test(clause))) requested = true
+        if (PLURAL.test(clause)) { requested = true; onlyFirstContextInSentence = true }
+        else if (firstSentenceIndex !== -1 && SINGULAR.test(clause)) { requested = true; onlyFirstContextInSentence = false }
+        else onlyFirstContextInSentence = false
       } else if (!clauses.slice(0, index + 1).some(({ text: prior }) => CONDITION.test(prior))
         && (hasMention || !clauses.some(({ text: other }) => CONDITION.test(other)))
-        && FIRST.some((pattern) => pattern.test(clause))) firstRequested = true
+        && FIRST.some((pattern) => pattern.test(clause))) {
+        firstSentenceIndex = sentenceIndex
+        onlyFirstContextInSentence = true
+      } else if (!/^one\s+for\s+(?:the\s+)?plan\b/i.test(clause)) {
+        onlyFirstContextInSentence = false
+      }
     }
   }
   return requested
