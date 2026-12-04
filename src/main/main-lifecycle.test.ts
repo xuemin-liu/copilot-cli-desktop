@@ -5924,6 +5924,129 @@ test('host manually proposing to close after an uncertain digest clears the bloc
   h.flushTaskEnter()
 }))
 
+for (const [label, request, allowed] of [
+  ['a follow-up meeting the person asked for starts once from the first meeting\'s agreed close',
+    'Start a hidden-reviewer meeting to review the plan. After the meeting agrees, implement and test the change, then start a separate hidden-reviewer meeting for the uncommitted patch.', true],
+  ['a person prompt that asked for one meeting gives its agreed close no authority to start another',
+    'Start a hidden-reviewer meeting to review the plan. After it agrees, implement and test the change.', false],
+] as const) {
+  test(label, async () => fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    profile.defaultResumeMode = 'new'
+    const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+    const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
+    const writeSession = async (id: string, events = ''): Promise<void> => {
+      await mkdir(dirname(sessionPath(id)), { recursive: true })
+      await writeFile(sessionPath(id), line('session.start', { sessionId: id, startTime: new Date().toISOString() }) + events)
+    }
+
+    const host = await h.createMain()
+    const hostId = host.activeTabId!
+    const hostSessionId = host.tabs.find(tab => tab.id === hostId)!.lastSessionId!
+    const hostSpawn = h.spawns[0]!
+    await writeSession(hostSessionId, line('user.message', { content: request, interactionId: 'host-start' }))
+    await writeFile(join(dirname(sessionPath(hostSessionId)), 'inuse.7700.lock'), '')
+    h.configureBinding(hostId, 7700, [7700])
+    await h.refreshRecords(hostId)
+    assert.equal((await h.meetingCommand(hostId, 'start', hostSessionId, 'Initial plan')).ok, true)
+    const meetingId = (await h.request('desktop:get-state')).meetings![0]!.id
+    await appendFile(sessionPath(hostSessionId),
+      line('assistant.turn_start', { turnId: 'host-1' }) +
+      line('assistant.message', { interactionId: 'host-start', phase: 'final_answer', content: `Meeting ${meetingId} is open.` }) +
+      line('assistant.turn_end', { turnId: 'host-1' }))
+    await h.refreshRecords(hostId)
+    hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(1600)
+    await h.pumpMeetingDelivery()
+    await pause(2300)
+
+    const reviewer = await h.request('desktop:create-tab', 'new', profile.id)
+    const reviewerId = reviewer.activeTabId!
+    const reviewerSessionId = reviewer.tabs.find(tab => tab.id === reviewerId)!.lastSessionId!
+    const reviewerSpawn = h.spawns[1]!
+    await writeSession(reviewerSessionId, line('user.message', { content: `join meeting ${meetingId}`, interactionId: 'rev-join' }))
+    await writeFile(join(dirname(sessionPath(reviewerSessionId)), 'inuse.7701.lock'), '')
+    h.configureBinding(reviewerId, 7701, [7701])
+    await h.refreshRecords(reviewerId)
+    assert.equal((await h.meetingCommand(reviewerId, 'join', reviewerSessionId)).ok, true)
+    await appendFile(sessionPath(reviewerSessionId),
+      line('assistant.turn_start', { turnId: 'rev-join-1' }) +
+      line('assistant.message', { interactionId: 'rev-join', phase: 'final_answer', content: 'Joined.' }) +
+      line('assistant.turn_end', { turnId: 'rev-join-1' }))
+    await h.refreshRecords(reviewerId)
+    reviewerSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(1600)
+    await h.pumpMeetingDelivery()
+    await pause(2300)
+    await h.pumpMeetingDelivery()
+    await pause(350)
+    h.deferTaskEnter()
+    await appendFile(sessionPath(reviewerSessionId),
+      line('user.message', { content: `[meeting ${meetingId} · round 1 · from the desktop]\nReview`, interactionId: 'rev-r1' }) +
+      line('assistant.turn_start', { turnId: 'rev-r1' }) +
+      line('assistant.message', { interactionId: 'rev-r1', phase: 'final_answer', content: 'Looks right.' }) +
+      line('assistant.turn_end', { turnId: 'rev-r1' }))
+    await h.refreshRecords(reviewerId)
+
+    // The round-1 digest reaches the host, which answers it by proposing to close. (A monitor reset on the way, as in the
+    // closing-vote test above, would rightly clear the grant.)
+    const beforeDigest = hostSpawn.written.length
+    hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(2100)
+    await h.pumpMeetingDelivery()
+    assert.ok(hostSpawn.written.slice(beforeDigest).some(chunk => chunk.includes('Looks right.')), 'the digest reaches the host')
+    h.flushTaskEnter()
+    await appendFile(sessionPath(hostSessionId),
+      line('user.message', { content: `[meeting ${meetingId} · round 1 · replies · from the desktop]\nLooks right.`, interactionId: 'host-digest' }) +
+      line('assistant.turn_start', { turnId: 'host-digest' }))
+    await h.refreshRecords(hostId)
+    assert.equal((await h.meetingCommand(hostId, 'propose-close', hostSessionId, 'Agreed plan')).ok, true)
+    await appendFile(sessionPath(hostSessionId),
+      line('assistant.message', { interactionId: 'host-digest', phase: 'final_answer', content: 'Proposed to close.' }) +
+      line('assistant.turn_end', { turnId: 'host-digest' }))
+    await h.refreshRecords(hostId)
+
+    await pause(2100)
+    await h.pumpMeetingDelivery()
+    h.flushTaskEnter()
+    await appendFile(sessionPath(reviewerSessionId),
+      line('user.message', { content: `[meeting ${meetingId} · round 2 · vote · from the desktop]\nVote`, interactionId: 'rev-r2' }) +
+      line('assistant.turn_start', { turnId: 'rev-r2' }) +
+      line('assistant.message', { interactionId: 'rev-r2', phase: 'final_answer', content: 'AGREE' }) +
+      line('assistant.turn_end', { turnId: 'rev-r2' }))
+    await h.refreshRecords(reviewerId)
+    const beforeClose = hostSpawn.written.length
+    hostSpawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+    await pause(2100)
+    await h.pumpMeetingDelivery()
+    assert.ok(hostSpawn.written.slice(beforeClose).some(chunk => chunk.includes('All 1 reviewers agreed.')), 'the agreed close reaches the host')
+    h.flushTaskEnter()
+    // The host's CLI records the agreed close it was given, and is answering it.
+    await appendFile(sessionPath(hostSessionId),
+      line('user.message', { content: `[meeting ${meetingId} · closed · from the desktop]\nAll 1 reviewers agreed.`, interactionId: 'host-agreed' }) +
+      line('assistant.turn_start', { turnId: 'host-agreed' }))
+    await h.refreshRecords(hostId)
+
+    if (!allowed) {
+      const refused = await h.meetingCommand(hostId, 'start', hostSessionId, 'Patch review')
+      assert.equal(refused.ok, false)
+      assert.match(refused.message, /Desktop-generated turn/)
+      return
+    }
+    const invalid = await h.meetingCommand(hostId, 'start', hostSessionId, '')
+    assert.equal(invalid.ok, false)
+    assert.match(invalid.message, /A meeting needs something to discuss/, 'a validation error reaches the hub and keeps the grant')
+    const followUp = await h.meetingCommand(hostId, 'start', hostSessionId, 'Patch review')
+    assert.equal(followUp.ok, true, followUp.message)
+    assert.match(followUp.message, /Meeting [A-Z0-9]+ is open/)
+    const meetings = (await h.request('desktop:get-state')).meetings!
+    assert.ok(meetings.some(meeting => meeting.id !== meetingId && meeting.hostTabId === hostId && meeting.stage !== 'closed'), 'the follow-up meeting is open')
+    const again = await h.meetingCommand(hostId, 'start', hostSessionId, 'Third review')
+    assert.equal(again.ok, false)
+    assert.match(again.message, /Desktop-generated turn/, 'the grant was consumed: the second start never reaches the hub')
+  }))
+}
+
 test('a live conversation turn clears uncertain command state so dialog-like assistant text does not block meeting delivery', async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   profile.tabs = [{ title: 'Host', lastSessionId: SOURCE }]

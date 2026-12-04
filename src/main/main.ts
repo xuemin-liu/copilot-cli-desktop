@@ -218,6 +218,7 @@ import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnS
 import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
+import { FollowUpMeetingGrants, followUpMeetingRequested, type FollowUpMeetingGrant } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
@@ -2606,6 +2607,7 @@ async function refreshWorktreeBranches(): Promise<void> {
  * id but is backed by a brand-new `PtySession` instance. */
 function wireSessionEvents(id: string, session: PtySession): void {
   deliveryGrants.delete(id)
+  followUpGrants.clear(id)
   meetingReader(id).reset('process-attached')
   const wiredTab = tabsState.tabs.find((candidate) => candidate.id === id)
   if (wiredTab && !wiredTab.remote && !wiredTab.tempReviewer && !wiredTab.reviewer) {
@@ -2617,6 +2619,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
     deliveryGrants.delete(id)
+    followUpGrants.clear(id)
     meetingReader(id).reset(reason)
   })
   session.on('activity', () => {
@@ -4139,11 +4142,13 @@ const meetingWriteFailures=new Map<string,Set<string>>()
 const meetingCommands = new Map<string, Promise<MeetingResponse>>()
 const deliveryGrants = new Map<string, DeliveryGrant>()
 const DELIVERY_GRANT_MS = 2 * 60 * 60_000
+/** A follow-up meeting the person asked for in the message that started the meeting before it (issue #396). */
+const followUpGrants = new FollowUpMeetingGrants()
 let meetingPumpTimer: NodeJS.Timeout | null = null
 let meetingPumpPromise: Promise<void> | null = null
 let meetingPumpAgain = false
 const meetingDeliveryChecks = new Map<string, () => boolean>()
-const meetingJournalTurns=new Map<string,{id:string;session:PtySession;sessionId:string;meetingId:string;stopping:boolean;promptsBefore?:number}>()
+const meetingJournalTurns=new Map<string,{id:string;session:PtySession;sessionId:string;meetingId:string;deliveryId?:string|undefined;stopping:boolean;promptsBefore?:number}>()
 /** A meeting's message the session recorded, then the person typed in it during that turn: what it answers now is theirs. */
 const meetingTurnsTakenOver=new Map<string,MeetingDelivery>()
 function endMeetingJournal(tabId:string,answered:boolean):void {
@@ -4414,7 +4419,7 @@ const meetingOutbox = new MeetingOutbox({
         maximumChars:MAX_MEETING_POST_CHARS+MAX_MEETING_REPLY_CHARS*MAX_MEETING_PARTICIPANTS,
         beforePaste:()=>{
           if(!meetingPromptShown(tabId)||!journal.begin(item.id,()=>!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingPromptShown(tabId)))return false
-          meetingJournalTurns.set(tabId,{id:item.id,session,sessionId,meetingId:delivery.meetingId,stopping:false});return true
+          meetingJournalTurns.set(tabId,{id:item.id,session,sessionId,meetingId:delivery.meetingId,deliveryId:delivery.id,stopping:false});return true
         },
         beforeEnter:()=>session.sessionBindingReady&&!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingJournalTurns.get(tabId)?.stopping===false&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===sessionId,
         aborted:()=>{
@@ -4482,6 +4487,7 @@ const meetingHub = new MeetingHub(meetingRoot, {
         else grant.agreedPost = post
       }
     }
+    followUpGrants.meetingChanged(Date.now(), (id) => meetingHub.isOpen(id), (id, tabId) => meetingHub.agreedPost(id, tabId))
     // Hidden reviewers the desktop started for a meeting end with it, however it closed.
     reapMeetingReviewers()
     broadcastState()
@@ -7774,7 +7780,26 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         // Only the person starts a meeting: the prompt this session is answering must be theirs, not a meeting message.
         const reader = meetingReader(tabId)
         const rejection = reader.startRejection
+        // A follow-up the person asked for in the message that started the previous meeting starts from that meeting's
+        // agreed close, once; nothing in a meeting message can authorize it.
+        let followUp: FollowUpMeetingGrant | null = null
         if (rejection) {
+          const binding = session.bindingDiagnostic
+          const journal = meetingJournalTurns.get(tabId)
+          followUp = followUpGrants.match(tabId, {
+            now: Date.now(),
+            native: !currentTab.cli,
+            boundSessionId: binding.kind === 'bound' ? binding.sessionId : null,
+            bindingReady: session.sessionBindingReady,
+            profileId: currentTab.workspaceProfileId,
+            journal: journal ? { sameSession: journal.session === session, sessionId: journal.sessionId, meetingId: journal.meetingId,
+              stopping: journal.stopping, promptsBefore: journal.promptsBefore, deliveryId: journal.deliveryId } : null,
+            desktopPromptCount: reader.desktopPromptCount,
+            personPromptActive: reader.activePersonPrompt !== null,
+            wake: meetingOutbox.inTurn(tabId),
+          })
+        }
+        if (rejection && !followUp) {
           const diagnostic = JSON.stringify({ tabId, tabSessionId: tabsState.tabs.find(candidate => candidate.id === tabId)?.lastSessionId ?? null,
             sessionId: session.lastSessionId, monitor: session.monitorDiagnostic, binding: session.bindingDiagnostic,
             ownership: session.bindingOwnershipDiagnostic, ...reader.diagnostic })
@@ -7801,6 +7826,14 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         session.commitSessionBinding()
         const meeting = meetingHub.start(meetingParty(tabId), { topic: request.topic, post: request.text, changes: request.changes }, meetingReader(tabId).usage)
         if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
+        if (followUp) followUpGrants.consume(tabId, followUp)
+        else {
+          // Only the person's own prompt can ask for one more meeting after this one; /deliver-pr owns its own continuation.
+          const binding = session.bindingDiagnostic
+          if (!delivery && !currentTab.cli && binding.kind === 'bound' && session.sessionBindingReady && followUpMeetingRequested(prompt)) {
+            followUpGrants.record(tabId, { meetingId: meeting.id, sessionId: binding.sessionId, profileId: currentTab.workspaceProfileId, now: Date.now() })
+          } else followUpGrants.clear(tabId)
+        }
         linkTaskContext(tabId,{meetingId:meeting.id})
         const pause = meetingRecipientPause(session)
         // No reply can arrive until the person acts (or the desktop verifies), and only the agent's answer reaches them now.
@@ -7846,6 +7879,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
       case 'end':
         meetingHub.end(tabId)
         deliveryGrants.delete(tabId)
+        followUpGrants.clear(tabId)
         scheduleMeetingPump(0)
         return { ok: true, message: 'The meeting is closed.' }
       case 'status': {
@@ -7893,7 +7927,7 @@ function onMeetingRecord(tabId: string, line: string, live: boolean): void {
   if (prompt) promptDrafts.get(tabId)?.commandOpensNoDialog()
   // Every live prompt starts a turn, the desktop's and a meeting's too: any of them can end in edited files.
   if (prompt) noteTurn((turns) => turns.promptStarted(tabId, prompt.content))
-  if (prompt && !prompt.desktop) deliveryGrants.delete(tabId)
+  if (prompt && !prompt.desktop) { deliveryGrants.delete(tabId); followUpGrants.clear(tabId) }
   if (!prompt || prompt.desktop || prompt.content.startsWith(MEETING_MARKER_PREFIX)) return
   endAutomatic(tabId,false)
   const journalRun=meetingJournalTurns.get(tabId)
@@ -7933,6 +7967,8 @@ function onMeetingIdle(tabId: string): void {
   if (turn && !turn.desktop && !turn.failure && turn.reply.trim()) { sessionAnswers.set(tabId, { text: turn.reply, at: Date.now() }); broadcastState() }
   if (managedTabs.get(tabId)?.session.sessionBindingPending) return
   const delivery = meetingOutbox.turnEnded(tabId)
+  // A closed meeting is never asked again: its agreed close's turn, however it ended, was the follow-up's only chance.
+  followUpGrants.wakeEnded(tabId, delivery)
   endAutomatic(tabId,Boolean(turn?.desktop)&&!turn?.failure)
   // Only a turn confirmed as the typed prompt answers it; otherwise the reviewer stays awaited and the handoff uncertain.
   const reply = confirmedMeetingReply(turn)
@@ -7951,6 +7987,7 @@ function onMeetingIdle(tabId: string): void {
 
 function forgetMeetingSession(tabId: string): void {
   deliveryGrants.delete(tabId)
+  followUpGrants.clear(tabId)
   meetingTurnsTakenOver.delete(tabId)
   clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
   endAutomatic(tabId,false)

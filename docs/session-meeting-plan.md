@@ -272,6 +272,33 @@ different: the pre-spawn snapshot, start time and unique worktree name prove it 
 request is live even if discovery happens after that request was written. Replacing a process or monitor, truncating the
 log, or skipping an oversized event clears the reader's authorization and pending Desktop-prompt expectation.
 
+### Follow-up meeting (issue #396)
+
+One message can ask for a plan-review meeting and, once it agrees, a separate meeting for the implemented patch. The
+second `start` runs while the host answers the first meeting's agreed close, which is a Desktop-generated turn. When the
+person's own prompt authorizes the first `start` on a native Copilot tab with a bound session, Desktop reads that prompt
+once (`followUpMeetingRequested` in `meeting-follow-up.ts`). If it explicitly asks for a follow-up, Desktop records a
+one-shot grant for that meeting, the bound session and the workspace. The prompt must give an instruction such as
+"then start a separate review meeting for the patch" after a first meeting request, or "start two review meetings".
+A `/deliver-pr` start records no grant: it already has its own continuation.
+
+- The grant latches the meeting's agreement when it closes, because the hub forgets closed meetings after 30 minutes. A
+  close without agreement removes the grant. It expires after 2 hours.
+- It matches only while the same native session answers that meeting's agreed close. The journal run must belong to the
+  same process, session, meeting and delivery, the run must not be stopping, the Desktop prompt must have been recorded,
+  and no person prompt can be active.
+- It is consumed when the follow-up meeting is created, so a validation error can be retried in the same turn. A
+  follow-up start never records another grant.
+- It is cleared by a new person prompt, process replacement or record reset, `end`, forgetting the session, and the end
+  of the agreed close's turn, whether that turn answered, failed or was never confirmed. A closed meeting is never asked
+  again, so a new message from the person is the way to recover.
+- Meeting messages, reviewer replies and the closure text are never read for authorization. Hidden reviewers and attached
+  changes follow the ordinary settings.
+- The recognizer is conservative. Quoted or code examples, questions, negations, conditions on the person ("if I approve",
+  "ask me first", "wait for my approval") and a standalone "start a follow-up meeting" are not requests. These requests
+  are also missed: two-phase wording without a qualifier ("then start a code review meeting"), requests pasted inside
+  quotes, and sentences with an unrelated `whether` or `unless`.
+
 ### Switching sessions inside one tab
 
 CLI 1.0.105 can retain both sessions' `inuse.<pid>.lock` files after `/resume`, so a lock alone cannot identify which
