@@ -151,7 +151,7 @@ try {
   $meetingJson = $meetingBody | ConvertTo-Json -Compress
   $meetingBytes = [System.Text.Encoding]::UTF8.GetBytes($(if ($meetingJson) { $meetingJson } else { '{}' }))
   $meetingHeaders = @{ Authorization = 'Bearer ' + $meetingControl.token }
-  $meetingTimeout = $(if ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } else { 30 })
+  $meetingTimeout = $(if ($Command -eq 'start') { 180 } elseif ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } else { 30 })
   $meetingResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:' + $meetingControl.port + '/' + $Command) -Headers $meetingHeaders -ContentType 'application/json; charset=utf-8' -Body $meetingBytes -TimeoutSec $meetingTimeout -MaximumRedirection 0
   $meetingResult = [System.Text.Encoding]::UTF8.GetString($meetingResponse.RawContentStream.ToArray()) | ConvertFrom-Json
   [Console]::Out.WriteLine($meetingResult.message)
@@ -273,7 +273,9 @@ fi
 work=$(mktemp -d) || fail 'Could not create a temporary folder.'
 trap 'rm -rf "$work"; if [ -n "$task_report" ]; then rm -f -- "$task_report"; fi' EXIT
 max_time=30
-if [ "$command" = pr-reviewers ] && { [ "$action" = wait ] || [ "$action" = start ] || [ "$action" = round ]; }; then max_time=90; fi
+if [ "$command" = start ]; then max_time=180
+elif [ "$command" = pr-reviewers ] && { [ "$action" = wait ] || [ "$action" = start ] || [ "$action" = round ]; }; then max_time=90
+fi
 {
   printf 'noproxy = "*"\nsilent\nshow-error\nmax-time = %s\nmax-redirs = 0\n' "$max_time"
   printf 'header = "Authorization: Bearer %s"\n' "$token"
@@ -349,9 +351,9 @@ ${MEETING_HELPER_COMMAND} start -Topic "<one line>" -File "<that file>"
 3. Tell the person the meeting id it prints, so they can ask another Copilot tab or an outside agent with the meeting
    tools to "join meeting <id>". The outside agent needs no invitation when it has the tools. Then end your turn.
 
-If the person's message also asked for a separate follow-up meeting once this one agrees (for example "then start a
-separate review meeting for the patch"), run \`start\` again while answering this meeting's agreed close: the desktop
-allows that one follow-up start. Any other meeting needs a new message from the person.
+If the person asked for a separate follow-up and their prerequisites are met, run \`start\` while answering this
+meeting's agreed close. Desktop asks the person to confirm that specific meeting. Keep the command open while they
+answer. If the confirmation ends without approval, ask the person for a new message before starting another meeting.
 
 Reviewers' replies then arrive as messages that start with \`[meeting <id> · ...\`. Each one lists the commands to answer with:
 \`round -File <answer.md> [-Changes]\` for the next round, \`propose-close -File <agreed items.md>\` when the open items are

@@ -111,7 +111,7 @@ export class MeetingTurnReader {
   get startRejection(): string | null {
     if (this.answeringPerson) return null
     return this.current?.desktop
-      ? 'Cannot start a meeting while answering a Desktop-generated turn. Start a meeting only when the person asks for one in their own message. A follow-up meeting can start from a meeting\'s agreed close only when the person asked for it in the message that started that meeting; otherwise ask the person.'
+      ? 'Cannot start a meeting while answering this Desktop-generated turn. A requested follow-up needs Desktop confirmation during the original meeting\'s agreed close. Ask the person for a new message to start another meeting.'
       : 'Cannot start a meeting: no active user turn observed in the monitored session. Start a meeting only when the person asks for one in their own message.'
   }
 

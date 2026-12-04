@@ -272,37 +272,25 @@ different: the pre-spawn snapshot, start time and unique worktree name prove it 
 request is live even if discovery happens after that request was written. Replacing a process or monitor, truncating the
 log, or skipping an oversized event clears the reader's authorization and pending Desktop-prompt expectation.
 
-### Follow-up meeting (issue #396)
+### Follow-up meeting (issues #396 and #400)
 
-One message can ask for a plan-review meeting and, once it agrees, a separate meeting for the implemented patch. The
-second `start` runs while the host answers the first meeting's agreed close, which is a Desktop-generated turn. When the
-person's own prompt authorizes the first `start` on a native Copilot tab with a bound session, Desktop reads that prompt
-once (`followUpMeetingRequested` in `meeting-follow-up.ts`). If it explicitly asks for a follow-up, Desktop records a
-one-shot grant for that meeting, the bound session and the workspace. The prompt must give an instruction such as
-"then start a separate review meeting for the patch" after a first meeting request, or "start two review meetings".
-A `/deliver-pr` start records no grant: it already has its own continuation.
+One message can ask for a plan review and a later review of the implemented patch. After the plan review closes with
+agreement and the person's prerequisites are met, the native Copilot host can request the second meeting from that
+agreed-close turn. Desktop asks the person to confirm the proposed topic, hidden reviewers, and any attached patch.
+Cancel is the default. The attachment is shared with reviewers in the meeting, including agents who join by ID.
 
-- The grant latches the meeting's agreement when it closes, because the hub forgets closed meetings after 30 minutes. A
-  close without agreement removes the grant. It expires after 2 hours.
-- It matches only while the same native session answers that meeting's agreed close. The journal run must belong to the
-  same process, session, meeting and delivery, the run must not be stopping, the expected agreed-close prompt must have
-  been positively confirmed for that delivery (not via the generic meeting-marker fallback), and no person prompt can be
-  active.
-- It is consumed when the follow-up meeting is created, so a validation error can be retried in the same turn. A
-  follow-up start never records another grant.
-- It is cleared by a new person prompt, process replacement or record reset, `end`, forgetting the session, and the end
-  of the agreed close's turn, whether that turn answered, failed or was never confirmed. A closed meeting is never asked
-  again, so a new message from the person is the way to recover.
-- Meeting messages, reviewer replies and the closure text are never read for authorization. Hidden reviewers and attached
-  changes follow the ordinary settings.
-- The recognizer is conservative. Quoted (double- or single-quoted) or code examples, questions, negations (including
-  "won't" or "cannot"), a start inside a subordinate clause ("before you start a separate meeting, …"), conditions on
-  the person ("if I approve", "ask me first", "ask for my permission", "after I reply", "wait for my approval") or on
-  outcomes other than the first meeting agreeing ("if the plan is rejected", "if the tests pass", "once the architecture
-  review signs off"), a past, negated or hypothetical first
-  meeting, and a standalone "start a follow-up meeting" are not requests. These requests
-  are also missed: two-phase wording without a qualifier ("then start a code review meeting"), requests pasted inside
-  quotes, and sentences with an unrelated `whether` or `unless`.
+A user-started meeting in a bound native session enables one confirmation request. Desktop records the meeting, the
+session, and the workspace when the first meeting starts. It latches agreement at close and keeps the record for up to
+two hours. The follow-up must come from that meeting's positively identified agreed-close delivery in the same
+session, process, and workspace. `/deliver-pr` uses its own continuation. A follow-up cannot enable another one.
+
+Desktop validates and reserves the request under the tab's meeting command queue, then releases the queue while the
+person answers. Concurrent starts fail during the confirmation, and queued requests from the old delivery expire
+when the conversation moves on. On approval, Desktop refreshes the session log in the queue and checks the same
+delivery, reservation, session, and checkout before starting. The usual reviewer approval setting applies.
+
+The confirmation has up to two minutes for an answer. A decline, disconnect, expiry, session reset, turn end, or
+shutdown ends the attempt. To recover, the person can ask for another meeting in a new message.
 
 ### Switching sessions inside one tab
 

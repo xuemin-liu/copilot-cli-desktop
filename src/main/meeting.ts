@@ -341,11 +341,16 @@ export class MeetingHub {
     }))
   }
 
-  start(host: MeetingParty & { tabId: string }, request: StartMeeting, usage: MeetingUsage | null = null): MeetingView {
-    const current = this.meetingOf(host.tabId)
+  validateStart(tabId: string, text: string): string {
+    const current = this.meetingOf(tabId)
     if (current) throw new MeetingError(`This session is already in meeting ${current.id}. End it first.`)
-    const post = bound(request.post, MAX_MEETING_POST_CHARS)
+    const post = bound(text, MAX_MEETING_POST_CHARS)
     if (!post.trim()) throw new MeetingError('A meeting needs something to discuss: pass -File with the plan or notes.')
+    return post
+  }
+
+  start(host: MeetingParty & { tabId: string }, request: StartMeeting, usage: MeetingUsage | null = null): MeetingView {
+    const post = this.validateStart(host.tabId, request.post)
     const id = this.newId((candidate) => this.meetings.has(candidate) || this.effects.folderExists?.(candidate) === true)
     const meeting: Meeting = {
       id,

@@ -17,7 +17,7 @@ import { fileEntry } from './migration-inventory.js'
 import { MigrationImportFailure } from './migration-import.js'
 import { realPathNative } from './real-path.js'
 import { findGitForTests } from './fixtures/git-fixture.js'
-import type { MeetingCommand, MeetingResponse } from './meeting-session.js'
+import type { MeetingCommand, MeetingRequest, MeetingResponse } from './meeting-session.js'
 import type { SessionBindingReader } from './session-binding.js'
 import type { CliQuotasState } from './cli-quota-types.js'
 import type { AgentCliResolution } from './agent-cli.js'
@@ -34,7 +34,9 @@ interface Harness {
   startTestDesktopControl(): Promise<void>
   flushToolPersistence(): Promise<boolean>
   /** Answer every native message box with this button, and collect what each one asked. */
-  answerMessageBoxes(response: number, beforeAnswer?: () => void): { title: string; message: string; detail: string; buttons: string[] }[]
+  answerMessageBoxes(response: number, beforeAnswer?: () => void | Promise<void>): {
+    title: string; message: string; detail: string; buttons: string[]; defaultId?: number; cancelId?: number; signal?: AbortSignal
+  }[]
   /** Settles once every worktree cleanup started by a tab close has finished. */
   worktreeCleanups(): Promise<void>
   refreshAppMenu(): void
@@ -151,7 +153,8 @@ interface Harness {
   makeBindingUnreadable(tabId:string):void
   corruptHandoff(tabId:string,corrupt?:boolean):void
   followupReadyFor(tabId:string):boolean
-  meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string): Promise<MeetingResponse>
+  meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
+    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers'>> & { signal?: AbortSignal }): Promise<MeetingResponse>
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
   configureBindingWithoutInventory(tabId: string, rootPid: number, ownedPids: number[]): void
@@ -859,8 +862,11 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             if(corrupt)deliveryJournal.db.prepare('UPDATE deliveries SET body=? WHERE id=?').run('token=fixture-secret',d.id);
           },
           followupReadyFor: tabId=>{app.isReady=()=>true;const tab=tabsState.tabs.find(t=>t.id===tabId),task=workflows().submitted(tab.lastSessionId,tab.workspaceProfileId,'Readiness fixture');return followupReady({taskId:task.id,sessionId:task.sessionId,projectId:task.projectId})},
-          meetingCommand: (tabId, command, sessionId, text = 'Test proposal body') => handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null,
-            ...(sessionId === undefined ? {} : { sessionId }) }),
+          meetingCommand: (tabId, command, sessionId, text = 'Test proposal body', options = {}) => {
+            const { signal, ...details } = options;
+            return handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null, ...details,
+              ...(sessionId === undefined ? {} : { sessionId }) }, signal);
+          },
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(envOverride ?? process.env), rootPid, async () => new Set(pids), () => true); },
           meetingBlockReason: (tabId) => meetingBlockReason(tabId),
@@ -891,7 +897,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           configureClosePrompt() { closePromptWindow = { isDestroyed: () => false }; closePromptAbort = new AbortController(); },
           closePromptDismissed: () => closePromptWindow === null,
           promptClose(window, result) { dialog.showMessageBox = () => result; return promptForWindowClose(window); },
-          answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (_window, options) => { asked.push(options); beforeAnswer?.(); return { response }; }; return asked; },
+          answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (_window, options) => { asked.push(options); await beforeAnswer?.(); return { response }; }; return asked; },
           worktreeCleanups: () => worktreeCleanupQueue,
           dismissClosePrompt: dismissClosePromptForUpdate,
           quitPendingOnPrompt: () => quitAfterClosePrompt,
@@ -5924,14 +5930,19 @@ test('host manually proposing to close after an uncertain digest clears the bloc
   h.flushTaskEnter()
 }))
 
-for (const [label, request, allowed] of [
-  ['a follow-up meeting the person asked for starts once from the first meeting\'s agreed close',
-    'Start a hidden-reviewer meeting to review the plan. After the meeting agrees, implement and test the change, then start a separate hidden-reviewer meeting for the uncommitted patch.', true],
-  ['a person prompt that asked for one meeting gives its agreed close no authority to start another',
-    'Start a hidden-reviewer meeting to review the plan. After it agrees, implement and test the change.', false],
+for (const [label, request, outcome] of [
+  ['Desktop approval starts one follow-up from the original meeting\'s agreed close',
+    'Start a hidden-reviewer meeting to review the plan. After the meeting agrees, implement and test the change, then start a separate hidden-reviewer meeting for the uncommitted patch.', 'approved'],
+  ['a meeting agenda request supplies no authority to start a follow-up',
+    'Start a plan review meeting. Then open a separate meeting agenda for the patch.', 'declined'],
+  ['an old follow-up request cannot borrow authority from a new person turn',
+    'Start a plan review meeting. I already have a design review meeting scheduled for Friday. Once that meeting agrees, start a separate review meeting for the patch.', 'superseded'],
+  ['a disconnected helper cannot start a follow-up even if the dialog returns approval',
+    "Start a plan review meeting. After the first meeting agrees, start a separate review meeting for the patch during tomorrow's release window.", 'disconnected'],
 ] as const) {
   test(label, async () => fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
+    h.createTestWindow()
     profile.defaultResumeMode = 'new'
     const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
     const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
@@ -6029,23 +6040,68 @@ for (const [label, request, allowed] of [
       line('assistant.turn_start', { turnId: 'host-agreed' }))
     await h.refreshRecords(hostId)
 
-    if (!allowed) {
-      const refused = await h.meetingCommand(hostId, 'start', hostSessionId, 'Patch review')
-      assert.equal(refused.ok, false)
-      assert.match(refused.message, /Desktop-generated turn/)
-      return
+    let dialogShown!: () => void
+    let answerDialog!: () => void
+    const shown = new Promise<void>(resolve => { dialogShown = resolve })
+    const answer = new Promise<void>(resolve => { answerDialog = resolve })
+    const boxes = h.answerMessageBoxes(outcome === 'declined' ? 0 : 1, () => { dialogShown(); return answer })
+    const invalid = await h.meetingCommand(hostId, 'start', hostSessionId, ' ')
+    assert.match(invalid.message, /A meeting needs something to discuss/)
+    assert.equal(boxes.length, 0, 'an invalid request never opens the dialog or spends the attempt')
+
+    const connection = new AbortController()
+    const start = h.meetingCommand(hostId, 'start', hostSessionId, 'Review the tested patch', {
+      topic: 'Patch review\nfor the agreed plan', changes: 'Test patch', signal: connection.signal,
+      reviewers: outcome === 'disconnected',
+    })
+    await Promise.race([shown, start.then(result => assert.fail(result.message))])
+    assert.equal(boxes.length, 1)
+    assert.equal(boxes[0]!.defaultId, 0)
+    assert.equal(boxes[0]!.cancelId, 0)
+    assert.match(boxes[0]!.message, new RegExp(meetingId))
+    assert.match(boxes[0]!.detail, /Patch review for the agreed plan/)
+    assert.match(boxes[0]!.detail, /patch will be shared with meeting reviewers/)
+    assert.match(boxes[0]!.detail, outcome === 'disconnected' ? /configured hidden reviewers/ : /No hidden reviewers requested/)
+    assert.equal((await h.request('desktop:get-state')).meetings!.length, 1, 'the proposed meeting does not exist before approval')
+    const duplicate = await h.meetingCommand(hostId, 'start', hostSessionId, 'Concurrent request')
+    assert.match(duplicate.message, /already asking about a follow-up/)
+    assert.equal((await h.meetingCommand(hostId, 'status', hostSessionId)).ok, true, 'status can run while the dialog is open')
+
+    if (outcome === 'superseded') {
+      // Leave the new prompt on disk. The approval path must read it before deciding whether to start.
+      await appendFile(sessionPath(hostSessionId),
+        line('user.message', { content: 'Start a fresh meeting.', interactionId: 'host-fresh' }) +
+        line('assistant.turn_start', { turnId: 'host-fresh' }))
     }
-    const invalid = await h.meetingCommand(hostId, 'start', hostSessionId, '')
-    assert.equal(invalid.ok, false)
-    assert.match(invalid.message, /A meeting needs something to discuss/, 'a validation error reaches the hub and keeps the grant')
-    const followUp = await h.meetingCommand(hostId, 'start', hostSessionId, 'Patch review')
-    assert.equal(followUp.ok, true, followUp.message)
-    assert.match(followUp.message, /Meeting [A-Z0-9]+ is open/)
+    if (outcome === 'disconnected') {
+      connection.abort()
+      assert.equal(boxes[0]!.signal?.aborted, true, 'the dialog closes with the transport')
+      const disconnected = await start
+      assert.equal(disconnected.ok, false)
+      assert.match(disconnected.message, /no longer current/)
+    }
+    answerDialog()
+    const result = await start
+    assert.equal(result.ok, outcome === 'approved', result.message)
     const meetings = (await h.request('desktop:get-state')).meetings!
-    assert.ok(meetings.some(meeting => meeting.id !== meetingId && meeting.hostTabId === hostId && meeting.stage !== 'closed'), 'the follow-up meeting is open')
-    const again = await h.meetingCommand(hostId, 'start', hostSessionId, 'Third review')
-    assert.equal(again.ok, false)
-    assert.match(again.message, /Desktop-generated turn/, 'the grant was consumed: the second start never reaches the hub')
+    const started = meetings.find(meeting => meeting.id !== meetingId)
+    if (outcome === 'approved') {
+      assert.equal(started?.hostTabId, hostId, 'the approved follow-up is open')
+      assert.match(result.message, /Meeting [A-Z0-9]+ is open/)
+    } else {
+      assert.equal(started, undefined, 'without current approval there is no follow-up or patch publication')
+      assert.match(result.message, outcome === 'declined' ? /did not approve/ : /no longer current/)
+    }
+    assert.equal(boxes.length, 1)
+
+    const next = await h.meetingCommand(hostId, 'start', hostSessionId, 'Another review')
+    if (outcome === 'superseded') {
+      assert.equal(next.ok, true, 'a fresh request from the new person turn can still start')
+    } else {
+      assert.equal(next.ok, false, 'a spent attempt cannot start a meeting or prompt again')
+      assert.match(next.message, outcome === 'approved' ? /already in meeting/ : /Desktop-generated turn/)
+    }
+    assert.equal(boxes.length, 1)
   }))
 }
 
