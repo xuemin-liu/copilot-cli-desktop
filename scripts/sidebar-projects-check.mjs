@@ -462,6 +462,27 @@ if (!process.versions.electron) {
       assert.equal(await ui(`document.querySelector('.workflow-tasks').textContent.includes('Which rounding policy?')`),true)
       await writeFile(join(artifacts,'task-details.png'),(await window.webContents.capturePage()).toPNG())
       checks.push('Task question, evidence and long resource links fit a narrow sidebar')
+      await ui(`document.querySelector('.sidebar').style.width = '255px'`)
+      const consentLayout = await ui(`(() => {
+        const checkbox = document.querySelector('.workflow-review-start input[type=checkbox]')
+        const label = checkbox.labels[0]
+        const text = label.querySelector('span')
+        const range = document.createRange()
+        range.selectNodeContents(text)
+        const [firstLine, ...remainingLines] = range.getClientRects()
+        const box = checkbox.getBoundingClientRect()
+        const textStyle = getComputedStyle(text)
+        return {
+          intrinsicWidth: box.width > 0 && box.width < 24,
+          aligned: box.right < firstLine.left && Math.abs(box.top - firstLine.top) <= 4,
+          wrapsInColumn: remainingLines.length > 0 && remainingLines.every(line => Math.abs(line.left - firstLine.left) <= 1),
+          inheritsLabelStyle: textStyle.fontSize === getComputedStyle(label).fontSize && textStyle.opacity === '1',
+        }
+      })()`)
+      assert.deepEqual(consentLayout, { intrinsicWidth: true, aligned: true, wrapsInColumn: true, inheritsLabelStyle: true },
+        'the PR review checkbox aligns with the first line of the wrapping consent text')
+      await ui(`document.querySelector('.sidebar').style.width = '280px'`)
+      checks.push('PR review consent aligns at narrow sidebar width')
       await click('.needs-you[aria-label="Needs you"] li:nth-child(2) button')
       await until(`window.fixture.calls.at(-1)==='history:history-a'`,'closed task navigates through History')
       await ui('window.fixture.failHistory=true')
