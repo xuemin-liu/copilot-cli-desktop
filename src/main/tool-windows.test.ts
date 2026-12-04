@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ToolWindows, type ToolWindowLike } from './tool-windows.js'
-import { GIT_DRAFT_LIMITS, validGitDrafts } from './tool-tabs.js'
+import { GIT_HANDOFF_LIMITS, validGitHandoff, type GitHandoff } from './tool-tabs.js'
+import { gitHandoffOf } from '../renderer/components/GitPanel.js'
+import type { DiffCommentBucket } from '../renderer/diff-comments.js'
+import type { GitRepoSummary } from './git-types.js'
 
 let nextId = 100
 class FakeWindow implements ToolWindowLike {
@@ -127,17 +130,41 @@ test('closing a workspace closes only its windows', () => {
   assert.deepEqual(docked, [])
 })
 
-test('Git drafts are kept whole, by repository, or refused whole', () => {
-  assert.deepEqual({ ...validGitDrafts({ '': 'first', 'packages/app': 'second' }) }, { '': 'first', 'packages/app': 'second' })
-  const longest = 'x'.repeat(GIT_DRAFT_LIMITS.valueLength)
-  assert.equal(validGitDrafts({ repo: longest })?.repo, longest, 'the longest commit message the panel accepts is kept')
-  assert.equal(validGitDrafts({ repo: longest + 'x' }), null)
-  assert.equal(validGitDrafts(Object.fromEntries(Array.from({ length: GIT_DRAFT_LIMITS.keys + 1 }, (_, i) => [`r${i}`, '']))), null)
-  assert.equal(validGitDrafts({ ['k'.repeat(GIT_DRAFT_LIMITS.keyLength + 1)]: '' }), null)
-  assert.equal(validGitDrafts({ repo: 1 }), null)
-  assert.equal(validGitDrafts(['a']), null)
-  assert.equal(validGitDrafts(null), null)
-  const odd = validGitDrafts(JSON.parse('{"__proto__":"draft"}'))
-  assert.equal(odd?.['__proto__'], 'draft', 'a key is only a key')
-  assert.equal(Object.getPrototypeOf(odd), null)
+const HEAD = 'a'.repeat(40)
+const comment = { side: 'new' as const, line: 3, quote: '+x', redacted: false, index: 2, text: 'why?' }
+const handoff = (extra: Partial<GitHandoff> = {}): GitHandoff => ({ messages: {}, untouched: {}, amend: null, comments: [], ...extra })
+
+test('a Git handoff is kept whole, by repository path, or refused whole', () => {
+  const full = handoff({ messages: { '': 'first', 'packages/app': 'second' }, untouched: { '': 'first' }, amend: { repo: '', headOid: HEAD },
+    comments: [{ repo: 'packages/app', path: 'a.ts', staged: false, diffText: '+x', items: [['k1', comment]], pending: [comment], unanchored: [] }] })
+  assert.deepEqual(JSON.parse(JSON.stringify(validGitHandoff(full))), full)
+  const longest = 'x'.repeat(GIT_HANDOFF_LIMITS.valueLength)
+  assert.equal(validGitHandoff(handoff({ messages: { repo: longest } }))?.messages.repo, longest, 'the longest commit message the panel accepts is kept')
+  assert.equal(validGitHandoff(handoff({ messages: { repo: longest + 'x' } })), null)
+  assert.equal(validGitHandoff(handoff({ messages: Object.fromEntries(Array.from({ length: GIT_HANDOFF_LIMITS.repos + 1 }, (_, i) => [`r${i}`, ''])) })), null)
+  assert.equal(validGitHandoff(handoff({ messages: { ['k'.repeat(GIT_HANDOFF_LIMITS.keyLength + 1)]: '' } })), null)
+  assert.equal(validGitHandoff({ ...handoff(), messages: { repo: 1 } }), null)
+  assert.equal(validGitHandoff({ ...handoff(), amend: { repo: '', headOid: 'HEAD~1' } }), null, 'the amend target is a commit id')
+  assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], items: [['k', { ...comment, side: 'both' }]] }] }), null)
+  assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], diffText: 'd'.repeat(GIT_HANDOFF_LIMITS.diffText + 1) }] }), null)
+  assert.equal(validGitHandoff({ messages: {} }), null)
+  assert.equal(validGitHandoff(['a']), null)
+  assert.equal(validGitHandoff(null), null)
+  const odd = validGitHandoff({ ...handoff(), messages: JSON.parse('{"__proto__":"draft"}') })
+  assert.equal(odd?.messages['__proto__'], 'draft', 'a key is only a key')
+  assert.equal(Object.getPrototypeOf(odd?.messages), null)
+})
+
+test('a Git panel hands off its amend target and comments by repository path, not by its own repo ids', () => {
+  const repos = [{ id: 'repo-7', relativePath: 'app', headOid: HEAD }, { id: 'repo-8', relativePath: 'lib', headOid: null }] as unknown as GitRepoSummary[]
+  const bucket = (repoId: string, diffText: string | null): DiffCommentBucket => ({ repoId, path: 'a.ts', staged: true, diffText, items: new Map([['k', comment]]), pending: [], unanchored: [] })
+  const out = gitHandoffOf({ repos, messages: { app: 'fix' }, untouched: new Map([['app', 'fix']]), amendRepoId: 'repo-7',
+    comments: new Map([['1', bucket('repo-7', 'd'.repeat(GIT_HANDOFF_LIMITS.diffText + 1))], ['2', bucket('repo-gone', '+x')]]) })
+  assert.deepEqual(out.amend, { repo: 'app', headOid: HEAD })
+  assert.deepEqual(out.untouched, { app: 'fix' })
+  assert.equal(out.comments.length, 1, 'a bucket of a repository no longer listed is not sent')
+  assert.equal(out.comments[0]!.repo, 'app')
+  assert.equal(out.comments[0]!.diffText, null, 'a diff too large to carry leaves only the comments')
+  assert.ok(validGitHandoff(out))
+  assert.equal(gitHandoffOf({ repos, messages: {}, untouched: new Map(), amendRepoId: 'repo-8', comments: new Map() }).amend, null, 'no commit, no amend')
 })

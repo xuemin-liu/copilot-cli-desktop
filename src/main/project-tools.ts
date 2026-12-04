@@ -13,7 +13,7 @@ import { prepareProjectDevtoolsSettings, completeProjectDevtoolsSharing } from '
 import { parseBrowserAddress } from './browser-url.js'
 import { restorableUrl } from './browser-privacy.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
-import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, validGitDrafts, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
+import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
 import { ToolTerminals, terminalLaunch } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
@@ -60,6 +60,8 @@ interface Options {
   windows?: ToolWindowHost
   /** Whether a Git write of the workspace is queued or running: a Git tab does not move between windows meanwhile. */
   gitBusy?(profileId: string): boolean
+  /** Whether the main window can show this session's panel: false while the session is in its own window. */
+  ownerPanelShown?(profileId: string, ownerId: string): boolean
   changed(): void
   error(error: unknown): void
 }
@@ -232,22 +234,22 @@ export class ProjectToolService {
     const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id)
     return tab && this.detachedTool(tab) ? structuredClone(tab) : null
   }
-  private readonly gitDrafts = new Map<string, Record<string, string>>()
-  /** Keep the latest commit message drafts of a Git tab, from the renderer that shows it, so they survive a move between
-   * windows however the old window closes. Kept in memory only. */
+  private readonly gitDrafts = new Map<string, GitHandoff>()
+  /** Keep the latest handoff of a Git tab (drafts, amend target, diff comments), from the renderer that shows it, so it
+   * survives a move between windows however the old window closes. Kept in memory only. */
   setGitDrafts(profileId: string, id: string, drafts: unknown, senderId: number): void {
     const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
     if (!tab) throw new Error('Git tab closed')
     if (!this.rendersTab(profileId, id, senderId)) throw new Error(DETACHED_TAB_MESSAGE)
-    const valid = validGitDrafts(drafts)
-    if (!valid) throw new Error('Commit message drafts are too large to keep')
+    const valid = validGitHandoff(drafts)
+    if (!valid) throw new Error('Commit message drafts and diff comments are too large to keep')
     this.gitDrafts.set(id, valid)
   }
-  /** The drafts kept for a Git tab, for the renderer that shows it now. */
-  gitDraftsFor(profileId: string, id: string, senderId: number): Record<string, string> | null {
+  /** The handoff kept for a Git tab, for the renderer that shows it now. */
+  gitDraftsFor(profileId: string, id: string, senderId: number): GitHandoff | null {
     if (!this.projects.get(profileId)?.tabs.some(entry => entry.id === id && entry.kind === 'git') || !this.rendersTab(profileId, id, senderId)) return null
     const drafts = this.gitDrafts.get(id)
-    return drafts ? { ...drafts } : null
+    return drafts ? structuredClone(drafts) : null
   }
   private popOutTool(project: PanelProject, tab: ToolTab): void {
     if (this.detachedTool(tab)) { this.options.windows?.focus(tab.id); return }
@@ -293,11 +295,15 @@ export class ProjectToolService {
     const first = this.projects.get(profileId)?.tabs.find(entry => entry.id === id)
     if (!first || !this.detachedTool(first)) return
     if (first.kind === 'git' && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
+    // A session's tab goes back to that session's panel, which only the main window shows: not while the session is out.
+    const ownerOut = (tab: ToolTab): boolean => tab.ownerId !== undefined && this.options.ownerPanelShown?.(profileId, tab.ownerId) === false
+    if (ownerOut(first)) throw new Error(TOOL_OWNER_DETACHED_MESSAGE)
     await this.options.activateProject?.(profileId, first.ownerId)
     // Revalidate after activation: the workspace or tab may have closed meanwhile.
     const project = this.projects.get(profileId), tab = project?.tabs.find(entry => entry.id === id)
     if (this.stopping || !project || !tab || !this.detachedTool(tab)) return
     if (tab.kind === 'git' && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
+    if (ownerOut(tab)) throw new Error(TOOL_OWNER_DETACHED_MESSAGE)
     this.switchPanel(project)
     this.dockTool(project, tab, true)
     this.showProject(profileId)
@@ -754,7 +760,8 @@ export class ProjectToolService {
       ?? (this.splits.get(id)?.profileId === profileId ? this.splits.get(id)?.tab : undefined)
   }
   async terminalFeature(profileId: string, method: string, args: unknown[], windowTabId?: string, parent?: BrowserWindow | null): Promise<unknown> {
-    if (windowTabId !== undefined && !this.detachedTool(this.projects.get(profileId)?.tabs.find(tab => tab.id === windowTabId))) throw new Error('Terminal does not belong to this window')
+    const windowTab = windowTabId !== undefined ? this.projects.get(profileId)?.tabs.find(tab => tab.id === windowTabId) : undefined
+    if (windowTabId !== undefined && (!this.detachedTool(windowTab) || !isTerminalKind(windowTab!.kind))) throw new Error('Terminal does not belong to this window')
     if (method === 'sessions:connectTemporary') {
       if (windowTabId !== undefined) throw new Error('Open new connections from the panel')
       const service = this.myTerminal(profileId), config = service.createTemporary(args[0])

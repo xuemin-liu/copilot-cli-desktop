@@ -51,8 +51,8 @@ export interface CopilotDesktopBridge {
   onToolWindowFlush(listener: (requestId: string) => void): () => void
   toolWindowFlushed(requestId: string): Promise<void>
   /** Keep a Git tab's commit message drafts (by repository) in main, so a move between windows keeps them. */
-  gitDrafts(profileId: string, tabId: string, drafts: Record<string, string>): Promise<void>
-  gitDraftsRead(profileId: string, tabId: string): Promise<Record<string, string> | null>
+  gitDrafts(profileId: string, tabId: string, drafts: import('../main/tool-tabs.js').GitHandoff): Promise<void>
+  gitDraftsRead(profileId: string, tabId: string): Promise<import('../main/tool-tabs.js').GitHandoff | null>
   showBrowserInMain(tabId: string): Promise<void>
   browserOpen(tabId: string): Promise<BrowserDebugState>
   browserState(tabId: string): Promise<BrowserDebugState>

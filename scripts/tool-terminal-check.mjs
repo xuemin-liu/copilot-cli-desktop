@@ -65,6 +65,34 @@ if (!process.versions.electron) {
       assert.equal(kills, 0)
       releaseSpawn({ pid: 0, onData() {}, onExit() {}, write() {}, resize() {}, kill() { kills++ }, dispose() {} })
       assert.equal((await creatingSlow).status, 'running'); await starting.dispose()
+      // A session's tab in its own window goes back to that session's panel, which only the main window shows: while the
+      // session is in its own window too, Return refuses and leaves the tab's window where it is.
+      {
+        const owner = '11111111-1111-4111-8111-111111111111', closed = [], activated = []
+        let ownerOut = true
+        const windowed = new ProjectToolService({ ...options, userData: join(out, `windowed-${Date.now()}`),
+          windows: { open() {}, close(id) { closed.push(id) }, focus: () => true, window: () => null },
+          ownerPanelShown: (_profileId, id) => !(ownerOut && id === owner),
+          activateProject: async (profileId, ownerId) => { activated.push([profileId, ownerId]) } })
+        windowed.showProject('p1')
+        await windowed.action('p1', { type: 'add', kind: 'git' }, { ownerId: owner })
+        const git = windowed.state().projects[0].tabs.find(tab => tab.kind === 'git')
+        assert.equal(git.ownerId, owner)
+        await windowed.action('p1', { type: 'pop-out', id: git.id }, { ownerId: owner })
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, true)
+        // A Git (or File) tab's window reaches no MyTerminal feature: those belong to terminal windows.
+        await assert.rejects(windowed.terminalFeature('p1', 'settings:getAll', [], git.id, null), /does not belong to this window/)
+        await assert.rejects(windowed.returnToolToPanel('p1', git.id), /session is open in its own window/)
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, true, 'the tab stays in its window')
+        assert.deepEqual(closed, [])
+        assert.deepEqual(activated, [], 'nothing is brought forward for a refused return')
+        ownerOut = false
+        await windowed.returnToolToPanel('p1', git.id)
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, undefined)
+        assert.deepEqual(closed, [git.id])
+        assert.deepEqual(activated, [['p1', owner]])
+        await windowed.dispose()
+      }
       const env = await prepareBrowserSessionEnvironment(join(out, `sessions-${Date.now()}`), 'tab-1', process.env)
       await tools.startBridge('tab-1', 'p1', env.COPILOT_DESKTOP_BROWSER_STATE)
       const endpoint = JSON.parse(await readFile(env.COPILOT_DESKTOP_BROWSER_STATE, 'utf8'))

@@ -25,6 +25,8 @@ import type { WorktreeSession } from './GitWorktreeList.js'
 import type { DiffCommentAnchor } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
+import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
+import type { GitHandoff, GitHandoffBucket } from '../../main/tool-tabs.js'
 import { GitReviewCard } from './GitReviewCard.js'
 import { Splitter } from './Splitter.js'
 import { TRASH_LABEL, isMac, isShortcutModifier } from '../platform.js'
@@ -340,33 +342,122 @@ export function acquireGitProjectSubscription(
   }
 }
 
+interface GitHandoffState {
+  repos: readonly GitRepoSummary[] | null
+  messages: Record<string, string>
+  setMessages(update: (current: Record<string, string>) => Record<string, string>): void
+  untouched: Map<string, string>
+  amendRepoId: string | null
+  setAmendRepoId(update: (current: string | null) => string | null): void
+  comments: DiffCommentBuckets
+  setComments(update: (current: DiffCommentBuckets) => DiffCommentBuckets): void
+  /** The amend target did not survive the move: the last commit changed meanwhile. */
+  amendLost(repoId: string): void
+}
+const handoffBucketKey = (bucket: { repo: string; staged: boolean; path: string }): string => `${bucket.repo}\0${bucket.staged ? 's' : 'w'}\0${bucket.path}`
+
+/** This panel's Git state as a handoff: everything keyed by repository path, since the next panel has its own repo ids. */
+export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'comments'>): GitHandoff {
+  const pathOf = (id: string): string | undefined => state.repos?.find(repo => repo.id === id)?.relativePath
+  const amendRepo = state.amendRepoId ? state.repos?.find(repo => repo.id === state.amendRepoId) : undefined
+  const comments: GitHandoffBucket[] = []
+  let diffTexts = 0
+  for (const bucket of state.comments.values()) {
+    const repo = pathOf(bucket.repoId)
+    if (repo === undefined) continue
+    // The diff a bucket was written against only drives the "diff changed" warning: very large ones are left behind.
+    const keepDiff = bucket.diffText !== null && bucket.diffText.length <= GIT_HANDOFF_LIMITS.diffText && diffTexts + bucket.diffText.length <= GIT_HANDOFF_LIMITS.total / 2
+    if (keepDiff) diffTexts += bucket.diffText!.length
+    comments.push({ repo, path: bucket.path, staged: bucket.staged, diffText: keepDiff ? bucket.diffText : null,
+      items: [...bucket.items], pending: [...bucket.pending], unanchored: [...bucket.unanchored] })
+  }
+  return {
+    messages: { ...state.messages },
+    untouched: Object.fromEntries(state.untouched),
+    amend: amendRepo?.headOid ? { repo: amendRepo.relativePath, headOid: amendRepo.headOid } : null,
+    comments,
+  }
+}
+
 /**
- * Keep a workspace Git tab's commit message drafts in main as they change, so they move with the tab between windows
- * however the window it leaves closes. The saved drafts come back when the panel mounts; what is typed meanwhile wins.
- * Nothing is sent before they are read, so an empty panel never replaces them.
+ * Keep a workspace Git tab's commit message drafts, amend target and diff comments in main as they change, so they move
+ * with the tab between windows however the window it leaves closes. The saved state comes back when the panel mounts:
+ * messages at once (what is typed meanwhile wins), the amend target and comments once the repositories are listed, and
+ * Amend only while the last commit is still the one it was turned on for. Nothing is sent before the saved state is read,
+ * so an empty panel never replaces it, and what could not be placed yet is sent on with the panel's own state.
  */
-function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, messages: Record<string, string>, setMessages: (update: (current: Record<string, string>) => Record<string, string>) => void): void {
-  const latest = useRef(messages)
-  latest.current = messages
+function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, state: GitHandoffState): void {
+  const latest = useRef(state)
+  latest.current = state
   const loaded = useRef<Promise<void> | null>(null)
+  // Saved state not yet placed in this panel (its repositories are not listed yet).
+  const unplaced = useRef<GitHandoff | null>(null)
+  // Saved messages merged into state but not rendered yet: a send meanwhile includes them, so it never drops them.
+  const unrendered = useRef<Record<string, string> | null>(null)
   const push = useCallback(async (): Promise<void> => {
     if (!toolTabId || !loaded.current) return
+    // A failed read rejects here: what main keeps is not replaced by a panel that never saw it.
     await loaded.current
-    await window.copilotDesktop.gitDrafts(profileId, toolTabId, latest.current)
+    const own = gitHandoffOf(latest.current), carried = unplaced.current
+    if (unrendered.current) own.messages = { ...unrendered.current, ...own.messages }
+    const handoff = carried ? {
+      ...own,
+      untouched: { ...carried.untouched, ...own.untouched },
+      amend: own.amend ?? carried.amend,
+      comments: [...own.comments, ...carried.comments.filter(bucket => !own.comments.some(mine => handoffBucketKey(mine) === handoffBucketKey(bucket)))],
+    } : own
+    await window.copilotDesktop.gitDrafts(profileId, toolTabId, handoff)
   }, [profileId, toolTabId])
   useEffect(() => {
-    if (!toolTabId) { loaded.current = null; return }
+    if (!toolTabId) { loaded.current = null; unplaced.current = null; return }
     let live = true
-    loaded.current = window.copilotDesktop.gitDraftsRead(profileId, toolTabId).then(saved => {
-      if (live && saved) setMessages(current => ({ ...saved, ...current }))
-    }, () => undefined)
+    const read = (): Promise<void> => window.copilotDesktop.gitDraftsRead(profileId, toolTabId).then(saved => {
+      if (!live || !saved) return
+      unrendered.current = saved.messages
+      latest.current.setMessages(current => ({ ...saved.messages, ...current }))
+      unplaced.current = saved
+    })
+    const first = read()
+    // Not an unhandled rejection; the next send tries the read again, and fails (unacknowledged) if it still cannot.
+    first.catch(() => { if (live && loaded.current === first) loaded.current = read() })
+    loaded.current = first
     return () => { live = false }
-  }, [profileId, toolTabId, setMessages])
+  }, [profileId, toolTabId])
+  // The saved messages are rendered once every one of their repositories has a message in state.
+  useEffect(() => {
+    if (unrendered.current && Object.keys(unrendered.current).every(path => path in state.messages)) unrendered.current = null
+  }, [state.messages])
+  // Place the amend target and comments once the repositories they name are listed.
+  const repos = state.repos
+  useEffect(() => {
+    const saved = unplaced.current
+    if (!saved || !repos) return
+    unplaced.current = null
+    const byPath = new Map(repos.map(repo => [repo.relativePath, repo]))
+    const current = latest.current
+    for (const [path, text] of Object.entries(saved.untouched)) if (!current.untouched.has(path)) current.untouched.set(path, text)
+    if (saved.amend) {
+      const repo = byPath.get(saved.amend.repo)
+      if (repo && repo.headOid === saved.amend.headOid) current.setAmendRepoId(mine => mine ?? repo.id)
+      else if (repo) current.amendLost(repo.id)
+    }
+    if (saved.comments.length > 0) current.setComments(buckets => {
+      const next = new Map(buckets)
+      for (const bucket of saved.comments) {
+        const repo = byPath.get(bucket.repo)
+        if (!repo) continue
+        const target = { repoId: repo.id, path: bucket.path, staged: bucket.staged }
+        const key = bucketKey(target)
+        if (!next.has(key)) next.set(key, { ...target, diffText: bucket.diffText, items: new Map(bucket.items), pending: bucket.pending, unanchored: bucket.unanchored })
+      }
+      return next
+    })
+  }, [repos])
   useEffect(() => {
     if (!toolTabId) return
     const timer = setTimeout(() => { void push().catch(() => undefined) }, 300)
     return () => clearTimeout(timer)
-  }, [messages, push, toolTabId])
+  }, [state.messages, state.amendRepoId, state.comments, repos, push, toolTabId])
   useEffect(() => toolTabId ? registerGitDraftFlusher(toolTabId, push) : undefined, [toolTabId, push])
 }
 
@@ -669,7 +760,6 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const [interruptedAction, setInterruptedAction] = useState<{ profileId: string; relativePath: string } | null>(null)
   // Writes: one at a time. `messages` keeps a draft per repository; `hooks` is set when a commit needs hook approval.
   const [messages, setMessages] = useState<Record<string, string>>({})
-  useGitDraftHandoff(profileId, toolTabId, messages, setMessages)
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
   // Set the moment a write starts, so output and Cancel belong to the repository that owns the write even if the view changes.
   const operationRepo = useRef<string | null>(null)
@@ -692,6 +782,10 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const amendPrefill = useRef(false)
   // Repository selection can leave the prefilled message behind after it exits amend mode.
   const untouchedAmendDrafts = useRef(new Map<string, string>())
+  useGitDraftHandoff(profileId, toolTabId, {
+    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, setAmendRepoId, comments, setComments,
+    amendLost: lostRepo => updateFeedback(lostRepo, { area: 'commit', error: 'Amend was turned off: the last commit changed while this tab moved.' }),
+  })
   // Set when a push finds the branch has no upstream: the person picks the remote and confirms before anything is sent.
   const [publish, setPublish] = useState<{ repoId: string; branch: string; headOid: string; remotes: string[]; remote: string } | null>(null)
   const [pullFailure, setPullFailure] = useState<PullFailure | null>(null)

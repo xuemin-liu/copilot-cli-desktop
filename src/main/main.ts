@@ -1,7 +1,7 @@
 import { readPrFeedbackPage } from './pr-feedback-page.js'
 import { ProjectToolService, toolWindowActor } from './project-tools.js'
 import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
-import { GIT_BUSY_MESSAGE, type ToolFile, type ToolsAction } from './tool-tabs.js'
+import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
 import { automaticWorkVersionRefusal, isWorkflowCliVersion, supportsTaskReporting, WORKFLOW_CLI_VERSION } from './workflow-capabilities.js'
 import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
 import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
@@ -445,6 +445,10 @@ function projectTools(): ProjectToolService {
     },
     currentProject: () => desktopConfig.activeProfileId ?? null,
     activateProject: activateToolProject,
+    ownerPanelShown: (profileId, ownerId) => {
+      const owner = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
+      return !owner || !sessionWindows.has(owner.id)
+    },
     windows: { open: (profileId, tab) => { toolWindows.open(profileId, tab) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id) },
     gitBusy: id => gitService?.hasPendingWrites(id) ?? false,
     defaults: () => ({ shared: desktopConfig.browserProfile === 'shared', overrides: desktopConfig.browserOverrides }),
@@ -486,13 +490,26 @@ async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promis
     if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
     return false
   }
+  // A window still loading has nothing typed in it: what main keeps is already the latest.
+  if (entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
   const requestId = randomUUID()
   const flushed = await new Promise<boolean>(resolve => {
-    const timer = setTimeout(() => { pendingToolFlushes.delete(requestId); resolve(false) }, 2_000)
-    pendingToolFlushes.set(requestId, () => { clearTimeout(timer); pendingToolFlushes.delete(requestId); resolve(true) })
-    if (entry.window.isDestroyed()) { pendingToolFlushes.get(requestId)?.(); return }
+    const settle = (value: boolean): void => {
+      clearTimeout(timer); pendingToolFlushes.delete(requestId); entry.window.off('closed', gone); resolve(value)
+    }
+    const gone = (): void => settle(true)
+    const timer = setTimeout(() => settle(false), 2_000)
+    pendingToolFlushes.set(requestId, () => settle(true))
+    // Closed another way meanwhile (Return, the tab closing, quitting): the tab has already moved, so nothing is owed.
+    entry.window.once('closed', gone)
     entry.window.webContents.send('desktop:tool-window-flush', requestId)
   })
+  if (entry.window.isDestroyed() || shuttingDown() || toolWindows.window(entry.tabId) !== entry.window) return true
+  // Another Git tab of the workspace can start a write while this one saves: check again before the tab moves.
+  if (gitService?.hasPendingWrites(entry.profileId)) {
+    if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
+    return false
+  }
   if (!flushed) {
     operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
   }
@@ -11143,7 +11160,7 @@ ipcMain.handle('desktop:tool-terminal', (event, profileId: unknown, request: unk
   assertTrustedIpcSender(event)
   const windowed = toolWindows.forSender(event.sender)
   if (windowed) {
-    if (profileId !== windowed.profileId) throw new Error('Terminal does not belong to this window')
+    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId) throw new Error('Terminal does not belong to this window')
     return projectTools().terminalAction(windowed.profileId, request, toolWindowActor(windowed.tabId))
   }
   if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || (profileId !== desktopConfig.activeProfileId && !['read', 'resize'].includes(String((request as { action?: unknown } | null)?.action)))) throw new Error('Terminal controls belong to the current project in the main window')
@@ -11153,7 +11170,7 @@ ipcMain.handle('desktop:myterminal', (event, profileId: unknown, method: unknown
   assertTrustedIpcSender(event)
   const windowed = toolWindows.forSender(event.sender)
   if (windowed) {
-    if (profileId !== windowed.profileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to this window\'s terminal')
+    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to this window\'s terminal')
     return projectTools().terminalFeature(windowed.profileId, method, args, windowed.tabId, windowed.window)
   }
   if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to the current project')
@@ -11162,7 +11179,7 @@ ipcMain.handle('desktop:myterminal', (event, profileId: unknown, method: unknown
 ipcMain.handle('desktop:myterminal-drop', (event, profileId: unknown, paths: unknown) => {
   assertTrustedIpcSender(event)
   const windowed = toolWindows.forSender(event.sender)
-  if ((windowed ? profileId !== windowed.profileId : (event.sender !== mainWindow?.webContents || profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
+  if ((windowed ? !isTerminalKind(windowed.kind) || profileId !== windowed.profileId : (event.sender !== mainWindow?.webContents || profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
   projectTools().terminalDrop(profileId, paths)
 })
 ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {

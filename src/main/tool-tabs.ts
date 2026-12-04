@@ -9,18 +9,98 @@ export interface TerminalConfig { name?: string; host?: string; username?: strin
 export const DETACHED_TAB_MESSAGE = 'This tab is open in its own window'
 export const GIT_BUSY_MESSAGE = 'Wait for the Git operation to finish'
 /** Commit message drafts of a Git tab, by repository: bounded so a supported draft is never cut. */
-export const GIT_DRAFT_LIMITS = { keys: 64, keyLength: 4_096, valueLength: 100_000 } as const
-export function validGitDrafts(value: unknown): Record<string, string> | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const entries = Object.entries(value as Record<string, unknown>)
-  if (entries.length > GIT_DRAFT_LIMITS.keys) return null
-  // No prototype: a repository key can never reach Object's own properties.
-  const drafts: Record<string, string> = Object.create(null) as Record<string, string>
-  for (const [key, text] of entries) {
-    if (key.length > GIT_DRAFT_LIMITS.keyLength || typeof text !== 'string' || text.length > GIT_DRAFT_LIMITS.valueLength) return null
-    drafts[key] = text
+/** One saved comment on a diff line, as the Git panel keeps it (`DiffComment`). */
+export interface GitHandoffComment { side: 'new' | 'old'; line: number | null; quote: string; redacted: boolean; index: number; text: string }
+/** The comments on one file and side of a repository, named by the repository's path rather than a panel's repo id. */
+export interface GitHandoffBucket {
+  repo: string
+  path: string
+  staged: boolean
+  diffText: string | null
+  items: Array<[string, GitHandoffComment]>
+  pending: GitHandoffComment[]
+  unanchored: GitHandoffComment[]
+}
+/**
+ * What a Git tab carries between windows, keyed by repository path (each panel has its own repo ids): commit message
+ * drafts, the amend target (the commit it was turned on for), and the saved diff comments.
+ */
+export interface GitHandoff {
+  messages: Record<string, string>
+  /** Messages that are still the untouched last-commit text Amend put in the box, so turning Amend off removes them. */
+  untouched: Record<string, string>
+  amend: { repo: string; headOid: string } | null
+  comments: GitHandoffBucket[]
+}
+/** Return to panel for a session's tab while that session is in its own window: the main window has no panel for it. */
+export const TOOL_OWNER_DETACHED_MESSAGE = 'Its session is open in its own window. Return the session to the main window first'
+export const GIT_HANDOFF_LIMITS = { repos: 64, keyLength: 4_096, valueLength: 100_000, buckets: 256, comments: 5_000, diffText: 1_000_000, total: 16_000_000 } as const
+
+/** A Git tab's handoff from a renderer, rebuilt from checked parts (records without prototypes), or null if any part is
+ * malformed or over its limit. */
+export function validGitHandoff(value: unknown): GitHandoff | null {
+  const L = GIT_HANDOFF_LIMITS
+  let total = 0
+  const text = (item: unknown, limit: number = L.valueLength): item is string => {
+    if (typeof item !== 'string' || item.length > limit) return false
+    total += item.length
+    return true
   }
-  return drafts
+  const record = (item: unknown): Record<string, string> | null => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null
+    const entries = Object.entries(item as Record<string, unknown>)
+    if (entries.length > L.repos) return null
+    // No prototype: a repository key can never reach Object's own properties.
+    const out: Record<string, string> = Object.create(null) as Record<string, string>
+    for (const [key, entry] of entries) {
+      if (!text(key, L.keyLength) || !text(entry)) return null
+      out[key] = entry
+    }
+    return out
+  }
+  let comments = 0
+  const comment = (item: unknown): GitHandoffComment | null => {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || ++comments > L.comments) return null
+    const c = item as Record<string, unknown>
+    if ((c.side !== 'new' && c.side !== 'old') || !(c.line === null || Number.isSafeInteger(c.line)) || typeof c.redacted !== 'boolean'
+      || !Number.isSafeInteger(c.index) || !text(c.quote) || !text(c.text)) return null
+    return { side: c.side, line: c.line as number | null, quote: c.quote, redacted: c.redacted, index: c.index as number, text: c.text }
+  }
+  const list = (item: unknown): GitHandoffComment[] | null => {
+    if (!Array.isArray(item)) return null
+    const out: GitHandoffComment[] = []
+    for (const entry of item) { const parsed = comment(entry); if (!parsed) return null; out.push(parsed) }
+    return out
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const v = value as Record<string, unknown>
+  const messages = record(v.messages), untouched = record(v.untouched)
+  if (!messages || !untouched) return null
+  let amend: GitHandoff['amend'] = null
+  if (v.amend !== null) {
+    const a = v.amend as Record<string, unknown> | undefined
+    if (!a || typeof a !== 'object' || Array.isArray(a) || !text(a.repo, L.keyLength) || typeof a.headOid !== 'string' || !/^[0-9a-f]{40,64}$/.test(a.headOid)) return null
+    amend = { repo: a.repo, headOid: a.headOid }
+  }
+  if (!Array.isArray(v.comments) || v.comments.length > L.buckets) return null
+  const buckets: GitHandoffBucket[] = []
+  for (const entry of v.comments) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
+    const b = entry as Record<string, unknown>
+    if (!text(b.repo, L.keyLength) || !text(b.path, L.keyLength) || typeof b.staged !== 'boolean' || !(b.diffText === null || text(b.diffText, L.diffText))) return null
+    if (!Array.isArray(b.items)) return null
+    const items: Array<[string, GitHandoffComment]> = []
+    for (const pair of b.items as unknown[]) {
+      if (!Array.isArray(pair) || pair.length !== 2 || !text(pair[0], L.keyLength)) return null
+      const parsed = comment(pair[1]); if (!parsed) return null
+      items.push([pair[0], parsed])
+    }
+    const pending = list(b.pending), unanchored = list(b.unanchored)
+    if (!pending || !unanchored) return null
+    buckets.push({ repo: b.repo, path: b.path, staged: b.staged, diffText: b.diffText as string | null, items, pending, unanchored })
+  }
+  if (total > L.total) return null
+  return { messages, untouched, amend, comments: buckets }
 }
 export const isTerminalKind = (kind: string): kind is TerminalKind => ['local', 'wsl', 'ssh'].includes(kind)
 export interface ToolTab {
