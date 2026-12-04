@@ -42,19 +42,22 @@ const NEGATION = /\b(?:no|not|never|without|skip|avoid|cannot|instead\s+of|rathe
 /** A start inside a subordinate clause ("before you start a separate meeting, …") is not an instruction to start it. */
 const SUBORDINATE = /\b(?:before|until|unless|whether|in\s+case|prior\s+to)\b/i
 const CLAUSE_HEDGE = /\b(?:if\s+needed|if\s+necessary|maybe|perhaps)\b/i
-const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|only\s+if)\b/i
+const SENTENCE_CONDITION = /\b(?:whether|should\s+we|do\s+we\s+need|only\s+if|unless|otherwise|else)\b/i
 /**
  * The only conditions a follow-up may carry: the first meeting agreeing, or the work being done. Anything else ("if the plan
- * is rejected", "after I reply") is a condition the agreed close cannot prove, so the prompt grants nothing.
+ * is rejected", "after I reply", "unless it agrees", "until it agrees") is not satisfied by the agreed close, so the prompt
+ * grants nothing.
  */
-const CONDITION = /\b(?:if|once|when|whenever|after|until|unless|as\s+soon\s+as|provided|assuming|in\s+case)\b/gi
+const ALWAYS_UNPROVEN = /\b(?:unless|until|in\s+case|before|prior\s+to)\b/i
+const CONDITION = /\b(?:if|once|when|whenever|after|as\s+soon\s+as|provided|assuming|unless|until|in\s+case|before|prior\s+to)\b/i
+const CONDITION_GLOBAL = new RegExp(CONDITION.source, 'gi')
+const LEADING_CONDITION = new RegExp(String.raw`^(?:${CONDITION.source})`, 'i')
 const MET_AT_AGREED_CLOSE = new RegExp([
   String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?reviewers|(?:the|this|that|our)\s+(?:[\w-]+\s+){0,3}?(?:meeting|review|plan))\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|close[sd]?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|done|finished|over)\b`,
   String.raw`(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:implemented|tested|done|finished|complete|completed|written|passing|pass|green|ready)\b`,
   String.raw`(?:you(?:['’]ve|\s+have)?\s+)?(?:implemented|tested|finished|done|implementing|testing|finishing)\b`,
   String.raw`(?:that|this)\b\s*(?:,|$|(?:is|['’]s)\s+done\b)`,
 ].map((alternative) => `^\\s*(?:${alternative})`).join('|'), 'i')
-const LEADING_CONDITION = /^(?:if|once|when|whenever|after|until|unless|as\s+soon\s+as|provided|assuming|in\s+case)\b/i
 const ONE_MEETING = /\b(?:only\s+one\s+meeting|single\s+meeting|one\s+meeting\s+only|no\s+(?:second|other|another|separate|follow[- ]?up|more)\s+meetings?)\b/i
 /** The person keeps the decision for later: nothing in the message authorizes the follow-up now. */
 const FRESH_APPROVAL = new RegExp([
@@ -65,27 +68,46 @@ const FRESH_APPROVAL = new RegExp([
   String.raw`(?:if|once|when|whenever|after|until|unless|before|as\s+soon\s+as)\s+i(?:['’](?:ve|m|ll|d))?\b`, String.raw`say\s+yes`,
 ].map((alternative) => String.raw`\b${alternative}`).join('|'), 'i')
 
-/** Quoted or code material is an example, not an instruction. */
+/** Quoted or code material is an example, not an instruction, even when it spans multiple lines. */
 function instructionText(prompt: string): string {
   return prompt
     .replace(/\r\n?/g, '\n')
     .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, ' ')
     .replace(/`[^`\n]*`/g, ' ')
-    .replace(/"[^"\n]*"/g, ' ')
-    .replace(/“[^”\n]*”/g, ' ')
-    .replace(/‘(?:[^’\n]|(?<=\w)’(?=\w))*’/g, ' ')
-    .replace(/(?<![\w'’])'(?:[^'\n]|(?<=\w)'(?=\w))*'(?![\w'’])/g, ' ')
+    .replace(/“[^”]*”/g, ' ')
+    .replace(/(?<!\w)"[^"]*"(?!\w)/g, ' ')
+    .replace(/‘(?:[^’]|(?<=\w)’(?=\w))*’/g, ' ')
+    .replace(/(?<![\w'’])'(?:[^']|(?<=\w)'(?=\w))*'(?![\w'’])/g, ' ')
     .split('\n').filter((line) => !/^\s*>/.test(line)).join('\n')
 }
 
 const sentencesOf = (text: string): string[] => text.split(/(?<=[.!?;])\s+|\n+/).map((sentence) => sentence.trim()).filter(Boolean)
-const clausesOf = (sentence: string): string[] => sentence.split(/[,:]|\s(?:but|and|then)\s/i).map((clause) => clause.trim()).filter(Boolean)
+
+function splitActionClauses(segment: string): string[] {
+  const clauses: string[] = []
+  let rest = segment.replace(/^(?:and|or)\s+/i, '').trim()
+  while (rest) {
+    const sep = /\s+and\s+/i.exec(rest)
+    if (!sep) { clauses.push(rest); break }
+    const head = rest.slice(0, sep.index).trim()
+    // Once a condition begins ("Once it agrees and the release manager approves"), keep its compound conjuncts together.
+    if (CONDITION.test(head)) { clauses.push(rest); break }
+    if (head) clauses.push(head)
+    rest = rest.slice(sep.index + sep[0].length).trim()
+  }
+  return clauses
+}
+
+const clausesOf = (sentence: string): string[] =>
+  sentence.split(/[,:]|\s(?:but|then)\s/i).flatMap((segment) => splitActionClauses(segment.trim()))
 
 /** A condition in a clause that the first meeting's agreed close does not prove. */
 function unprovenCondition(clause: string): boolean {
-  for (const condition of clause.matchAll(CONDITION)) {
+  for (const condition of clause.matchAll(CONDITION_GLOBAL)) {
+    if (ALWAYS_UNPROVEN.test(condition[0])) return true
     const tail = clause.slice(condition.index + condition[0].length)
-    if (NEGATION.test(tail) || !MET_AT_AGREED_CLOSE.test(tail)) return true
+    const conjuncts = tail.split(/\s+(?:and|or)\s+/i).map((part) => part.trim()).filter(Boolean)
+    if (conjuncts.length === 0 || conjuncts.some((part) => NEGATION.test(part) || !MET_AT_AGREED_CLOSE.test(part))) return true
   }
   return false
 }
@@ -111,14 +133,17 @@ export function followUpMeetingRequested(prompt: string | null): boolean {
     const clauses = clausesOf(sentence)
     for (let index = 0; index < clauses.length; index++) {
       const clause = clauses[index]!
+      const prior = clauses.slice(0, index)
       const mention = MENTION.exec(clause)
       if (mention) {
         const lead = clause.slice(0, mention.index + mention[0].length)
         const gated = clauses.some((other, otherIndex) =>
           (otherIndex <= index || LEADING_CONDITION.test(other)) && unprovenCondition(other))
-        if (conditional || gated || CLAUSE_HEDGE.test(clause) || NEGATION.test(lead) || SUBORDINATE.test(lead)) return false
+        const vetoedBefore = prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other))
+        if (conditional || gated || vetoedBefore || CLAUSE_HEDGE.test(clause) || NEGATION.test(lead) || SUBORDINATE.test(lead)) return false
         if (PLURAL.test(clause) || (firstRequested && SINGULAR.test(clause))) requested = true
-      } else if (!conditional && !clauses.slice(0, index + 1).some(unprovenCondition)
+      } else if (!conditional && !prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other))
+        && !clauses.slice(0, index + 1).some(unprovenCondition)
         && FIRST.some((pattern) => pattern.test(clause))) firstRequested = true
     }
   }

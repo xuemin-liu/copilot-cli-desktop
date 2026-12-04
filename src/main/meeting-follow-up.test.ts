@@ -12,6 +12,7 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
     'Review the plan in a meeting. When it agrees, implement it and start a second meeting for the patch without pushing.',
     'Start two review meetings: one for the plan, and after it agrees and the change is tested, one for the patch.',
     '/review-meeting for the plan. Then implement it, start another hidden-reviewer meeting for the diff and fix its findings if needed.',
+    'Start a plan review meeting. If the meeting agrees, start a separate meeting for the patch.',
   ]) assert.equal(followUpMeetingRequested(prompt), true, prompt)
 
   for (const prompt of [
@@ -60,6 +61,17 @@ test('a follow-up meeting is recognized only as an explicit instruction after a 
     'Start a plan review meeting. When the meeting closes without agreement, start a separate meeting.',
     'Start a plan review meeting. An example is ‘let’s start a separate meeting for the patch’.',
     'If the tests fail, start a plan review meeting. Start a separate meeting for the patch.',
+    'Start a plan review meeting. Unless the meeting agrees, start a separate meeting to discuss the unresolved issues.',
+    'Start a plan review meeting. Start a separate meeting unless the plan is approved.',
+    'Start a plan review meeting. Until it agrees, start a separate meeting.',
+    'Start a plan review meeting. In case it agrees, start a separate meeting.',
+    'Start a plan review meeting. Once the meeting agrees and the release manager approves, start a separate meeting for the patch.',
+    'Start a plan review meeting. Start a separate meeting after it agrees and the release manager approves.',
+    'Start a plan review meeting. Do not, under any circumstances, start a separate meeting for the patch.',
+    'Start a plan review meeting. The next line is example wording: “\nStart a separate meeting for the patch.\n”',
+    'Start a plan review meeting. Example:\n"\nStart a separate meeting for the patch.\n"',
+    'Start a plan review meeting. Example:\n‘\nStart a separate meeting for the patch.\n’',
+    'Start a plan review meeting. If it agrees, stop. Otherwise, start a separate meeting.',
     `${ISSUE_PROMPT} ${'x'.repeat(8_000)}`,
   ]) assert.equal(followUpMeetingRequested(prompt), false, String(prompt))
 })
