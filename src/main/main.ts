@@ -233,7 +233,7 @@ import {
 import { DEFAULT_GUEST_MCP_PORT, GuestMcpServer } from './meeting-guest-mcp.js'
 import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
-import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse } from './meeting-session.js'
+import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
 import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
 import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
@@ -7416,7 +7416,7 @@ const meetingControl = new MeetingControlServer(handleMeetingCommand, {
     try { return await handleGuestRequest(guestMailbox, guestDeps, seat, command, fields, signal) } finally { broadcastState() }
   },
   release: () => guestMailbox.release(),
-}, writeGuestEndpoint, handleTempSeatReceipt)
+}, writeGuestEndpoint, handleTempSeatReceipt, captureMeetingStart)
 
 // Start MCP before tabs can connect. The meeting hub tracks when restored meetings are ready to join.
 const guestMcp = new GuestMcpServer(guestMailbox, guestDeps, () => broadcastState(), antigravityMeetingTabTag)
@@ -7577,20 +7577,22 @@ function queueMeetingCommand<T>(tabId: string, run: () => Promise<T>): Promise<T
 const FOLLOW_UP_CONFIRMATION_PENDING: MeetingResponse = { ok: false, message: 'Desktop is already asking about a follow-up meeting.' }
 const FOLLOW_UP_CONFIRMATION_EXPIRED: MeetingResponse = { ok: false, message: 'The follow-up confirmation is no longer current. Start a new meeting from a new message from the person.' }
 
-interface AgreedStartReceipt {
-  wake: MeetingDelivery
-  promptWasOnDisk: ((recordEnd: number) => boolean) | null
+function captureMeetingStart(tabId: string): MeetingStartReceipt {
+  const session = managedTabs.get(tabId)?.session
+  const wake = meetingOutbox.inTurn(tabId)
+  return {
+    confirmationPending: followUpConfirmations.isConfirming(tabId),
+    agreed: session && wake?.kind === 'agreed'
+      ? { wake, sessionId: session.lastSessionId, promptWasOnDisk: session.captureSessionRecordBoundary() }
+      : null,
+  }
 }
 
-function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal): Promise<MeetingResponse> {
-  // A new person prompt can already be on disk while the reader still shows the agreed wake.
-  if (command === 'start' && followUpConfirmations.isConfirming(tabId)) return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
-  const session = command === 'start' ? managedTabs.get(tabId)?.session : undefined
-  const wake = session && (request.sessionId === undefined || request.sessionId === session.lastSessionId)
-    ? meetingOutbox.inTurn(tabId) : null
-  const agreedStart: AgreedStartReceipt | null = wake?.kind === 'agreed'
-    ? { wake, promptWasOnDisk: session?.captureSessionRecordBoundary() ?? null }
-    : null
+function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
+  startReceipt = command === 'start' ? captureMeetingStart(tabId) : null): Promise<MeetingResponse> {
+  if (command === 'start' && (startReceipt?.confirmationPending || followUpConfirmations.isConfirming(tabId))) {
+    return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
+  }
   // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
   // the queue so status/stop commands in the same tab are never blocked behind an open wait.
   if (command === 'pr-reviewers' && (request.action ?? 'status').toLowerCase() === 'wait') {
@@ -7600,7 +7602,7 @@ function handleMeetingCommand(tabId: string, command: MeetingCommand, request: M
     })
   }
   // A refresh can stage a new binding. Keep its validation and publication atomic with respect to other helpers in this tab.
-  return queueMeetingCommand(tabId, () => runMeetingCommand(tabId, command, request, signal, agreedStart))
+  return queueMeetingCommand(tabId, () => runMeetingCommand(tabId, command, request, signal, startReceipt?.agreed ?? null))
     .then((result) => 'confirm' in result ? result.confirm() : result)
 }
 
@@ -7732,7 +7734,8 @@ async function confirmFollowUpStart(tabId: string, session: PtySession, request:
   }
 }
 
-async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal: AbortSignal | undefined, agreedStart: AgreedStartReceipt | null): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
+async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal: AbortSignal | undefined,
+  agreedStart: MeetingStartReceipt['agreed']): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
   const validated = await validateMeetingCallerBinding(tabId, command, request)
   if (!validated.ok) return validated.response
   const { currentTab, callerSession } = validated
@@ -7924,6 +7927,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         const rejection = reader.startRejection
         if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
         if (agreedStart) {
+          if (request.sessionId !== undefined && request.sessionId !== agreedStart.sessionId) return FOLLOW_UP_CONFIRMATION_EXPIRED
           const promptEnd = reader.activePersonPromptEnd
           const identifiedTurn = rejection
             ? meetingOutbox.inTurn(tabId) === agreedStart.wake

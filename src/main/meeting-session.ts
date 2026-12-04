@@ -7,7 +7,7 @@ import { writeFileAtomic } from './atomic-file.js'
 import { isFormType, isJsonType, parseFormFields, readBody } from './form-body.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { HELPER_SHELL_FENCE, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, MAX_MEETING_PATCH_CHARS, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
-import { MEETING_ID_PATTERN } from './meeting.js'
+import { MEETING_ID_PATTERN, type MeetingDelivery } from './meeting.js'
 import { GUEST_COMMANDS, type GuestCommand } from './meeting-guests.js'
 
 /**
@@ -445,7 +445,16 @@ export interface MeetingRequest { topic: string; text: string; changes: string |
   /** start: have the desktop start hidden reviewer sessions for the meeting. */
   reviewers?: boolean }
 export interface MeetingResponse { ok: boolean; message: string }
-export type MeetingRequestHandler = (tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal) => MeetingResponse | Promise<MeetingResponse>
+export interface MeetingStartReceipt {
+  confirmationPending: boolean
+  agreed: {
+    wake: MeetingDelivery
+    sessionId: string | null
+    promptWasOnDisk: ((recordEnd: number) => boolean) | null
+  } | null
+}
+export type MeetingRequestHandler = (tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
+  startReceipt?: MeetingStartReceipt | null) => MeetingResponse | Promise<MeetingResponse>
 export type SeatReceiptHandler = (payload: Record<string, unknown>) => MeetingResponse | Promise<MeetingResponse>
 
 /**
@@ -473,6 +482,7 @@ export class MeetingControlServer {
     private readonly guest?: GuestEndpoint,
     private readonly onListening?: (port: number) => void,
     private readonly onSeatReceipt?: SeatReceiptHandler,
+    private readonly captureStart?: (tabId: string) => MeetingStartReceipt,
   ) {}
 
   /** The port, starting the server if no session has yet; an invited guest needs it before its host restarts. */
@@ -524,10 +534,16 @@ export class MeetingControlServer {
         if (!tabId) { send(401, { ok: false, message: 'This session is not known to the desktop. Resume it from the desktop.' }); return }
         const command = (request.url ?? '').slice(1)
         if (request.method !== 'POST' || !(MEETING_COMMANDS as readonly string[]).includes(command)) { send(404, { ok: false, message: 'Unknown meeting command' }); return }
+        // A file or patch in the body can arrive after the conversation moves on.
+        const startReceipt = command === 'start' ? this.captureStart?.(tabId) ?? null : null
         const gone = new AbortController()
         response.once('close', () => { if (!response.writableFinished) gone.abort() })
         void readFields(request).then(async (body) => {
           if (body === null) { send(400, { ok: false, message: 'The request is too large or not readable.' }); return }
+          if (command === 'start' && this.caller(request.headers.authorization ?? '') !== tabId) {
+            if (!request.socket.destroyed) send(401, { ok: false, message: 'This session is not known to the desktop. Resume it from the desktop.' })
+            return
+          }
           const text = (key: string): string => typeof body[key] === 'string' ? body[key] as string : ''
           const rawWait = body.wait !== undefined ? Number(body.wait) : undefined
           const wait = rawWait !== undefined && Number.isSafeInteger(rawWait) && rawWait >= 1 && rawWait <= 60 ? rawWait : undefined
@@ -539,7 +555,7 @@ export class MeetingControlServer {
             ...(body.action !== undefined ? { action: text('action') } : {}), ...(body.pr !== undefined ? { pr: text('pr') } : {}),
             ...(body.head !== undefined ? { head: text('head') } : {}), ...(body.base !== undefined ? { base: text('base') } : {}),
             ...(wait !== undefined ? { wait } : {}), ...(force ? { force: true } : {}),
-            ...(confirmedRemoteTags ? { confirmedRemoteTags: true } : {}), ...(reviewers ? { reviewers: true } : {}) }, gone.signal)
+            ...(confirmedRemoteTags ? { confirmedRemoteTags: true } : {}), ...(reviewers ? { reviewers: true } : {}) }, gone.signal, startReceipt)
           const rawJsonCommand = command === 'pr-read' || command === 'pr-reviewers'
           if (rawJsonCommand && body.format === 'pr-json' && answer.ok) {
             if (!request.socket.destroyed) {

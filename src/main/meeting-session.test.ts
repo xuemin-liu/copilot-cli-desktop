@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest } from './meeting-session.js'
+import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingStartReceipt } from './meeting-session.js'
 import { shareablePatch } from './meeting-messages.js'
 import { supportsTaskReporting } from './workflow-capabilities.js'
 import { PR_WORKFLOW_SKILL_NAMES } from './pr-workflow-skills.js'
@@ -82,6 +82,42 @@ test('the meeting endpoint awaits the event-log refresh before answering a host 
     release()
     assert.deepEqual(JSON.parse((await answer).body), { ok: false, message: 'no active user turn observed' })
   } finally { release(); await server.close() }
+})
+
+test('the meeting endpoint captures the start receipt with the authenticated headers', { timeout: 5_000 }, async () => {
+  let headersReceived!: () => void
+  const headersCaptured = new Promise<void>(resolve => { headersReceived = resolve })
+  let pendingAtCapture = true
+  let received: MeetingStartReceipt | null | undefined
+  const server = new MeetingControlServer((_tabId, _command, _body, _signal, receipt) => {
+    received = receipt
+    return { ok: true, message: 'Captured' }
+  }, undefined, undefined, undefined, () => {
+    headersReceived()
+    return { confirmationPending: pendingAtCapture, agreed: null }
+  })
+  const session = await server.register('tab-a')
+  let answer!: (status: number) => void, failed!: (error: Error) => void
+  const response = new Promise<number>((resolve, reject) => { answer = resolve; failed = reject })
+  const outgoing = request({ host: '127.0.0.1', port: session.port, path: '/start', method: 'POST',
+    headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' } }, (incoming) => {
+    incoming.resume()
+    incoming.on('end', () => answer(incoming.statusCode ?? 0))
+  })
+  outgoing.on('error', failed)
+  void response.catch(() => {})
+  try {
+    outgoing.flushHeaders()
+    await headersCaptured
+    assert.equal(received, undefined, 'the command awaits its body')
+    pendingAtCapture = false
+    outgoing.end(JSON.stringify({ text: 'Review the update' }))
+    assert.equal(await response, 200)
+    assert.deepEqual(received, { confirmationPending: true, agreed: null })
+  } finally {
+    outgoing.destroy()
+    await server.close()
+  }
 })
 
 test('meeting files stay inside their meeting folder and never under .github', async () => {

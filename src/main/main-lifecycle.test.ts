@@ -17,7 +17,7 @@ import { fileEntry } from './migration-inventory.js'
 import { MigrationImportFailure } from './migration-import.js'
 import { realPathNative } from './real-path.js'
 import { findGitForTests } from './fixtures/git-fixture.js'
-import type { MeetingCommand, MeetingRequest, MeetingResponse } from './meeting-session.js'
+import type { MeetingCommand, MeetingRequest, MeetingResponse, MeetingStartReceipt } from './meeting-session.js'
 import type { SessionBindingReader } from './session-binding.js'
 import type { CliQuotasState } from './cli-quota-types.js'
 import type { AgentCliResolution } from './agent-cli.js'
@@ -154,7 +154,8 @@ interface Harness {
   corruptHandoff(tabId:string,corrupt?:boolean):void
   followupReadyFor(tabId:string):boolean
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
-    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers'>> & { signal?: AbortSignal }): Promise<MeetingResponse>
+    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+  captureMeetingStart(tabId: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
   configureBindingWithoutInventory(tabId: string, rootPid: number, ownedPids: number[]): void
@@ -863,10 +864,11 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           },
           followupReadyFor: tabId=>{app.isReady=()=>true;const tab=tabsState.tabs.find(t=>t.id===tabId),task=workflows().submitted(tab.lastSessionId,tab.workspaceProfileId,'Readiness fixture');return followupReady({taskId:task.id,sessionId:task.sessionId,projectId:task.projectId})},
           meetingCommand: (tabId, command, sessionId, text = 'Test proposal body', options = {}) => {
-            const { signal, ...details } = options;
+            const { signal, startReceipt, ...details } = options;
             return handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null, ...details,
-              ...(sessionId === undefined ? {} : { sessionId }) }, signal);
+              ...(sessionId === undefined ? {} : { sessionId }) }, signal, startReceipt);
           },
+          captureMeetingStart,
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(envOverride ?? process.env), rootPid, async () => new Set(pids), () => true); },
           meetingBlockReason: (tabId) => meetingBlockReason(tabId),
@@ -6121,13 +6123,17 @@ for (const [label, request, outcome] of [
         const status = h.meetingCommand(hostId, 'status', hostSessionId)
         await statusStarted
         const stale = h.meetingCommand(hostId, 'start', hostSessionId, 'Old request before the user prompt')
+        const earlyReceipt = h.captureMeetingStart(hostId)
+        assert.equal(earlyReceipt.agreed?.wake.meetingId, meetingId)
         await appendFile(sessionPath(hostSessionId),
           line('user.message', { content: 'Start a new meeting after all.', interactionId: 'host-recovery' }) +
           line('assistant.turn_start', { turnId: 'host-recovery' }))
+        const delayed = h.meetingCommand(hostId, 'start', hostSessionId, 'Earlier request with delayed body', { startReceipt: earlyReceipt })
         const fresh = h.meetingCommand(hostId, 'start', hostSessionId, 'New request after decline')
         finishReading()
         assert.equal((await status).ok, true)
         assert.match((await stale).message, /no longer current/, 'the earlier command cannot use the later prompt')
+        assert.match((await delayed).message, /no longer current/, 'a delayed body cannot use a prompt recorded after its headers')
         const recovered = await fresh
         assert.equal(recovered.ok, true, recovered.message)
       } finally {
