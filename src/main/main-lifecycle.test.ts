@@ -7848,3 +7848,45 @@ test('a scheduled prompt the session recorded counts even when its process ends 
   const schedule=(await h.request('desktop:get-state')).schedules![0]!
   assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
 }))
+
+test('discarding a scheduled handoff counts a prompt the CLI recorded while Desktop was not reading its log',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:{kind:'count',count:1}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  // The CLI records the prompt, but the tab restarts before Desktop reads that record.
+  await h.request('desktop:restart-tab',tab)
+  await appendFile(join(directory,'session-state',SOURCE,'events.jsonl'),JSON.stringify({type:'user.message',data:{content:typed('scheduled')[0]!,interactionId:'s1'}})+'\n')
+  assert.equal((await h.request('desktop:get-state')).schedules![0]!.sent,0,'Desktop missed the live record')
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'uncertain')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.sent,1);assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
+}))
+
+test('Send now refuses a confirmation for a session other than the one it would send to, even the scheduled one',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    const original=(db.prepare('SELECT snapshot FROM schedules').get() as {snapshot:string}).snapshot
+    // The session no longer matches the schedule: the prompt is held for the person.
+    db.prepare('UPDATE schedules SET snapshot=?').run('0'.repeat(64))
+    h.desktopSendTick();h.desktopSendTick();await pause(200)
+    const pending=(await h.request('desktop:get-state')).schedules![0]!.pending!
+    assert.equal(pending.hold,'target')
+    const shown=await h.request('desktop:schedule-recipient',pending.id) as {change:string;token:string}
+    assert.equal(shown.token,original,'the token names the session as it is now')
+    // The schedule's recipient returns to the scheduled session; a confirmation for another one is still refused.
+    db.prepare('UPDATE schedules SET snapshot=?').run(original)
+    await assert.rejects(async()=>h.request('desktop:schedule-occurrence',pending.id,'send-now-here','f'.repeat(64)),/changed again/)
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.hold,'target','the prompt stays held')
+    await h.request('desktop:schedule-occurrence',pending.id,'send-now-here',original)
+    h.desktopSendTick();h.desktopSendTick()
+    await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the confirmed prompt is pasted')
+  }finally{db.close()}
+}))

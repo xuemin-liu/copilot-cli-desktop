@@ -4412,6 +4412,21 @@ function abortDesktopSend(tabId: string, deliveryId: string): void {
   broadcastState()
 }
 
+/** Whether the session's own log has a prompt whose first line is `nonceLine`: the CLI received it, answered or not. */
+async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Promise<boolean> {
+  if (!isValidSessionId(sessionId) || !nonceLine) return false
+  let text: string
+  try { text = await readFile(join(copilotSessionRoot(process.env), sessionId, 'events.jsonl'), 'utf8') } catch { return false }
+  for (const line of text.split('\n')) {
+    if (!line.includes('"user.message"')) continue
+    try {
+      const record = JSON.parse(line) as { type?: unknown; data?: { content?: unknown } }
+      if (record.type === 'user.message' && typeof record.data?.content === 'string' && promptFirstLine(record.data.content) === nonceLine) return true
+    } catch { /* a partial last line */ }
+  }
+  return false
+}
+
 /** The session recorded a desktop send's prompt: a scheduled one counts towards its schedule from now on. */
 function desktopSendRecorded(tabId: string, content: string): void {
   const run = desktopSendTurns.get(tabId)
@@ -11370,10 +11385,11 @@ ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unkno
     if (occurrence.hold === 'target') {
       const recipient = heldRecipient(store, occurrence.scheduleId)
       if (recipient.change !== null && action !== 'send-now-here') throw new Error('The session changed since this prompt was scheduled. Confirm the change to send it.')
-      // Only the recipient the person saw and confirmed: one that changed again since needs a fresh confirmation.
-      if (recipient.change !== null && recipient.snapshot !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
+      // Only the recipient the person saw and confirmed, even if the session has since returned to the scheduled one:
+      // a confirmation of anything else needs a fresh one.
+      if (action === 'send-now-here' && recipient.snapshot !== token) throw new Error('The session changed again since you confirmed. Check it and use Send now again.')
       if (recipient.change !== null) store.retarget(occurrence.scheduleId, recipient.snapshot)
-    }
+    } else if (action === 'send-now-here') throw new Error('This scheduled prompt is not waiting for a changed session. Use Send now.')
     if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
   } else {
     const scope = scheduleScope(occurrence.scheduleId, id)
@@ -11384,7 +11400,7 @@ ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unkno
   broadcastState()
   desktopSendTick()
 })
-ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown): void => {
+ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unknown): Promise<void> => {
   assertTrustedIpcSender(event)
   if (typeof id !== 'string' || !isValidSessionId(id) || (action !== 'retry' && action !== 'discard')) throw new Error('Invalid handoff action')
   if (!deliveryJournal || deliveryError) throw new Error('Handoff history is unavailable')
@@ -11392,9 +11408,13 @@ ipcMain.handle('desktop:delivery-action', (event, id: unknown, action: unknown):
   const desktopSend = target !== null && (target.scope.startsWith('keep-going:') || parseScheduleScope(target.scope) !== null)
   if (action === 'retry' && desktopSend) throw new Error('A keep-going or scheduled prompt is never sent again by itself. Discard it, then use Send now on the schedule or turn keep going on again.')
   if (action === 'discard' && desktopSend && target) {
-    deliveryJournal.discard(id)
     const ref = parseScheduleScope(target.scope)
-    if (ref) workflowSchedules()?.settle(ref.occurrenceId, 'discarded')
+    // A prompt the CLI recorded while Desktop was not reading its log (a restart in between) still used its slot.
+    const recorded = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : false
+    const journal = deliveryJournal
+    if (!journal) throw new Error('Handoff history is unavailable')
+    journal.discard(id)
+    if (ref) workflowSchedules()?.settle(ref.occurrenceId, 'discarded', false, recorded)
     retireDesktopSendScope(target.scope)
     broadcastState()
     return
