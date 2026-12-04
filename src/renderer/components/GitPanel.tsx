@@ -13,6 +13,7 @@ import { GitResolveBar, folderWithin, resolveBlocker } from './GitResolveBar.js'
 import type { ResolveTarget } from './GitResolveBar.js'
 import { errorMessage } from '../errors.js'
 import { insertIntoPrompt } from '../prompt-insert.js'
+import { registerGitDraftFlusher } from '../git-drafts.js'
 import { GitCommitBox } from './GitCommitBox.js'
 import type { AmendState } from './GitCommitBox.js'
 import { GitSyncBar } from './GitSyncBar.js'
@@ -57,6 +58,10 @@ export interface GitPanelProps {
   /** How a resolve task reaches a session and claims the repository: sent when it is safe to, otherwise pasted. Defaults to
    * main's `gitResolve`, then `insert`. */
   sendTask?: (repoId: string, tabId: string, text: string) => Promise<TaskDelivery>
+  /** The workspace Git tab this panel shows: its commit message drafts are kept in main, so they move with the tab between windows. */
+  toolTabId?: string | undefined
+  /** Why nothing can be sent to a session from here, shown on the controls that would (a tab in its own window). */
+  promptUnavailable?: string | undefined
 }
 
 /** What became of a task for a session. */
@@ -335,6 +340,36 @@ export function acquireGitProjectSubscription(
   }
 }
 
+/**
+ * Keep a workspace Git tab's commit message drafts in main as they change, so they move with the tab between windows
+ * however the window it leaves closes. The saved drafts come back when the panel mounts; what is typed meanwhile wins.
+ * Nothing is sent before they are read, so an empty panel never replaces them.
+ */
+function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, messages: Record<string, string>, setMessages: (update: (current: Record<string, string>) => Record<string, string>) => void): void {
+  const latest = useRef(messages)
+  latest.current = messages
+  const loaded = useRef<Promise<void> | null>(null)
+  const push = useCallback(async (): Promise<void> => {
+    if (!toolTabId || !loaded.current) return
+    await loaded.current
+    await window.copilotDesktop.gitDrafts(profileId, toolTabId, latest.current)
+  }, [profileId, toolTabId])
+  useEffect(() => {
+    if (!toolTabId) { loaded.current = null; return }
+    let live = true
+    loaded.current = window.copilotDesktop.gitDraftsRead(profileId, toolTabId).then(saved => {
+      if (live && saved) setMessages(current => ({ ...saved, ...current }))
+    }, () => undefined)
+    return () => { live = false }
+  }, [profileId, toolTabId, setMessages])
+  useEffect(() => {
+    if (!toolTabId) return
+    const timer = setTimeout(() => { void push().catch(() => undefined) }, 300)
+    return () => clearTimeout(timer)
+  }, [messages, push, toolTabId])
+  useEffect(() => toolTabId ? registerGitDraftFlusher(toolTabId, push) : undefined, [toolTabId, push])
+}
+
 /** Opens the project in the main process, follows its pushed changes, and closes it again on unmount. */
 function useGitProject(profileId: string, folder?: string) {
   const [project, setProject] = useState({ profileId, state: initialGitProject })
@@ -589,7 +624,8 @@ function EntryGroup({ title, entries, codeOf, staged, selection, marked, multipl
   )
 }
 
-export function GitPanel({ profileId, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [] }: GitPanelProps): JSX.Element {
+export function GitPanel({ profileId, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [], toolTabId, promptUnavailable }: GitPanelProps): JSX.Element {
+  const noPromptTarget = promptUnavailable ?? 'Open a session in this window first'
   const currentPromptTarget = useRef(promptTarget)
   useLayoutEffect(() => {
     currentPromptTarget.current = promptTarget
@@ -633,6 +669,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const [interruptedAction, setInterruptedAction] = useState<{ profileId: string; relativePath: string } | null>(null)
   // Writes: one at a time. `messages` keeps a draft per repository; `hooks` is set when a commit needs hook approval.
   const [messages, setMessages] = useState<Record<string, string>>({})
+  useGitDraftHandoff(profileId, toolTabId, messages, setMessages)
   const [operation, setOperation] = useState<{ kind: WriteKind; repoId: string } | null>(null)
   // Set the moment a write starts, so output and Cancel belong to the repository that owns the write even if the view changes.
   const operationRepo = useRef<string | null>(null)
@@ -1251,7 +1288,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
           {ready && situation && repo.branch && !copilotWriting && (
             <GitResolveBar situation={situation} branch={repo.branch} upstream={repo.upstream} folder={repo.folder} target={promptTarget}
               outside={promptTarget?.cwd ? !folderWithin(repo.folder, promptTarget.cwd) : false}
-              blocker={resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
+              blocker={!promptTarget && promptUnavailable ? `${promptUnavailable}.` : resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
           )}
           {copilotWriting && <p className="git-message git-message-info" role="status">{lockedReason}</p>}
           {repo.state === 'needs-review' && <GitReviewCard items={repo.reviewItems} working={working} onTrust={trust} />}
@@ -1352,7 +1389,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                     <GitCommitBox stagedCount={currentStatus.staged.length} conflictCount={currentStatus.conflicted.length}
                       message={message} onMessageChange={setMessage} busy={visibleOperation?.kind ?? null} progress={visibleOperation ? progress : ''}
                       canDraft={canInsert && currentStatus.staged.length > 0 && !working}
-                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : 'Open a session in this window first'}
+                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
                       onDraft={draftMessage} onCommit={() => commit(null)} onCancel={cancelWrite}
                       hooks={hooks?.names ?? null} onApproveHooks={() => { if (hooks) commit(hooks) }} onDismissHooks={() => setHooks(null)}
                       amend={amendState} onToggleAmend={toggleAmend} lockedReason={lockedReason} />
@@ -1376,7 +1413,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                         </button>
                         <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
                         <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diff || diff.key !== diffKey} onClick={addToPrompt}
-                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : 'Open a session in this window first'}>
+                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                           Add to prompt
                         </button>
                       </div>
@@ -1404,7 +1441,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                             <ul>{activeComments.unanchored.map((comment, index) => <li key={index}>{comment.text}</li>)}</ul>
                           </div>}
                           <button type="button" disabled={!canInsert || pendingComments > 0} onClick={addCommentsToPrompt}
-                            title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : 'Open a session in this window first'}>
+                            title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                             Add comments to prompt
                           </button>
                           <button type="button" onClick={clearComments} title="Remove every comment on this file">Clear</button>

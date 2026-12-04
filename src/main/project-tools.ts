@@ -13,7 +13,7 @@ import { prepareProjectDevtoolsSettings, completeProjectDevtoolsSharing } from '
 import { parseBrowserAddress } from './browser-url.js'
 import { restorableUrl } from './browser-privacy.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
-import { dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
+import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, validGitDrafts, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
 import { ToolTerminals, terminalLaunch } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
@@ -26,6 +26,19 @@ interface ToolActor {
   sessionId?: string
   workspaceAccess?: boolean
   localCwd?: string | undefined
+  /** The request comes from the window of this detached tab: it may act on that tab only, whichever session is in front. */
+  windowTabId?: string
+}
+/** What a window of one detached tab can ask of the panel. */
+export const toolWindowActor = (windowTabId: string): ToolActor => ({ ownerId: undefined, windowTabId })
+/** The windows that show detached Git, File and terminal tabs; main owns them. */
+export interface ToolWindowHost {
+  /** Open (or bring forward) the tab's window. Throws when it cannot. */
+  open(profileId: string, tab: ToolTab): void
+  /** Close the tab's window without docking anything. */
+  close(tabId: string): void
+  focus(tabId: string): boolean
+  window(tabId: string): BrowserWindow | null
 }
 interface PanelProject extends ProjectTools {
   layouts: Record<string, PanelLayout>
@@ -43,6 +56,10 @@ interface Options {
   activateProject?(id: string, ownerId?: string): Promise<unknown>
   defaults(): { shared: boolean; overrides: 'shared' | 'private' }
   browserOptions(): Partial<NonNullable<ConstructorParameters<typeof BrowserDebug>[2]>>
+  /** Windows for detached tool tabs. Without them a tool tab cannot leave the panel. */
+  windows?: ToolWindowHost
+  /** Whether a Git write of the workspace is queued or running: a Git tab does not move between windows meanwhile. */
+  gitBusy?(profileId: string): boolean
   changed(): void
   error(error: unknown): void
 }
@@ -68,7 +85,7 @@ export class ProjectToolService {
     managed: (profileId, id, config, signal) => this.myTerminal(profileId).spawn(id, config.connectionId!, signal),
     started: (profileId, id) => { this.terminalLifecycles.get(id)?.retry.connected(); void this.myTerminal(profileId).started(id)?.catch(this.options.error) },
     output: (profileId, id, data) => { this.terminalServices.get(profileId)?.output(id, data); this.terminalLifecycles.get(id)?.bell(data) },
-    streamed: (profileId, state) => { const owner = this.options.owner(); if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:tool-terminal-output', profileId, state) },
+    streamed: (profileId, state) => { const owner = this.renderWindow(profileId, state.id); if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:tool-terminal-output', profileId, state) },
     closed: (profileId, id, unexpected) => {
       this.terminalServices.get(profileId)?.closed(id)
       const lifecycle = this.terminalLifecycles.get(id)
@@ -189,6 +206,106 @@ export class ProjectToolService {
   }
   private canAccess(tab: ToolTab, owner: string | undefined, profileId: string): boolean {
     return tab.ownerId ? tab.ownerId === owner : !owner || this.foreground(profileId) === owner
+  }
+  /** A Git, File or terminal tab shown in its own window (a browser page in its own window is the browser's own). */
+  private detachedTool(tab: ToolTab | undefined): boolean {
+    return Boolean(tab?.detached && tab.kind !== 'browser' && tab.kind !== 'new')
+  }
+  /** The tab a terminal pane belongs to: a split pane is part of the tab it split. */
+  rootTabId(profileId: string, id: string): string {
+    const split = this.splits.get(id)
+    return split?.profileId === profileId ? split.parentId : id
+  }
+  /** The window that renders a tab, or a split pane of one: its own window when detached, otherwise the main window. */
+  renderWindow(profileId: string, id: string): BrowserWindow | null {
+    const root = this.projects.get(profileId)?.tabs.find(tab => tab.id === this.rootTabId(profileId, id))
+    if (root && this.detachedTool(root)) return this.options.windows?.window(root.id) ?? null
+    return this.options.owner()
+  }
+  /** Whether the renderer with this webContents id is the one that renders the tab now. */
+  rendersTab(profileId: string, id: string, senderId: number): boolean {
+    const window = this.renderWindow(profileId, id)
+    return Boolean(window && !window.isDestroyed() && window.webContents.id === senderId)
+  }
+  /** The detached tool tab a tab window shows, for the window's own state. */
+  detachedTab(profileId: string, id: string): ToolTab | null {
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id)
+    return tab && this.detachedTool(tab) ? structuredClone(tab) : null
+  }
+  private readonly gitDrafts = new Map<string, Record<string, string>>()
+  /** Keep the latest commit message drafts of a Git tab, from the renderer that shows it, so they survive a move between
+   * windows however the old window closes. Kept in memory only. */
+  setGitDrafts(profileId: string, id: string, drafts: unknown, senderId: number): void {
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && entry.kind === 'git')
+    if (!tab) throw new Error('Git tab closed')
+    if (!this.rendersTab(profileId, id, senderId)) throw new Error(DETACHED_TAB_MESSAGE)
+    const valid = validGitDrafts(drafts)
+    if (!valid) throw new Error('Commit message drafts are too large to keep')
+    this.gitDrafts.set(id, valid)
+  }
+  /** The drafts kept for a Git tab, for the renderer that shows it now. */
+  gitDraftsFor(profileId: string, id: string, senderId: number): Record<string, string> | null {
+    if (!this.projects.get(profileId)?.tabs.some(entry => entry.id === id && entry.kind === 'git') || !this.rendersTab(profileId, id, senderId)) return null
+    const drafts = this.gitDrafts.get(id)
+    return drafts ? { ...drafts } : null
+  }
+  private popOutTool(project: PanelProject, tab: ToolTab): void {
+    if (this.detachedTool(tab)) { this.options.windows?.focus(tab.id); return }
+    const windows = this.options.windows
+    if (!windows) throw new Error('Tabs cannot open in their own window here')
+    if (tab.kind === 'git' && this.options.gitBusy?.(project.profileId)) throw new Error(GIT_BUSY_MESSAGE)
+    const strip = panelTabs(project), index = strip.findIndex(entry => entry.id === tab.id)
+    const wasActive = project.activeId === tab.id
+    tab.detached = true
+    // The panel stays open, as after a browser page moves out: it shows the nearest docked tab, or its empty state.
+    if (wasActive) { project.activeId = dockedNeighbor(strip, index, tab.id); project.broadcast = false }
+    // The window that renders the file watches it again once it shows it.
+    this.fileWatchers.unwatch(tab.id)
+    try { windows.open(project.profileId, tab) } catch (error) {
+      delete tab.detached
+      if (wasActive) { project.activeId = tab.id; project.visible = true }
+      throw error
+    }
+  }
+  /** Put a detached tool tab back in its panel. `select` shows it there, when its panel is the one on screen. */
+  private dockTool(project: PanelProject, tab: ToolTab, select: boolean): void {
+    if (this.detachedTool(tab)) {
+      // The window goes before anything is broadcast, so its view never runs against the panel's.
+      this.options.windows?.close(tab.id)
+      delete tab.detached
+      this.fileWatchers.unwatch(tab.id)
+    }
+    if (select && this.canAccess(tab, project.ownerId, project.profileId)) { project.activeId = tab.id; project.visible = true }
+    else if (!project.activeId && panelTabs(project).some(entry => entry.id === tab.id)) project.activeId = tab.id
+  }
+  /** The tab's window went away by itself (closed by its frame, crashed, or failed to load): dock the tab without
+   * changing which session or project is in front. A failed load also selects it, so it is not lost from view. */
+  toolWindowGone(profileId: string, id: string, failure?: unknown): void {
+    if (this.stopping) return
+    const project = this.projects.get(profileId), tab = project?.tabs.find(entry => entry.id === id)
+    if (!project || !tab || !this.detachedTool(tab)) return
+    this.dockTool(project, tab, failure !== undefined)
+    if (failure !== undefined) this.options.error(failure)
+    this.save()
+  }
+  /** Return to panel, from the tab's window: bring its workspace and session forward, then dock and show it there. */
+  async returnToolToPanel(profileId: string, id: string): Promise<void> {
+    const first = this.projects.get(profileId)?.tabs.find(entry => entry.id === id)
+    if (!first || !this.detachedTool(first)) return
+    if (first.kind === 'git' && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
+    await this.options.activateProject?.(profileId, first.ownerId)
+    // Revalidate after activation: the workspace or tab may have closed meanwhile.
+    const project = this.projects.get(profileId), tab = project?.tabs.find(entry => entry.id === id)
+    if (this.stopping || !project || !tab || !this.detachedTool(tab)) return
+    if (tab.kind === 'git' && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
+    this.switchPanel(project)
+    this.dockTool(project, tab, true)
+    this.showProject(profileId)
+    const owner = this.options.owner()
+    if (owner && !owner.isDestroyed()) {
+      if (owner.isMinimized()) owner.restore()
+      owner.show(); owner.focus()
+    }
   }
   /** Resolve the pages addressable by each live session without opening a page. */
   private syncConnections(): boolean {
@@ -427,7 +544,12 @@ export class ProjectToolService {
   async action(profileId: string, action: ToolsAction, actor?: ToolActor): Promise<ToolsState> {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
-    const owner = actor ? actor.ownerId : project.ownerId
+    const windowTab = actor?.windowTabId !== undefined ? project.tabs.find(tab => tab.id === actor.windowTabId) : undefined
+    if (actor?.windowTabId !== undefined) {
+      // A tab's own window acts on that tab only: it can rename, close or return it.
+      if (!windowTab || !this.detachedTool(windowTab) || !['return', 'close', 'metadata'].includes(action.type) || (action as { id?: unknown }).id !== windowTab.id) throw new Error('This window can only change its own tab')
+    }
+    const owner = windowTab ? windowTab.ownerId : actor ? actor.ownerId : project.ownerId
     const foreground = owner === project.ownerId
     if (this.releasing.has(owner ?? '') || (!actor && this.releasing.has(this.foreground(profileId) ?? ''))) throw new Error('Session tools are closing')
     if (action.expectedOwnerId !== undefined && action.expectedOwnerId !== (project.ownerId ?? null)) throw new Error('The active session changed. Try again in its panel.')
@@ -441,6 +563,8 @@ export class ProjectToolService {
       const workspaceOnly = !actor && session && ['dormant', 'completed', 'crashed'].includes(session.status)
       const newOwner = replacing ? replacing.ownerId : (workspaceOnly ? undefined : owner)
       let tab = action.kind === 'git' ? project.tabs.find(tab => tab.kind === 'git' && tab.ownerId === newOwner) : undefined
+      // The Git tab is in its own window: bring that forward instead of showing an empty panel.
+      const windowed = tab !== undefined && this.detachedTool(tab) && this.options.windows?.focus(tab.id) === true
       if (!tab) {
         tab = { id: randomUUID(), ownerId: newOwner, kind: action.kind, title: action.kind === 'new' ? 'New tab' : action.kind === 'git' ? 'Git' : 'Browser' }
         if (action.kind === 'git' && newOwner) tab.gitSelectionKey = tab.id
@@ -458,7 +582,8 @@ export class ProjectToolService {
         project.tabs.push(tab)
       }
       if (action.replaceId && project.tabs.find(entry => entry.id === action.replaceId)?.kind === 'new') removeToolTab(project, action.replaceId)
-      if (foreground) { project.activeId = tab.id; project.visible = true }
+      if (windowed) { /* Shown in its own window. */ }
+      else if (foreground) { project.activeId = tab.id; project.visible = true }
       else if (owner) project.layouts[owner] = { activeId: tab.id, visible: true }
       if (isTerminalKind(tab.kind)) { this.save(); await this.startTerminal(profileId, tab.id) }
     } else if (action.type === 'visible') {
@@ -505,7 +630,8 @@ export class ProjectToolService {
         if (tab.detached && tab.resource) {
           this.resource(tab.resource).browser.popOutPage(tab.pageId!)
           this.focusPage(project, tab.pageId!)
-        } else { this.ensurePage(project, tab); project.activeId = tab.id; project.visible = true }
+        } else if (this.detachedTool(tab)) this.options.windows?.focus(tab.id)
+        else { this.ensurePage(project, tab); project.activeId = tab.id; project.visible = true }
       } else if (action.type === 'close') {
         this.closeSplit(profileId, tab.id)
         this.closeTerminal(profileId, tab.id)
@@ -515,7 +641,16 @@ export class ProjectToolService {
           if (group && !await group.browser.closePage(tab.pageId)) return this.state()
         }
         if (tab.terminal?.temporary && tab.terminal.connectionId) this.terminalServices.get(profileId)?.forgetTemporary(tab.terminal.connectionId)
+        this.options.windows?.close(tab.id)
+        this.gitDrafts.delete(tab.id)
         removeToolTab(project, tab.id)
+      } else if (!tab.resource && (action.type === 'pop-out' || action.type === 'return')) {
+        if (tab.kind === 'new' || tab.kind === 'browser') throw new Error('This tab cannot open in its own window')
+        if (action.type === 'pop-out') this.popOutTool(project, tab)
+        else {
+          if (tab.kind === 'git' && this.detachedTool(tab) && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
+          this.dockTool(project, tab, !windowTab)
+        }
       } else if (tab.resource) {
         const { browser } = this.resource(tab.resource)
         if (action.type === 'pop-out') browser.popOutPage(tab.pageId!)
@@ -545,7 +680,8 @@ export class ProjectToolService {
     return this.state()
   }
   private readonly fileWatchers = new FileWatchers(id => {
-    const owner = this.options.owner()
+    const profileId = [...this.projects.values()].find(project => project.tabs.some(tab => tab.id === id))?.profileId
+    const owner = profileId ? this.renderWindow(profileId, id) : this.options.owner()
     if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:file-changed', id)
   })
   /** The file behind a File tab, for the read, watch and reveal requests of its panel. */
@@ -557,7 +693,9 @@ export class ProjectToolService {
   /** What a File tab is watched for, or null. */
   watchedFile(id: string): string | null { return this.fileWatchers.watched(id) }
   /** Watch a File tab's file while its panel shows it; `path` null stops watching. */
-  watchFile(profileId: string, id: string, path: string | null): void {
+  watchFile(profileId: string, id: string, path: string | null, senderId?: number): void {
+    // Only the renderer that shows the tab now changes its watch: a late start or stop from the window it left is ignored.
+    if (senderId !== undefined && this.projects.get(profileId)?.tabs.some(tab => tab.id === id) && !this.rendersTab(profileId, id, senderId)) return
     if (path === null || this.stopping) { this.fileWatchers.unwatch(id); return }
     this.fileTab(profileId, id)
     this.fileWatchers.watch(id, path)
@@ -566,7 +704,7 @@ export class ProjectToolService {
    * Show a file in the panel: its open tab when it has one, otherwise a new workspace tab. `file.root` comes from the main
    * process, never from a renderer. A new location moves an open tab to that line.
    */
-  openFile(profileId: string, file: ToolFile): ToolsState {
+  openFile(profileId: string, file: ToolFile): ToolsState & { windowed?: boolean } {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
     const path = normalizeRelativePath(file.path)
@@ -585,6 +723,8 @@ export class ProjectToolService {
       else delete shown.column
       shown.jump = (shown.jump ?? 0) + 1
     }
+    // A file open in its own window moves to the new line there.
+    if (this.detachedTool(tab) && this.options.windows?.focus(tab.id)) { this.save(); return { ...this.state(), windowed: true } }
     project.activeId = tab.id
     project.visible = true
     this.groups.get(profileId)?.browser.setBounds(null)
@@ -600,7 +740,8 @@ export class ProjectToolService {
     let services = this.terminalServices.get(profileId)
     if (!services) {
       const directory = this.terminalDataDirectory(profileId)
-      services = new MyTerminalServices(directory, this.options.owner)
+      // Dialogs a terminal opens (host keys, SFTP, backups) appear over the window that shows it.
+      services = new MyTerminalServices(directory, (id?: string) => id ? this.renderWindow(profileId, id) : this.options.owner())
       this.terminalServices.set(profileId, services)
     }
     return services
@@ -612,16 +753,21 @@ export class ProjectToolService {
     return this.projects.get(profileId)?.tabs.find(tab => tab.id === id && isTerminalKind(tab.kind))
       ?? (this.splits.get(id)?.profileId === profileId ? this.splits.get(id)?.tab : undefined)
   }
-  async terminalFeature(profileId: string, method: string, args: unknown[]): Promise<unknown> {
+  async terminalFeature(profileId: string, method: string, args: unknown[], windowTabId?: string, parent?: BrowserWindow | null): Promise<unknown> {
+    if (windowTabId !== undefined && !this.detachedTool(this.projects.get(profileId)?.tabs.find(tab => tab.id === windowTabId))) throw new Error('Terminal does not belong to this window')
     if (method === 'sessions:connectTemporary') {
+      if (windowTabId !== undefined) throw new Error('Open new connections from the panel')
       const service = this.myTerminal(profileId), config = service.createTemporary(args[0])
       try { return await this.action(profileId, { type: 'add', kind: 'ssh', terminal: config, ...(typeof args[1] === 'string' ? { replaceId: args[1] } : {}) }) }
       catch (error) { if (!this.projects.get(profileId)?.tabs.some(tab => tab.terminal?.connectionId === config.connectionId)) service.forgetTemporary(config.connectionId!); throw error }
     }
     return this.myTerminal(profileId).invoke(method, args, id => {
       const tab = this.terminalTab(profileId, id)
-      return Boolean(tab && this.canAccess(tab, this.foreground(profileId), profileId))
-    })
+      if (!tab) return false
+      const root = this.rootTabId(profileId, id)
+      if (windowTabId !== undefined) return root === windowTabId
+      return this.canAccess(tab, this.foreground(profileId), profileId) && !this.detachedTool(this.projects.get(profileId)?.tabs.find(entry => entry.id === root))
+    }, parent ?? null)
   }
   terminalDrop(profileId: string, paths: string[]): void { this.myTerminal(profileId).authorizeDrop(paths) }
   private closeSplit(profileId: string, parentId: string): void {
@@ -704,7 +850,7 @@ export class ProjectToolService {
           void this.startTerminal(profileId, id).catch(this.options.error)
         } })
         const lifecycle = { profileId, retry, bell: createBellNotifier({
-          focused: () => this.options.owner()?.isFocused() ?? false,
+          focused: () => this.renderWindow(profileId, id)?.isFocused() ?? false,
           label: () => { const current = this.terminalTab(profileId, id); return current?.label || current?.title || 'Terminal' },
           notify: (title, body) => { void this.terminalServices.get(profileId)?.invoke('notify:send', [title, body], () => false).catch(this.options.error) },
         }) }
@@ -721,11 +867,22 @@ export class ProjectToolService {
     if (this.stopping || !this.options.project(profileId)) throw new Error('Workspace no longer exists')
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid terminal request')
     const value = request as Record<string, unknown>, project = this.project(profileId)
-    const owner = actor ? actor.ownerId : project.ownerId
+    const windowTabId = actor?.windowTabId
+    const windowTab = windowTabId !== undefined ? project.tabs.find(tab => tab.id === windowTabId) : undefined
+    if (windowTabId !== undefined) {
+      // A tab's own window reaches that terminal and its split pane only, whichever session is in front.
+      if (!this.detachedTool(windowTab) || typeof value.id !== 'string' || this.rootTabId(profileId, value.id) !== windowTabId
+        || ['list', 'create', 'broadcast'].includes(String(value.action))) throw new Error('Terminal does not belong to this window')
+    } else if (!actor && typeof value.id === 'string' && this.detachedTool(project.tabs.find(tab => tab.id === this.rootTabId(profileId, value.id as string)))) {
+      // The main window's view of a terminal that moved to its own window: a late fit is a no-op, anything else is refused.
+      if (value.action === 'resize') return { ok: true }
+      throw new Error(DETACHED_TAB_MESSAGE)
+    }
+    const owner = windowTab ? windowTab.ownerId : actor ? actor.ownerId : project.ownerId
     // Retained terminal components keep their buffers and sizes across panel switches.
-    const layoutResize = !actor && value.action === 'resize'
+    const layoutResize = (!actor || windowTab !== undefined) && value.action === 'resize'
     const backgroundRead = (!actor && value.action === 'read') || layoutResize
-    const allowed = (tab: ToolTab): boolean => backgroundRead || (tab.ownerId ? tab.ownerId === owner
+    const allowed = (tab: ToolTab): boolean => windowTab !== undefined || backgroundRead || (tab.ownerId ? tab.ownerId === owner
       : !actor || (actor.workspaceAccess ?? (owner !== undefined && owner === this.foreground(profileId))))
     if (this.releasing.has(owner ?? '')) throw new Error('Session tools are closing')
     if (value.action === 'list') return [...project.tabs.filter(tab => isTerminalKind(tab.kind) && allowed(tab)), ...[...this.splits.values()].filter(child => child.profileId === profileId && allowed(child.tab)).map(child => ({ ...child.tab, parentId: child.parentId }))].map(tab => {
@@ -751,7 +908,8 @@ export class ProjectToolService {
       if (!project.broadcast || !project.visible || this.shownProject !== profileId || project.activeId !== tab.id) throw new Error('Broadcast is not active for this terminal')
       if (typeof value.text !== 'string' || value.text.length > 65536) throw new Error('Input must be at most 64 KiB')
       const targets = project.tabs.filter(target => {
-        if (target.ownerId !== tab.ownerId || !isTerminalKind(target.kind)) return false
+        // A terminal in its own window is not typed into from the panel.
+        if (target.ownerId !== tab.ownerId || !isTerminalKind(target.kind) || this.detachedTool(target)) return false
         try { return this.terminals.read(profileId, target.id).status === 'running' } catch { return false }
       }).map(target => ({ channelId: target.id, isLocal: target.kind !== 'ssh' }))
       const write = (id: string, text: string): void => this.terminals.write(profileId, id, text)
@@ -903,10 +1061,13 @@ export class ProjectToolService {
         } finally { this.suspendingPages.delete(tab.id) }
       }
       for (const tab of [...project.tabs].filter(tab => tab.ownerId === owner)) {
+        // The session's tab windows close with it; a kept tab is docked again for when the session comes back.
+        if (this.detachedTool(tab)) { this.options.windows?.close(tab.id); delete tab.detached; this.fileWatchers.unwatch(tab.id) }
         this.closeSplit(profileId, tab.id)
         this.closeTerminal(profileId, tab.id)
         if (!unload || tab.kind === 'new' || tab.terminal?.temporary) {
           if (tab.terminal?.temporary && tab.terminal.connectionId) this.terminalServices.get(profileId)?.forgetTemporary(tab.terminal.connectionId)
+          this.gitDrafts.delete(tab.id)
           removeToolTab(project, tab.id)
         }
       }
@@ -941,7 +1102,7 @@ export class ProjectToolService {
   async removeProject(id: string): Promise<void> {
     // Revoke pending starts before the first await; helper setup can complete during bridge shutdown.
     const terminalIds = [...(this.projects.get(id)?.tabs ?? []), ...[...this.splits.values()].filter(child => child.profileId === id).map(child => child.tab)].map(tab => tab.id)
-    for (const tab of this.projects.get(id)?.tabs ?? []) this.fileWatchers.unwatch(tab.id)
+    for (const tab of this.projects.get(id)?.tabs ?? []) { this.fileWatchers.unwatch(tab.id); this.options.windows?.close(tab.id); this.gitDrafts.delete(tab.id) }
     this.projects.delete(id)
     this.removedProjects.add(id)
     for (const [key, child] of this.splits) if (child.profileId === id) this.splits.delete(key)
@@ -964,6 +1125,7 @@ export class ProjectToolService {
   }
   async dispose(): Promise<void> {
     this.stopping = true
+    for (const project of this.projects.values()) for (const tab of project.tabs) if (this.detachedTool(tab)) this.options.windows?.close(tab.id)
     this.fileWatchers.stop()
     for (const lifecycle of this.terminalLifecycles.values()) lifecycle.retry.dispose()
     this.terminalLifecycles.clear()

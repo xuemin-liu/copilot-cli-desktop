@@ -43,6 +43,16 @@ export interface CopilotDesktopBridge {
   myTerminal(profileId: string, method: string, args: unknown[]): Promise<unknown>
   myTerminalDrop(profileId: string): Promise<string[]>
   onToolsChanged(listener: (state: import('../main/tool-tabs.js').ToolsState) => void): () => void
+  /** In a window that shows one tool tab: that tab and what its panel needs; null in any other window. */
+  toolWindowState(): Promise<import('./tool-window-state.js').ToolWindowState | null>
+  onToolWindowChanged(listener: (state: import('./tool-window-state.js').ToolWindowState) => void): () => void
+  onToolWindowNotice(listener: (message: string) => void): () => void
+  /** Main asks a Git tab's window for its drafts before the window closes; answer with toolWindowFlushed. */
+  onToolWindowFlush(listener: (requestId: string) => void): () => void
+  toolWindowFlushed(requestId: string): Promise<void>
+  /** Keep a Git tab's commit message drafts (by repository) in main, so a move between windows keeps them. */
+  gitDrafts(profileId: string, tabId: string, drafts: Record<string, string>): Promise<void>
+  gitDraftsRead(profileId: string, tabId: string): Promise<Record<string, string> | null>
   showBrowserInMain(tabId: string): Promise<void>
   browserOpen(tabId: string): Promise<BrowserDebugState>
   browserState(tabId: string): Promise<BrowserDebugState>

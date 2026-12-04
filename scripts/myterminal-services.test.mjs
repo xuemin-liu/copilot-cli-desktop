@@ -168,3 +168,33 @@ test('background logging uses the original MyTerminal ANSI cleanup for OSC, CSI 
     assert.equal(await readFile(started.filePath, 'utf8'), 'plainred\n')
   } finally { await f.close() }
 })
+
+test('dialogs open over the window that asked, and host-key prompts over the window showing that terminal', async () => {
+  const { createRequire } = await import('node:module')
+  const { mkdtemp } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const require = createRequire(import.meta.url)
+  const Services = require('../vendor/myterminal/services.cjs')
+  const window = name => ({ name, isDestroyed: () => false })
+  const main = window('main'), detached = window('detached')
+  const parents = []
+  const record = kind => async (...args) => { parents.push([kind, args.length === 2 ? args[0]?.name ?? null : 'none']); return kind === 'message' ? { response: 0 } : { canceled: true } }
+  const data = {}
+  class Store { constructor() { this.path = 'store.json' } get(key, fallback) { return data[key] ?? fallback } set(key, value) { data[key] = value } delete(key) { delete data[key] } }
+  const electron = { dialog: { showOpenDialog: record('open'), showSaveDialog: record('save'), showMessageBox: record('message') },
+    safeStorage: { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(value), decryptString: value => value.toString() } }
+  const owners = []
+  const service = new Services(await mkdtemp(join(tmpdir(), 'myterminal-parent-')), id => { owners.push(id); return id === 'term' ? detached : main }, { Store, electron })
+  try {
+    await service.invoke('dialog:openFile', [{}], () => true, detached)
+    await service.invoke('backup:export', [{ includeCredentials: false }], () => true, detached)
+    await service.invoke('dialog:saveFile', [{}], () => true)
+    assert.deepEqual(parents, [['open', 'detached'], ['save', 'detached'], ['save', 'main']])
+    // Host keys: the prompt for terminal "term" goes over the window that shows it, whatever window asked last.
+    parents.length = 0
+    const accepted = await new Promise(resolve => service.verifier('example.test', 22, new AbortController().signal, 'term')(Buffer.from('key'), resolve))
+    assert.equal(accepted, false)
+    assert.deepEqual(parents, [['message', 'detached']])
+    assert.ok(owners.includes('term'))
+  } finally { await service.dispose() }
+})

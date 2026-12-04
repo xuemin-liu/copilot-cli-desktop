@@ -5,6 +5,23 @@ export type ToolTabKind = 'new' | 'browser' | 'git' | 'file' | TerminalKind
  * `line` and `column` are where the last click pointed, and `jump` counts those clicks so the same line can be shown again. */
 export interface ToolFile { root: string; path: string; line?: number; column?: number; jump?: number }
 export interface TerminalConfig { name?: string; host?: string; username?: string; port?: number; identityFile?: string; distro?: string; connectionId?: string; temporary?: boolean; transport?: 'native' | 'managed' }
+/** Main's refusal of a request for a tab that is now shown in another window. */
+export const DETACHED_TAB_MESSAGE = 'This tab is open in its own window'
+export const GIT_BUSY_MESSAGE = 'Wait for the Git operation to finish'
+/** Commit message drafts of a Git tab, by repository: bounded so a supported draft is never cut. */
+export const GIT_DRAFT_LIMITS = { keys: 64, keyLength: 4_096, valueLength: 100_000 } as const
+export function validGitDrafts(value: unknown): Record<string, string> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const entries = Object.entries(value as Record<string, unknown>)
+  if (entries.length > GIT_DRAFT_LIMITS.keys) return null
+  // No prototype: a repository key can never reach Object's own properties.
+  const drafts: Record<string, string> = Object.create(null) as Record<string, string>
+  for (const [key, text] of entries) {
+    if (key.length > GIT_DRAFT_LIMITS.keyLength || typeof text !== 'string' || text.length > GIT_DRAFT_LIMITS.valueLength) return null
+    drafts[key] = text
+  }
+  return drafts
+}
 export const isTerminalKind = (kind: string): kind is TerminalKind => ['local', 'wsl', 'ssh'].includes(kind)
 export interface ToolTab {
   id: string

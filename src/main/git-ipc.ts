@@ -21,6 +21,8 @@ export interface GitIpcDeps {
   /** Throws unless the frame is the app shell and no exclusive operation (migration) is running. */
   assertTrustedSender(event: GitIpcEvent): void
   isMainWindowSender(event: GitIpcEvent): boolean
+  /** A window other than the main one that shows a Git tab of this workspace, and only of this one. */
+  isGitWindowSender?(event: GitIpcEvent, profileId: string): boolean
   /** The turn checkpoint store, or null when the feature is off or Git is unavailable. */
   checkpoints?(): Promise<CheckpointStore | null>
 }
@@ -93,9 +95,12 @@ function boundedInteger(value: unknown, label: string, min: number, max: number)
 
 export function registerGitIpc(deps: GitIpcDeps): void {
   const watched = new Set<number>()
-  const guard = (event: GitIpcEvent): GitService => {
+  const guard = (event: GitIpcEvent, profileId: unknown): GitService => {
     deps.assertTrustedSender(event)
-    if (!deps.isMainWindowSender(event)) throw new Error('The Git panel is only available in the main window')
+    // Every request names its workspace: a Git tab's own window reaches that workspace only.
+    if (!deps.isMainWindowSender(event) && !(typeof profileId === 'string' && PROFILE_ID.test(profileId) && deps.isGitWindowSender?.(event, profileId))) {
+      throw new Error('The Git panel is only available in the main window')
+    }
     const service = deps.service()
     if (!service) throw new Error('The Git panel is not available while the app is closing')
     return service
@@ -112,7 +117,7 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     event.sender.on('destroyed', () => { release(); watched.delete(id) })
   }
   const handle = (channel: string, run: (service: GitService, event: GitIpcEvent, ...args: unknown[]) => unknown): void => {
-    deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => run(guard(event), event, ...args))
+    deps.ipcMain.handle(channel, (event: GitIpcEvent, ...args: unknown[]) => run(guard(event, args[0]), event, ...args))
   }
 
   handle('desktop:git-open', (service, event, profileId: unknown) => {

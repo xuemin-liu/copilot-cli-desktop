@@ -6,7 +6,7 @@ import type { GitService } from './git-service.js'
 
 type Handler = (event: GitIpcEvent, ...args: unknown[]) => unknown
 
-function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: boolean } = {}) {
+function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: boolean; gitWindow?: { id: number; profileId: string } } = {}) {
   const handlers = new Map<string, Handler>()
   const calls: Array<[string, ...unknown[]]> = []
   const record = (name: string) => (...args: unknown[]): unknown => { calls.push([name, ...args]); return { name } }
@@ -24,6 +24,7 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
     service: () => service,
     assertTrustedSender: () => { if (options.untrusted) throw new Error('untrusted') },
     isMainWindowSender: event => event.sender.id === (options.mainWindowId ?? 1),
+    ...(options.gitWindow ? { isGitWindowSender: (event: GitIpcEvent, profileId: string) => event.sender.id === options.gitWindow!.id && profileId === options.gitWindow!.profileId } : {}),
   })
   const listeners = new Map<string, Array<() => void>>()
   const sender = (id = 1): GitIpcEvent => ({ sender: { id, on: (name, listener) => { listeners.set(name, [...(listeners.get(name) ?? []), listener]) } } })
@@ -335,4 +336,19 @@ test('the Turns channels read the checkpoint store for the repository the servic
   store = null
   assert.deepEqual(await call('desktop:git-turns', PROFILE, 'repo-1'), { available: false, turns: [] })
   await assert.rejects(() => call('desktop:git-turn-diff', PROFILE, 'repo-1', session, 1, 'a.txt'), /not available/)
+})
+
+test('a Git tab in its own window reaches its own workspace, on every request, and no other', async () => {
+  const other = 'fedcba9876543210'
+  const { call, sender, calls } = setup({ gitWindow: { id: 7, profileId: PROFILE } })
+  await call('desktop:git-open', sender(7), PROFILE)
+  await call('desktop:git-status', sender(7), PROFILE, 'repo-1')
+  assert.deepEqual(calls.map(([name]) => name), ['subscribe', 'getStatus'])
+  await assert.rejects(async () => call('desktop:git-open', sender(7), other), /only available in the main window/)
+  await assert.rejects(async () => call('desktop:git-status', sender(7), other, 'repo-1'), /only available in the main window/)
+  await assert.rejects(async () => call('desktop:git-commit', sender(7), other, 'repo-1', 'message', 1, null, null), /only available in the main window/)
+  await assert.rejects(async () => call('desktop:git-status', sender(8), PROFILE, 'repo-1'), /only available in the main window/, 'another window is refused')
+  await assert.rejects(async () => call('desktop:git-status', sender(7), 'not-a-profile', 'repo-1'), /only available in the main window/)
+  await call('desktop:git-status', sender(1), other, 'repo-1')
+  assert.equal(calls.length, 3, 'the main window still reaches every workspace')
 })

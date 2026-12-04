@@ -2,6 +2,7 @@ import type { Terminal } from '@xterm/xterm'
 import type { TerminalSnapshot } from '../main/tool-terminal.js'
 import { isMac, isWindows } from './platform.js'
 import { projectTerminal } from '../../vendor/myterminal/project-store.mjs'
+import { DETACHED_TAB_MESSAGE } from '../main/tool-tabs.js'
 
 export type Snapshot = Omit<TerminalSnapshot, 'status'> & { status: TerminalSnapshot['status'] | 'disconnected'; reconnectCountdown?: number | null; reconnectExhausted?: boolean }
 type Listener = (id: string, value: string) => void
@@ -33,7 +34,11 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
   const children = new Map<string, { cursor: number; generation: string; status: string; initialized: boolean }>()
   const listeners = { data: new Set<Listener>(), close: new Set<Listener>(), error: new Set<Listener>(), ready: new Set<Listener>() }
   const call = (request: Record<string, unknown>, channel = id): Promise<unknown> => window.copilotDesktop.toolTerminal(profileId, { ...request, id: channel })
-  const report = (error: unknown): void => { if (!stopped) failed(error instanceof Error ? error.message : String(error)) }
+  const report = (error: unknown): void => {
+    const message = error instanceof Error ? error.message : String(error)
+    // The tab just moved to its own window (or back): this view is about to go, so its refused reads are not errors.
+    if (!stopped && !message.includes(DETACHED_TAB_MESSAGE)) failed(message)
+  }
   const subscribe = (event: keyof typeof listeners) => (listener: Listener) => { listeners[event].add(listener); return () => listeners[event].delete(listener) }
   const emit = (event: keyof typeof listeners, value = '', channel = id): void => { for (const listener of listeners[event]) listener(channel, value) }
   const connect = async (): Promise<{ error?: string }> => {
@@ -135,7 +140,7 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
     if (!active && request.action !== 'resize') return
     const requestEpoch = epoch
     void call(request, channel).catch(error => {
-      if (!active || requestEpoch !== epoch) return
+      if (!active || requestEpoch !== epoch || stopped || String(error).includes(DETACHED_TAB_MESSAGE)) return
       if (channel === id) report(error)
       else if (children.has(channel)) emit('error', String(error), channel)
     })

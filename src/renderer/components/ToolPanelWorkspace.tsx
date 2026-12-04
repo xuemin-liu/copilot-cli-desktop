@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopState } from '../../main/types.js'
-import type { ProjectTools, ToolsAction, ToolsState, ToolTabKind } from '../../main/tool-tabs.js'
+import type { ProjectTools, ToolsAction, ToolsState, ToolTab, ToolTabKind } from '../../main/tool-tabs.js'
 import { dockedReorder, isTerminalKind, panelTabs } from '../../main/tool-tabs.js'
 import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { resolveToolPanelPromptTarget } from '../peek-state.js'
@@ -15,6 +15,9 @@ import { tabShortcutOwner } from '../tab-shortcuts.js'
 import { ToolTerminalPanel } from './ToolTerminalPanel.js'
 import { projectTerminal, WorkspaceTabBar } from '../../../vendor/myterminal/desktop-renderer.mjs'
 import { MyTerminalConnections } from './MyTerminalConnections.js'
+import { canOpenToolWindow } from '../tool-window-state.js'
+import { flushGitDrafts } from '../git-drafts.js'
+import { errorMessage } from '../errors.js'
 
 /** Adding another tool requires an adapter here, not a permanent slot in the layout. */
 export const TOOL_TYPES: readonly { kind: Exclude<ToolTabKind, 'new' | 'file'>; label: string; description: string }[] = [
@@ -30,9 +33,11 @@ interface Props {
   tools: ToolsState
   obscured: boolean
   act(profileId: string, action: ToolsAction): void
+  /** A failure that happens before an action is sent (a Git tab's drafts could not be kept). */
+  reportError?(message: string): void
 }
 
-export function ToolPanelWorkspace({ children, desktop, tools, obscured, act }: Props): JSX.Element {
+export function ToolPanelWorkspace({ children, desktop, tools, obscured, act, reportError }: Props): JSX.Element {
   const project = tools.projects.find(project => project.profileId === desktop.activeProfileId)
   // Do not pass peekTabId here: peeking a temporary reviewer must not resize the right-side panel or force ProjectDock
   // into full-window takeover mode. SessionWorkspace handles narrow widths with its compact switcher.
@@ -44,12 +49,13 @@ export function ToolPanelWorkspace({ children, desktop, tools, obscured, act }: 
       onWidthChange={width => { if (project) act(project.profileId, { type: 'width', width }) }}
       panel={({ takeover }) => <>
         {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId} project={entry} desktop={desktop} tools={tools}
-          visibleMain={main} shown={entry.profileId === desktop.activeProfileId && visible} obscured={obscured} takeover={takeover} act={act} />)}
+          visibleMain={main} shown={entry.profileId === desktop.activeProfileId && visible} obscured={obscured} takeover={takeover} act={act}
+          {...(reportError ? { reportError } : {})} />)}
       </>}>{children}</ProjectDock>
   </div>
 }
 
-function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscured, takeover, act }: Omit<Props, 'children'> & { project: ProjectTools; visibleMain: DesktopState['tabs'][number] | null; shown: boolean; takeover: boolean }): JSX.Element {
+function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscured, takeover, act, reportError }: Omit<Props, 'children'> & { project: ProjectTools; visibleMain: DesktopState['tabs'][number] | null; shown: boolean; takeover: boolean }): JSX.Element {
   const action = (value: ToolsAction): void => act(project.profileId, value)
   const selected = project.tabs.find(tab => tab.id === project.activeId)
   const profile = desktop.profiles.find(profile => profile.id === project.profileId)
@@ -85,6 +91,12 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
     reorderTabs: (from: number, to: number) => { const move = dockedReorder(strip, from, to); if (move) action({ type: 'reorder', ...move }) },
     toggleBroadcast: () => action({ type: 'broadcast', enabled: !project.broadcast }),
   }
+  // Git, File and terminal tabs open in a window of their own, as a browser page can. A Git tab's drafts are kept in main
+  // first, so the window finds the last thing typed.
+  const openInWindow = (tab: ToolTab): void => {
+    void (tab.kind === 'git' ? flushGitDrafts(tab.id) : Promise.resolve())
+      .then(() => action({ type: 'pop-out', id: tab.id }), error => reportError?.(errorMessage(error)))
+  }
   const toolShortcut = (key: string): void => {
     if (key === 't') action({ type: 'add', kind: 'new' })
     else if (project.activeId) action({ type: 'close', id: project.activeId })
@@ -108,7 +120,9 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
     <div className="myterminal-embedded workspace-tabbar-host">
       <WorkspaceTabBar host={{ ...terminalProject, tabState, active: shown, onMenu: setTabMenuOpen,
         saveConnection: async (id: string) => { await window.copilotDesktop.toolsAction(project.profileId, { type: 'save-connection', id, expectedOwnerId: project.ownerId ?? null }); await terminalProject.load() },
-        toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => action({ type: 'promote', id: selected.id })}>Move to workspace</button>}<button type="button" aria-label="New tab" title="New tab" onClick={() => action({ type: 'add', kind: 'new' })}>+</button>
+        toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => action({ type: 'promote', id: selected.id })}>Move to workspace</button>}
+          {selected && !selected.detached && canOpenToolWindow(selected.kind) && <button type="button" aria-label={`Open ${selected.label || selected.title} in new window`} title="Open in new window" onClick={() => openInWindow(selected)}>↗</button>}
+          <button type="button" aria-label="New tab" title="New tab" onClick={() => action({ type: 'add', kind: 'new' })}>+</button>
           <button type="button" aria-label="Hide tabs" title={takeover ? 'Hide tabs and return to CLI' : 'Hide tabs'} onClick={() => action({ type: 'visible', visible: false })}>▥</button></> }} />
     </div>
     {!selected && <div className="tool-empty-panel" role="status">
@@ -136,16 +150,16 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
       const owner = sessions.find(session => view.ownerId && session.browserProfileId === view.ownerId)
       const active = shown && view.tabId !== null && view.tabId === selected?.id
       return <div key={view.key} className="tool-git-host" hidden={!active} role="tabpanel" id={view.tabId ? `tool-content-${view.tabId}` : undefined}>
-        <GitPanel embedded active={active} profileId={project.profileId} folder={profile?.path} selectionKey={view.selectionKey} promptTarget={promptTarget}
+        <GitPanel embedded active={active} profileId={project.profileId} folder={profile?.path} selectionKey={view.selectionKey} promptTarget={promptTarget} toolTabId={view.tabId ?? undefined}
           sessionWorktreePath={owner?.worktree?.path ?? owner?.launchWorktreePath}
           worktreeSessions={sessions.flatMap(tab => tab.worktree ? [{ path: tab.worktree.path, title: tab.title }] : [])}
           onClose={() => { if (view.tabId) action({ type: 'close', id: view.tabId }) }} />
       </div>
     })}
-    {project.tabs.filter(tab => tab.kind === 'file').map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-file-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
+    {project.tabs.filter(tab => tab.kind === 'file' && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-file-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <FilePanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} onClose={() => action({ type: 'close', id: tab.id })} />
     </div>)}
-    {project.tabs.filter(tab => isTerminalKind(tab.kind)).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-terminal-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
+    {project.tabs.filter(tab => isTerminalKind(tab.kind) && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-terminal-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <ToolTerminalPanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} promptTargetId={prompt?.id ?? null} />
     </div>)}
   </aside>
@@ -202,8 +216,11 @@ function ToolLauncher({ tabId, profileId, general, recent, shown, action }: {
 
 interface GitToolView { key: string; tabId: string | null; ownerId: string | undefined; selectionKey: string }
 function reconcileGitViews(previous: GitToolView[], project: ProjectTools, sessions: DesktopState['tabs']): GitToolView[] {
-  const tabs = project.tabs.filter(tab => tab.kind === 'git')
+  // A Git tab in its own window is shown there: its view here goes entirely, and with it its subscription.
+  const windowed = new Set(project.tabs.filter(tab => tab.kind === 'git' && tab.detached).map(tab => tab.id))
+  const tabs = project.tabs.filter(tab => tab.kind === 'git' && !tab.detached)
   const views = previous.flatMap(view => {
+    if (view.tabId !== null && windowed.has(view.tabId)) return []
     const tab = tabs.find(tab => tab.id === view.tabId)
     if (tab) return [view.ownerId === tab.ownerId ? view : { ...view, ownerId: tab.ownerId }]
     if (view.ownerId && !sessions.some(session => session.browserProfileId === view.ownerId)) return []
