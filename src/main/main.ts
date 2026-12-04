@@ -4412,26 +4412,37 @@ function abortDesktopSend(tabId: string, deliveryId: string): void {
   broadcastState()
 }
 
-/** Whether the session's own log has a prompt whose first line is `nonceLine`: the CLI received it, answered or not. */
-async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Promise<boolean> {
-  if (!isValidSessionId(sessionId) || !nonceLine) return false
+/**
+ * What the session's own log says about the prompt whose first line is `nonceLine`: whether the CLI received it,
+ * answered or not, and whether its final answer carried the done marker.
+ */
+async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Promise<{ recorded: boolean; done: boolean }> {
+  const none = { recorded: false, done: false }
+  if (!isValidSessionId(sessionId) || !nonceLine) return none
   let text: string
-  try { text = await readFile(join(copilotSessionRoot(process.env), sessionId, 'events.jsonl'), 'utf8') } catch { return false }
+  try { text = await readFile(join(copilotSessionRoot(process.env), sessionId, 'events.jsonl'), 'utf8') } catch { return none }
+  let interaction: string | null = null, recorded = false, final: string | null = null
   for (const line of text.split('\n')) {
-    if (!line.includes('"user.message"')) continue
+    if (!line.includes('"user.message"') && !(recorded && line.includes('"assistant.message"'))) continue
     try {
-      const record = JSON.parse(line) as { type?: unknown; data?: { content?: unknown } }
-      if (record.type === 'user.message' && typeof record.data?.content === 'string' && promptFirstLine(record.data.content) === nonceLine) return true
+      const record = JSON.parse(line) as { type?: unknown; data?: { content?: unknown; interactionId?: unknown; phase?: unknown } }
+      const data = record.data
+      if (record.type === 'user.message' && typeof data?.content === 'string' && promptFirstLine(data.content) === nonceLine) {
+        recorded = true; interaction = typeof data.interactionId === 'string' ? data.interactionId : null; final = null
+      } else if (record.type === 'assistant.message' && interaction !== null && data?.interactionId === interaction
+        && data.phase === 'final_answer' && typeof data.content === 'string') final = data.content
     } catch { /* a partial last line */ }
   }
-  return false
+  return { recorded, done: markerInFinal(final) }
 }
 
 /** The session recorded a desktop send's prompt: a scheduled one counts towards its schedule from now on. */
 function desktopSendRecorded(tabId: string, content: string): void {
   const run = desktopSendTurns.get(tabId)
   if (run?.kind !== 'schedule' || !run.occurrenceId || promptFirstLine(content) !== run.nonceLine) return
-  try { workflowSchedules()?.recorded(run.occurrenceId) } catch { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.' }
+  // A failed write here is not fatal: settling the answer, or discarding the handoff (which reads the session's log),
+  // counts the prompt instead.
+  try { workflowSchedules()?.recorded(run.occurrenceId) } catch { /* counted when it settles */ }
 }
 
 /** A prompt of the person's own arrived while a desktop send was being answered: what follows is theirs. */
@@ -4478,7 +4489,19 @@ function settleDesktopSend(tabId: string, turn: CompletedTurn | null, bindingPen
   if (!journal || !turn || !matched || !same || journal.get(run.deliveryId)?.state !== 'submitted') { settleDesktopSendLost(tabId, run); return }
   // A schedule's outcome, done marker included, is saved before the journal acknowledges the answer: a crash between the
   // two leaves an uncertain row for the person, never an answered one whose marker was lost.
-  if (run.kind === 'schedule' && run.occurrenceId) workflowSchedules()?.settle(run.occurrenceId, turn.end === 'final' ? 'answered' : 'skipped', turn.end === 'final' && markerInFinal(turn.finalMessage), true)
+  // If that write fails, the handoff becomes uncertain instead: discarding it reads the answer, marker included, from the
+  // session's log.
+  if (run.kind === 'schedule' && run.occurrenceId) {
+    try {
+      const store = workflowSchedules()
+      if (!store) throw new Error('Scheduled prompts are unavailable')
+      store.settle(run.occurrenceId, turn.end === 'final' ? 'answered' : 'skipped', turn.end === 'final' && markerInFinal(turn.finalMessage), true)
+    } catch {
+      journal.uncertain(run.deliveryId)
+      broadcastState()
+      return
+    }
+  }
   if (turn.end === 'abort') { journal.uncertain(run.deliveryId); journal.discard(run.deliveryId) }
   else journal.answered(run.deliveryId)
   if (run.kind === 'keep-going') {
@@ -11410,15 +11433,19 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
   if (action === 'discard' && desktopSend && target) {
     const ref = parseScheduleScope(target.scope)
     // A prompt the CLI recorded while Desktop was not reading its log (a restart in between) still used its slot.
-    const recorded = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : false
+    const log = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : { recorded: false, done: false }
     const journal = deliveryJournal
     if (!journal) throw new Error('Handoff history is unavailable')
+    // It may have moved on while the log was read: only a handoff still waiting for a decision is discarded.
+    const live = journal.get(id)?.state
+    if (live !== 'queued' && live !== 'uncertain') throw new Error('This handoff is not waiting for a decision.')
     // The occurrence's outcome and count are saved first, in one write: if it fails, or Desktop exits before the journal
     // write below, the handoff stays to be discarded again and the count is not lost. A settled occurrence ignores a repeat.
     if (ref) {
       const store = workflowSchedules()
       if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable. Restart Desktop, then discard it.')
-      try { store.settle(ref.occurrenceId, 'discarded', false, recorded) }
+      // An answer the session gave, done marker included, still ends the schedule the way it asked.
+      try { store.settle(ref.occurrenceId, 'discarded', log.done, log.recorded) }
       catch { throw new Error('The scheduled prompt could not be updated. Try again in a moment.') }
     }
     journal.discard(id)

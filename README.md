@@ -27,8 +27,8 @@ handle, only input/output/resize events.
 - **Keep going** (⟳ in a Copilot session's header) nudges an agent that stops after one item of its task list to
   continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
   nudges; typing in the session turns it off. **Scheduled prompts** send a message of yours to the session at a set
-  time, once or every N minutes, while Desktop runs and the session is idle; a time missed while Desktop was closed
-  waits for you in Needs you. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
+  time, once or every N minutes, while Desktop runs and the session is idle; a one-time prompt more than two minutes
+  late (Desktop was closed or the computer slept) waits for you in Needs you, and a repeat skips missed times. See [keep going](docs/keep-going.md) and [scheduled prompts](docs/scheduled-prompts.md).
 - **Needs you** collects approvals, crashed sessions, and paused review meetings across open projects. Open an item
   to reach its session; seeing it does not dismiss the underlying approval or question.
 - **Export and import your setup** from Settings → Migration: move CLI settings,

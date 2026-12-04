@@ -7913,3 +7913,38 @@ test('a scheduled handoff whose schedule cannot be saved stays to be discarded a
   const schedule=(await h.request('desktop:get-state')).schedules![0]!
   assert.equal(schedule.sent,1);assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
 }))
+
+test('a scheduled answer the schedule cannot save stays uncertain, and discarding it keeps its done marker',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Pull and rerun the failing tests',kind:'every',at:Date.now(),everyMinutes:30,end:{kind:'marker'}})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    await turn('s1',typed('scheduled')[0]!,'All tests pass.\nKEEP-GOING: DONE');await ready()
+    lock.exec('ROLLBACK')
+  }finally{lock.close()}
+  let state=await h.request('desktop:get-state')
+  const row=state.workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'uncertain','the answer is not acknowledged before the schedule saved it')
+  assert.equal(state.schedules![0]!.state,'active')
+  await h.request('desktop:delivery-action',row.id,'discard')
+  state=await h.request('desktop:get-state')
+  assert.equal(state.schedules![0]!.state,'ended');assert.equal(state.schedules![0]!.endReason,'done','the marker in the log ends it')
+}))
+
+test('discarding a scheduled handoff that is still being answered is refused and leaves its schedule alone',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  h.desktopSendTick();h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const row=(await h.request('desktop:get-state')).workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+  assert.equal(row.state,'submitted')
+  await assert.rejects(async()=>h.request('desktop:delivery-action',row.id,'discard'),/not waiting for a decision/)
+  const schedule=(await h.request('desktop:get-state')).schedules![0]!
+  assert.equal(schedule.state,'active');assert.equal(schedule.pending?.state,'begun')
+}))
