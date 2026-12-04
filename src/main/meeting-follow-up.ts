@@ -52,11 +52,15 @@ const ALWAYS_UNPROVEN = /\b(?:unless|until|in\s+case|before|prior\s+to)\b/i
 const CONDITION = /\b(?:if|once|when|whenever|after|as\s+soon\s+as|provided|assuming|unless|until|in\s+case|before|prior\s+to)\b/i
 const CONDITION_GLOBAL = new RegExp(CONDITION.source, 'gi')
 const MET_AT_AGREED_CLOSE = new RegExp(`^\\s*(?:${[
-  String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?reviewers|(?:the|this|that|our)\s+(?:[\w-]+\s+){0,3}?(?:meeting|review|plan))\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|close[sd]?\s+(?:with\s+agreement|as\s+agreed))`,
+  String.raw`(?:it|they|everyone|everybody|all\s+(?:of\s+them|reviewers)|(?:the\s+)?(?:hidden[- ]?)?reviewers|(?:the|this|that|our)\s+(?:(?:first|initial|plan(?:[- ]review)?|hidden[- ]?reviewer)\s+)?meeting|(?:the|this|that|our)\s+(?:first|initial|plan)\s+review|(?:the|this|that)\s+plan)\s+(?:(?:has|have|is|are|was|were)\s+)?(?:agree[sd]?|approve[sd]?|accept(?:s|ed)?|signs?\s+off|signed\s+off|reach(?:es|ed)\s+agreement|close[sd]?\s+(?:with\s+agreement|as\s+agreed))`,
   String.raw`(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)\s+(?:(?:is|are|has\s+been|have\s+been)\s+)?(?:implemented|tested|done|finished|complete|completed|written|passing|pass|green|ready)`,
   String.raw`(?:you(?:['’]ve|\s+have)?\s+)?(?:implemented|tested|finished|done|implementing|testing|finishing)(?:\s+(?:it|them|this|that|(?:the\s+)?(?:change|changes|patch|implementation|code|fix|tests?|work)))?`,
   String.raw`(?:that|this)(?:\s+(?:is|['’]s)\s+done)?`,
 ].join('|')})\\s*[.!?]?$`, 'i')
+/** Verbs that start the post-agreement action step rather than continuing a comma-separated prerequisite list. */
+const IMPERATIVE_WORK = /^(?:(?:please|then|now|also|next|finally|afterwards)\s+)*(?:implement|code|apply|write|edit|update|make|build|test|fix|refactor|prepare|start|open|host|run|hold|begin|launch|set\s+up|kick\s+off|use\s+[/$]|review|address|resolve|handle|one\s+for)\b/i
+/** Trailing git-safety qualifiers on an action clause ("without pushing") that do not negate starting a meeting. */
+const SAFE_TRAILING_WITHOUT = /\s+\bwithout\s+(?:committing|pushing|merging)\b/gi
 const ONE_MEETING = /\b(?:only\s+one\s+meeting|single\s+meeting|one\s+meeting\s+only|no\s+(?:second|other|another|separate|follow[- ]?up|more)\s+meetings?)\b/i
 /** The person keeps the decision for later: nothing in the message authorizes the follow-up now. */
 const FRESH_APPROVAL = new RegExp([
@@ -121,31 +125,40 @@ function sentencesOf(text: string): string[] {
     .filter(Boolean)
 }
 
-function splitActionClauses(segment: string): string[] {
-  const clauses: string[] = []
-  let rest = segment.replace(/^(?:and|or)\s+/i, '').trim()
+interface Clause { text: string; conj: boolean }
+
+function splitActionClauses(segment: string): Clause[] {
+  const clauses: Clause[] = []
+  const leading = /^(?:and|or)\s+/i.exec(segment)
+  let conj = leading !== null
+  let rest = (leading ? segment.slice(leading[0].length) : segment).trim()
   while (rest) {
     const sep = /\s+and\s+/i.exec(rest)
-    if (!sep) { clauses.push(rest); break }
+    if (!sep) { clauses.push({ text: rest, conj }); break }
     const head = rest.slice(0, sep.index).trim()
     // Once a condition begins ("Once it agrees and the release manager approves"), keep its compound conjuncts together.
-    if (CONDITION.test(head)) { clauses.push(rest); break }
-    if (head) clauses.push(head)
+    if (CONDITION.test(head)) { clauses.push({ text: rest, conj }); break }
+    if (head) clauses.push({ text: head, conj })
     rest = rest.slice(sep.index + sep[0].length).trim()
+    conj = true
   }
   return clauses
 }
 
-const clausesOf = (sentence: string): string[] =>
+const clausesOf = (sentence: string): Clause[] =>
   sentence.split(/[,:]|\s(?:but|then)\s/i).flatMap((segment) => splitActionClauses(segment.trim()))
+
+/** Whether every conjunct of a condition predicate is guaranteed by the first meeting's agreed close. */
+function provenPredicate(predicate: string): boolean {
+  const conjuncts = predicate.split(/\s+(?:and|or)\s+/i).map((part) => part.trim()).filter(Boolean)
+  return conjuncts.length > 0 && conjuncts.every((part) => !NEGATION.test(part) && MET_AT_AGREED_CLOSE.test(part))
+}
 
 /** A condition in a clause that the first meeting's agreed close does not prove. */
 function unprovenCondition(clause: string): boolean {
   for (const condition of clause.matchAll(CONDITION_GLOBAL)) {
     if (ALWAYS_UNPROVEN.test(condition[0])) return true
-    const tail = clause.slice(condition.index + condition[0].length)
-    const conjuncts = tail.split(/\s+(?:and|or)\s+/i).map((part) => part.trim()).filter(Boolean)
-    if (conjuncts.length === 0 || conjuncts.some((part) => NEGATION.test(part) || !MET_AT_AGREED_CLOSE.test(part))) return true
+    if (!provenPredicate(clause.slice(condition.index + condition[0].length))) return true
   }
   return false
 }
@@ -174,26 +187,33 @@ export function followUpMeetingRequested(prompt: string | null): boolean {
   let firstRequested = false
   let requested = false
   for (const sentence of sentencesOf(text)) {
-    const conditional = sentence.endsWith('?') || SENTENCE_CONDITION.test(sentence)
+    // Prompt-wide conservatism: any question, sentence-level condition, unproven prerequisite, or non-exempt negation
+    // anywhere in the prompt (including list headings and later sentences) vetoes the follow-up grant.
+    if (sentence.endsWith('?') || SENTENCE_CONDITION.test(sentence)) return false
     const clauses = clausesOf(sentence)
-    const mentionIndex = clauses.findIndex((clause) => MENTION.test(clause))
-    const hasUnproven = clauses.some((other, otherIndex) =>
-      !(mentionIndex !== -1 && otherIndex > mentionIndex && safePostMeetingClause(other)) && unprovenCondition(other))
+    const hasMention = clauses.some(({ text: clause }) => MENTION.test(clause))
+    let inCondition = false
     for (let index = 0; index < clauses.length; index++) {
-      const clause = clauses[index]!
-      const prior = clauses.slice(0, index)
-      const mention = MENTION.exec(clause)
-      if (mention) {
-        const lead = clause.slice(0, mention.index + mention[0].length)
-        const gated = clauses.some((other, otherIndex) =>
-          !(otherIndex > index && safePostMeetingClause(other)) && unprovenCondition(other))
-        const vetoedBefore = prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other) || CLAUSE_HEDGE.test(other))
-        if (conditional || gated || vetoedBefore || CLAUSE_HEDGE.test(clause) || NEGATION.test(lead) || SUBORDINATE.test(lead)) return false
+      const { text: clause, conj } = clauses[index]!
+      if (safePostMeetingClause(clause)) { inCondition = false; continue }
+      const scrubbed = clause.replace(SAFE_TRAILING_WITHOUT, '')
+      if (NEGATION.test(scrubbed) || SUBORDINATE.test(clause) || CLAUSE_HEDGE.test(clause)) return false
+      if (CONDITION.test(clause)) {
+        if (unprovenCondition(clause)) return false
+        // A trailing condition on the meeting clause ("start a follow-up once the change is tested") does not carry forward.
+        inCondition = !MENTION.test(clause)
+      } else if (inCondition) {
+        const startsMeeting = SINGULAR.test(clause) || PLURAL.test(clause)
+        if (!startsMeeting && (conj || !IMPERATIVE_WORK.test(clause))) {
+          if (!provenPredicate(clause)) return false
+          continue
+        }
+        inCondition = false
+      }
+      if (MENTION.test(clause)) {
         if (PLURAL.test(clause) || (firstRequested && SINGULAR.test(clause))) requested = true
-      } else if (!conditional
-        && !prior.some((other) => NEGATION.test(other) || SUBORDINATE.test(other) || CLAUSE_HEDGE.test(other))
-        && !clauses.slice(0, index + 1).some((other) => CONDITION.test(other) || CLAUSE_HEDGE.test(other))
-        && (mentionIndex !== -1 ? !hasUnproven : !clauses.some((other) => CONDITION.test(other) || CLAUSE_HEDGE.test(other)))
+      } else if (!clauses.slice(0, index + 1).some(({ text: prior }) => CONDITION.test(prior))
+        && (hasMention || !clauses.some(({ text: other }) => CONDITION.test(other)))
         && FIRST.some((pattern) => pattern.test(clause))) firstRequested = true
     }
   }
