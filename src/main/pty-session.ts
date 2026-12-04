@@ -5,7 +5,8 @@ import { promisify } from 'node:util'
 import { windowsSystemExecutable } from './resolve-copilot.js'
 import { detectApprovalPrompt, extractSessionId } from './approval-heuristic.js'
 import { copilotSessionRoot } from './session-fork.js'
-import { SessionPermissionMonitor } from './session-permission-monitor.js'
+import { SessionPermissionMonitor, readSessionLogBoundary } from './session-permission-monitor.js'
+import { isValidSessionId } from './session-id.js'
 import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { StoreDiscoveryOptions } from './session-store-discovery.js'
 import type { SessionIdDiscovery } from './agent-cli.js'
@@ -201,6 +202,17 @@ export class PtySession extends EventEmitter {
     this.suspendSessionRecords('binding-kept-changing')
   }
 
+  captureSessionRecordBoundary(sessionId: string | null): ((recordEnd: number) => boolean) | null {
+    if (!sessionId || !isValidSessionId(sessionId)) return null
+    if (sessionId === this.monitoredSession?.sessionId) return this.permissionMonitor?.captureRecordBoundary() ?? null
+    // The routing hint selects a log only. The command must independently prove ownership before using the receipt.
+    const logPath = join(copilotSessionRoot({ ...process.env, ...this.options.env }), sessionId, 'events.jsonl')
+    const boundary = readSessionLogBoundary(logPath)
+    if (!boundary) return null
+    return (recordEnd) => this.monitoredSession?.sessionId === sessionId
+      && this.permissionMonitor?.matchesInitialBoundary(boundary) === true && recordEnd <= boundary.size
+  }
+
   private suspendSessionRecords(reason: string): void {
     this.deliveryRevision++
     this.initialDeliverySessionId = null
@@ -346,9 +358,9 @@ export class PtySession extends EventEmitter {
         this.sessionCwdValue = cwd
         this.emit('session-cwd', cwd)
       },
-      (line, live) => {
+      (line, live, recordEnd) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
-        this.emit('session-record', line, live)
+        this.emit('session-record', line, live, recordEnd)
       },
       replayHistory,
       (reason) => {

@@ -186,7 +186,7 @@ test('rejection diagnostics distinguish history, Desktop turns and idle without 
   reader.expectDesktopPrompt()
   reader.consume(user('PRIVATE desktop prompt', 'desktop'))
   assert.match(reader.startRejection!, /Desktop-generated turn/)
-  assert.match(reader.startRejection!, /follow-up meeting can start from a meeting's agreed close only when the person asked for it in the message that started that meeting; otherwise ask the person/)
+  assert.match(reader.startRejection!, /requested follow-up needs Desktop confirmation during the original meeting's agreed close/)
   assert.equal(reader.diagnostic.currentInteractionId, 'desktop')
   assert.equal(reader.diagnostic.currentDesktop, true)
   reader.consume(record('assistant.turn_end', { turnId: 't', interactionId: 'desktop' }))
