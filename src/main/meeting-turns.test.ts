@@ -13,7 +13,7 @@ test('the final answer is the reply; commentary and tool-call messages before it
   reader.consume(record('assistant.turn_end', { turnId: '1' }))
   reader.consume(assistant({ content: 'Step 2 is racy.', phase: 'final_answer', toolRequests: [] }))
   reader.consume(assistant({ content: '', toolRequests: [] }))
-  assert.deepEqual(reader.finish(), { content: 'Review this', desktop: false, reply: 'Step 2 is racy.', failure: null })
+  assert.deepEqual(reader.finish(), { content: 'Review this', desktop: false, reply: 'Step 2 is racy.', failure: null, end: 'final', nonce: null, interactionId: 'i1', rootTool: false, finalMessage: 'Step 2 is racy.' })
   assert.equal(reader.finish(), null, 'reported once')
 })
 
@@ -65,7 +65,7 @@ test('a model error the activity tracker ignores does not fail the turn, so its 
   reader.consume(record('session.error', { message: 'a transient error during the turn' }))
   reader.consume(answered({ content: 'My full review: step 2 races.', phase: 'final_answer', toolRequests: [] }))
   reader.consume(record('assistant.turn_end', { turnId: '1' }))
-  assert.deepEqual(reader.finish(), { content: '[meeting K7QF · round 1 · from the desktop]', desktop: true, reply: 'My full review: step 2 races.', failure: null })
+  assert.deepEqual(reader.finish(), { content: '[meeting K7QF · round 1 · from the desktop]', desktop: true, reply: 'My full review: step 2 races.', failure: null, end: 'final', nonce: null, interactionId: 'i1', rootTool: false, finalMessage: 'My full review: step 2 races.' })
 
   reader.consume(user('After an answer', 'i2'))
   reader.consume(record('assistant.turn_start', { turnId: '2' }))
@@ -204,4 +204,66 @@ test('rejection diagnostics distinguish history, Desktop turns and idle without 
   reader.consume(user('try to start the meeting again', 'next'))
   assert.equal(reader.startRejection, null)
   assert.doesNotMatch(JSON.stringify(reader.diagnostic), /PRIVATE|try to start/)
+})
+
+test('an exact desktop send matches only its whole nonce line: not a placeholder, a prefix, another nonce or the meeting marker', () => {
+  const nonce = '[Copilot CLI Desktop · keep going · a1b2c3d4e5f6]'
+  const sent = `${nonce}\nContinue with the next unfinished item.`
+  const tries: [string, boolean][] = [
+    [sent, true],
+    [`  ${nonce}  \r\nanything after it`, true],
+    ['[Pasted text #1 +12 lines]', false],
+    ['[Copilot CLI Desktop · keep going · a1b2c3d4e5f6] and more on the same line', false],
+    ['[Copilot CLI Desktop · keep going · ffffffffffff]\nContinue with the next unfinished item.', false],
+    ['[meeting K7QF · round 1 · from the desktop]\nanything', true],
+    ['Continue with the next unfinished item.', false],
+  ]
+  for (const [content, desktop] of tries) {
+    const reader = new MeetingTurnReader()
+    reader.expectExactDesktopPrompt(nonce)
+    assert.equal(reader.consume(user(content))?.desktop, desktop, content)
+    assert.equal(reader.finish()?.nonce, content === sent || content.startsWith('  [') ? nonce : null, `nonce for ${content}`)
+  }
+  const reader = new MeetingTurnReader()
+  reader.expectExactDesktopPrompt(nonce)
+  reader.cancelExpectedDesktopPrompt()
+  assert.equal(reader.consume(user(sent))?.desktop, false, 'a cancelled expectation matches nothing')
+})
+
+test('an interaction reports how it ended, whether the session ran a tool, and its strict final message', () => {
+  const nonce = '[Copilot CLI Desktop · keep going · 000000000001]'
+  const reader = new MeetingTurnReader()
+  reader.expectExactDesktopPrompt(nonce)
+  reader.consume(user(`${nonce}\ncontinue`, 'k1'))
+  reader.consume(record('assistant.turn_start', { turnId: '1' }))
+  reader.consume(record('assistant.message', { interactionId: 'k1', content: 'KEEP-GOING: DONE', toolRequests: [] }))
+  reader.consume(record('tool.execution_start', { toolCallId: 'c', toolName: 'task' }, { agentId: 'child' }))
+  reader.consume(record('assistant.message', { interactionId: 'k1', content: 'Running tests.', toolRequests: [{ id: 't' }] }))
+  reader.consume(record('assistant.turn_end', { turnId: '1' }))
+  let done = reader.finish()!
+  assert.equal(done.end, 'final')
+  assert.equal(done.rootTool, false, 'a subagent tool is not the session\'s own')
+  assert.equal(done.finalMessage, null, 'an earlier tool-free message is not the final one')
+  assert.equal(done.reply, 'KEEP-GOING: DONE', 'the meeting reply keeps its fallback')
+  assert.equal(done.interactionId, 'k1')
+  assert.equal(done.nonce, nonce)
+
+  reader.consume(user('a person prompt', 'p1'))
+  reader.consume(record('tool.execution_start', { toolCallId: 'c', toolName: 'bash' }))
+  reader.consume(record('assistant.message', { interactionId: 'p1', content: 'All done.\nKEEP-GOING: DONE', toolRequests: [] }))
+  done = reader.finish()!
+  assert.deepEqual([done.end, done.rootTool, done.finalMessage, done.nonce, done.desktop], ['final', true, 'All done.\nKEEP-GOING: DONE', null, false])
+
+  reader.consume(user('abort me', 'p2'))
+  reader.consume(record('assistant.turn_start', { turnId: '2' }))
+  reader.consume(record('abort', { reason: 'user' }))
+  assert.equal(reader.finish()?.end, 'abort')
+
+  reader.consume(user('fail me', 'p3'))
+  failedStep(reader, '3')
+  reader.consume(record('session.error', { message: 'rate limited' }))
+  assert.equal(reader.finish()?.end, 'error')
+
+  reader.consume(record('user.message', { content: 'no id' }))
+  assert.equal(reader.finish()?.interactionId, null)
 })
