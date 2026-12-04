@@ -151,6 +151,7 @@ try {
   $meetingJson = $meetingBody | ConvertTo-Json -Compress
   $meetingBytes = [System.Text.Encoding]::UTF8.GetBytes($(if ($meetingJson) { $meetingJson } else { '{}' }))
   $meetingHeaders = @{ Authorization = 'Bearer ' + $meetingControl.token }
+  if ($Command -eq 'start' -and $meetingBody.sessionId) { $meetingHeaders['X-Copilot-Session-Id'] = $meetingBody.sessionId }
   $meetingTimeout = $(if ($Command -eq 'start') { 180 } elseif ($Command -eq 'pr-reviewers' -and ($meetingBody.action -eq 'wait' -or $meetingBody.action -eq 'start' -or $meetingBody.action -eq 'round')) { 90 } else { 30 })
   $meetingResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri ('http://127.0.0.1:' + $meetingControl.port + '/' + $Command) -Headers $meetingHeaders -ContentType 'application/json; charset=utf-8' -Body $meetingBytes -TimeoutSec $meetingTimeout -MaximumRedirection 0
   $meetingResult = [System.Text.Encoding]::UTF8.GetString($meetingResponse.RawContentStream.ToArray()) | ConvertFrom-Json
@@ -279,6 +280,9 @@ fi
 {
   printf 'noproxy = "*"\nsilent\nshow-error\nmax-time = %s\nmax-redirs = 0\n' "$max_time"
   printf 'header = "Authorization: Bearer %s"\n' "$token"
+  if [ "$command" = start ] && [ -n "$COPILOT_AGENT_SESSION_ID" ]; then
+    printf 'header = "X-Copilot-Session-Id: %s"\n' "$(quote "$COPILOT_AGENT_SESSION_ID")"
+  fi
   printf 'url = "http://127.0.0.1:%s/%s"\n' "$port" "$command"
   printf 'form-string = "helper=sh"\n'
   if [ -n "$COPILOT_AGENT_SESSION_ID" ]; then printf 'form-string = "sessionId=%s"\n' "$(quote "$COPILOT_AGENT_SESSION_ID")"; fi
@@ -450,6 +454,7 @@ export interface MeetingStartReceipt {
   agreed: {
     wake: MeetingDelivery
     sessionId: string | null
+    destinationSessionId: string | null
     promptWasOnDisk: ((recordEnd: number) => boolean) | null
   } | null
 }
@@ -482,7 +487,7 @@ export class MeetingControlServer {
     private readonly guest?: GuestEndpoint,
     private readonly onListening?: (port: number) => void,
     private readonly onSeatReceipt?: SeatReceiptHandler,
-    private readonly captureStart?: (tabId: string) => MeetingStartReceipt,
+    private readonly captureStart?: (tabId: string, sessionId?: string) => MeetingStartReceipt,
   ) {}
 
   /** The port, starting the server if no session has yet; an invited guest needs it before its host restarts. */
@@ -534,8 +539,10 @@ export class MeetingControlServer {
         if (!tabId) { send(401, { ok: false, message: 'This session is not known to the desktop. Resume it from the desktop.' }); return }
         const command = (request.url ?? '').slice(1)
         if (request.method !== 'POST' || !(MEETING_COMMANDS as readonly string[]).includes(command)) { send(404, { ok: false, message: 'Unknown meeting command' }); return }
-        // A file or patch in the body can arrive after the conversation moves on.
-        const startReceipt = command === 'start' ? this.captureStart?.(tabId) ?? null : null
+        // The routing hint is available while the file or patch in the body is still arriving.
+        const startSessionId = command === 'start' ? request.headers['x-copilot-session-id'] : undefined
+        if (Array.isArray(startSessionId)) { send(400, { ok: false, message: 'The helper sent conflicting session hints.' }); return }
+        const startReceipt = command === 'start' ? this.captureStart?.(tabId, startSessionId) ?? null : null
         const gone = new AbortController()
         response.once('close', () => { if (!response.writableFinished) gone.abort() })
         void readFields(request).then(async (body) => {
@@ -545,6 +552,10 @@ export class MeetingControlServer {
             return
           }
           const text = (key: string): string => typeof body[key] === 'string' ? body[key] as string : ''
+          if (startSessionId !== undefined && startSessionId !== text('sessionId')) {
+            if (!request.socket.destroyed) send(400, { ok: false, message: 'The helper sent conflicting session hints.' })
+            return
+          }
           const rawWait = body.wait !== undefined ? Number(body.wait) : undefined
           const wait = rawWait !== undefined && Number.isSafeInteger(rawWait) && rawWait >= 1 && rawWait <= 60 ? rawWait : undefined
           const force = body.force === true || body.force === 'true' || body.force === '1'

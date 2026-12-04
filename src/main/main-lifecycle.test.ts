@@ -155,7 +155,7 @@ interface Harness {
   followupReadyFor(tabId:string):boolean
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
     options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
-  captureMeetingStart(tabId: string): MeetingStartReceipt
+  captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
   configureBindingWithoutInventory(tabId: string, rootPid: number, ownedPids: number[]): void
@@ -6145,20 +6145,24 @@ for (const [label, request, outcome] of [
       }
     }
     if (outcome === 'switched') {
-      const receipt = h.captureMeetingStart(hostId)
-      assert.equal(receipt.agreed?.sessionId, hostSessionId)
-      assert.equal(receipt.agreed?.wake.meetingId, meetingId)
       await mkdir(dirname(sessionPath(FORK)), { recursive: true })
       await writeFile(sessionPath(FORK),
         line('session.start', { sessionId: FORK, startTime: '2026-10-29T00:00:00Z' }) +
         line('user.message', { content: 'Start an old meeting.', interactionId: 'resumed-history' }))
       await writeFile(join(dirname(sessionPath(FORK)), 'inuse.7700.lock'), '')
-      const history = await h.meetingCommand(hostId, 'start', FORK, 'Historical request', { startReceipt: receipt })
-      assert.equal(history.ok, false, 'the earlier conversation cannot authorize a start in resumed history')
+      const earlyReceipt = h.captureMeetingStart(hostId, FORK)
+      assert.equal(earlyReceipt.agreed?.sessionId, hostSessionId)
+      assert.equal(earlyReceipt.agreed?.wake.meetingId, meetingId)
+      assert.equal(earlyReceipt.agreed?.destinationSessionId, FORK)
       await appendFile(sessionPath(FORK),
         line('session.resume', { resumeTime: new Date().toISOString() }) +
         line('user.message', { content: 'Start a meeting for this conversation.', interactionId: 'resumed-live' }))
-      const resumed = await h.meetingCommand(hostId, 'start', FORK, 'New meeting in resumed conversation', { startReceipt: receipt })
+      // Both receipts were taken while the tab still monitored the original conversation.
+      const freshReceipt = h.captureMeetingStart(hostId, FORK)
+      const delayed = await h.meetingCommand(hostId, 'start', FORK, 'Earlier request in resumed conversation', { startReceipt: earlyReceipt })
+      assert.equal(delayed.ok, false)
+      assert.match(delayed.message, /no longer current/, 'the destination prompt arrived after the earlier request')
+      const resumed = await h.meetingCommand(hostId, 'start', FORK, 'New meeting in resumed conversation', { startReceipt: freshReceipt })
       assert.equal(resumed.ok, true, resumed.message)
       const state = await h.request('desktop:get-state')
       assert.equal(state.tabs.find(tab => tab.id === hostId)?.lastSessionId, FORK)

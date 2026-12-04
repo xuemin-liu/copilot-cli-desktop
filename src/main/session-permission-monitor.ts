@@ -7,6 +7,16 @@ import { SessionActivityTracker, type SessionActivity } from './session-activity
 const READ_CHUNK_BYTES = 64 * 1024
 const MAX_PENDING_RECORD_BYTES = 8 * 1024 * 1024
 
+interface SessionLogBoundary { size: number; identity: string }
+
+/** Snapshot the existing bytes of a regular session log without reading its contents. */
+export function readSessionLogBoundary(path: string): SessionLogBoundary | null {
+  try {
+    const info = statSync(path)
+    return info.isFile() ? { size: info.size, identity: `${info.dev}:${info.ino}` } : null
+  } catch { return null }
+}
+
 function isMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code
   return code === 'ENOENT' || code === 'ENOTDIR'
@@ -58,12 +68,15 @@ export class SessionPermissionMonitor {
   /** Test whether a complete record was already on disk when a control request arrived. */
   captureRecordBoundary(): ((recordEnd: number) => boolean) | null {
     if (this.stopped || this.fileIdentity === null) return null
-    try {
-      const info = statSync(this.path)
-      if (!info.isFile() || `${info.dev}:${info.ino}` !== this.fileIdentity || info.size < this.offset) return null
-      const revision = this.logRevision
-      return (recordEnd) => !this.stopped && revision === this.logRevision && recordEnd <= info.size
-    } catch { return null }
+    const boundary = readSessionLogBoundary(this.path)
+    if (!boundary || boundary.identity !== this.fileIdentity || boundary.size < this.offset) return null
+    const revision = this.logRevision
+    return (recordEnd) => !this.stopped && revision === this.logRevision && recordEnd <= boundary.size
+  }
+
+  /** A boundary taken before this log was bound still applies if the initial log has been read intact. */
+  matchesInitialBoundary(boundary: SessionLogBoundary): boolean {
+    return !this.stopped && this.logRevision === 0 && this.fileIdentity === boundary.identity && this.offset >= boundary.size
   }
 
   start(): Promise<void> {

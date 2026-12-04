@@ -88,11 +88,14 @@ test('the meeting endpoint captures the start receipt with the authenticated hea
   let headersReceived!: () => void
   const headersCaptured = new Promise<void>(resolve => { headersReceived = resolve })
   let pendingAtCapture = true
+  let routedAtCapture: string | undefined
   let received: MeetingStartReceipt | null | undefined
+  const sessionId = '11111111-1111-4111-8111-111111111111'
   const server = new MeetingControlServer((_tabId, _command, _body, _signal, receipt) => {
     received = receipt
     return { ok: true, message: 'Captured' }
-  }, undefined, undefined, undefined, () => {
+  }, undefined, undefined, undefined, (_tabId, hint) => {
+    routedAtCapture = hint
     headersReceived()
     return { confirmationPending: pendingAtCapture, agreed: null }
   })
@@ -100,7 +103,7 @@ test('the meeting endpoint captures the start receipt with the authenticated hea
   let answer!: (status: number) => void, failed!: (error: Error) => void
   const response = new Promise<number>((resolve, reject) => { answer = resolve; failed = reject })
   const outgoing = request({ host: '127.0.0.1', port: session.port, path: '/start', method: 'POST',
-    headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json' } }, (incoming) => {
+    headers: { authorization: `Bearer ${session.token}`, 'content-type': 'application/json', 'x-copilot-session-id': sessionId } }, (incoming) => {
     incoming.resume()
     incoming.on('end', () => answer(incoming.statusCode ?? 0))
   })
@@ -110,10 +113,17 @@ test('the meeting endpoint captures the start receipt with the authenticated hea
     outgoing.flushHeaders()
     await headersCaptured
     assert.equal(received, undefined, 'the command awaits its body')
+    assert.equal(routedAtCapture, sessionId, 'the routing hint arrives in the headers')
     pendingAtCapture = false
-    outgoing.end(JSON.stringify({ text: 'Review the update' }))
+    outgoing.end(JSON.stringify({ text: 'Review the update', sessionId }))
     assert.equal(await response, 200)
     assert.deepEqual(received, { confirmationPending: true, agreed: null })
+    received = undefined
+    const conflicting = await post(session.port, '/start', {
+      authorization: `Bearer ${session.token}`, 'x-copilot-session-id': sessionId,
+    }, JSON.stringify({ text: 'Review the update', sessionId: 'different-session' }))
+    assert.equal(conflicting.status, 400)
+    assert.equal(received, undefined, 'conflicting hints never reach the command handler')
   } finally {
     outgoing.destroy()
     await server.close()
@@ -152,9 +162,13 @@ test('the helper sends the file and the uncommitted changes, and prints the desk
   const directory = await mkdtemp(join(tmpdir(), 'meeting-helper-'))
   const repo = join(directory, 'repo')
   const calls: Array<{ tabId: string; command: MeetingCommand; request: MeetingRequest }> = []
+  const startSessionHints: Array<string | undefined> = []
   const server = new MeetingControlServer((tabId, command, request) => {
     calls.push({ tabId, command, request })
     return command === 'end' ? { ok: false, message: 'This session does not host an open meeting.' } : { ok: true, message: `Meeting K7QF is open (${command}).` }
+  }, undefined, undefined, undefined, (_tabId, hint) => {
+    startSessionHints.push(hint)
+    return { confirmationPending: false, agreed: null }
   })
   try {
     await mkdir(repo)
@@ -194,6 +208,7 @@ test('the helper sends the file and the uncommitted changes, and prints the desk
     assert.equal(sent.topic, 'login plan')
     assert.equal(sent.text.replace(/\r\n/g, '\n'), '# Plan ✓\n\n1. lock\n')
     assert.equal(sent.sessionId, env.COPILOT_AGENT_SESSION_ID, 'the helper carries CLI-provided routing metadata')
+    assert.deepEqual(startSessionHints, [sent.sessionId], 'the desktop can route a start before it reads the body')
     assert.match(sent.changes!, /\+two ✓/, 'tracked changes, UTF-8 intact')
     assert.match(sent.changes!, /new file\.txt/)
     assert.match(sent.changes!, /\+brand new/, 'untracked files are included as new files')

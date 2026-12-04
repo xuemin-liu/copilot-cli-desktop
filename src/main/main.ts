@@ -7577,19 +7577,21 @@ function queueMeetingCommand<T>(tabId: string, run: () => Promise<T>): Promise<T
 const FOLLOW_UP_CONFIRMATION_PENDING: MeetingResponse = { ok: false, message: 'Desktop is already asking about a follow-up meeting.' }
 const FOLLOW_UP_CONFIRMATION_EXPIRED: MeetingResponse = { ok: false, message: 'The follow-up confirmation is no longer current. Start a new meeting from a new message from the person.' }
 
-function captureMeetingStart(tabId: string): MeetingStartReceipt {
+function captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt {
   const session = managedTabs.get(tabId)?.session
   const wake = meetingOutbox.inTurn(tabId)
+  const destinationSessionId = sessionHint ?? session?.lastSessionId ?? null
   return {
     confirmationPending: followUpConfirmations.isConfirming(tabId),
     agreed: session && wake?.kind === 'agreed'
-      ? { wake, sessionId: session.lastSessionId, promptWasOnDisk: session.captureSessionRecordBoundary() }
+      ? { wake, sessionId: meetingJournalTurns.get(tabId)?.sessionId ?? session.lastSessionId, destinationSessionId,
+        promptWasOnDisk: session.captureSessionRecordBoundary(destinationSessionId) }
       : null,
   }
 }
 
 function handleMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal?: AbortSignal,
-  startReceipt = command === 'start' ? captureMeetingStart(tabId) : null): Promise<MeetingResponse> {
+  startReceipt = command === 'start' ? captureMeetingStart(tabId, request.sessionId) : null): Promise<MeetingResponse> {
   if (command === 'start' && (startReceipt?.confirmationPending || followUpConfirmations.isConfirming(tabId))) {
     return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
   }
@@ -7927,17 +7929,13 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         const rejection = reader.startRejection
         if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
         if (agreedStart) {
-          const switchedSession = request.sessionId !== undefined && request.sessionId !== agreedStart.sessionId
-          if (switchedSession) {
-            // Caller validation verified the new session. Only its own live person turn can start a meeting.
-            if (rejection) return FOLLOW_UP_CONFIRMATION_EXPIRED
-          } else {
-            const promptEnd = reader.activePersonPromptEnd
-            const identifiedTurn = rejection
-              ? meetingOutbox.inTurn(tabId) === agreedStart.wake
-              : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
-            if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
-          }
+          const binding = session.bindingDiagnostic
+          if (binding.kind !== 'bound' || binding.sessionId !== agreedStart.destinationSessionId) return FOLLOW_UP_CONFIRMATION_EXPIRED
+          const promptEnd = reader.activePersonPromptEnd
+          const identifiedTurn = rejection
+            ? binding.sessionId === agreedStart.sessionId && meetingOutbox.inTurn(tabId) === agreedStart.wake
+            : promptEnd !== null && agreedStart.promptWasOnDisk?.(promptEnd)
+          if (!identifiedTurn) return FOLLOW_UP_CONFIRMATION_EXPIRED
         }
         if (rejection) {
           const context = followUpContext(tabId, session)
