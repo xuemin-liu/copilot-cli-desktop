@@ -298,10 +298,12 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
       })
       if (typeof document !== 'undefined') document.addEventListener('visibilitychange', visibilityChanged)
       const received = window.copilotDesktop.toolTerminalHandoffRead?.(profileId, id)
-      if (received) void received.then(frames => {
+      // The receiving xterms must mount with saved scrollback size and clipboard settings before replay.
+      const settings = project?.load().catch(report)
+      const history = received?.then(frames => {
         if (!stopped) for (const frame of frames) handoffs.set(frame.id, frame)
-      }).catch(report).finally(() => { if (!stopped) void poll() })
-      else void poll()
+      }).catch(report)
+      void Promise.all([settings, history]).then(() => { if (!stopped) void poll() })
     },
     stop() { stopped = true; unsubscribeOutput?.(); pendingOutput.clear(); if (timer) clearTimeout(timer); timer = undefined; if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visibilityChanged) },
   }

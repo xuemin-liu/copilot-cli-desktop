@@ -328,11 +328,16 @@ if (!process.versions.electron) {
       // The terminal's display history extends beyond the main process's replay buffer, including for its split.
       const { fixture, listen } = await import('./myterminal-ssh-fixture.mjs')
       const ssh = await fixture()
+      const terminalFeatures = handlers.get('desktop:myterminal')
+      handlers.set('desktop:myterminal', async (event, profile, method, args) => {
+        if (method === 'settings:get' && event.sender !== win.webContents) await delay(650)
+        return terminalFeatures(event, profile, method, args)
+      })
       try {
         const feature = (contents, method, ...args) => run(contents, `window.copilotDesktop.myTerminal(${P}, ${JSON.stringify(method)}, ${JSON.stringify(args)})`)
         const settingsId = 'window-ssh'
         await feature(win.webContents, 'sessions:save', { id: settingsId, name: 'Window fixture', host: '127.0.0.1', port: ssh.port, username: 'tester', password: 'secret', authType: 'password' })
-        await feature(win.webContents, 'settings:set', { defaultScrollback: 25_000 })
+        await feature(win.webContents, 'settings:set', { defaultScrollback: 25_000, osc52ClipboardEnabled: true })
         const root = await ui(`window.copilotDesktop.toolTerminal(${P}, {action:'create',kind:'ssh',config:{transport:'managed',connectionId:'${settingsId}',host:'127.0.0.1'}})`)
         const half = await ui(`window.copilotDesktop.toolTerminal(${P}, {action:'split',id:${JSON.stringify(root.id)}})`)
         const panel = `#tool-content-${root.id}:not([hidden])`
@@ -358,7 +363,7 @@ if (!process.versions.electron) {
         }
         await waitFor(() => ssh.shells === 2, 'both managed SSH streams are open')
         await assertHistory(win.webContents, panel, 'SSH_READY')
-        const progress = Array.from({ length: 5_000 }, (_, index) => '\x1b[0m'.repeat(27) + `WINDOW_ROW_${index}\r\n`).join('')
+        const progress = Array.from({ length: 12_000 }, (_, index) => '\x1b[0m'.repeat(11) + `WINDOW_ROW_${index}\r\n`).join('')
         ssh.broadcast('WINDOW_SCROLL_START\r\n' + progress + 'WINDOW_SCROLL_END\r\n')
         await assertHistory(win.webContents, panel, 'WINDOW_SCROLL_END')
         for (const channel of [root.id, half.id]) {
@@ -386,7 +391,7 @@ if (!process.versions.electron) {
         await assertHistory(win.webContents, panel, 'WINDOW_SCROLL_DELTA')
         result.scrollback = true
         result.tunnelStatus = true
-      } finally { await ssh.close() }
+      } finally { handlers.set('desktop:myterminal', terminalFeatures); await ssh.close() }
       await writeFile(join(directory, 'result.json'), JSON.stringify({ passed: true, ...result }, null, 2))
       console.log('Tool window actual-app check passed:', directory)
     } finally {
