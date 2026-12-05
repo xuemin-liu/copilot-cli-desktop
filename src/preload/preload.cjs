@@ -97,6 +97,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   gitStage: (profileId, repoId, entryIds, generation) => ipcRenderer.invoke('desktop:git-stage', profileId, repoId, entryIds, generation),
   gitUnstage: (profileId, repoId, entryIds, generation) => ipcRenderer.invoke('desktop:git-unstage', profileId, repoId, entryIds, generation),
   gitCommit: (profileId, repoId, message, generation, approvedHooksHash, expected) => ipcRenderer.invoke('desktop:git-commit', profileId, repoId, message, generation, approvedHooksHash ?? null, expected),
+  gitCommitSelected: (profileId, repoId, entryIds, message, generation, approvedHooksHash, expected) => ipcRenderer.invoke('desktop:git-commit-selected', profileId, repoId, entryIds, message, generation, approvedHooksHash ?? null, expected),
   gitSync: (profileId, repoId, operation, remote, expected) => ipcRenderer.invoke('desktop:git-sync', profileId, repoId, operation, remote ?? null, expected ?? null),
   gitHeadCommit: (profileId, repoId) => ipcRenderer.invoke('desktop:git-head-commit', profileId, repoId),
   gitAmend: (profileId, repoId, message, generation, approvedHooksHash, expected) => ipcRenderer.invoke('desktop:git-amend', profileId, repoId, message, generation, approvedHooksHash ?? null, expected),

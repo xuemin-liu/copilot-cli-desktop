@@ -1297,6 +1297,250 @@ shardedTest('a staged rename is listed under both names, so a commit with it is 
   assert.equal(result.ok, true, `${result.reason}: ${result.message}`)
 })
 
+// ---- selected staged commits -----------------------------------------------------------------------------------------------
+
+async function selectCommit(h: Harness, paths: readonly string[]) {
+  const { repoId, status } = await open(h)
+  const current = await status()
+  const expected = { branch: current.summary.branch, headOid: current.summary.headOid }
+  const ids = paths.map(path => {
+    const entry = current.staged.find(candidate => candidate.path === path)
+    assert.ok(entry, 'selected path is staged: ' + path)
+    return entry.id
+  })
+  return {
+    commit: (hash: string | null = null) => h.service.commitSelected(SUBSCRIBER, PROFILE, repoId, ids, 'selected changes', current.generation, hash, expected),
+    status, repoId, expected,
+  }
+}
+
+shardedTest('selected commit takes the exact staged bytes and leaves excluded stages and working edits intact', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { '[a].txt': 'original a\n', 'b.txt': 'original b\n' })
+    writeFileSync(join(project, '[a].txt'), 'staged a\n'); writeFileSync(join(project, 'b.txt'), 'staged b\n')
+    f.plain(project, 'add', '.')
+    writeFileSync(join(project, '[a].txt'), 'working a\n'); writeFileSync(join(project, 'b.txt'), 'working b\n')
+    writeFileSync(join(project, 'untracked.txt'), 'untracked\n')
+  })
+  const attempt = await selectCommit(h, ['[a].txt'])
+  const result = await attempt.commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  assert.equal(result.commit?.hash, git('rev-parse', 'HEAD'))
+  assert.equal(git('show', 'HEAD:[a].txt'), 'staged a')
+  assert.equal(git('show', 'HEAD:b.txt'), 'original b')
+  assert.equal(git('show', ':b.txt'), 'staged b')
+  for (const [file, content] of [['[a].txt', 'working a'], ['b.txt', 'working b'], ['untracked.txt', 'untracked']] as const) {
+    assert.equal(readFileSync(join(h.project, file), 'utf8').trim(), content)
+  }
+  const fresh = await attempt.status()
+  const whole = await h.service.commit(SUBSCRIBER, PROFILE, attempt.repoId, 'whole index', fresh.generation, null)
+  assert.equal(whole.ok, true)
+  assert.equal(git('show', 'HEAD:b.txt'), 'staged b')
+  assert.equal(git('diff', '--cached', '--name-only'), '')
+})
+
+shardedTest('selected commit refuses stale staged content and a changed branch', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'original\n' })
+    writeFileSync(join(project, 'a.txt'), 'staged one\n'); f.plain(project, 'add', '.')
+  })
+  const stale = await selectCommit(h, ['a.txt'])
+  writeFileSync(join(h.project, 'a.txt'), 'staged two\n')
+  h.fixture.plain(h.project, 'add', '.')
+  await assert.rejects(stale.commit(), GitStaleError)
+  const oldBranch = await selectCommit(h, ['a.txt'])
+  h.fixture.plain(h.project, 'switch', '-c', 'other')
+  await assert.rejects(oldBranch.commit(), GitStaleError)
+  assert.equal(h.fixture.plain(h.project, 'rev-list', '--count', 'HEAD').trim(), '1')
+})
+
+shardedTest('selected commit can create the first commit from a subset', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    f.plain(project, 'init', '-q')
+    writeFileSync(join(project, 'a.txt'), 'selected\n'); writeFileSync(join(project, 'b.txt'), 'excluded\n')
+    f.plain(project, 'add', '.')
+  })
+  const result = await (await selectCommit(h, ['a.txt'])).commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  assert.equal(h.fixture.plain(h.project, 'ls-tree', '--name-only', 'HEAD').trim(), 'a.txt')
+  assert.equal(h.fixture.plain(h.project, 'show', ':b.txt').trim(), 'excluded')
+})
+
+shardedTest('selected commit handles staged renames and deletions while detached', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'old.txt': 'enough unchanged content to recognize the move\n', 'delete.txt': 'remove me\n', 'b.txt': 'old\n' })
+    f.plain(project, 'switch', '--detach')
+    f.plain(project, 'mv', 'old.txt', 'new.txt'); f.plain(project, 'rm', 'delete.txt')
+    writeFileSync(join(project, 'b.txt'), 'later\n'); f.plain(project, 'add', 'b.txt')
+  })
+  const result = await (await selectCommit(h, ['new.txt', 'delete.txt'])).commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  assert.equal(h.fixture.plain(h.project, 'ls-tree', '--name-only', 'HEAD').trim(), 'b.txt\nnew.txt')
+  assert.equal(h.fixture.plain(h.project, 'show', ':b.txt').trim(), 'later')
+})
+
+shardedTest('selected commit refuses to silently include the other half of a file-directory replacement', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'path': 'tracked file\n' })
+    f.plain(project, 'rm', 'path')
+    mkdirSync(join(project, 'path'))
+    writeFileSync(join(project, 'path', 'child'), 'different newly staged file\n')
+    f.plain(project, 'add', 'path/child')
+  })
+  const partial = await selectCommit(h, ['path/child'])
+  await assert.rejects(partial.commit(), /isolate the selected/)
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(), partial.expected.headOid)
+  const complete = await selectCommit(h, ['path', 'path/child'])
+  const result = await complete.commit()
+  assert.equal(result.ok, true, result.message)
+  assert.equal(h.fixture.plain(h.project, 'show', 'HEAD:path/child').trim(), 'different newly staged file')
+})
+
+shardedTest('selected commit checks merge state after conflicts have been resolved or when there were none', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'base.txt': 'base\n' })
+    f.plain(project, 'switch', '-c', 'side')
+    writeFileSync(join(project, 'side.txt'), 'side\n'); f.plain(project, 'add', '.'); f.plain(project, 'commit', '-qm', 'side')
+    f.plain(project, 'switch', 'main')
+    f.plain(project, 'merge', '--no-ff', '--no-commit', 'side')
+    writeFileSync(join(project, 'a.txt'), 'want this selected\n'); f.plain(project, 'add', 'a.txt')
+  })
+  const attempt = await selectCommit(h, ['a.txt'])
+  assert.equal((await attempt.status()).conflicted.length, 0)
+  await assert.rejects(attempt.commit(), /Finish the Git operation in progress/)
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim(), attempt.expected.headOid)
+  assert.equal(existsSync(join(h.project, '.git', 'MERGE_HEAD')), true)
+})
+
+shardedTest('selected commit approves hooks and preserves both hook staging and a pre-existing excluded stage', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'initial a\n', 'b.txt': 'initial b\n' })
+    writeFileSync(join(project, 'a.txt'), 'selected a\n'); writeFileSync(join(project, 'b.txt'), 'excluded b\n'); f.plain(project, 'add', '.')
+    hookFile(project, 'pre-commit', "printf 'formatted a\\n' > a.txt; printf 'hook b\\n' > b.txt; printf 'hook c\\n' > c.txt; git add a.txt b.txt c.txt")
+    hookFile(project, 'post-commit', "printf 'later hook\\n' > after.txt; git add after.txt")
+  })
+  const attempt = await selectCommit(h, ['a.txt'])
+  const index = join(h.project, '.git', 'index')
+  const before = readFileSync(index)
+  const asked = await attempt.commit()
+  assert.equal(asked.reason, 'hooks-need-approval')
+  assert.ok(asked.hooksHash)
+  assert.deepEqual(readFileSync(index), before, 'waiting for approval changes no staged entries')
+  assert.equal(existsSync(join(h.project, 'c.txt')), false)
+  const result = await attempt.commit(asked.hooksHash)
+  assert.equal(result.ok, true, result.message)
+  assert.match(result.warning ?? '', /overlap/)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  assert.equal(git('show', 'HEAD:a.txt'), 'formatted a')
+  assert.equal(git('show', ':a.txt'), 'formatted a')
+  assert.equal(git('show', 'HEAD:b.txt'), 'hook b')
+  assert.equal(git('show', ':b.txt'), 'excluded b')
+  assert.equal(git('show', ':c.txt'), 'hook c')
+  assert.equal(git('show', ':after.txt'), 'later hook')
+  assert.equal(git('diff', '--cached', '--name-only'), 'after.txt\nb.txt')
+})
+
+for (const disruption of ['later staging', 'index lock', 'new HEAD'] as const) {
+  shardedTest('selected commit reports the actual commit and preserves the index on ' + disruption, { skip }, async t => {
+    const h = await harness(t, (f, project) => {
+      committed(f, project, { 'a.txt': 'initial a\n', 'b.txt': 'initial b\n' })
+      writeFileSync(join(project, 'a.txt'), 'selected a\n'); writeFileSync(join(project, 'b.txt'), 'excluded b\n'); f.plain(project, 'add', '.')
+      hookFile(project, 'pre-commit', "printf 'formatted a\\n' > a.txt; git add a.txt")
+    })
+    const attempt = await selectCommit(h, ['a.txt'])
+    const asked = await attempt.commit()
+    assert.ok(asked.hooksHash)
+    const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+    const lockPath = join(h.project, '.git', 'index.lock')
+    let landed = ''
+    h.afterCommand(options => options.kind === 'write' && options.args.includes('commit'), () => {
+      landed = git('rev-parse', 'HEAD')
+      if (disruption === 'index lock') writeFileSync(lockPath, 'a different Git process owns this')
+      if (disruption === 'later staging') {
+        writeFileSync(join(h.project, 'a.txt'), 'external stage\n')
+        git('add', 'a.txt')
+      }
+      if (disruption === 'new HEAD') {
+        const tree = git('rev-parse', 'HEAD^{tree}')
+        const next = git('commit-tree', tree, '-p', landed, '-m', 'later commit')
+        git('update-ref', 'HEAD', next, landed)
+      }
+    })
+    const result = await attempt.commit(asked.hooksHash)
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.commit?.hash, landed)
+    assert.ok(result.warning)
+    assert.equal(git('show', ':b.txt'), 'excluded b')
+    assert.equal(git('show', ':a.txt'), disruption === 'later staging' ? 'external stage' : 'selected a')
+    if (disruption === 'index lock') assert.equal(readFileSync(lockPath, 'utf8'), 'a different Git process owns this')
+  })
+}
+
+for (const indexKind of ['sparse', 'split'] as const) {
+  shardedTest('selected commit can preserve entries in a ' + indexKind + ' index', { skip }, async t => {
+    const h = await harness(t, (f, project) => {
+      mkdirSync(join(project, 'in')); mkdirSync(join(project, 'out'))
+      committed(f, project, { 'in/a.txt': 'initial a\n', 'in/b.txt': 'initial b\n', 'out/keep.txt': 'outside cone\n' })
+      if (indexKind === 'sparse') {
+        f.plain(project, 'sparse-checkout', 'init', '--cone', '--sparse-index')
+        f.plain(project, 'sparse-checkout', 'set', 'in')
+      } else {
+        f.plain(project, 'config', 'core.splitIndex', 'true')
+        f.plain(project, 'config', 'splitIndex.sharedIndexExpire', 'now')
+      }
+      writeFileSync(join(project, 'in', 'a.txt'), 'a selected\n'); writeFileSync(join(project, 'in', 'b.txt'), 'b excluded\n')
+      f.plain(project, 'add', 'in')
+    })
+    const result = await (await selectCommit(h, ['in/a.txt'])).commit()
+    assert.equal(result.ok, true, result.message)
+    assert.equal(result.warning, undefined)
+    const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+    assert.equal(git('show', 'HEAD:in/a.txt'), 'a selected')
+    assert.equal(git('show', ':in/b.txt'), 'b excluded')
+    assert.equal(git('show', 'HEAD:out/keep.txt'), 'outside cone')
+    if (indexKind === 'sparse') assert.match(git('ls-files', '-t', '--sparse'), /S out\//)
+  })
+}
+
+shardedTest('selected commit still reports success when cancelled during its post-commit hook', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'initial a\n', 'b.txt': 'initial b\n' })
+    writeFileSync(join(project, 'a.txt'), 'selected a\n'); writeFileSync(join(project, 'b.txt'), 'excluded b\n')
+    f.plain(project, 'add', '.')
+    hookFile(project, 'post-commit', 'touch .git/hook-started; sleep 30')
+  })
+  const attempt = await selectCommit(h, ['a.txt'])
+  const asked = await attempt.commit()
+  assert.ok(asked.hooksHash)
+  const running = attempt.commit(asked.hooksHash)
+  await waitFor(() => existsSync(join(h.project, '.git', 'hook-started')))
+  const landed = h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim()
+  h.service.cancel(SUBSCRIBER, PROFILE, attempt.repoId)
+  const result = await running
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.commit?.hash, landed)
+  assert.match(result.warning ?? '', /interrupted/)
+  assert.equal(h.fixture.plain(h.project, 'show', ':b.txt').trim(), 'excluded b')
+})
+
+shardedTest('selected commit keeps a hidden staged gitlink out of the commit', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'one\n' })
+    f.plain(project, 'update-index', '--add', '--cacheinfo', '160000,' + '1'.repeat(40) + ',sub')
+    f.plain(project, 'commit', '-qm', 'add submodule pointer')
+    f.plain(project, 'update-index', '--cacheinfo', '160000,' + '2'.repeat(40) + ',sub')
+    writeFileSync(join(project, 'a.txt'), 'selected\n'); f.plain(project, 'add', 'a.txt')
+  })
+  const result = await (await selectCommit(h, ['a.txt'])).commit()
+  assert.equal(result.ok, true, result.message)
+  assert.match(h.fixture.plain(h.project, 'ls-tree', 'HEAD', 'sub'), /1111111111111111111111111111111111111111/)
+  assert.match(h.fixture.plain(h.project, 'ls-files', '--stage', 'sub'), /2222222222222222222222222222222222222222/)
+})
+
 // ---- fetch, pull and push ---------------------------------------------------------------------------------------------------
 
 /** A bare remote with the project's branch pushed to it, and a clone of it that stands for a colleague. */

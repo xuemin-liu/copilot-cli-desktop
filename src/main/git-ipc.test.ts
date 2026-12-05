@@ -14,7 +14,7 @@ function setup(options: { mainWindowId?: number; service?: boolean; untrusted?: 
     subscribe: record('subscribe'), unsubscribe: record('unsubscribe'), unsubscribeAll: record('unsubscribeAll'), rescan: record('rescan'),
     trust: record('trust'), getStatus: record('getStatus'), getDiff: record('getDiff'), getLog: record('getLog'), getLogPage: record('getLogPage'),
     getCommitDetails: record('getCommitDetails'), getCommitDiff: record('getCommitDiff'),
-    stage: record('stage'), unstage: record('unstage'), commit: record('commit'), cancel: record('cancel'),
+    stage: record('stage'), unstage: record('unstage'), commit: record('commit'), commitSelected: record('commitSelected'), cancel: record('cancel'),
     fetch: record('fetch'), pull: record('pull'), push: record('push'),
     getBranches: record('getBranches'), getWorktrees: record('getWorktrees'), removeWorktree: record('removeWorktree'), createBranch: record('createBranch'), switchBranch: record('switchBranch'), discard: record('discard'), amend: record('amend'), getHeadCommit: record('getHeadCommit'),
   }
@@ -41,7 +41,7 @@ const PROFILE = '0123456789abcdef'
 test('every channel is registered', () => {
   const { handlers } = setup()
   assert.deepEqual([...handlers.keys()].sort(), [
-    'desktop:git-amend', 'desktop:git-branch', 'desktop:git-branches', 'desktop:git-cancel', 'desktop:git-close', 'desktop:git-commit', 'desktop:git-commit-details', 'desktop:git-commit-diff', 'desktop:git-diff', 'desktop:git-discard', 'desktop:git-head-commit', 'desktop:git-log', 'desktop:git-log-page', 'desktop:git-open', 'desktop:git-rescan',
+    'desktop:git-amend', 'desktop:git-branch', 'desktop:git-branches', 'desktop:git-cancel', 'desktop:git-close', 'desktop:git-commit', 'desktop:git-commit-details', 'desktop:git-commit-diff', 'desktop:git-commit-selected', 'desktop:git-diff', 'desktop:git-discard', 'desktop:git-head-commit', 'desktop:git-log', 'desktop:git-log-page', 'desktop:git-open', 'desktop:git-rescan',
     'desktop:git-stage', 'desktop:git-status', 'desktop:git-sync', 'desktop:git-trust', 'desktop:git-turn-diff', 'desktop:git-turn-files', 'desktop:git-turns', 'desktop:git-unstage', 'desktop:git-worktree-remove', 'desktop:git-worktrees',
   ])
 })
@@ -189,6 +189,18 @@ test('commit validates the message, the version and the hooks approval before th
   assert.throws(() => call('desktop:git-commit', sender(), PROFILE, 'repo-1', 'ok', -2, null), /Invalid file list version/)
   assert.throws(() => call('desktop:git-commit', sender(), PROFILE, 'repo-1', 'ok', 3, 'a'.repeat(64), { branch: 'main', headOid: 'bogus' }), /Invalid commit/)
   assert.equal(calls.length, 0)
+})
+
+test('selected commit validates the exact file selection and expected head in its own Git window', () => {
+  const { call, sender, calls } = setup({ mainWindowId: 1, gitWindow: { id: 2, profileId: PROFILE } })
+  const channel = 'desktop:git-commit-selected'
+  const expected = { branch: 'main', headOid: null }
+  const ids = ['e5-1', 'e5-9']
+  assert.throws(() => call(channel, sender(2), PROFILE, 'repo-1', [], 'message', 5, null, expected), /Invalid file selection/)
+  assert.throws(() => call(channel, sender(2), PROFILE, 'repo-1', ids, 'message', 5, null), /Invalid branch/)
+  assert.throws(() => call(channel, sender(2), 'a'.repeat(16), 'repo-1', ids, 'message', 5, null, expected), /only available/)
+  call(channel, sender(2), PROFILE, 'repo-1', ids, 'message', 5, 'f'.repeat(64), expected)
+  assert.deepEqual(calls, [['commitSelected', 2, PROFILE, 'repo-1', ids, 'message', 5, 'f'.repeat(64), expected]])
 })
 
 test('cancel takes only a workspace and a repository, and the write channels are main-window only', () => {

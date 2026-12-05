@@ -158,6 +158,12 @@ export function registerGitIpc(deps: GitIpcDeps): void {
     if (expected === undefined) return service.commit(...args)
     return service.commit(...args, null, expectedHeadArg(expected, true))
   })
+  handle('desktop:git-commit-selected', (service, event, profileId: unknown, repoId: unknown, entryIds: unknown, message: unknown, generation: unknown, approvedHooksHash: unknown, expected: unknown) => {
+    if (typeof message !== 'string' || message.trim() === '' || message.length > 100_000 || message.includes('\0')) throw new Error('Invalid commit message')
+    if (approvedHooksHash !== null && (typeof approvedHooksHash !== 'string' || !CONFIG_HASH.test(approvedHooksHash))) throw new Error('Invalid hooks approval')
+    return service.commitSelected(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), entryIdsArg(entryIds), message,
+      boundedInteger(generation, 'file list version', 0, 1_000_000_000), approvedHooksHash, expectedHeadArg(expected, true))
+  })
   handle('desktop:git-sync', (service, event, profileId: unknown, repoId: unknown, operation: unknown, remote: unknown, expected: unknown) => {
     if (operation !== 'fetch' && operation !== 'pull' && operation !== 'push') throw new Error('Invalid operation')
     const remoteName = remote === null ? null : remoteNameArg(remote)

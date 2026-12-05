@@ -148,6 +148,8 @@ export interface GitOperationResult {
   reason: GitOperationFailure | null
   /** One plain sentence for the person. */
   message: string
+  /** A commit was created but a later index update or refresh needs attention. */
+  warning?: string | undefined
   /** What git (and any hook) printed, redacted and trimmed. Empty when there is nothing useful. */
   output: string
   /** For `hooks-need-approval`: the hooks a commit would run, and the hash to send back to approve exactly these. */

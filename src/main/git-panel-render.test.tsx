@@ -158,6 +158,21 @@ test('the commit box offers Commit with the file count, and disables it with a r
   assert.match(commitBox({ conflictCount: 2 }), /Resolve the conflicts/)
 })
 
+test('selected staged commit has a separate action and confirms the exact paths', () => {
+  const selected = { paths: ['one.txt', 'old.txt → new.txt'], confirming: false,
+    onRequest: () => {}, onConfirm: () => {}, onCancel: () => {} }
+  assert.doesNotMatch(commitBox(), /Commit selected staged files/)
+  const ready = commitBox({ selected })
+  assert.match(ready, />Commit selected staged files…</)
+  assert.match(ready, />Commit 2 files</)
+  const confirmation = commitBox({ selected: { ...selected, confirming: true } })
+  assert.match(confirmation, /role="alertdialog" aria-label="Commit selected staged files"/)
+  assert.match(confirmation, /<li>one\.txt<\/li><li>old\.txt → new\.txt<\/li>/)
+  assert.match(confirmation, />Commit selected</)
+  assert.match(confirmation, />Cancel</)
+  assert.match(commitBox({ selected, amend: { on: true, loading: false, lastMessage: 'base', publishedTo: [], isMerge: false } }), /<button[^>]*disabled[^>]*>Commit selected staged files…/)
+})
+
 test('while Git works the box shows its output, offers Cancel and locks the message', () => {
   const working = commitBox({ busy: 'commit', progress: 'lint: checking 12 files\n' })
   assert.match(working, /Committing…/)

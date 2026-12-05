@@ -15,6 +15,7 @@ import { boundText, groupStatusEntries, parseBranches, parseLog, parseNumstat, p
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
 import { gitSucceeded } from './git-runner.js'
 import type { GitExecutable, GitRunOptions, GitRunResult, GitRunner } from './git-runner.js'
+import { commitSelectedIndex } from './git-selected-commit.js'
 import { isReviewable } from './git-review-format.js'
 import { GitTrustStore, configItemsHash, repoTrustKey, scanRepoConfig } from './git-trust.js'
 import type { RepoConfigScan } from './git-trust.js'
@@ -1597,7 +1598,11 @@ export class GitService {
     return { oid, isMerge: parentIds.length > 1, message: full, publishedTo: parsePublishedRefs(published.stdout.toString('utf8')) }
   }
 
-  async commit(subscriberId: number, profileId: string, repoId: string, message: string, generation: number, approvedHooksHash: string | null, amend: ExpectedHead | null = null, approvalHead: GitCommitHead | null = null): Promise<GitOperationResult> {
+  commitSelected(subscriberId: number, profileId: string, repoId: string, entryIds: readonly string[], message: string, generation: number, approvedHooksHash: string | null, expected: GitCommitHead): Promise<GitOperationResult> {
+    return this.commit(subscriberId, profileId, repoId, message, generation, approvedHooksHash, null, expected, entryIds)
+  }
+
+  async commit(subscriberId: number, profileId: string, repoId: string, message: string, generation: number, approvedHooksHash: string | null, amend: ExpectedHead | null = null, approvalHead: GitCommitHead | null = null, selectedIds: readonly string[] | null = null): Promise<GitOperationResult> {
     if (typeof message !== 'string' || message.trim() === '') throw new Error('Write a commit message first')
     if (message.length > 100_000 || message.includes('\0')) throw new Error('That commit message is not valid')
     const project = this.projectFor(subscriberId, profileId)
@@ -1621,7 +1626,12 @@ export class GitService {
       const status = repo.status
       if (!status || status.entries.some(entry => entry.kind === 'unmerged')) return refused('conflicts', 'Resolve the conflicts and stage the result before committing.')
       const approvalStale = (): GitStaleError => new GitStaleError('The branch or commit changed after Git asked for hook approval. Review the staged files and commit again.')
-      if (approvalHead && (approvalHead.branch !== status.branch.head || approvalHead.headOid !== status.branch.oid)) throw approvalStale()
+      const branchStale = (): GitStaleError => selectedIds
+        ? new GitStaleError('The branch or commit changed. Review the selected staged files and try again.')
+        : approvalStale()
+      if (approvalHead && (approvalHead.branch !== status.branch.head || approvalHead.headOid !== status.branch.oid)) throw branchStale()
+      const selected = selectedIds ? this.writableEntries(repo, selectedIds, generation, 'unstage') : null
+      if (selected && selected.length !== new Set(selectedIds).size) throw new GitStaleError('The selected staged files changed. Review them and try again.')
 
       // Amending rewrites the last commit, so it must be the one the person was looking at, it must be local, and it must be an
       // ordinary commit. Each of these is checked again before every attempt below.
@@ -1659,7 +1669,7 @@ export class GitService {
       // update is in the index but not in the list. A commit must not include what the person was never shown.
       const shown = new Set(status.entries.flatMap(entry => entry.index === '.' ? [] : [entry.path, ...(entry.originalPath ? [entry.originalPath] : [])]))
       const unseen = parseStagedRaw(staged).filter(entry => !shown.has(entry.path))
-      if (unseen.length > 0) {
+      if (!selected && unseen.length > 0) {
         const named = unseen.slice(0, 5).map(entry => entry.path).join(', ') + (unseen.length > 5 ? ` and ${unseen.length - 5} more` : '')
         const kind = unseen.every(entry => entry.oldMode === '160000' || entry.newMode === '160000') ? 'Staged submodule changes' : 'Staged changes'
         return refused('hidden-staged', `${kind} that this panel does not list would be included in the commit: ${named}. Unstage them, or commit from a terminal.`)
@@ -1691,40 +1701,60 @@ export class GitService {
       const unapproved = await hooksProblem(inventory, approvedHooksHash)
       if (unapproved) return unapproved
 
+      const validate = async (): Promise<void> => {
+        // Before every attempt, recheck the staged contents, trusted settings and pointers, and approved hooks.
+        await this.requireGate(project, repo, runtime, signal)
+        const expected = amend ?? approvalHead
+        if (expected) {
+          const headRef = await run(headRefArgs())
+          const sameBranch = expected.branch === null ? headRef.exitCode === 1 && !headRef.cancelled && !headRef.timedOut
+            : gitSucceeded(headRef) && headRef.stdout.toString('utf8').trim() === `refs/heads/${expected.branch}`
+          const oid = await run(expected.headOid === null ? verifyRefArgs('HEAD') : ['rev-parse', 'HEAD'])
+          const sameCommit = expected.headOid === null ? oid.exitCode === 1 && !oid.cancelled && !oid.timedOut
+            : gitSucceeded(oid) && oid.stdout.toString('utf8').trim() === expected.headOid
+          if (!sameBranch || !sameCommit) throw amend
+            ? new GitStaleError('The last commit changed while the amend was waiting. Nothing was amended. Check it, then try again.')
+            : branchStale()
+        }
+        if (amend) {
+          const names = await publishedRefs()
+          if (names === null) throw new WriteRefused(publicationUnknown())
+          if (names.length > 0) throw new WriteRefused(publishedRefusal(names))
+        }
+        const refusal = await hooksProblem(await inspectCommitHooks(runtime.runner, root, signal, this.options.maxHookBytes), null)
+        if (refusal) throw new WriteRefused(refusal)
+        // The slower checks above can leave time for another client to stage different contents.
+        if (await stagedNow() !== staged) throw new GitStaleError('The staged files changed while the commit was waiting. Review them and commit again.')
+      }
+      const onOutput = this.emitter(subscriberId, profileId, repoId, 'commit')
       let result: GitRunResult
       try {
+        if (selected && approvalHead) {
+          const done = await commitSelectedIndex({
+            runner: runtime.runner, root, expected: approvalHead, entries: selected, message, signal, onOutput, validate,
+            validateRepository: recoverySignal => this.requireGate(project, repo, runtime, recoverySignal),
+          })
+          const fresh = await this.statusAfterWrite(project, repo).catch(() => null)
+          if (done.result.exitCode !== 0 && !done.commit) {
+            const failure = this.failure(done.result, root, 'git commit')
+            if (done.result.exitCode === null || done.result.cancelled || done.result.timedOut || done.result.stdoutTruncated) {
+              failure.message = 'Git stopped before Desktop could verify the selected commit. Check the Git log and staged files before trying again.'
+            } else if (isIndexLockFailure(done.result)) {
+              failure.message = 'Git or a hook could not acquire an index lock. Check the staged files before trying again.'
+            }
+            return { ...failure, status: fresh }
+          }
+          return this.outcome({
+            ok: true, commit: done.commit, status: fresh, output: tailOutput(done.result),
+            message: done.commit ? `Committed ${done.commit.hash.slice(0, 7)}: ${done.commit.subject}` : 'Git created the selected commit.',
+            warning: done.warning ?? (!gitSucceeded(done.result)
+              ? 'Git created the commit before the command was interrupted. Review the staged files before your next commit.'
+              : fresh ? undefined : 'Git status could not be refreshed. Review the staged files before your next commit.'),
+          })
+        }
         result = await this.runWithLockWait(runtime, {
-          cwd: root, kind: 'write', args: commitArgs(amend !== null, headIsEmpty), stdin: message, signal, timeoutMs: 600_000,
-          onOutput: this.emitter(subscriberId, profileId, repoId, 'commit'),
-        }, async () => {
-          // Everything above was checked once, and waiting for a lock can take seconds. Before every attempt, the commit must
-          // still be the one that was reviewed: the same staged contents, the same trusted settings and pointers, and hooks
-          // that are still approved. Anything else ends the commit, or asks again, instead of running what changed meanwhile.
-          await this.requireGate(project, repo, runtime, signal)
-          const expected = amend ?? approvalHead
-          if (expected) {
-            // An amend or a confirmed hook retry belongs to the HEAD that the person reviewed.
-            const headRef = await run(headRefArgs())
-            const sameBranch = expected.branch === null ? headRef.exitCode === 1 && !headRef.cancelled && !headRef.timedOut
-              : gitSucceeded(headRef) && headRef.stdout.toString('utf8').trim() === `refs/heads/${expected.branch}`
-            const oid = await run(expected.headOid === null ? verifyRefArgs('HEAD') : ['rev-parse', 'HEAD'])
-            const sameCommit = expected.headOid === null ? oid.exitCode === 1 && !oid.cancelled && !oid.timedOut
-              : gitSucceeded(oid) && oid.stdout.toString('utf8').trim() === expected.headOid
-            if (!sameBranch || !sameCommit) throw amend
-              ? new GitStaleError('The last commit changed while the amend was waiting. Nothing was amended. Check it, then try again.')
-              : approvalStale()
-          }
-          if (amend) {
-            const names = await publishedRefs()
-            if (names === null) throw new WriteRefused(publicationUnknown())
-            if (names.length > 0) throw new WriteRefused(publishedRefusal(names))
-          }
-          const refusal = await hooksProblem(await inspectCommitHooks(runtime.runner, root, signal, this.options.maxHookBytes), null)
-          if (refusal) throw new WriteRefused(refusal)
-          // Last, because it is the check that must stay closest to the attempt: the slower checks above must not leave a gap
-          // in which something else gets staged.
-          if (await stagedNow() !== staged) throw new GitStaleError('The staged files changed while the commit was waiting. Review them and commit again.')
-        })
+          cwd: root, kind: 'write', args: commitArgs(amend !== null, headIsEmpty), stdin: message, signal, timeoutMs: 600_000, onOutput,
+        }, validate)
       } catch (error) {
         if (error instanceof WriteRefused) return error.result
         throw error
