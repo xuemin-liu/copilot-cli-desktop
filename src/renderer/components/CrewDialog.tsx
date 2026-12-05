@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, JSX } from 'react'
-import type { CrewDesktopView } from '../../main/crew.js'
+import type { CrewDesktopView, CrewWakePreference } from '../../main/crew.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { errorMessage } from '../errors.js'
 import { CrewTaskPanel } from './CrewTaskPanel.js'
 
-export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
+export function CrewDialog({ onClose, onNewSession }: { onClose(): void; onNewSession(): void }): JSX.Element {
   const box = useRef<HTMLDialogElement>(null)
   const [view, setView] = useState<CrewDesktopView | null>(null)
   const [crewId, setCrewId] = useState<string | null>(null)
@@ -89,7 +89,10 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
       onCancel={event => { event.preventDefault(); if (!pending) onClose() }}>
       <div className="crew-heading">
         <h2 id="crew-heading">Crew</h2>
-        <button type="button" disabled={pending} onClick={onClose}>Close</button>
+        <div className="crew-heading-actions">
+          <button type="button" disabled={pending} onClick={onNewSession}>New session</button>
+          <button type="button" disabled={pending} onClick={onClose}>Close</button>
+        </div>
       </div>
       <div className="crew-controls">
         {!!view?.crews.length && (
@@ -133,17 +136,42 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
           <section aria-labelledby="crew-members">
             <h3 id="crew-members">Members</h3>
             <ul className="crew-members">
-              {selected.members.map(member => (
-                <li key={member.id}>
-                  <div>
-                    <strong>{member.title}</strong>
-                    <small>{member.workspace} · {sessionCliLabel(member.provider)}{member.model && ` · ${member.model}`}</small>
-                    <small>{member.waiting ? 'Waiting for work' : member.connected ? 'Connected' : 'Disconnected'}</small>
-                  </div>
-                  <button type="button" aria-label={`Remove ${member.title} from Crew`} disabled={pending}
-                    onClick={() => void run(() => window.copilotDesktop.crew.leave(selected.id, member.id))}>Remove</button>
-                </li>
-              ))}
+              {selected.members.map(member => {
+                const preference = member.idleWake
+                const setWake = (value: CrewWakePreference | null): void =>
+                  void run(() => window.copilotDesktop.crew.setWake(selected.id, member.id, value))
+                return (
+                  <li key={member.id}>
+                    <div>
+                      <strong>{member.title}</strong>
+                      <small>{member.workspace} · {sessionCliLabel(member.provider)}{member.model && ` · ${member.model}`}</small>
+                      <small>{member.waiting ? 'Waiting for work' : member.connected ? 'Connected' : 'Disconnected'}</small>
+                      {(member.provider === 'claude' || member.provider === 'codex') ? (
+                        <div className="crew-wake-controls">
+                          <label><input type="checkbox" checked={!!preference} disabled={pending}
+                            onChange={event => setWake(event.target.checked ? { minutes: 10, inbox: false } : null)} /> Allow idle wake</label>
+                          {preference && (
+                            <>
+                              <label>Maximum lease
+                                <select value={preference.minutes} disabled={pending}
+                                  onChange={event => setWake({ ...preference, minutes: Number(event.target.value) })}>
+                                  {Array.from(new Set([1, 5, 10, 15, 30, preference.minutes])).sort((a, b) => a - b)
+                                    .map(minutes => <option key={minutes} value={minutes}>{minutes} min</option>)}
+                                </select>
+                              </label>
+                              <label><input type="checkbox" checked={preference.inbox} disabled={pending}
+                                onChange={event => setWake({ ...preference, inbox: event.target.checked })} /> Include unread messages</label>
+                            </>
+                          )}
+                          {member.wake && <small className="crew-wake-status">{member.wake.detail}</small>}
+                        </div>
+                      ) : <small>Checks Crew during an active turn.</small>}
+                    </div>
+                    <button type="button" aria-label={`Remove ${member.title} from Crew`} disabled={pending}
+                      onClick={() => void run(() => window.copilotDesktop.crew.leave(selected.id, member.id))}>Remove</button>
+                  </li>
+                )
+              })}
             </ul>
             {view?.url && (
               <form className="crew-add" onSubmit={pair}>

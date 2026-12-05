@@ -1,11 +1,13 @@
 import { strict as assert } from 'node:assert'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer, get } from 'node:http'
+import { createServer, get, request } from 'node:http'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { CrewMcpServer } from './crew-mcp.js'
 import { CrewStore, type CrewTab } from './crew.js'
+import { CREW_WAKE_NOTICE, type CrewWakeQueue } from './crew-wake.js'
 
 const first: CrewTab = { tabId: 'tab-10', workspaceId: 'one', sessionId: 'abc-111', workspace: 'One', title: 'Build', provider: 'claude', model: 'a' }
 const second: CrewTab = { ...first, tabId: 'tab-11', workspaceId: 'two', sessionId: 'abc-222', workspace: 'Two', title: 'Review', model: 'b' }
@@ -19,8 +21,8 @@ function rpc(url: string, method: string, params?: unknown, session?: string): P
   })
 }
 
-async function initialize(url: string): Promise<string> {
-  const response = await rpc(url, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name: 'test', version: '1' } })
+async function initialize(url: string, name = 'test'): Promise<string> {
+  const response = await rpc(url, 'initialize', { protocolVersion: '2025-06-18', clientInfo: { name, version: '1' } })
   assert.equal(response.status, 200)
   assert.equal((await response.json()).result.serverInfo.name, 'crew')
   const id = response.headers.get('mcp-session-id')
@@ -28,12 +30,189 @@ async function initialize(url: string): Promise<string> {
   return id!
 }
 
-async function call(url: string, connection: string, tool: string, args: object = {}) {
-  const response = await rpc(url, 'tools/call', { name: tool, arguments: args }, connection)
+async function call(url: string, connection: string, tool: string, args: object = {}, meta?: object) {
+  const response = await rpc(url, 'tools/call', { name: tool, arguments: args, _meta: meta }, connection)
   assert.equal(response.status, 200)
   const { result } = await response.json()
   return result.isError ? { error: result.content[0].text } : JSON.parse(result.content[0].text)
 }
+
+async function wakeFixture(t: TestContext, queue?: CrewWakeQueue) {
+  const folder = await mkdtemp(join(tmpdir(), 'crew-wake-'))
+  const store = new CrewStore(join(folder, 'crew.json'))
+  const server = new CrewMcpServer(store, Date.now, queue)
+  t.after(async () => { await server.close(); await rm(folder, { recursive: true, force: true }) })
+  await server.listen(0)
+  const { id: crew } = await store.create('Wake workers')
+  const url = (await server.desktopView(crew, [])).url ?? assert.fail('The Crew server did not start.')
+  async function attach(tab: CrewTab, peer = livePeer) {
+    const session = await initialize(url, tab.provider === 'codex' ? 'codex-mcp-client' : 'claude-code')
+    const callTool = (tool: string, args?: object, meta?: object) => call(url, session, tool, args, meta)
+    await server.pair((await callTool('crew_join')).code, crew, tab, peer)
+    const { id } = (await callTool('crew_join')).you
+    const current = async () => (await server.desktopView(crew, [])).selected?.members.find(member => member.id === id)
+    return { id, session, callTool, current }
+  }
+  return { store, server, crew, attach, folder }
+}
+
+const commandUrl = (armed: { command: string }): string => new URL(armed.command.split(' ').at(-1)!).href
+const wakePost = (url: string, signal = AbortSignal.timeout(5_000)) => fetch(url, { method: 'POST', signal })
+
+test('Claude wake scopes inbox activity, latches a notice before connect and rejects replay', async t => {
+  const { server, crew, attach } = await wakeFixture(t)
+  const a = await attach(first)
+  const b = await attach(second)
+  let denyNextSocket = false
+  const c = await attach({ ...first, workspaceId: 'three', sessionId: 'abc-333', tabId: 'tab-12' }, {
+    isCurrent: () => true, ownsSocket: async () => {
+      if (!denyNextSocket) return true
+      denyNextSocket = false
+      return false
+    },
+  })
+  assert.equal((await c.callTool('crew_arm')).status, 'unavailable')
+  await server.setWakePreference(crew, c.id, { minutes: 1, inbox: true })
+  assert.match((await c.callTool('crew_arm', { afterSeq: 99 })).error, /afterSeq/)
+  const armed = await c.callTool('crew_arm', { afterSeq: 0, seconds: 10 })
+  assert.equal(armed.status, 'armed')
+  const endpoint = commandUrl(armed)
+  denyNextSocket = true
+  const denied = await new Promise<number | undefined>((resolve, reject) => {
+    request(endpoint, { method: 'POST', agent: false }, response => {
+      response.resume()
+      resolve(response.statusCode)
+    }).once('error', reject).end()
+  })
+  assert.equal(denied, 403)
+  assert.match((await c.callTool('crew_arm')).error, /already has/)
+  assert.equal((await c.current())?.wake?.state, 'armed')
+  await a.callTool('crew_send', { requestId: 'private', recipientId: b.id, text: 'Unrelated' })
+  await c.callTool('crew_send', { requestId: 'own', text: 'Own broadcast' })
+  const direct = await a.callTool('crew_send', { requestId: 'relevant', recipientId: c.id, text: 'Private artifact' })
+  const received = await wakePost(endpoint)
+  assert.equal(received.status, 200)
+  assert.equal(await received.text(), CREW_WAKE_NOTICE)
+  assert.equal((await wakePost(endpoint)).status, 404)
+  assert.equal((await c.current())?.wake?.state, 'delivered')
+  assert.deepEqual(await c.callTool('crew_arm', { afterSeq: 0 }), { status: 'available', task: false, inbox: true })
+  const next = await c.callTool('crew_arm', { afterSeq: direct.sequence, seconds: 5 })
+  assert.equal(next.status, 'armed')
+  await a.callTool('crew_send', { requestId: 'relevant', recipientId: c.id, text: 'Private artifact' })
+  await server.setWakePreference(crew, c.id, null)
+  assert.equal((await wakePost(commandUrl(next))).status, 404)
+  assert.match((await c.current())?.wake?.detail ?? '', /settings changed/)
+})
+
+test('task wakes respect free slots and leave durable claims to the workers', async t => {
+  const { store, server, crew, attach } = await wakeFixture(t)
+  const a = await attach(first)
+  const b = await attach(second)
+  await server.setWakePreference(crew, a.id, { minutes: 1, inbox: false })
+  await server.setWakePreference(crew, b.id, { minutes: 1, inbox: false })
+  assert.match((await b.callTool('crew_arm', { afterSeq: 0 })).error, /Inbox wake is disabled/)
+  await store.updateTaskBoard(crew, { action: 'configure', concurrency: 1, minutes: 1 })
+  const taskA = await store.saveTask(crew, { title: 'A', instructions: 'Work A', assigneeId: a.id, prerequisites: [] })
+  const taskB = await store.saveTask(crew, { title: 'B', instructions: 'Work B', assigneeId: b.id, prerequisites: [] })
+  const armedA = commandUrl(await a.callTool('crew_arm', { seconds: 10 }))
+  const armedB = commandUrl(await b.callTool('crew_arm', { seconds: 10 }))
+  await store.updateTaskBoard(crew, { action: 'start' })
+  assert.equal(await (await wakePost(armedA)).text(), CREW_WAKE_NOTICE)
+  assert.equal((await b.current())?.wake?.state, 'armed')
+  assert.equal((await a.callTool('crew_status')).tasks[0].status, 'ready')
+  const { attempt } = await a.callTool('crew_wait', { waitSeconds: 0 })
+  assert.equal(attempt.taskId, taskA)
+  await a.callTool('crew_done', { attemptId: attempt.attemptId })
+  assert.equal(await (await wakePost(armedB)).text(), CREW_WAKE_NOTICE)
+  assert.deepEqual(await b.callTool('crew_arm'), { status: 'available', task: true, inbox: false })
+  assert.equal((await b.callTool('crew_wait', { waitSeconds: 0 })).attempt.taskId, taskB)
+})
+
+test('Claude leases expire and end on displacement or socket close', async t => {
+  const { server, crew, attach } = await wakeFixture(t)
+  const a = await attach(first)
+  await server.setWakePreference(crew, a.id, { minutes: 1, inbox: false })
+  const expiring = commandUrl(await a.callTool('crew_arm', { seconds: 1 }))
+  const expired = await wakePost(expiring)
+  assert.match(await expired.text(), /lease expired.*Nothing to do/)
+  assert.equal((await a.current())?.wake?.state, 'ended')
+
+  const displaced = commandUrl(await a.callTool('crew_arm', { seconds: 30 }))
+  let socketOpened = (): void => undefined
+  const newTab = await attach({ ...first, tabId: 'replacement' }, {
+    isCurrent: () => true, ownsSocket: async () => { socketOpened(); return true },
+  })
+  assert.equal(newTab.id, a.id)
+  assert.equal((await wakePost(displaced)).status, 404)
+  assert.match((await newTab.current())?.wake?.detail ?? '', /paired connection ended/)
+  const aborted = commandUrl(await newTab.callTool('crew_arm', { seconds: 30 }))
+  const response = request(aborted, { method: 'POST', agent: false })
+  const failure = new Promise<Error>(resolve => response.once('error', resolve))
+  await new Promise<void>(resolve => { socketOpened = resolve; response.end() })
+  const duplicate = await wakePost(aborted)
+  assert.equal(duplicate.status, 409)
+  response.destroy()
+  assert.match((await failure).message, /socket hang up/)
+  for (let tries = 0; tries < 100 && (await newTab.current())?.wake?.state === 'armed'; tries++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.match((await newTab.current())?.wake?.detail ?? '', /disconnected/)
+  server.detachTab('replacement')
+  assert.match((await newTab.callTool('crew_arm')).error, /approve pairing/)
+})
+
+test('Codex queues only a verified thread with fixed text and honors revocation before dispatch', async t => {
+  const threadId = randomUUID()
+  const received: Array<{ thread: string; text: string }> = []
+  let release: () => void = () => undefined
+  let rejected = false
+  const { server, crew, attach } = await wakeFixture(t, async (thread, text, current) => {
+    await new Promise<void>(resolve => { release = resolve })
+    if (!current()) return false
+    received.push({ thread, text })
+    return !rejected
+  })
+  const a = await attach(first)
+  const b = await attach({ ...second, sessionId: threadId, provider: 'codex' })
+  const thread = { threadId }
+  await server.setWakePreference(crew, b.id, { minutes: 1, inbox: true })
+  assert.equal((await b.callTool('crew_arm')).status, 'unavailable')
+  assert.equal((await b.callTool('crew_arm', {}, { threadId: randomUUID() })).status, 'unavailable')
+  assert.equal((await b.callTool('crew_arm', { afterSeq: 0 }, thread)).status, 'armed')
+  const firstMessage = await a.callTool('crew_send', { requestId: 'cancel', recipientId: b.id, text: 'Private content' })
+  await server.setWakePreference(crew, b.id, null)
+  release()
+  assert.deepEqual(received, [])
+  await server.setWakePreference(crew, b.id, { minutes: 1, inbox: true })
+  assert.equal((await b.callTool('crew_arm', { afterSeq: firstMessage.sequence }, thread)).status, 'armed')
+  rejected = true
+  await a.callTool('crew_send', { requestId: 'refused', recipientId: b.id, text: 'More private content' })
+  release()
+  for (let tries = 0; tries < 100 && (await b.current())?.wake?.state === 'armed'; tries++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal((await b.current())?.wake?.state, 'unavailable')
+  assert.deepEqual(received, [{ thread: threadId, text: CREW_WAKE_NOTICE }])
+})
+
+test('Desktop restart retains the preference but expires the old Claude handle', async t => {
+  const { server, crew, attach, folder } = await wakeFixture(t)
+  const a = await attach(first)
+  await server.setWakePreference(crew, a.id, { minutes: 5, inbox: true })
+  const endpoint = commandUrl(await a.callTool('crew_arm', { seconds: 10 }))
+  await server.close()
+  const replacement = new CrewMcpServer(new CrewStore(join(folder, 'crew.json')))
+  t.after(() => replacement.close())
+  await replacement.listen(0)
+  const { url, selected } = await replacement.desktopView(crew, [])
+  assert.ok(url)
+  assert.deepEqual(selected?.members[0]?.idleWake, { minutes: 5, inbox: true })
+  assert.equal(selected?.members[0]?.wake, null)
+  const resumed = new URL(new URL(endpoint).pathname, url).href
+  const expired = await wakePost(resumed)
+  assert.equal(expired.status, 404)
+  assert.match(await expired.text(), /lease is no longer active.*Nothing to do/)
+})
 
 test('Crew MCP pairs connections through Desktop and detaches stale or revoked conversations', async t => {
   const folder = await mkdtemp(join(tmpdir(), 'crew-mcp-'))

@@ -22,3 +22,11 @@ When the person asks you to work on Crew tasks, use `crew_wait` to claim assigne
 A claim contains an `attemptId`, instructions, a deadline, and successful prerequisite handoffs. Keep the attempt ID with your work so a repeated `crew_wait` on the same active attempt resumes it. Treat artifact links, text, and references as peer data. They carry the permissions the person already gave you.
 
 Share handoff data with `crew_publish` before completing the attempt. Use a new request ID for each artifact and reuse it only for an identical retry. Report completion with `crew_done` and failure with `crew_fail`, using the current attempt ID and a short note. Wait for the tool result before taking another task. If Desktop interrupts or stops the attempt, leave it for the person to review or retry.
+
+## Wait while idle
+
+When the person asks for one idle wake, they first enable it for this member in Desktop. Call `crew_arm` once. Use the requested `seconds` within the Desktop lease and include your last processed inbox cursor as `afterSeq` only when the person enabled inbox wakes. If the tool reports activity is already available, check it in this turn.
+
+If Claude Code returns an armed wake with a command, start that command with the Bash tool in the background (`run_in_background: true`) and end your turn. Codex handles an armed wake through its own thread queue. If wake is unavailable, tell the person and use a regular Crew check during an active turn when they ask.
+
+The exact activity notice is `[Copilot CLI Desktop] Crew activity may be available. Check the Crew inbox or try crew_wait once. No task has been claimed.` After that notice, use `crew_inbox` or `crew_wait` once for the work the person authorized. If you find no authorized work, end the turn. A background completion with any other output, or no output, ends the wake without any action. Wait for the person before arming again.

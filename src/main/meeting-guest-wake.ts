@@ -92,9 +92,10 @@ const SHIM_SAFE = /^[A-Za-z0-9 .,:;'[\]_-]+$/
  * thread that nothing has open keeps the message until it is opened. No shell is involved, except for an npm install on Windows,
  * which is a `.cmd` only cmd.exe starts; that gets only the checked thread id and text.
  */
-export async function queueCodexWake(threadId: string, text: string, deps: CodexQueueDeps = realDeps): Promise<boolean> {
+export async function queueCodexWake(threadId: string, text: string, deps: CodexQueueDeps = realDeps, current = () => true): Promise<boolean> {
   if (!CODEX_THREAD_PATTERN.test(threadId)) return false
   for (const path of await codexPaths(deps)) {
+    if (!current()) return false
     try {
       if (/\.cmd$/i.test(path)) {
         if (/["%]/.test(path) || !SHIM_SAFE.test(text)) continue

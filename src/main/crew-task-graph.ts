@@ -314,15 +314,34 @@ function handoff(board: CrewTaskBoard, task: CrewTask, attempt: CrewAttempt) {
     claimedAt: attempt.claimedAt, deadline: attempt.deadline, prerequisites }
 }
 
-export function claimTask(board: CrewTaskBoard, owner: CrewTaskOwner, members: ReadonlySet<string>, now: number) {
-  const active = board.tasks.flatMap(task => {
+function activeTasks(board: CrewTaskBoard) {
+  return board.tasks.flatMap(task => {
     const attempt = latestAttempt(task)
     return attempt?.outcome === 'active' ? [{ task, attempt }] : []
   })
+}
+
+function freeTaskSlots(board: CrewTaskBoard, active: ReturnType<typeof activeTasks>): number {
+  return board.mode === 'running' ? Math.max(0, board.concurrency - active.length) : 0
+}
+
+function readyTask(board: CrewTaskBoard, memberId: string, members: ReadonlySet<string>) {
+  return taskViews(board, members).find(task => task.assigneeId === memberId && task.status === 'ready')
+}
+
+export function taskWakeSlots(board: CrewTaskBoard, memberId: string, members: ReadonlySet<string>): number {
+  const active = activeTasks(board)
+  const slots = freeTaskSlots(board, active)
+  if (!slots || active.some(({ attempt }) => attempt.owner.id === memberId)) return 0
+  return readyTask(board, memberId, members) ? slots : 0
+}
+
+export function claimTask(board: CrewTaskBoard, owner: CrewTaskOwner, members: ReadonlySet<string>, now: number) {
+  const active = activeTasks(board)
   const previous = active.find(({ attempt }) => attempt.owner.id === owner.id)
   if (previous) return { value: previous.attempt.deadline > now ? handoff(board, previous.task, previous.attempt) : null, changed: false } as const
-  if (board.mode !== 'running' || active.length >= board.concurrency) return { value: null, changed: false } as const
-  const ready = taskViews(board, members).find(task => task.assigneeId === owner.id && task.status === 'ready')
+  if (!freeTaskSlots(board, active)) return { value: null, changed: false } as const
+  const ready = readyTask(board, owner.id, members)
   if (!ready) return { value: null, changed: false } as const
   const task = findTask(board, ready.id)
   const attempt: CrewAttempt = {
