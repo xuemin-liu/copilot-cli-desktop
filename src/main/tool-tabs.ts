@@ -29,7 +29,8 @@ export interface GitHandoff {
   messages: Record<string, string>
   /** Messages that are still the untouched last-commit text Amend put in the box, so turning Amend off removes them. */
   untouched: Record<string, string>
-  amend: { repo: string; headOid: string } | null
+  /** The commit and branch (null: detached) Amend was turned on for; the destination keeps Amend only while both still match. */
+  amend: { repo: string; headOid: string; branch: string | null } | null
   comments: GitHandoffBucket[]
 }
 /** Return to panel for a session's tab while that session is in its own window: the main window has no panel for it. */
@@ -80,8 +81,9 @@ export function validGitHandoff(value: unknown): GitHandoff | null {
   let amend: GitHandoff['amend'] = null
   if (v.amend !== null) {
     const a = v.amend as Record<string, unknown> | undefined
-    if (!a || typeof a !== 'object' || Array.isArray(a) || !text(a.repo, L.keyLength) || typeof a.headOid !== 'string' || !/^[0-9a-f]{40,64}$/.test(a.headOid)) return null
-    amend = { repo: a.repo, headOid: a.headOid }
+    if (!a || typeof a !== 'object' || Array.isArray(a) || !text(a.repo, L.keyLength) || typeof a.headOid !== 'string' || !/^[0-9a-f]{40,64}$/.test(a.headOid)
+      || (a.branch !== null && !text(a.branch, L.keyLength))) return null
+    amend = { repo: a.repo, headOid: a.headOid, branch: a.branch }
   }
   if (!Array.isArray(v.comments) || v.comments.length > L.buckets) return null
   const buckets: GitHandoffBucket[] = []

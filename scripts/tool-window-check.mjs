@@ -18,6 +18,8 @@ if (!process.versions.electron) {
   finally { clearTimeout(timer) }
 } else {
   const { app, BrowserWindow, ipcMain } = await import('electron')
+  // If the launcher is gone (a timeout killed it), its pipes are broken: stop the run rather than raise an error dialog for each write.
+  for (const stream of [process.stdout, process.stderr]) stream.on('error', error => { if (error?.code === 'EPIPE') app.exit(1) })
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -27,8 +29,8 @@ if (!process.versions.electron) {
     process.env.COPILOT_HOME = join(directory, 'copilot-home')
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const workspace = join(directory, 'workspace'); await mkdir(workspace)
-    execFileSync('git', ['init', '-q'], { cwd: workspace })
-    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'start'], { cwd: workspace })
+    execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'start'], { cwd: workspace, stdio: 'pipe' })
     await writeFile(join(workspace, 'note.md'), 'first version\n')
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const p1 = createWorkspaceProfile(workspace), p2 = createWorkspaceProfile(directory)
@@ -141,7 +143,7 @@ if (!process.versions.electron) {
 
       // ---- Git tab: repository changes reach its window; drafts survive every way of moving ---------------
       // A staged file, so the commit box (and Draft with Copilot) shows.
-      execFileSync('git', ['add', 'note.md'], { cwd: workspace })
+      execFileSync('git', ['add', 'note.md'], { cwd: workspace, stdio: 'pipe' })
       await ui(`window.copilotDesktop.toolsAction(${P}, {type:'add',kind:'git'})`)
       const git = (await project()).tabs.find(tab => tab.kind === 'git')
       const box = '[aria-label="Commit message"]'
@@ -215,20 +217,42 @@ if (!process.versions.electron) {
         await until(`document.querySelector('.tool-git-host:not([hidden]) .git-entry')`, 'repositories listed before HEAD moves')
         if (!movedHead) {
           movedHead = true
-          execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'moved on'], { cwd: workspace })
+          execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'moved on'], { cwd: workspace, stdio: 'pipe' })
         }
         return readDrafts(...args)
       })
       try {
         await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
         await closed(gw)
-        await waitFor(async () => (await ui(`[...document.querySelectorAll('.tool-git-host:not([hidden]) .git-feedback')].some(f => f.innerText.includes('Amend was turned off'))`)) === true, 'a HEAD change after listing turns the restored Amend off')
+        await waitFor(async () => (await ui(`[...document.querySelectorAll('.tool-git-host:not([hidden]) .git-feedback')].some(f => f.innerText.includes('Amend was turned off: the last commit changed'))`)) === true, 'a HEAD change after listing turns the restored Amend off')
         await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) === null, 'no Amend commit button once HEAD moved')
       } finally { handlers.set('desktop:git-drafts-read', readDrafts) }
       assert.equal(movedHead, true)
       assert.equal(await ui(`document.querySelector('.tool-git-host:not([hidden]) .git-amend-toggle input')?.checked ?? false`), false)
       gw = await popOut(git.id, 'git fifth')
       result.amendHeadMoved = true
+      // A switch to another branch at the same commit, also after listing and before the saved state is applied: Amend turns off too.
+      await until(`document.querySelector('.git-amend-toggle input')?.checked === false`, 'Amend can be turned on again in the window', gw.webContents)
+      await run(gw.webContents, `document.querySelector('.git-amend-toggle input').click()`)
+      await waitFor(async () => (await buttonText(gw.webContents, 'Amend commit')) !== null, 'amend turned on again in the window', gw.webContents)
+      let switched = false
+      handlers.set('desktop:git-drafts-read', async (...args) => {
+        await until(`document.querySelector('.tool-git-host:not([hidden]) .git-entry')`, 'repositories listed before the branch changes')
+        if (!switched) {
+          switched = true
+          execFileSync('git', ['switch', '-q', '-c', 'side'], { cwd: workspace, stdio: 'pipe' })
+        }
+        return readDrafts(...args)
+      })
+      try {
+        await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+        await closed(gw)
+        await waitFor(async () => (await ui(`[...document.querySelectorAll('.tool-git-host:not([hidden]) .git-feedback')].some(f => f.innerText.includes('Amend was turned off: the branch changed'))`)) === true, 'a branch switch at the same commit turns the restored Amend off')
+        await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) === null, 'no Amend commit button once the branch changed')
+      } finally { handlers.set('desktop:git-drafts-read', readDrafts) }
+      assert.equal(switched, true)
+      gw = await popOut(git.id, 'git sixth')
+      result.amendBranchMoved = true
       // Closing the tab from the main window closes its window.
       await ui(`window.copilotDesktop.toolsAction(${P}, {type:'close', id:${JSON.stringify(git.id)}})`)
       await closed(gw)

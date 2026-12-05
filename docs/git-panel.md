@@ -325,8 +325,10 @@ error and is never opened. This is checked again before every command, not only 
 - The panel runs Git only while it is open and its window is visible. Hiding the window to the tray, minimizing it, or
   closing the panel stops all of it; a Git tab in its own window keeps refreshing while that window is on screen.
 - A session popped out to its own window has no panel. The Git tab itself can open in its own window (↗ in the tools
-  panel). Its commit message drafts move with it, however that window is closed. While a commit, sync or other Git
-  write runs, the tab does not move and its window does not close.
+  panel). Its commit message drafts move with it, however that window is closed, and so do saved diff comments and Amend.
+  Amend stays only for the commit and branch it was turned on for: if either changed while the tab moved (another
+  terminal committed, or switched to another branch at the same commit), Amend turns off and says so. While a commit,
+  sync or other Git write runs, the tab does not move and its window does not close.
 - A very narrow window gives the panel the whole area instead of squeezing the terminal; closing it returns the session.
 - A sidebar summary is not in the panel (it would need
   Git to run in the background while the panel is closed, which the panel deliberately does not do).

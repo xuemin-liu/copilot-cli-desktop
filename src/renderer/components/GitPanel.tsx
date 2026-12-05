@@ -349,19 +349,28 @@ interface GitHandoffState {
   untouched: Map<string, string>
   amendRepoId: string | null
   /** The commit Amend was turned on for (or brought with the tab): a move carries this one, not whatever HEAD is now. */
-  amendHead: { current: string | null }
-  /** True while Amend is the one a move brought: it stays bound to that commit and turns off when HEAD moves on. */
+  amendTarget: { current: AmendTarget | null }
+  /** True while Amend is the one a move brought: it stays bound to that commit and branch and turns off when either moves on. */
   amendRestored: { current: boolean }
   setAmendRepoId(update: (current: string | null) => string | null): void
   comments: DiffCommentBuckets
   setComments(update: (current: DiffCommentBuckets) => DiffCommentBuckets): void
   /** The amend target did not survive the move: the last commit changed meanwhile. */
-  amendLost(repoId: string): void
+  amendLost(repoId: string, what: AmendLost): void
 }
 const handoffBucketKey = (bucket: { repo: string; staged: boolean; path: string }): string => `${bucket.repo}\0${bucket.staged ? 's' : 'w'}\0${bucket.path}`
 
 /** This panel's Git state as a handoff: everything keyed by repository path, since the next panel has its own repo ids. */
-export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'amendHead' | 'comments'>): GitHandoff {
+/** The commit and branch (null: detached HEAD) Amend was turned on for. */
+export interface AmendTarget { headOid: string; branch: string | null }
+type AmendLost = 'commit' | 'branch'
+const branchOf = (repo: GitRepoSummary): string | null => repo.detached ? null : repo.branch
+/** What changed under a restored Amend: its commit first, then its branch (a switch to another branch at the same commit). */
+const amendLostBy = (repo: GitRepoSummary, target: AmendTarget): AmendLost | null =>
+  repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
+const amendLostMessage = (what: AmendLost): string =>
+  `Amend was turned off: ${what === 'branch' ? 'the branch' : 'the last commit'} changed while this tab moved.`
+export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'amendTarget' | 'comments'>): GitHandoff {
   const pathOf = (id: string): string | undefined => state.repos?.find(repo => repo.id === id)?.relativePath
   const amendRepo = state.amendRepoId ? state.repos?.find(repo => repo.id === state.amendRepoId) : undefined
   const comments: GitHandoffBucket[] = []
@@ -378,7 +387,7 @@ export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' |
   return {
     messages: { ...state.messages },
     untouched: Object.fromEntries(state.untouched),
-    amend: amendRepo && state.amendHead.current ? { repo: amendRepo.relativePath, headOid: state.amendHead.current } : null,
+    amend: amendRepo && state.amendTarget.current ? { repo: amendRepo.relativePath, ...state.amendTarget.current } : null,
     comments,
   }
 }
@@ -458,12 +467,14 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
     let amend: GitHandoff['amend'] = null
     if (saved.amend) {
       const repo = byPath.get(saved.amend.repo)
-      if (repo && repo.headOid === saved.amend.headOid && current.amendRepoId === null) {
+      const target = { headOid: saved.amend.headOid, branch: saved.amend.branch }
+      const lost = repo ? amendLostBy(repo, target) : null
+      if (repo && lost === null && current.amendRepoId === null) {
         amend = saved.amend
-        current.amendHead.current = saved.amend.headOid
+        current.amendTarget.current = target
         current.amendRestored.current = true
         current.setAmendRepoId(mine => mine ?? repo.id)
-      } else if (repo && repo.headOid !== saved.amend.headOid) current.amendLost(repo.id)
+      } else if (repo && lost !== null) current.amendLost(repo.id, lost)
     }
     const comments = saved.comments.filter(bucket => byPath.has(bucket.repo))
     placing.current = { at: renders.current, amend, comments }
@@ -806,15 +817,15 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const followedWorktree = useRef<string | null>(null)
   // Amend: whether the box is amending the last commit, and what is known about that commit.
   const [amendRepoId, setAmendRepoId] = useState<string | null>(null)
-  const amendHead = useRef<string | null>(null)
+  const amendTarget = useRef<AmendTarget | null>(null)
   const amendRestored = useRef(false)
   const [headCommit, setHeadCommit] = useState<{ repoId: string; headOid: string; info: GitHeadCommitView } | null>(null)
   const amendPrefill = useRef(false)
   // Repository selection can leave the prefilled message behind after it exits amend mode.
   const untouchedAmendDrafts = useRef(new Map<string, string>())
   useGitDraftHandoff(profileId, toolTabId, {
-    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendHead, amendRestored, setAmendRepoId, comments, setComments,
-    amendLost: lostRepo => updateFeedback(lostRepo, { area: 'commit', error: 'Amend was turned off: the last commit changed while this tab moved.' }),
+    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendTarget, amendRestored, setAmendRepoId, comments, setComments,
+    amendLost: (lostRepo, what) => updateFeedback(lostRepo, { area: 'commit', error: amendLostMessage(what) }),
   })
   // Set when a push finds the branch has no upstream: the person picks the remote and confirms before anything is sent.
   const [publish, setPublish] = useState<{ repoId: string; branch: string; headOid: string; remotes: string[]; remote: string } | null>(null)
@@ -1099,9 +1110,9 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const message = draftOf(messages, messageKey)
   const commitAttempt: CommitAttempt | null = repo && currentStatus ? {
     repoId: repo.id, generation: currentStatus.generation, message,
-    branch: repo.detached ? null : repo.branch, amend: amending,
-    // A restored Amend names the commit its draft was written for, so main refuses it if HEAD has moved on.
-    headOid: amending && amendRestored.current ? amendHead.current : repo.headOid,
+    amend: amending,
+    // A restored Amend names the commit and branch its draft was written for, so main refuses it if either has moved on.
+    ...(amending && amendRestored.current && amendTarget.current ? amendTarget.current : { branch: branchOf(repo), headOid: repo.headOid }),
   } : null
   const requestedCommit = hookApproval?.attempt
   const hooks = requestedCommit && commitAttempt
@@ -1247,7 +1258,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
 
   // Turning Amend on puts the last message in an empty box (so it can be edited); turning it off removes it again if it is untouched.
   const toggleAmend = (on: boolean): void => {
-    amendHead.current = on ? repo?.headOid ?? null : null
+    amendTarget.current = on && repo?.headOid ? { headOid: repo.headOid, branch: branchOf(repo) } : null
     amendRestored.current = false
     setAmendRepoId(on ? repoId : null)
     setHooks(null)
@@ -1261,16 +1272,17 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     untouchedAmendDrafts.current.set(repo.relativePath, headCommit.info.message)
     setMessages(current => ({ ...current, [repo.relativePath]: headCommit.info.message }))
   }, [amending, headCommit, repo?.headOid]) // eslint-disable-line react-hooks/exhaustive-deps
-  // A restored Amend whose commit is no longer HEAD (fresh Git data after it was placed) turns off: choose Amend again for the new commit.
+  // A restored Amend whose commit or branch is no longer current (fresh Git data after it was placed) turns off: choose Amend again.
   // This panel's own writes are left alone; a successful commit turns Amend off itself.
   useEffect(() => {
-    if (!amending || !amendRestored.current || !repo || operation !== null || repo.headOid === amendHead.current) return
+    const lost = amending && amendRestored.current && repo && operation === null && amendTarget.current ? amendLostBy(repo, amendTarget.current) : null
+    if (!repo || lost === null) return
     amendRestored.current = false
-    amendHead.current = null
+    amendTarget.current = null
     setAmendRepoId(current => current === repo.id ? null : current)
     setHooks(null)
-    updateFeedback(repo.id, { area: 'commit', error: 'Amend was turned off: the last commit changed while this tab moved.' })
-  }, [amending, repo?.id, repo?.headOid, operation]) // eslint-disable-line react-hooks/exhaustive-deps
+    updateFeedback(repo.id, { area: 'commit', error: amendLostMessage(lost) })
+  }, [amending, repo?.id, repo?.headOid, repo?.branch, repo?.detached, operation]) // eslint-disable-line react-hooks/exhaustive-deps
   const amendInfo = headCommit && headCommit.repoId === repoId && headCommit.headOid === repo?.headOid ? headCommit.info : null
   const amendState: AmendState | null = repo && repo.headOid !== null ? {
     on: amending,
