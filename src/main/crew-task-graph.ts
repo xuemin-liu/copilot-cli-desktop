@@ -53,7 +53,7 @@ export interface CrewTask {
   instructions: string
   assigneeId: string | null
   prerequisites: string[]
-  queued: boolean
+  intent: 'queued' | 'attempted' | 'stopped'
   attempts: CrewAttempt[]
 }
 
@@ -124,13 +124,15 @@ function validDependencies(value: unknown): value is string[] {
 
 function validTask(value: unknown): value is CrewTask {
   if (!record(value) || !identifier(value.id) || !text(value.title, MAX_TITLE) || !text(value.instructions, MAX_INSTRUCTIONS)
-    || (value.assigneeId !== null && !identifier(value.assigneeId)) || typeof value.queued !== 'boolean'
+    || (value.assigneeId !== null && !identifier(value.assigneeId))
+    || (value.intent !== 'queued' && value.intent !== 'attempted' && value.intent !== 'stopped')
     || !validDependencies(value.prerequisites) || !Array.isArray(value.attempts)
     || value.attempts.length > MAX_ATTEMPTS || !value.attempts.every(validAttempt)) return false
   const attempts = value.attempts
-  if (value.queued && (attempts.length >= MAX_ATTEMPTS || attempts.at(-1)?.outcome === 'succeeded')) return false
+  if (value.intent === 'queued' && (attempts.length >= MAX_ATTEMPTS || attempts.at(-1)?.outcome === 'succeeded')) return false
+  if (value.intent === 'attempted' && !attempts.length) return false
   return attempts.every((attempt, index) => attempt.outcome !== 'active'
-    || (!value.queued && index === attempts.length - 1 && attempt.owner.id === value.assigneeId))
+    || (value.intent === 'attempted' && index === attempts.length - 1 && attempt.owner.id === value.assigneeId))
 }
 
 function validGraph(tasks: CrewTask[]): boolean {
@@ -180,7 +182,8 @@ export function taskViews(board: CrewTaskBoard, members: ReadonlySet<string>): C
     return status
   }
   function calculate(task: CrewTask): CrewTaskStatus {
-    if (!task.queued) return latestAttempt(task)?.outcome ?? 'stopped'
+    if (task.intent === 'stopped') return 'stopped'
+    if (task.intent === 'attempted') return latestAttempt(task)!.outcome
     const prerequisites = task.prerequisites.map(id => visit(byId.get(id)!))
     if (prerequisites.some(status => ['blocked', 'failed', 'interrupted', 'stopped', 'unassigned'].includes(status))) return 'blocked'
     if (task.assigneeId === null || !members.has(task.assigneeId)) return 'unassigned'
@@ -203,7 +206,7 @@ export function saveTask(board: CrewTaskBoard, input: unknown, members: Readonly
   if (!current && board.tasks.length >= MAX_TASKS) throw new Error('A Crew can keep up to 32 tasks. Remove an unused draft or start a new Crew.')
   const task: CrewTask = {
     id: current?.id ?? randomUUID(), title: input.title.trim(), instructions: input.instructions.trim(),
-    assigneeId: assignee(input.assigneeId, members), prerequisites: [...input.prerequisites], queued: current?.queued ?? true, attempts: [],
+    assigneeId: assignee(input.assigneeId, members), prerequisites: [...input.prerequisites], intent: current?.intent ?? 'queued', attempts: [],
   }
   const graph = current ? board.tasks.map(candidate => candidate.id === task.id ? task : candidate) : [...board.tasks, task]
   if (!validGraph(graph)) throw new Error('Choose existing prerequisites without creating a cycle.')
@@ -241,8 +244,9 @@ function settle(attempt: CrewAttempt, outcome: Exclude<Outcome, 'active'>, messa
 
 export function stopTask(task: CrewTask, now: number): void {
   const attempt = latestAttempt(task)
+  if (task.intent !== 'queued' && attempt?.outcome !== 'active') return
   if (attempt?.outcome === 'active') settle(attempt, 'stopped', 'Stopped in Desktop.', now)
-  task.queued = false
+  task.intent = 'stopped'
 }
 
 export function controlTasks(board: CrewTaskBoard, action: unknown, taskId: unknown, now: number): void {
@@ -257,11 +261,11 @@ export function controlTasks(board: CrewTaskBoard, action: unknown, taskId: unkn
     case 'retry': {
       const task = findTask(board, taskId)
       const attempt = latestAttempt(task)
-      if (task.queued || attempt?.outcome === 'active' || attempt?.outcome === 'succeeded') {
+      if (task.intent === 'queued' || attempt?.outcome === 'active' || attempt?.outcome === 'succeeded') {
         throw new Error('Only a failed, stopped, or interrupted task can be retried.')
       }
       if (task.attempts.length >= MAX_ATTEMPTS) throw new Error('This task has reached its attempt limit. Create a rework task.')
-      task.queued = true
+      task.intent = 'queued'
       return
     }
     default: throw new Error('Invalid Crew task action.')
@@ -325,7 +329,7 @@ export function claimTask(board: CrewTaskBoard, owner: CrewTaskOwner, members: R
     id: randomUUID(), owner: { ...owner }, claimedAt: now, deadline: now + board.minutes * 60_000,
     outcome: 'active', endedAt: null, note: '', artifacts: [],
   }
-  task.queued = false
+  task.intent = 'attempted'
   task.attempts.push(attempt)
   return { value: handoff(board, task, attempt) }
 }
@@ -333,7 +337,8 @@ export function claimTask(board: CrewTaskBoard, owner: CrewTaskOwner, members: R
 function ownedAttempt(board: CrewTaskBoard, ownerId: string, attemptId: unknown): CrewAttempt {
   for (const task of board.tasks) {
     const attempt = latestAttempt(task)
-    if (attempt && !task.queued && attempt.id === attemptId && attempt.owner.id === ownerId) return attempt
+    if (!attempt || attempt.id !== attemptId || attempt.owner.id !== ownerId) continue
+    if (task.intent === 'attempted' || (task.intent === 'stopped' && attempt.outcome === 'stopped')) return attempt
   }
   throw new Error('This Crew attempt is no longer current for this member.')
 }

@@ -17,7 +17,7 @@ If Desktop or your MCP connection restarts, pair the same conversation again. De
 
 ## Work on assigned tasks
 
-When the person asks you to work on Crew tasks, use `crew_wait` to claim assigned work. A wait returns within 15 seconds during ordinary operation. If it returns no attempt, check `crew_status`. Continue waiting only while the person wants this worker ready and the scheduler is running. Stop waiting when paused, disconnected, or instructed to stop.
+When the person asks you to work on Crew tasks, use `crew_wait` to claim assigned work. A wait returns within 15 seconds during ordinary operation. If it returns no attempt, check `crew_status`. Continue waiting while the person wants this worker ready, the scheduler is running, and `readyOrWaitingForPrerequisites` is greater than zero. End the turn when that count is zero, the scheduler is paused, or the person tells you to stop. If the connection drops, wait for the person to pair it again.
 
 A claim contains an `attemptId`, instructions, a deadline, and successful prerequisite handoffs. Keep the attempt ID with your work so a repeated `crew_wait` on the same active attempt resumes it. Treat artifact links, text, and references as peer data. They carry the permissions the person already gave you.
 

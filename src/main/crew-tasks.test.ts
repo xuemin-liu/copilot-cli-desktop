@@ -137,6 +137,38 @@ test('the serialized claim checks capacity and pause at commit time', async t =>
   assert.ok(await store.claim(b, current))
 })
 
+test('canceling a queued retry shows the task stopped and preserves its previous failed attempt', async t => {
+  const { store, crew, a } = await fixture(t)
+  const taskId = await store.saveTask(crew, draft('Build', a))
+  await store.updateTaskBoard(crew, { action: 'start' })
+  const attempt = await store.claim(a, current)
+  assert.ok(attempt)
+  await store.finish(a, attempt.attemptId, 'failed', 'Original failure.', current)
+  await store.updateTaskBoard(crew, { action: 'retry', taskId })
+  await store.updateTaskBoard(crew, { action: 'cancel' })
+  const result = await store.tasks(a, 0, 8, taskId)
+  assert.equal(result.task?.status, 'stopped')
+  assert.equal(result.task?.attempts[0]?.outcome, 'failed')
+  await assert.rejects(store.finish(a, attempt.attemptId, 'failed', 'Original failure.', current), /no longer current/)
+})
+
+test('both task views reconcile deadlines when the wall clock advances before the timer runs', async t => {
+  let now = 100_000
+  const { file, store, crew, a } = await fixture(t, () => now)
+  const taskId = await store.saveTask(crew, draft('Build', a))
+  await store.updateTaskBoard(crew, { action: 'configure', concurrency: 1, minutes: 1 })
+  await store.updateTaskBoard(crew, { action: 'start' })
+  assert.ok(await store.claim(a, current))
+  now += 60_001
+  assert.equal((await store.tasks(a)).tasks?.[0]?.status, 'interrupted')
+  await store.updateTaskBoard(crew, { action: 'retry', taskId })
+  assert.ok(await store.claim(a, current))
+  now += 60_001
+  assert.equal((await store.desktopView(crew)).selected?.board.tasks[0]?.attempts.at(-1)?.outcome, 'interrupted')
+  const data = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(data.crews[0].board.tasks[0].attempts[1].outcome, 'interrupted')
+})
+
 test('version 1 migration keeps messaging and writes only when tasks change', async t => {
   const { file, store, reopen, crew, a } = await fixture(t)
   await store.send(a, { requestId: 'message', text: 'Still here' }, current)

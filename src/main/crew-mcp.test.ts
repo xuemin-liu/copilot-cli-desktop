@@ -153,7 +153,9 @@ test('Crew task waits wake on committed dependencies and end when pairing is dis
   const waiting = call(url, b, 'crew_wait', { waitSeconds: 5 })
   await untilWaiting()
   assert.match((await call(url, b, 'crew_wait', { waitSeconds: 0 })).error, /already has an open task wait/)
-  assert.equal((await call(url, b, 'crew_status')).tasks[1].status, 'waiting')
+  const status = await call(url, b, 'crew_status')
+  assert.equal(status.tasks[1].status, 'waiting')
+  assert.equal(status.readyOrWaitingForPrerequisites, 1)
   const { attempt: claimed } = await call(url, a, 'crew_wait', { waitSeconds: 0 })
   assert.equal(claimed.taskId, firstTask)
   const artifact = await call(url, a, 'crew_publish', {
@@ -164,6 +166,7 @@ test('Crew task waits wake on committed dependencies and end when pairing is dis
   assert.equal(dependency.taskId, nextTask)
   assert.deepEqual(dependency.prerequisites[0].artifacts, [artifact])
   await call(url, b, 'crew_done', { attemptId: dependency.attemptId })
+  assert.equal((await call(url, b, 'crew_status')).readyOrWaitingForPrerequisites, 0)
 
   const abandoned = call(url, b, 'crew_wait', { waitSeconds: 15 })
   await untilWaiting()

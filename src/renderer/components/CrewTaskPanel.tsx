@@ -25,6 +25,7 @@ export function CrewTaskPanel({ crew, pending, run }: {
   const memberById = new Map(crew.members.map(member => [member.id, member]))
   const taskById = new Map(tasks.map(task => [task.id, task]))
   const draftAssignee = draft?.assigneeId && memberById.has(draft.assigneeId) ? draft.assigneeId : null
+  const draftPrerequisites = draft?.prerequisites.filter(id => taskById.has(id)) ?? []
 
   const update = (action: TaskAction): void => { void run(() => window.copilotDesktop.crew.updateTasks(crew.id, action)) }
 
@@ -32,7 +33,7 @@ export function CrewTaskPanel({ crew, pending, run }: {
     event.preventDefault()
     if (!draft) return
     void run(async () => {
-      await window.copilotDesktop.crew.saveTask(crew.id, { ...draft, assigneeId: draftAssignee })
+      await window.copilotDesktop.crew.saveTask(crew.id, { ...draft, assigneeId: draftAssignee, prerequisites: draftPrerequisites })
       setDraft(null)
     })
   }
@@ -96,7 +97,7 @@ export function CrewTaskPanel({ crew, pending, run }: {
           onClick={() => update({ action: mode === 'running' ? 'pause' : 'start' })}>
           {mode === 'running' ? 'Pause scheduling' : 'Start scheduling'}
         </button>
-        <button type="button" disabled={pending || !tasks.some(task => task.queued || task.status === 'active')} onClick={() => {
+        <button type="button" disabled={pending || !tasks.some(task => task.intent === 'queued' || task.status === 'active')} onClick={() => {
           if (window.confirm('Cancel queued and active Crew tasks? Active CLI sessions will stay open.')) update({ action: 'cancel' })
         }}>Cancel work</button>
         <button type="button" disabled={pending || draft !== null} onClick={() => setDraft(DEFAULT_DRAFT)}>New task</button>
@@ -134,11 +135,11 @@ export function CrewTaskPanel({ crew, pending, run }: {
               <legend>Prerequisites</legend>
               {tasks.filter(task => task.id !== draft.id).map(task => (
                 <label key={task.id} className="crew-task-prerequisite">
-                  <input type="checkbox" checked={draft.prerequisites.includes(task.id)}
-                    disabled={pending || (!draft.prerequisites.includes(task.id) && draft.prerequisites.length >= 8)}
+                  <input type="checkbox" checked={draftPrerequisites.includes(task.id)}
+                    disabled={pending || (!draftPrerequisites.includes(task.id) && draftPrerequisites.length >= 8)}
                     onChange={event => setDraft({
                       ...draft, prerequisites: event.target.checked
-                        ? [...draft.prerequisites, task.id] : draft.prerequisites.filter(id => id !== task.id),
+                        ? [...draftPrerequisites, task.id] : draftPrerequisites.filter(id => id !== task.id),
                     })} />{task.title}
                 </label>
               ))}
@@ -156,7 +157,7 @@ export function CrewTaskPanel({ crew, pending, run }: {
           const member = task.assigneeId ? memberById.get(task.assigneeId) : undefined
           const active = task.status === 'active'
           const finished = task.status === 'succeeded'
-          const readyToRetry = !task.queued && !active && !finished
+          const readyToRetry = task.intent !== 'queued' && !active && !finished
           return (
             <li key={task.id} className="crew-task-row">
               <div className="crew-message-header">
@@ -179,7 +180,7 @@ export function CrewTaskPanel({ crew, pending, run }: {
                 {readyToRetry && <button type="button" disabled={pending} onClick={() => update({ action: 'retry', taskId: task.id })}>Retry</button>}
                 {!task.attempts.length && <>
                   <button type="button" disabled={pending || draft !== null} onClick={() => edit(task)}>Edit draft</button>
-                  <button type="button" disabled={pending || tasks.some(item => item.prerequisites.includes(task.id))}
+                  <button type="button" disabled={pending || draft !== null || tasks.some(item => item.prerequisites.includes(task.id))}
                     onClick={() => update({ action: 'delete', taskId: task.id })}>Remove draft</button>
                 </>}
               </div>

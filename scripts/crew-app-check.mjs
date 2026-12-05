@@ -166,6 +166,8 @@ if (!process.versions.electron) {
     await clickButton('.crew-sections button', 'Tasks')
     async function addTask(title, member, prerequisites = []) {
       await clickButton('.crew-task-board button', 'New task')
+      assert.equal(await ui(`[...document.querySelectorAll('.crew-task-row button')]
+        .filter(button => button.textContent === 'Remove draft').every(button => button.disabled)`), true)
       await edit('.crew-task-editor input', title)
       await edit('.crew-task-editor textarea', `Implement ${title}.`)
       await edit('.crew-task-editor select', member.identity.id)

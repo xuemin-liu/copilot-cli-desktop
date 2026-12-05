@@ -342,9 +342,17 @@ export class CrewStore {
     })
   }
 
-  async tasks(identity: CrewIdentity, offset: unknown = 0, limit: unknown = 8, taskId?: unknown) {
+  private async readTaskState(): Promise<CrewFile> {
     await this.initializeTasks()
-    const crew = findCrew(await this.load(), identity.crewId)
+    const state = await this.load()
+    const now = this.now()
+    if (this.closed || !state.crews.some(crew => nextTaskDeadline(crew.board) <= now)) return state
+    await this.reconcileBoards(false)
+    return this.load()
+  }
+
+  async tasks(identity: CrewIdentity, offset: unknown = 0, limit: unknown = 8, taskId?: unknown) {
+    const crew = findCrew(await this.readTaskState(), identity.crewId)
     findMember(crew, identity.memberId)
     const tasks = taskViews(crew.board, crewMemberIds(crew))
     if (!cursor(offset) || !cursor(limit) || limit < 1 || limit > 8) throw new Error('Choose a page size from 1 to 8 and a valid offset.')
@@ -359,9 +367,15 @@ export class CrewStore {
     if (offset > tasks.length) throw new Error('Choose a valid task offset.')
     const page = tasks.slice(offset, offset + limit)
     const next = offset + page.length
-    return { mode: crew.board.mode, concurrency: crew.board.concurrency, tasks: page.map(({ instructions: _instructions, attempts, ...task }) => ({
-      ...task, latestAttempt: attempts.at(-1) ?? null,
-    })), nextOffset: next < tasks.length ? next : null }
+    const assigned = tasks.filter(task => task.assigneeId === identity.memberId)
+    return {
+      mode: crew.board.mode, concurrency: crew.board.concurrency,
+      readyOrWaitingForPrerequisites: assigned.filter(task => task.status === 'ready' || task.status === 'waiting').length,
+      tasks: page.map(({ instructions: _instructions, attempts, ...task }) => ({
+        ...task, latestAttempt: attempts.at(-1) ?? null,
+      })),
+      nextOffset: next < tasks.length ? next : null,
+    }
   }
 
   claim(identity: CrewIdentity, isCurrent: () => boolean) {
@@ -441,8 +455,7 @@ export class CrewStore {
   }
 
   async desktopView(selectedId: string | null): Promise<Pick<CrewDesktopView, 'crews'> & { selected: StoredCrew | null }> {
-    await this.initializeTasks()
-    const { crews } = await this.load()
+    const { crews } = await this.readTaskState()
     return {
       crews: crews.map(({ id, objective }) => ({ id, objective })),
       selected: crews.find(crew => crew.id === selectedId) ?? crews[0] ?? null,
