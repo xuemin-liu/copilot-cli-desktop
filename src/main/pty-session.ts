@@ -149,6 +149,8 @@ export class PtySession extends EventEmitter {
     return this.lastKnownSessionId
   }
 
+  get acceptsInput(): boolean { return this.pty !== null && !this.stopping && !this.exitHandled }
+
   get monitorDiagnostic(): { sessionId: string; logPath: string; replayHistory: boolean | number } | null {
     return this.monitoredSession
   }

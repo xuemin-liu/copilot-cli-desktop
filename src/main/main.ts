@@ -2,6 +2,7 @@ import { readPrFeedbackPage } from './pr-feedback-page.js'
 import { ProjectToolService, toolWindowActor } from './project-tools.js'
 import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
 import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
+import { fitToolWindow, type ToolWindowBounds } from './tool-window-placement.js'
 import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, supportsTaskReporting } from './workflow-capabilities.js'
 import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
 import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
@@ -217,7 +218,8 @@ import { listStoredSessions, storedSessionCwd, type SessionCatalogCache, type St
 import { isValidSessionId } from './session-id.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
-import { sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
+import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
+import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
 import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
@@ -450,10 +452,10 @@ function projectTools(): ProjectToolService {
       return !owner || !sessionWindows.has(owner.id)
     },
     windows: {
-      open: (profileId, tab) => { toolWindows.open(profileId, tab) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
+      open: (profileId, tab, atCursor) => { toolWindows.open(profileId, tab, atCursor) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
       flush: async id => {
         const entry = toolWindows.list().find(item => item.tabId === id)
-        if (entry && !await requestToolWindowFlush(entry)) operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
+        if (entry && !await requestToolWindowFlush(entry) && entry.kind === 'git') operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
       },
     },
     gitBusy: id => gitService?.hasPendingWrites(id) ?? false,
@@ -479,7 +481,7 @@ async function activateToolProject(id: string, ownerId?: string): Promise<void> 
 
 // --- Windows of detached tool tabs (Git, File, terminals) ------------------------
 const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWindow>({
-  create: (profileId, tab) => createToolWindow(profileId, tab.id, tab.kind),
+  create: (profileId, tab, atCursor) => createToolWindow(profileId, tab.id, tab.kind, tab.windowBounds, atCursor),
   docked: (profileId, tabId, failure) => {
     projectToolService?.toolWindowGone(profileId, tabId, failure)
     recomputeGitPause()
@@ -488,9 +490,10 @@ const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWindow>({
   shuttingDown: () => shuttingDown(),
   error: error => logBrowserError(String(error)),
 })
-const pendingToolFlushes = new Map<string, () => void>()
+const pendingToolFlushes = new Map<string, { sender: Electron.WebContents; accept(): void }>()
 /** A frame close of a Git tab's window: refused while a Git write runs, otherwise its drafts are saved first. */
 async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
+  if (isTerminalKind(entry.kind)) { await requestToolWindowFlush(entry); return true }
   if (entry.kind !== 'git') return true
   if (gitService?.hasPendingWrites(entry.profileId)) {
     if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
@@ -509,12 +512,12 @@ async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promis
   return true
 }
 /**
- * Ask a Git tab's window to send its drafts now (not after the 300 ms pause) and wait until main has them.
+ * Ask a tool window to save the current Git draft or terminal view before it moves.
  * True when saved or nothing was owed (still loading, or the window closed another way meanwhile); false after 2 s.
  */
 async function requestToolWindowFlush(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
   // A window still loading has nothing typed in it: what main keeps is already the latest.
-  if (entry.kind !== 'git' || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
+  if ((entry.kind !== 'git' && !isTerminalKind(entry.kind)) || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
   const requestId = randomUUID()
   return new Promise<boolean>(resolve => {
     const settle = (value: boolean): void => {
@@ -522,7 +525,7 @@ async function requestToolWindowFlush(entry: ToolWindowEntry<BrowserWindow>): Pr
     }
     const gone = (): void => settle(true)
     const timer = setTimeout(() => settle(false), 2_000)
-    pendingToolFlushes.set(requestId, () => settle(true))
+    pendingToolFlushes.set(requestId, { sender: entry.window.webContents, accept: () => settle(true) })
     // Closed another way meanwhile (Return, the tab closing, quitting): the tab has already moved, so nothing is owed.
     entry.window.once('closed', gone)
     entry.window.webContents.send('desktop:tool-window-flush', requestId)
@@ -536,6 +539,115 @@ function toolWindowTitle(profileId: string, tabId: string): string {
   const tab = projectToolService?.detachedTab(profileId, tabId)
   return `${tab?.label || tab?.title || 'Tab'} — Copilot CLI Desktop`
 }
+
+function toolPromptTarget(profileId: string, ownerId: string | undefined): DesktopSessionTab | undefined {
+  const eligible = tabsState.tabs.filter(tab => tab.workspaceProfileId === profileId && !tab.reviewer && !tab.tempReviewer
+    && tab.status === 'running' && managedTabs.has(tab.id))
+  if (ownerId) return eligible.find(tab => tab.browserProfileId === ownerId)
+  return eligible.find(tab => tab.id === tabsState.activeTabId)
+    ?? eligible.find(tab => tab.id === lastFocusedWorkspaceTab.get(profileId)) ?? eligible[0]
+}
+
+function toolResolveBlocker(tab: DesktopSessionTab): string | null {
+  return sessionTaskBlocker({ cli: tab.cli, status: tab.status, preset: tab.sessionPermissionPreset,
+    remote: tab.remote, sideChat: tab.sideChat === true })
+}
+
+const requestingToolPrompts = new Set<number>()
+const pendingToolPrompts = new Map<string, { sender: Electron.WebContents; tabId: string; accept(): boolean }>()
+
+async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, request: ToolPromptInsert): Promise<ToolPromptResult> {
+  const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
+  const { profileId, tabId: toolId, window } = entry
+  const source = projectToolService?.detachedTab(profileId, toolId)
+  const target = source && toolPromptTarget(profileId, source.ownerId)
+  const session = target && managedTabs.get(target.id)?.session
+  if (!source || !target || !session || target.id !== request.tabId) return refused('The target session changed. Check the session and try again.')
+  const paste = taskPasteSequence(request.text)
+  if (!paste.slice(6, -6).trim()) return refused('There is no text to add to the prompt.')
+  const senderId = window.webContents.id
+  const git = request.repoId ? gitServiceInstance() : null
+  const repo = git && request.repoId ? git.promptRepo(senderId, profileId, request.repoId) : null
+  if (entry.kind === 'git' && !repo) return refused('The Git repository is no longer available.')
+  const blocker = request.resolve ? toolResolveBlocker(target) : null
+  if (blocker) return refused(blocker)
+  if (requestingToolPrompts.has(senderId)) return refused('A prompt confirmation is already open for this tool.')
+  requestingToolPrompts.add(senderId)
+  const current = (): boolean => {
+    const tab = projectToolService?.detachedTab(profileId, toolId)
+    return !window.isDestroyed() && toolWindows.window(toolId) === window && tab !== null && tab !== undefined
+      && tab.ownerId === source.ownerId && toolPromptTarget(profileId, tab.ownerId)?.id === target.id
+      && session.acceptsInput && sameSessionRecipient(target.id, session, target.lastSessionId) && !inputTransitionPending(target.id)
+  }
+  try {
+    const workspace = desktopConfig.profiles.find(profile => profile.id === profileId)?.name ?? 'Workspace'
+    const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Add to session prompt',
+      message: `Add this text to “${target.title}”?`, detail: `Workspace: ${workspace}\nReview it in the session and press Enter to send.`,
+      buttons: ['Cancel', 'Add to prompt'], defaultId: 0, cancelId: 0, noLink: true })
+    if (response !== 1) return { result: 'cancelled' }
+    if (!current()) return refused('The tool or its target session changed during confirmation.')
+    const destination = sessionWindows.get(target.id) ?? mainWindow
+    if (!destination || destination.isDestroyed()) return refused('The target session window is unavailable.')
+    if (!sessionWindows.has(target.id)) selectSessionInMain(target.id)
+    const recipient = destination.webContents
+    const id = randomUUID()
+    return await new Promise<ToolPromptResult>(resolve => {
+      const finish = (result: ToolPromptResult): void => {
+        clearTimeout(timer)
+        pendingToolPrompts.delete(id)
+        recipient.off('destroyed', gone)
+        recipient.off('render-process-gone', gone)
+        recipient.off('did-start-navigation', gone)
+        window.off('closed', gone)
+        resolve(result)
+      }
+      const gone = (): void => finish(refused('A window closed or reloaded before the text reached its prompt.'))
+      const timer = setTimeout(() => finish(refused('The target prompt did not acknowledge the request.')), 3_000)
+      recipient.once('destroyed', gone)
+      recipient.once('render-process-gone', gone)
+      recipient.once('did-start-navigation', gone)
+      window.once('closed', gone)
+      pendingToolPrompts.set(id, { sender: recipient, tabId: target.id, accept: () => {
+        if (!current() || (sessionWindows.get(target.id) ?? mainWindow) !== destination) {
+          finish(refused('The target session changed before it accepted the paste.')); return false
+        }
+        if (!session.bracketedPaste || heldInput.has(target.id) || sessionDialogMayBeOpen(target.id)) {
+          finish(refused('The target prompt is unavailable. Return to the prompt and try again.')); return false
+        }
+        try {
+          if (git && repo && request.repoId) {
+            const live = git.promptRepo(senderId, profileId, request.repoId)
+            if (live.folder !== repo.folder || live.generation !== repo.generation) {
+              finish(refused('The Git repository changed during confirmation. Refresh and try again.')); return false
+            }
+          }
+          const write = (): void => {
+            if (keepGoingLoops.has(target.id) || desktopSendTurns.has(target.id)) noteDesktopSendInput(target.id, paste)
+            promptDrafts.get(target.id)?.note(paste)
+            noteOtherCliInput(target.id, paste)
+            session.write(paste)
+          }
+          if (git && repo && request.resolve) {
+            const currentTab = tabsState.tabs.find(tab => tab.id === target.id)!
+            const blocker = toolResolveBlocker(currentTab)
+            if (blocker || git.hasPendingWrites(profileId)) { finish(refused(blocker ?? GIT_BUSY_MESSAGE)); return false }
+            const decision = gitResolvers.request(repo.folder, target.id, target.title, sessionStateOf, () => {
+              write()
+              // A prepared prompt claims the repository when its person submits it.
+              return { result: 'busy', message: 'Review the prepared prompt before submitting.' }
+            })
+            if (decision.result === 'refused') { finish(refused(decision.message)); return false }
+            git.requestRefresh(profileId)
+          } else write()
+        } catch (error) { finish(refused(error instanceof Error ? error.message : String(error))); return false }
+        finish({ result: 'pasted' })
+        focusSessionWindow(destination)
+        return true
+      } })
+      recipient.send('desktop:tool-prompt-request', id, target.id)
+    })
+  } finally { requestingToolPrompts.delete(senderId) }
+}
 /** What a tool tab's window shows: its tab, and the workspace facts its panel needs. Null for any other window. */
 function toolWindowState(sender: Electron.WebContents): Record<string, unknown> | null {
   const entry = toolWindows.forSender(sender)
@@ -545,11 +657,14 @@ function toolWindowState(sender: Electron.WebContents): Record<string, unknown> 
   const profile = desktopConfig.profiles.find(item => item.id === entry.profileId)
   const sessions = tabsState.tabs.filter(item => item.workspaceProfileId === entry.profileId)
   const owner = tab.ownerId ? sessions.find(item => item.browserProfileId === tab.ownerId) : undefined
+  const target = (tab.kind === 'git' || isTerminalKind(tab.kind)) && toolPromptTarget(entry.profileId, tab.ownerId)
   return {
     profileId: entry.profileId, tab, folder: profile?.path ?? null, general: Boolean(profile?.general),
     worktreeSessions: sessions.flatMap(item => item.worktree ? [{ path: item.worktree.path, title: item.title }] : []),
     sessionWorktreePath: owner?.worktree?.path ?? owner?.launchWorktreePath ?? null,
     ownerTitle: owner?.title ?? null,
+    promptTarget: target ? { id: target.id, title: target.title, cwd: target.sessionCwd ?? profile?.path ?? null,
+      taskBlocker: toolResolveBlocker(target) } : null,
   }
 }
 function notifyToolWindows(): void {
@@ -575,21 +690,38 @@ function shellWindowByContentsId(id: number): BrowserWindow | null {
   if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id) return mainWindow
   return toolWindows.list().find(entry => entry.window.webContents.id === id)?.window ?? null
 }
-function createToolWindow(profileId: string, tabId: string, kind: string): BrowserWindow {
+function createToolWindow(profileId: string, tabId: string, kind: string, saved: ToolWindowBounds | undefined, atCursor: boolean): BrowserWindow {
   if (shuttingDown()) throw new Error('The application is shutting down')
+  const width = saved?.width ?? (kind === 'git' ? 1000 : 900), height = saved?.height ?? 720
+  const cursor = atCursor ? screen.getCursorScreenPoint() : null
+  const position = cursor ? { x: cursor.x - Math.min(80, Math.floor(width / 4)), y: cursor.y - 12, width, height } : saved
   const window = new BrowserWindow({
-    width: kind === 'git' ? 1000 : 900, height: 720, minWidth: 420, minHeight: 300,
+    width, height, minWidth: 420, minHeight: 300,
     show: false, backgroundColor: '#0b1020', icon: iconPath(),
     title: toolWindowTitle(profileId, tabId),
     webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
   })
+  if (position) {
+    const display = cursor ? screen.getDisplayNearestPoint(cursor) : screen.getDisplayMatching(position)
+    window.setBounds(fitToolWindow(position, display.workArea))
+  }
+  const rememberBounds = (): void => {
+    if (!window.isDestroyed() && !window.isMinimized()) projectToolService?.setToolWindowBounds(profileId, tabId, window.getNormalBounds())
+  }
   hardenPopoutWindow(window)
   // A File tab shows email bodies in a sandboxed srcdoc frame, as in the main window; no other frame may load.
   window.webContents.on('will-frame-navigate', event => {
     if (!event.isMainFrame && event.url !== 'about:srcdoc') event.preventDefault()
   })
   window.webContents.on('render-process-gone', () => { if (!window.isDestroyed()) window.destroy() })
-  window.once('ready-to-show', () => { if (!window.isDestroyed()) focusSessionWindow(window) })
+  window.once('ready-to-show', () => {
+    if (window.isDestroyed()) return
+    focusSessionWindow(window)
+    rememberBounds()
+  })
+  window.on('move', rememberBounds)
+  window.on('resize', rememberBounds)
+  window.on('close', rememberBounds)
   window.on('focus', () => { if (kind === 'git') gitService?.requestRefresh(profileId) })
   for (const event of ['show', 'hide', 'minimize', 'restore'] as const) window.on(event as 'show', () => recomputeGitPause())
   window.on('closed', () => recomputeGitPause())
@@ -1958,6 +2090,7 @@ function broadcastState(): void {
       popout.webContents.send('desktop:state-changed', {...shared,windowSessionId:tabId})
     }
   }
+  notifyToolWindows()
 }
 
 function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefined {
@@ -11202,9 +11335,35 @@ ipcMain.handle('desktop:tool-window-state', (event) => {
   assertTrustedIpcSender(event)
   return toolWindowState(event.sender)
 })
+ipcMain.handle('desktop:tool-prompt-insert', (event, input: unknown) => {
+  assertTrustedIpcSender(event)
+  const entry = toolWindows.forSender(event.sender)
+  const request = input as Partial<ToolPromptInsert> | null
+  if (!entry || (!isTerminalKind(entry.kind) && entry.kind !== 'git') || !request || !isSessionTabId(request.tabId)
+    || typeof request.text !== 'string' || !request.text.trim() || request.text.length > 12_000
+    || (entry.kind === 'git' ? (typeof request.repoId !== 'string' || !/^repo-[1-9]\d{0,8}$/.test(request.repoId)) : request.repoId !== undefined)
+    || (request.resolve !== undefined && (request.resolve !== true || entry.kind !== 'git'))) throw new Error('Invalid tool prompt request')
+  return insertToolPrompt(entry, request as ToolPromptInsert)
+})
+ipcMain.handle('desktop:tool-prompt-accept', (event, id: unknown, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  const request = typeof id === 'string' ? pendingToolPrompts.get(id) : undefined
+  return Boolean(request && request.sender === event.sender && request.tabId === tabId && request.accept())
+})
 ipcMain.handle('desktop:tool-window-flushed', (event, requestId: unknown) => {
   assertTrustedIpcSender(event)
-  if (typeof requestId === 'string' && toolWindows.forSender(event.sender)) pendingToolFlushes.get(requestId)?.()
+  const pending = typeof requestId === 'string' ? pendingToolFlushes.get(requestId) : undefined
+  if (pending?.sender === event.sender) pending.accept()
+})
+ipcMain.handle('desktop:tool-terminal-handoff', (event, profileId: unknown, tabId: unknown, frames: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
+  projectTools().setTerminalHandoff(profileId, tabId, frames, event.sender.id)
+})
+ipcMain.handle('desktop:tool-terminal-handoff-read', (event, profileId: unknown, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid terminal scrollback request')
+  return projectTools().takeTerminalHandoff(profileId, tabId, event.sender.id)
 })
 ipcMain.handle('desktop:git-drafts', (event, profileId: unknown, tabId: unknown, drafts: unknown) => {
   assertTrustedIpcSender(event)

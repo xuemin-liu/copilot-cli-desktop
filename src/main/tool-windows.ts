@@ -1,3 +1,5 @@
+import type { ToolWindowBounds } from './tool-window-placement.js'
+
 /**
  * Windows that show one tool tab (Git, File or a terminal) on its own, out of the workspace panel. The registry is the
  * main process's record of which window renders a detached tab: requests and pushed events for that tab go to it.
@@ -29,7 +31,7 @@ export interface ToolWindowEntry<W extends ToolWindowLike = ToolWindowLike> {
 
 export interface ToolWindowDeps<W extends ToolWindowLike> {
   /** Make and start loading the window. Throws when it cannot be made. */
-  create(profileId: string, tab: { id: string; kind: string }): W
+  create(profileId: string, tab: { id: string; kind: string; windowBounds?: ToolWindowBounds }, atCursor: boolean): W
   /** The window went away without the registry closing it (frame close, crash, failed load): dock the tab. */
   docked(profileId: string, tabId: string, failure?: unknown): void
   /** Asked before a frame close goes ahead; false keeps the window open. Not asked while the app quits. */
@@ -43,10 +45,10 @@ export class ToolWindows<W extends ToolWindowLike = ToolWindowLike> {
   constructor(private readonly deps: ToolWindowDeps<W>) {}
 
   /** Open the tab's window, or bring forward the one it has. Throws when the window cannot be made; nothing is registered then. */
-  open(profileId: string, tab: { id: string; kind: string }): W {
+  open(profileId: string, tab: { id: string; kind: string; windowBounds?: ToolWindowBounds }, atCursor = false): W {
     const existing = this.entries.get(tab.id)
     if (existing && !existing.window.isDestroyed()) { this.focus(tab.id); return existing.window }
-    const window = this.deps.create(profileId, tab)
+    const window = this.deps.create(profileId, tab, atCursor)
     const entry = { profileId, tabId: tab.id, kind: tab.kind, window, closing: false, asking: false } as ToolWindowEntry<W> & { failure?: unknown; closing: boolean; asking: boolean }
     this.entries.set(tab.id, entry)
     window.on('close', event => {

@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ToolWindows, type ToolWindowLike } from './tool-windows.js'
+import { fitToolWindow, readToolWindowBounds } from './tool-window-placement.js'
+
+test('tool window placement accepts normal bounds and keeps them reachable after a display change', () => {
+  const secondDisplay = { x: -1920, y: 0, width: 1920, height: 1040 }
+  const saved = { x: -1570, y: 130, width: 820, height: 600 }
+  assert.deepEqual(readToolWindowBounds(saved), saved)
+  assert.deepEqual(fitToolWindow(saved, secondDisplay), saved)
+  const primary = { x: 0, y: 35, width: 1280, height: 720 }
+  assert.deepEqual(fitToolWindow(saved, primary), { x: 0, y: 130, width: 820, height: 600 })
+  assert.deepEqual(fitToolWindow({ x: 3200, y: 750, width: 1600, height: 900 }, primary), primary)
+  assert.equal(readToolWindowBounds({ ...saved, width: '820' }), null)
+  assert.equal(readToolWindowBounds({ ...saved, x: Infinity }), null)
+  assert.equal(readToolWindowBounds({ ...saved, height: 0 }), null)
+})
 import { GIT_HANDOFF_LIMITS, validGitHandoff, type GitHandoff } from './tool-tabs.js'
 import { gitHandoffOf } from '../renderer/components/GitPanel.js'
 import type { DiffCommentBucket } from '../renderer/diff-comments.js'

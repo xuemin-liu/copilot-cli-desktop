@@ -1,5 +1,11 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
+const listen = (channel, listener) => {
+  const handler = (_event, ...args) => listener(...args)
+  ipcRenderer.on(channel, handler)
+  return () => ipcRenderer.removeListener(channel, handler)
+}
+
 // MyTerminal preload's capture-phase File -> native path bridge. Paths cannot be supplied by renderer JavaScript.
 const terminalDropPaths = []
 window.addEventListener('DOMContentLoaded', () => {
@@ -40,6 +46,9 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   toolsAction: (profileId, action) => ipcRenderer.invoke('desktop:tools-action', profileId, action),
   toolTerminal: (profileId, request) => ipcRenderer.invoke('desktop:tool-terminal', profileId, request),
   onToolTerminalOutput: listener => { const handler = (_event, profileId, state) => listener(profileId, state); ipcRenderer.on('desktop:tool-terminal-output', handler); return () => ipcRenderer.removeListener('desktop:tool-terminal-output', handler) },
+  onToolTunnelsChanged: listener => listen('desktop:tool-tunnels-changed', listener),
+  toolTerminalHandoff: (profileId, tabId, frames) => ipcRenderer.invoke('desktop:tool-terminal-handoff', profileId, tabId, frames),
+  toolTerminalHandoffRead: (profileId, tabId) => ipcRenderer.invoke('desktop:tool-terminal-handoff-read', profileId, tabId),
   myTerminal: (profileId, method, args) => ipcRenderer.invoke('desktop:myterminal', profileId, method, args),
   myTerminalDrop: async (profileId) => {
     const paths = terminalDropPaths.splice(0)
@@ -53,6 +62,9 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   onToolWindowNotice: (listener) => { const handler = (_event, message) => listener(message); ipcRenderer.on('desktop:tool-window-notice', handler); return () => ipcRenderer.removeListener('desktop:tool-window-notice', handler) },
   onToolWindowFlush: (listener) => { const handler = (_event, requestId) => listener(requestId); ipcRenderer.on('desktop:tool-window-flush', handler); return () => ipcRenderer.removeListener('desktop:tool-window-flush', handler) },
   toolWindowFlushed: (requestId) => ipcRenderer.invoke('desktop:tool-window-flushed', requestId),
+  insertToolPrompt: request => ipcRenderer.invoke('desktop:tool-prompt-insert', request),
+  onToolPromptRequest: listener => listen('desktop:tool-prompt-request', listener),
+  acceptToolPrompt: (requestId, tabId) => ipcRenderer.invoke('desktop:tool-prompt-accept', requestId, tabId),
   gitDrafts: (profileId, tabId, drafts) => ipcRenderer.invoke('desktop:git-drafts', profileId, tabId, drafts),
   gitDraftsRead: (profileId, tabId) => ipcRenderer.invoke('desktop:git-drafts-read', profileId, tabId),
   browserOpen: (tabId) => ipcRenderer.invoke('desktop:browser-open', tabId),

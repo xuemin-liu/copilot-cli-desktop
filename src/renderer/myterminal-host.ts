@@ -1,8 +1,9 @@
 import type { Terminal } from '@xterm/xterm'
-import type { TerminalSnapshot } from '../main/tool-terminal.js'
+import { SerializeAddon } from '@xterm/addon-serialize'
+import type { TerminalSnapshot, TerminalViewHandoff } from '../main/tool-terminal.js'
 import { isMac, isWindows } from './platform.js'
 import { projectTerminal } from '../../vendor/myterminal/project-store.mjs'
-import { DETACHED_TAB_MESSAGE } from '../main/tool-tabs.js'
+import { DETACHED_TAB_MESSAGE, TERMINAL_HANDOFF_LIMIT } from '../main/tool-tabs.js'
 
 export type Snapshot = Omit<TerminalSnapshot, 'status'> & { status: TerminalSnapshot['status'] | 'disconnected'; reconnectCountdown?: number | null; reconnectExhausted?: boolean }
 type Listener = (id: string, value: string) => void
@@ -30,6 +31,11 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
   const pendingOutput = new Map<string, Snapshot[]>()
   const grids = new Map<string, { cols: number; rows: number }>()
   let terminal: Terminal | null = null
+  const views = new Map<string, { terminal: Terminal; seedLines?: (lines: string[]) => void }>()
+  const handoffs = new Map<string, TerminalViewHandoff>()
+  const restoring = new Set<string>()
+  let captureWork: Promise<TerminalViewHandoff[]> | null = null
+  let capturePending: Map<string, Snapshot[]> | null = null
   const project = typeof window.copilotDesktop.myTerminal === 'function' ? projectTerminal(profileId) : null
   const children = new Map<string, { cursor: number; generation: string; status: string; initialized: boolean }>()
   const listeners = { data: new Set<Listener>(), close: new Set<Listener>(), error: new Set<Listener>(), ready: new Set<Listener>() }
@@ -85,10 +91,43 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
       emit('ready', '', channel)
     }
   }
+  const queue = (pending: Map<string, Snapshot[]>, channel: string, next: Snapshot): void => {
+    const frames = pending.get(channel) ?? []
+    frames.push(next)
+    pending.set(channel, frames)
+  }
   const replay = (next: Snapshot, channel = id): void => {
+    if (capturePending) { queue(capturePending, channel, next); return }
+    if (restoring.has(channel)) { queue(pendingOutput, channel, next); return }
     if (channel === id && !terminal) return
     const child = children.get(channel)
     if (channel === id ? initialized : child?.initialized) { consume(next, channel); return }
+    const handoff = handoffs.get(channel), view = views.get(channel)
+    if (handoff && !view) return
+    if (handoff && view) {
+      handoffs.delete(channel)
+      if (handoff.generation === next.generation && handoff.cursor >= next.start && handoff.cursor <= next.cursor) {
+        restoring.add(channel)
+        view.terminal.reset()
+        view.terminal.write(handoff.content, () => {
+          restoring.delete(channel)
+          if (stopped || views.get(channel) !== view) return
+          if (view.seedLines) {
+            const buffer = view.terminal.buffer.normal
+            const lines: string[] = []
+            for (let row = Math.max(0, buffer.length - 5_000); row < buffer.length; row++) lines.push(buffer.getLine(row)?.translateToString(true) ?? '')
+            view.seedLines(lines)
+          }
+          if (channel === id) { cursor = handoff.cursor; generation = handoff.generation }
+          else if (child) { child.cursor = handoff.cursor; child.generation = handoff.generation }
+          // The read which triggered restoration may already have been superseded while xterm was writing.
+          const latest = latestOutput.get(channel)
+          if (latest && latest.generation !== next.generation) { wake(); return }
+          replay(next, channel)
+        })
+        return
+      }
+    }
     // Establish a current snapshot before advancing the cursor with live output.
     // Merge overlap by absolute cursor; queued chunks can extend beyond the bounded replay.
     const queued = pendingOutput.get(channel) ?? []
@@ -96,6 +135,41 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
     for (const frame of [...queued.filter(frame => frame.generation === next.generation), next].sort((a, b) => a.start - b.start)) consume({ ...frame, status: next.status, ...(next.error ? { error: next.error } : {}) }, channel)
     if (channel === id) initialized = true
     else if (child) child.initialized = true
+  }
+
+  const capture = (): Promise<TerminalViewHandoff[]> => {
+    if (captureWork) return captureWork
+    capturePending = new Map()
+    captureWork = Promise.all([...views].map(([channel, view]) => {
+      const prior = channel === id ? { generation, cursor, initialized } : children.get(channel)
+      if (!prior?.generation || !prior.initialized || restoring.has(channel)) return null
+      const stamp = { id: channel, generation: prior.generation, cursor: prior.cursor }
+      return new Promise<TerminalViewHandoff | null>(resolve => {
+        const timeout = setTimeout(() => resolve(null), 1_200)
+        view.terminal.write('', () => {
+          clearTimeout(timeout)
+          if (stopped || views.get(channel) !== view || capturePending === null) { resolve(null); return }
+          try {
+            const addon = new SerializeAddon()
+            addon.activate(view.terminal)
+            let lines = view.terminal.buffer.normal.length
+            let content = addon.serialize({ scrollback: lines })
+            while (new TextEncoder().encode(content).length > TERMINAL_HANDOFF_LIMIT && lines > 0) {
+              lines = Math.floor(lines / 2)
+              content = addon.serialize({ scrollback: lines })
+            }
+            addon.dispose()
+            resolve(new TextEncoder().encode(content).length <= TERMINAL_HANDOFF_LIMIT ? { ...stamp, content } : null)
+          } catch { resolve(null) }
+        })
+      })
+    })).then(frames => frames.filter(frame => frame !== null)).finally(() => {
+      const pending = capturePending
+      capturePending = null
+      captureWork = null
+      if (!stopped && pending) for (const [channel, frames] of pending) for (const frame of frames) replay(frame, channel)
+    })
+    return captureWork
   }
   const currentRead = (next: Snapshot, revision: number | undefined, channel: string): Snapshot | null => {
     const latest = latestOutput.get(channel)
@@ -199,8 +273,16 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
     stop: (key: string) => project.api.tunnel.stop(`${id}-${key}`),
     list: async () => (await project.api.tunnel.list()).filter((item: { channelId: string }) => item.channelId === id).map((item: { id: string }) => ({ ...item, id: item.id.slice(id.length + 1) })),
     stopByChannel: disconnect,
+    onChanged: (listener: () => void) => window.copilotDesktop.onToolTunnelsChanged?.((profile, channel) => {
+      if (profile === profileId && channel === id) listener()
+    }),
   }
-  return { api, store, openExternal: (url: string) => { void window.copilotDesktop.openExternalUrl(url).catch(report) }, backgroundLifecycle: true, cancelReconnect: () => send({ action: 'cancel-reconnect' }), broadcast: (text: string) => send({ action: 'broadcast', text }), reconnectAttempts, features: Boolean(project), backgroundLogging: Boolean(project), isActive: () => active, onTerminal: (term: Terminal | null) => { terminal = term; if (term) wake() }, getTerminal: () => terminal,
+  return { api, store, openExternal: (url: string) => { void window.copilotDesktop.openExternalUrl(url).catch(report) }, backgroundLifecycle: true, cancelReconnect: () => send({ action: 'cancel-reconnect' }), broadcast: (text: string) => send({ action: 'broadcast', text }), reconnectAttempts, features: Boolean(project), backgroundLogging: Boolean(project), isActive: () => active, getTerminal: (channel = id) => views.get(channel)?.terminal ?? null, capture,
+    onTerminal(term: Terminal | null, channel = id, seedLines?: (lines: string[]) => void) {
+      if (channel === id) terminal = term
+      if (term) { views.set(channel, { terminal: term, ...(seedLines ? { seedLines } : {}) }); wake() }
+      else views.delete(channel)
+    },
     setActive(value: boolean) { if (active !== value) { epoch++; if (value) void project?.load().catch(report) }; const shown = value && !active; active = value; if (shown) wake() }, connect,
     start() {
       stopped = false
@@ -208,13 +290,18 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
         if (stopped || profile !== profileId || (next.id !== id && !children.has(next.id))) return
         revisions.set(next.id, (revisions.get(next.id) ?? 0) + 1)
         latestOutput.set(next.id, next)
-        if (next.id === id ? !initialized : !children.get(next.id)?.initialized) {
+        if (capturePending) queue(capturePending, next.id, next)
+        else if (next.id === id ? !initialized : !children.get(next.id)?.initialized) {
           if (next.id === id && !terminal) changed(next)
-          const queued = pendingOutput.get(next.id) ?? []; queued.push(next); pendingOutput.set(next.id, queued)
+          queue(pendingOutput, next.id, next)
         } else consume(next, next.id)
       })
       if (typeof document !== 'undefined') document.addEventListener('visibilitychange', visibilityChanged)
-      void poll()
+      const received = window.copilotDesktop.toolTerminalHandoffRead?.(profileId, id)
+      if (received) void received.then(frames => {
+        if (!stopped) for (const frame of frames) handoffs.set(frame.id, frame)
+      }).catch(report).finally(() => { if (!stopped) void poll() })
+      else void poll()
     },
     stop() { stopped = true; unsubscribeOutput?.(); pendingOutput.clear(); if (timer) clearTimeout(timer); timer = undefined; if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visibilityChanged) },
   }

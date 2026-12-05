@@ -106,7 +106,10 @@ export function validGitHandoff(value: unknown): GitHandoff | null {
   return { messages, untouched, amend, comments: buckets }
 }
 export const isTerminalKind = (kind: string): kind is TerminalKind => ['local', 'wsl', 'ssh'].includes(kind)
+export const TERMINAL_HANDOFF_LIMIT = 4 * 1024 * 1024
+
 export interface ToolTab {
+  windowBounds?: import('./tool-window-placement.js').ToolWindowBounds
   id: string
   kind: ToolTabKind
   title: string
@@ -140,7 +143,8 @@ export interface BrowserConnection { sessionId: string; profileId: string; pageI
 export interface ToolsState { projects: ProjectTools[]; connections: BrowserConnection[]; recent?: string[] }
 export type ToolsAction = { expectedOwnerId?: string | null } & (
   | { type: 'add'; kind: ToolTabKind; replaceId?: string; url?: string; terminal?: TerminalConfig }
-  | { type: 'select' | 'close' | 'promote' | 'pop-out' | 'return'; id: string }
+  | { type: 'select' | 'close' | 'promote' | 'return'; id: string }
+  | { type: 'pop-out'; id: string; atCursor?: boolean }
   | { type: 'visible'; visible: boolean }
   | { type: 'width'; width: number }
   | { type: 'metadata'; id: string; label?: string; color?: string | null }

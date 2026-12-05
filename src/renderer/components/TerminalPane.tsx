@@ -389,8 +389,15 @@ export function TerminalPane({ tabId, active, focused = active, sessionProcessId
     const handlePaste = (event: ClipboardEvent): void => handleTerminalPaste(event, terminal)
     container.addEventListener('paste', handlePaste, true)
     const handleInsertPrompt = (event: Event): void => {
-      const detail = (event as CustomEvent<{ tabId?: unknown; text?: unknown; image?: unknown; focus?: unknown }>).detail
+      const detail = (event as CustomEvent<{ tabId?: unknown; text?: unknown; image?: unknown; focus?: unknown; requestId?: unknown }>).detail
       if (detail?.tabId !== tabId) return
+      if (typeof detail.requestId === 'string') {
+        event.preventDefault()
+        void window.copilotDesktop.acceptToolPrompt(detail.requestId, tabId).then(accepted => {
+          if (accepted && container.isConnected) terminal.focus()
+        }).catch(() => undefined)
+        return
+      }
       if (detail.image === true) terminal.input('\u001bv', true)
       else if (typeof detail.text === 'string') terminal.paste(promptInsertText(detail.text, terminal.modes.bracketedPasteMode))
       else if (detail.focus !== true) return

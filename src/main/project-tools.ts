@@ -13,9 +13,10 @@ import { prepareProjectDevtoolsSettings, completeProjectDevtoolsSharing } from '
 import { parseBrowserAddress } from './browser-url.js'
 import { restorableUrl } from './browser-privacy.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
-import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
+import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
+import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
-import { ToolTerminals, terminalLaunch } from './tool-terminal.js'
+import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
 import MyTerminalServices from '../../vendor/myterminal/services.cjs'
@@ -34,7 +35,7 @@ export const toolWindowActor = (windowTabId: string): ToolActor => ({ ownerId: u
 /** The windows that show detached Git, File and terminal tabs; main owns them. */
 export interface ToolWindowHost {
   /** Open (or bring forward) the tab's window. Throws when it cannot. */
-  open(profileId: string, tab: ToolTab): void
+  open(profileId: string, tab: ToolTab, atCursor?: boolean): void
   /** Close the tab's window without docking anything. */
   close(tabId: string): void
   focus(tabId: string): boolean
@@ -104,6 +105,7 @@ export class ProjectToolService {
   private readonly cancelledStarts = new Set<string>()
   private readonly terminalStarts = new Map<string, Promise<unknown>>()
   private writing = Promise.resolve()
+  private boundsSave: ReturnType<typeof setTimeout> | null = null
   private readonly file: string
   private stopping = false
   private shownProject: string | null = null
@@ -157,6 +159,8 @@ export class ProjectToolService {
           if (tab.kind === 'local' && typeof entry.localCwd === 'string' && isAbsolute(entry.localCwd)) tab.localCwd = entry.localCwd
           if (typeof entry.label === 'string') tab.label = entry.label.trim().slice(0, 128)
           if (typeof entry.color === 'string' && /^#[0-9a-f]{6}$/i.test(entry.color)) tab.color = entry.color
+          const windowBounds = readToolWindowBounds(entry.windowBounds)
+          if (windowBounds) tab.windowBounds = windowBounds
         }
         const layouts: Record<string, PanelLayout> = Object.create(null)
         for (const [key, value] of Object.entries(candidate.layouts ?? {})) {
@@ -236,6 +240,42 @@ export class ProjectToolService {
     const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id)
     return tab && this.detachedTool(tab) ? structuredClone(tab) : null
   }
+
+  private readonly terminalHandoffs = new Map<string, { sender: number; channels: TerminalViewHandoff[] }>()
+
+  private currentTerminalHandoff(profileId: string, frame: TerminalViewHandoff): boolean {
+    try {
+      const current = this.terminals.read(profileId, frame.id)
+      return frame.generation === current.generation && frame.cursor >= current.start && frame.cursor <= current.cursor
+    } catch { return false }
+  }
+
+  setTerminalHandoff(profileId: string, id: string, value: unknown, sender: number): void {
+    if (!this.terminalTab(profileId, id) || this.rootTabId(profileId, id) !== id || !this.rendersTab(profileId, id, sender)) throw new Error(DETACHED_TAB_MESSAGE)
+    if (!Array.isArray(value) || value.length > 2) throw new Error('Invalid terminal scrollback')
+    const channels: TerminalViewHandoff[] = []
+    for (const frame of value as TerminalViewHandoff[]) {
+      if (!frame || typeof frame.id !== 'string' || this.rootTabId(profileId, frame.id) !== id || typeof frame.generation !== 'string'
+        || !Number.isSafeInteger(frame.cursor) || frame.cursor < 0 || typeof frame.content !== 'string'
+        || frame.content.length > TERMINAL_HANDOFF_LIMIT || Buffer.byteLength(frame.content) > TERMINAL_HANDOFF_LIMIT) throw new Error('Invalid terminal scrollback')
+      // The serializer needs cursor and style escapes, but never clipboard or terminal command strings.
+      if (/\x1b[P\]X^_]|[\x90\x98\x9d\x9e\x9f]/.test(frame.content)) continue
+      if (!channels.some(previous => previous.id === frame.id) && this.currentTerminalHandoff(profileId, frame)) {
+        const { id, generation, cursor, content } = frame
+        channels.push({ id, generation, cursor, content })
+      }
+    }
+    if (channels.length > 0) this.terminalHandoffs.set(id, { sender, channels })
+    else this.terminalHandoffs.delete(id)
+  }
+
+  takeTerminalHandoff(profileId: string, id: string, sender: number): TerminalViewHandoff[] {
+    if (!this.terminalTab(profileId, id) || this.rootTabId(profileId, id) !== id || !this.rendersTab(profileId, id, sender)) return []
+    const handoff = this.terminalHandoffs.get(id)
+    if (!handoff || handoff.sender === sender) return []
+    this.terminalHandoffs.delete(id)
+    return handoff.channels.filter(frame => this.currentTerminalHandoff(profileId, frame))
+  }
   private readonly gitDrafts = new Map<string, GitHandoff>()
   /** Keep the latest handoff of a Git tab (drafts, amend target, diff comments), from the renderer that shows it, so it
    * survives a move between windows however the old window closes. Kept in memory only. */
@@ -253,7 +293,19 @@ export class ProjectToolService {
     const drafts = this.gitDrafts.get(id)
     return drafts ? structuredClone(drafts) : null
   }
-  private popOutTool(project: PanelProject, tab: ToolTab): void {
+  setToolWindowBounds(profileId: string, id: string, value: ToolWindowBounds): void {
+    if (this.stopping) return
+    const tab = this.projects.get(profileId)?.tabs.find(entry => entry.id === id && this.detachedTool(entry))
+    const bounds = readToolWindowBounds(value)
+    if (!tab || !bounds || (tab.windowBounds?.x === bounds.x && tab.windowBounds.y === bounds.y
+      && tab.windowBounds.width === bounds.width && tab.windowBounds.height === bounds.height)) return
+    tab.windowBounds = bounds
+    if (this.boundsSave) clearTimeout(this.boundsSave)
+    this.boundsSave = setTimeout(() => this.save(false), 300)
+    this.boundsSave.unref()
+  }
+
+  private popOutTool(project: PanelProject, tab: ToolTab, atCursor: boolean): void {
     if (this.detachedTool(tab)) { this.options.windows?.focus(tab.id); return }
     const windows = this.options.windows
     if (!windows) throw new Error('Tabs cannot open in their own window here')
@@ -265,7 +317,7 @@ export class ProjectToolService {
     if (wasActive) { project.activeId = dockedNeighbor(strip, index, tab.id); project.broadcast = false }
     // The window that renders the file watches it again once it shows it.
     this.fileWatchers.unwatch(tab.id)
-    try { windows.open(project.profileId, tab) } catch (error) {
+    try { windows.open(project.profileId, tab, atCursor) } catch (error) {
       delete tab.detached
       if (wasActive) { project.activeId = tab.id; project.visible = true }
       throw error
@@ -389,15 +441,16 @@ export class ProjectToolService {
       .map(([sessionId, bridge]) => ({ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }))
     return structuredClone({ projects: [...this.projects.values()].map(({ layouts: _layouts, ...view }) => view), connections, recent: this.options.browserOptions().history?.list() ?? [] })
   }
-  private save(): void {
+  private save(notify = true): void {
     if (this.stopping) return
+    if (this.boundsSave) { clearTimeout(this.boundsSave); this.boundsSave = null }
     const projects = [...this.projects.values()].map(project => {
       const layouts = { ...project.layouts, [project.ownerId ?? 'workspace']: { activeId: project.activeId, visible: project.visible } }
       const tabs = project.tabs.filter(tab => tab.kind !== 'new' && !tab.terminal?.temporary).map(tab => {
         let url: string | null = null
         try { url = tab.url ? restorableUrl(tab.url) : null } catch { /* Blank or invalid URL. */ }
         return { id: tab.id, kind: tab.kind, ownerId: tab.ownerId, localCwd: tab.localCwd, label: tab.label,
-          color: tab.color, url: url ?? undefined, terminal: tab.terminal, gitSelectionKey: tab.gitSelectionKey,
+          color: tab.color, url: url ?? undefined, terminal: tab.terminal, gitSelectionKey: tab.gitSelectionKey, windowBounds: tab.windowBounds,
           file: tab.file ? { root: tab.file.root, path: tab.file.path } : undefined }
       })
       const savedIds = new Set(tabs.map(tab => tab.id))
@@ -411,7 +464,7 @@ export class ProjectToolService {
     const text = JSON.stringify({ version: 3, projects })
     if (!this.profileRecoveryRequired) this.writing = this.writing.catch(() => {}).then(() => writeFileAtomic(this.file, text))
     void this.writing.catch(this.options.error)
-    this.options.changed()
+    if (notify) this.options.changed()
   }
   private limit(): string | null {
     const counts = [...this.groups].map(([id, group]) => ({ name: this.options.project(id)?.name ?? id, count: group.browser.pageCount }))
@@ -654,7 +707,7 @@ export class ProjectToolService {
         removeToolTab(project, tab.id)
       } else if (!tab.resource && (action.type === 'pop-out' || action.type === 'return')) {
         if (tab.kind === 'new' || tab.kind === 'browser') throw new Error('This tab cannot open in its own window')
-        if (action.type === 'pop-out') this.popOutTool(project, tab)
+        if (action.type === 'pop-out') this.popOutTool(project, tab, action.atCursor === true)
         else {
           if (tab.kind === 'git' && this.detachedTool(tab) && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
           this.dockTool(project, tab, !windowTab)
@@ -750,7 +803,12 @@ export class ProjectToolService {
     if (!services) {
       const directory = this.terminalDataDirectory(profileId)
       // Dialogs a terminal opens (host keys, SFTP, backups) appear over the window that shows it.
-      services = new MyTerminalServices(directory, (id?: string) => id ? this.renderWindow(profileId, id) : this.options.owner())
+      services = new MyTerminalServices(directory, (id?: string) => id ? this.renderWindow(profileId, id) : this.options.owner(), {
+        tunnelChanged: channelId => {
+          const window = this.renderWindow(profileId, channelId)
+          if (window && !window.isDestroyed()) window.webContents.send('desktop:tool-tunnels-changed', profileId, channelId)
+        },
+      })
       this.terminalServices.set(profileId, services)
     }
     return services
@@ -786,6 +844,7 @@ export class ProjectToolService {
     }
   }
   private closeTerminal(profileId: string, id: string): void {
+    this.terminalHandoffs.delete(id)
     this.terminalLifecycles.get(id)?.retry.dispose()
     this.terminalLifecycles.delete(id)
     if (this.terminalStarts.has(id)) this.cancelledStarts.add(id)
@@ -1146,6 +1205,7 @@ export class ProjectToolService {
     this.save()
   }
   async dispose(): Promise<void> {
+    if (this.boundsSave) this.save(false)
     this.stopping = true
     for (const project of this.projects.values()) for (const tab of project.tabs) if (this.detachedTool(tab)) this.options.windows?.close(tab.id)
     this.fileWatchers.stop()
@@ -1153,7 +1213,7 @@ export class ProjectToolService {
     this.terminalLifecycles.clear()
     this.terminals.dispose()
     await Promise.all([...this.terminalServices.values()].map(service => service.dispose()))
-    this.terminalServices.clear(); this.splits.clear()
+    this.terminalServices.clear(); this.splits.clear(); this.terminalHandoffs.clear()
     await Promise.all([...this.terminalBridges.keys()].map(id => this.stopTerminalBridge(id)))
     await Promise.all(this.closingTerminalBridges)
     await this.writing.catch(this.options.error)

@@ -313,7 +313,12 @@ export default function TerminalTab({ tab, isActive, host }) {
     searchAddonRef.current = searchAddon
 
     term.open(termRef.current)
-    host?.onTerminal?.(term)
+    host?.onTerminal?.(term, undefined, lines => {
+      outputLinesRef.current = lines
+      pendingLineRef.current = ''
+      const { includeRe, excludeRe } = parseFilter(filterTextRef.current, isRegexModeRef.current)
+      if (includeRe || excludeRe) setFilterLines(lines.filter(line => matchesFilter(line, includeRe, excludeRe)))
+    })
     if (termRef.current.clientWidth && termRef.current.clientHeight) fitAddon.fit()
 
     // Track pane focus so tab activation can restore it to the right terminal

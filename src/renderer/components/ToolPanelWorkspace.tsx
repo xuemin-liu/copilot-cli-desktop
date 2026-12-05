@@ -17,6 +17,7 @@ import { projectTerminal, WorkspaceTabBar } from '../../../vendor/myterminal/des
 import { MyTerminalConnections } from './MyTerminalConnections.js'
 import { canOpenToolWindow } from '../tool-window-state.js'
 import { flushGitDrafts } from '../git-drafts.js'
+import { flushTerminalHandoff } from '../tool-terminal-handoff.js'
 import { errorMessage } from '../errors.js'
 
 /** Adding another tool requires an adapter here, not a permanent slot in the layout. */
@@ -93,10 +94,16 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
   }
   // Git, File and terminal tabs open in a window of their own, as a browser page can. A Git tab's drafts are kept in main
   // first, so the window finds the last thing typed.
-  const openInWindow = (tab: ToolTab): void => {
-    void (tab.kind === 'git' ? flushGitDrafts(tab.id) : Promise.resolve())
-      .then(() => action({ type: 'pop-out', id: tab.id }), error => reportError?.(errorMessage(error)))
+  const openInWindow = (tab: ToolTab, atCursor = false): void => {
+    void (tab.kind === 'git' ? flushGitDrafts(tab.id) : isTerminalKind(tab.kind) ? flushTerminalHandoff(tab.id) : Promise.resolve())
+      .then(() => action({ type: 'pop-out', id: tab.id, atCursor }), error => reportError?.(errorMessage(error)))
   }
+  const draggedTool = useRef<ToolTab | null>(null)
+  useEffect(() => {
+    const cancel = (event: KeyboardEvent): void => { if (event.key === 'Escape') draggedTool.current = null }
+    window.addEventListener('keydown', cancel, true)
+    return () => window.removeEventListener('keydown', cancel, true)
+  }, [])
   const toolShortcut = (key: string): void => {
     if (key === 't') action({ type: 'add', kind: 'new' })
     else if (project.activeId) action({ type: 'close', id: project.activeId })
@@ -117,7 +124,21 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
       toolShortcut(event.key.toLowerCase())
     }
   }}>
-    <div className="myterminal-embedded workspace-tabbar-host">
+    <div className="myterminal-embedded workspace-tabbar-host"
+      onDragStartCapture={event => {
+        const source = event.target instanceof Element ? event.target.closest('.tool-tab') : null
+        const id = source?.querySelector<HTMLElement>('[data-tab-id]')?.dataset.tabId
+        draggedTool.current = strip.find(tab => tab.id === id && !tab.detached && canOpenToolWindow(tab.kind)) ?? null
+      }}
+      onDropCapture={() => { draggedTool.current = null }}
+      onDragEnd={event => {
+        const tab = draggedTool.current
+        draggedTool.current = null
+        if (!tab || event.dataTransfer.dropEffect !== 'none' || (event.screenX === 0 && event.screenY === 0)) return
+        const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect()
+        if (event.clientX >= left && event.clientX <= right && event.clientY >= top && event.clientY <= bottom) return
+        openInWindow(tab, true)
+      }}>
       <WorkspaceTabBar host={{ ...terminalProject, tabState, active: shown, onMenu: setTabMenuOpen,
         saveConnection: async (id: string) => { await window.copilotDesktop.toolsAction(project.profileId, { type: 'save-connection', id, expectedOwnerId: project.ownerId ?? null }); await terminalProject.load() },
         toolbar: <>{selected?.ownerId && selected.kind !== 'new' && <button type="button" title="Move this tab to the shared workspace" onClick={() => action({ type: 'promote', id: selected.id })}>Move to workspace</button>}

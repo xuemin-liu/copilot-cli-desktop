@@ -10,6 +10,7 @@ export interface TerminalSnapshot {
   id: string; generation: string; status: 'starting' | 'running' | 'exited' | 'error'; output: string; cursor: number; start: number
   pid?: number; exitCode?: number; error?: string; splitId?: string
 }
+export interface TerminalViewHandoff { id: string; generation: string; cursor: number; content: string }
 interface Runtime { profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController }
 const MAX_OUTPUT = 512 * 1024
 

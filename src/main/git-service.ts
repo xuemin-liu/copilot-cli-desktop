@@ -906,6 +906,11 @@ export class GitService {
     return this.repoFor(this.projectFor(subscriberId, profileId), repoId).discovered.root
   }
 
+  promptRepo(subscriberId: number, profileId: string, repoId: string): { folder: string; generation: number } {
+    const repo = this.repoFor(this.projectFor(subscriberId, profileId), repoId)
+    return { folder: repo.discovered.root, generation: repo.generation }
+  }
+
   /** Stop the write running on this repository (a commit waiting on a slow hook, say). Writes still queued are not affected. */
   cancel(subscriberId: number, profileId: string, repoId: string): void {
     this.repoFor(this.projectFor(subscriberId, profileId), repoId).writeAbort?.abort()
