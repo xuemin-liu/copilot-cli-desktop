@@ -122,6 +122,7 @@ interface Harness {
   readHeldInputForTest(tabId:string):string[]|undefined
   /** One pass of the keep-going and schedule timer, which the app runs every second. */
   desktopSendTick():void
+  refuseNextDesktopJournalBegin(beforeRefusal: () => void): void
   /** The tab's keep-going loop is due now instead of after its wait. */
   keepGoingDue(tabId:string):void
   /** The tab's desktop send waited its full confirmation time without being recorded. */
@@ -616,6 +617,10 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           seedHeldInputForTest: (tabId, items) => { heldInput.set(tabId, [...items]); },
           readHeldInputForTest: (tabId) => heldInput.get(tabId),
           desktopSendTick: () => desktopSendTick(),
+          refuseNextDesktopJournalBegin: (beforeRefusal) => {
+            const journal = deliveryJournal, begin = journal.begin;
+            journal.begin = () => { journal.begin = begin; beforeRefusal(); return null; };
+          },
           keepGoingDue: (tabId) => { const loop = keepGoingLoops.get(tabId); if (loop) loop.dueAt = Date.now(); },
           expireDesktopSend: (tabId) => { const run = desktopSendTurns.get(tabId); if (run) desktopSendConfirmExpired(tabId, run.deliveryId); },
           watchJournalAnswers: () => { const seen = []; const journal = deliveryJournal, answered = journal.answered.bind(journal); journal.answered = (id) => { seen.push(scheduleStore?.list().map(s => s.endReason) ?? []); return answered(id); }; return seen; },
@@ -7929,7 +7934,7 @@ async function desktopSendSession(h:Harness,directory:string){
   const ready=async()=>{spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n');await pause(1600)}
   /** The pasted desktop text whose first line names `kind`, as it went to the terminal. */
   const typed=(kind:string):string[]=>spawn.written.filter(chunk=>chunk.startsWith(`\x1b[200~[Copilot CLI Desktop · ${kind} · `)).map(chunk=>chunk.slice(6,-6))
-  return {tab,spawn,turn,ready,typed}
+  return {tab,spawn,turn,ready,typed,log,line}
 }
 const promptLine=(text:string)=>text.split('\n')[0]
 
@@ -8183,8 +8188,103 @@ test('a scheduled handoff whose schedule cannot be saved stays to be discarded a
   assert.equal(schedule.sent,1);assert.equal(schedule.state,'ended');assert.equal(schedule.endReason,'count')
 }))
 
-test('a scheduled answer the schedule cannot save stays uncertain, and discarding it keeps its done marker',async()=>fixture(async(h,directory)=>{
+test('a failed schedule begin under a persistent write lock leaves no queued rows and retries without a duplicate paste',async()=>fixture(async(h,directory)=>{
   const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:automation-pause',true)
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  h.desktopSendTick()
+  assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.state,'minted')
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  const journal=new DatabaseSync(join(directory,'workflow-deliveries.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    await h.request('desktop:automation-pause',false)
+    h.desktopSendTick();await pause(2_150)
+    h.desktopSendTick();await pause(280)
+    assert.deepEqual(journal.prepare('SELECT state FROM deliveries').all(),[],'repeated attempts do not accumulate cancelled rows')
+    assert.deepEqual(typed('scheduled'),[])
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.state,'minted')
+    lock.exec('ROLLBACK')
+    await waitFor(()=>{h.desktopSendTick();return typed('scheduled')},texts=>texts.length===1,'the unlocked schedule retries its single occurrence')
+    await pause(400);h.desktopSendTick()
+    assert.equal(typed('scheduled').length,1)
+  }finally{journal.close();lock.close()}
+}))
+
+test('a refused journal begin with a locked schedule rollback stays visible and unblocks automatically',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    h.refuseNextDesktopJournalBegin(()=>lock.exec('BEGIN IMMEDIATE'))
+    h.desktopSendTick()
+    const state=await waitFor(()=>h.request('desktop:get-state'),value=>value.workflowDeliveries!.some(d=>d.state==='queued'),'the recoverable queued handoff')
+    assert.equal(state.schedules![0]!.pending?.state,'begun')
+    assert.deepEqual(typed('scheduled'),[])
+    lock.exec('ROLLBACK')
+    await waitFor(()=>{h.desktopSendTick();return typed('scheduled')},texts=>texts.length===1,'unbegin and journal cleanup allow a fresh attempt')
+    const recovered=await h.request('desktop:get-state')
+    assert.deepEqual(recovered.workflowDeliveries!.filter(d=>d.scope.startsWith('schedule:')).map(d=>d.state),['submitted'])
+  }finally{lock.close()}
+}))
+
+test('a locked target hold is retried without disabling scheduled prompts',async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:automation-pause',true)
+  await h.request('desktop:schedule-create',tab,{text:'Nightly check',kind:'once',at:Date.now()})
+  h.desktopSendTick()
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.prepare('UPDATE schedules SET snapshot=?').run('0'.repeat(64))
+    lock.exec('BEGIN IMMEDIATE')
+    await h.request('desktop:automation-pause',false)
+    h.desktopSendTick()
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.pending?.hold,null)
+    lock.exec('ROLLBACK')
+    await waitFor(()=>{h.desktopSendTick();return h.request('desktop:get-state')},state=>state.schedules![0]!.pending?.hold==='target','the target hold retries after unlocking')
+    assert.deepEqual(typed('scheduled'),[])
+  }finally{lock.close()}
+}))
+
+for (const lockTakeover of [false,true]) test(`a recorded prompt survives a locked early count write${lockTakeover?' and takeover settlement':''}`,async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed,log,line}=await desktopSendSession(h,directory)
+  await turn('w1','Start','Started.');await ready()
+  await h.request('desktop:schedule-create',tab,{text:'Rerun the tests',kind:'every',at:Date.now(),everyMinutes:5,end:lockTakeover?{kind:'marker'}:{kind:'count',count:1}})
+  h.desktopSendTick()
+  await waitFor(()=>typed('scheduled'),texts=>texts.length===1,'the scheduled prompt is pasted');await pause(400)
+  const {DatabaseSync}=await import('node:sqlite')
+  const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
+  try{
+    lock.exec('BEGIN IMMEDIATE')
+    await appendFile(log,line('user.message',{content:typed('scheduled')[0]!,interactionId:'s1'})+line('assistant.turn_start',{turnId:'s1'}))
+    await h.refreshRecords(tab)
+    assert.equal((await h.request('desktop:get-state')).schedules![0]!.sent,0)
+    if (!lockTakeover) lock.exec('ROLLBACK')
+    await turn('person','My own request','My answer.\nKEEP-GOING: DONE')
+    if (lockTakeover) {
+      const state=await h.request('desktop:get-state')
+      const row=state.workflowDeliveries!.find(d=>d.scope.startsWith('schedule:'))!
+      assert.equal(row.state,'uncertain');assert.equal(state.schedules![0]!.sent,0)
+      lock.exec('ROLLBACK')
+      await h.request('desktop:delivery-action',row.id,'discard')
+    }
+    const state=await h.request('desktop:get-state')
+    const schedule=state.schedules![0]!
+    assert.equal(schedule.sent,1)
+    assert.equal(schedule.state,lockTakeover?'active':'ended')
+    assert.equal(schedule.endReason,lockTakeover?null:'count')
+    assert.equal(state.workflowDeliveries!.some(d=>d.scope.startsWith('schedule:')),false)
+  }finally{lock.close()}
+}))
+
+for (const outcome of ['legacy','subagent','abort','error'] as const) test(`a locked scheduled answer recovers the correct marker (${outcome})`,async()=>fixture(async(h,directory)=>{
+  const {tab,turn,ready,typed,log,line}=await desktopSendSession(h,directory)
   await turn('w1','Start','Started.');await ready()
   await h.request('desktop:schedule-create',tab,{text:'Pull and rerun the failing tests',kind:'every',at:Date.now(),everyMinutes:30,end:{kind:'marker'}})
   h.desktopSendTick();h.desktopSendTick()
@@ -8193,7 +8293,15 @@ test('a scheduled answer the schedule cannot save stays uncertain, and discardin
   const lock=new DatabaseSync(join(directory,'workflow-schedules.sqlite'))
   try{
     lock.exec('BEGIN IMMEDIATE')
-    await turn('s1',typed('scheduled')[0]!,'All tests pass.\nKEEP-GOING: DONE');await ready()
+    const answer={interactionId:'s1',content:'All tests pass.\nKEEP-GOING: DONE',toolRequests:[]}
+    const rootMessage=line('assistant.message',outcome==='subagent'?{...answer,content:'More work remains.'}:answer)
+    const subagent=JSON.stringify({type:'assistant.message',agentId:'child',data:{...answer,phase:'final_answer'}})+'\n'
+    const end=outcome==='abort'?line('abort',{}):line('assistant.turn_end',{turnId:'s1'})
+    const response=outcome==='error'
+      ? line('assistant.message',{...answer,phase:'final_answer'})+line('tool.execution_start',{toolCallId:'tool'})+end+line('session.error',{message:'Model failed'})
+      : rootMessage+(outcome==='subagent'?subagent:'')+end
+    await appendFile(log,line('user.message',{content:typed('scheduled')[0]!,interactionId:'s1'})+line('assistant.turn_start',{turnId:'s1'})+response)
+    await h.refreshRecords(tab)
     lock.exec('ROLLBACK')
   }finally{lock.close()}
   let state=await h.request('desktop:get-state')
@@ -8202,7 +8310,9 @@ test('a scheduled answer the schedule cannot save stays uncertain, and discardin
   assert.equal(state.schedules![0]!.state,'active')
   await h.request('desktop:delivery-action',row.id,'discard')
   state=await h.request('desktop:get-state')
-  assert.equal(state.schedules![0]!.state,'ended');assert.equal(state.schedules![0]!.endReason,'done','the marker in the log ends it')
+  assert.equal(state.schedules![0]!.sent,1)
+  assert.equal(state.schedules![0]!.state,outcome==='legacy'?'ended':'active')
+  assert.equal(state.schedules![0]!.endReason,outcome==='legacy'?'done':null)
 }))
 
 test('discarding a scheduled handoff that is still being answered is refused and leaves its schedule alone',async()=>fixture(async(h,directory)=>{

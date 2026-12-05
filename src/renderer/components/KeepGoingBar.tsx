@@ -148,6 +148,6 @@ export function ScheduleForm({ tabId, now, blocked = null, onDone, onError }: {
       <button type="submit" className="meeting-bar-button" disabled={blocked !== null} title={blocked ?? undefined}>Schedule</button>
       <button type="button" className="meeting-bar-button" onClick={onDone}>Cancel</button>
     </div>
-    <p className="keep-going-note">Sent only while this session is idle and Desktop is running. A time missed while Desktop was closed or the computer slept waits for you in Needs you.</p>
+    <p className="keep-going-note">Sent only while this session is idle and Desktop is running. A one-time prompt more than two minutes late waits in Needs you. Repeating prompts skip missed times.</p>
   </form>
 }

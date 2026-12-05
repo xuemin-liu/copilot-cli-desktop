@@ -43,8 +43,8 @@ A prompt is held for you, in **Needs you** and the session's bar with **Send now
 Needs you names each held prompt by its first line and due time. **Send now** sends it at the next safe moment. If the
 session changed since the prompt was scheduled, Send now first shows its folder, CLI version and permissions as they
 are now and asks whether to send this prompt, and the later repeats, there; if the conversation is not open in exactly
-one tab, or still cannot take prompts, it says why and the prompt stays held. **Discard** drops it; a repeating
-schedule goes on. For two minutes after Desktop starts, a prompt whose session is not open yet waits for the saved
+one tab, or still cannot take prompts, it says why and the prompt stays held. **Discard** settles that occurrence and
+ends the schedule if no slots are left. For two minutes after Desktop starts, a prompt whose session is not open yet waits for the saved
 sessions to be restored instead of being held.
 
 ## Restarts and uncertain prompts
@@ -52,5 +52,7 @@ sessions to be restored instead of being held.
 Schedules and their pending prompts are saved in `workflow-schedules.sqlite` in the app's data folder, and every
 prompt goes through the [handoff journal](workflow-deliveries.md) before it is typed. After a restart, a prompt that
 was not yet typed is sent (or held, if it is now late). A prompt that may have been typed is never sent again by
-itself: it is listed in Handoffs as uncertain until you check the session and use **Discard handoff**, and its schedule
-then goes on. Deleting a schedule while its prompt is being answered lets that answer finish.
+itself. Check the linked session in Handoffs, then use **Discard handoff** to settle that occurrence. A prompt recorded
+in the session counts toward the schedule, and a done marker in its completed answer still applies. Discard can therefore
+end a one-time schedule or a repeat that has reached its end condition. Deleting a schedule while its prompt is being
+answered lets that answer finish.

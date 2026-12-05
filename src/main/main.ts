@@ -230,6 +230,7 @@ import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from
 import { MeetingOutbox } from './meeting-delivery.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
 import { MeetingTurnReader, confirmedMeetingReply, promptFirstLine, type CompletedTurn } from './meeting-turns.js'
+import { SessionActivityTracker } from './session-activity.js'
 import { MEETING_MARKER_PREFIX, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS, cleanTopic, roundPaths } from './meeting-messages.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_ID_PATTERN, GUEST_MCP_SERVER_NAME, GUEST_SEATS_FILE, GuestMailbox, guestHelperCommand, guestHostInvitation, guestInvitation,
@@ -4496,13 +4497,27 @@ interface DesktopSendTurn {
   promptsBefore: number; reporting: boolean; occurrenceId?: string
   /** The person typed over it (a key between paste and Enter, or a prompt of their own): their action discarded it. */
   takenOver: boolean
+  recorded: boolean
 }
 const desktopSendTurns = new Map<string, DesktopSendTurn>()
 const desktopSendsStarting = new Set<string>()
 const desktopSendChecks = new Map<string, NodeJS.Timeout>()
+const unsentDesktopSends = new Map<string, () => void>()
 let scheduleStore: WorkflowSchedules | null = null
 let scheduleError: string | null = null
 let desktopSendTimer: NodeJS.Timeout | null = null
+let scheduleRetryAt = 0
+
+function pauseForScheduleLock(error: unknown): boolean {
+  const code = ((error as { errcode?: number } | null)?.errcode ?? -1) & 255
+  if (code !== 5 && code !== 6) return false // SQLITE_BUSY and SQLITE_LOCKED
+  scheduleRetryAt = Date.now() + 2_000
+  return true
+}
+
+function reportDesktopSendFailure(error: unknown): void {
+  if (!pauseForScheduleLock(error)) void writeAppLog(`Desktop send storage failure: ${error instanceof Error ? error.message : String(error)}`).catch(() => {})
+}
 
 function workflowSchedules(): WorkflowSchedules | null {
   if (typeof app.isReady !== 'function' || !app.isReady() || scheduleError) return null
@@ -4621,35 +4636,53 @@ async function startDesktopSend(request: DesktopSendRequest): Promise<'sent' | '
     }
     const nonceLine = promptFirstLine(delivery.text)
     const reader = meetingReader(tabId)
-    let begun = false
-    const result = sendSessionTask(tabId, delivery.text, false, {
-      beforePaste: () => {
-        if (!ready() || !ok()) return false
-        if (request.beforeBegin && !request.beforeBegin()) return false
-        if (!journal.begin(delivery.id, () => ready() && ok())) { request.notBegun?.(); return false }
-        begun = true
-        desktopSendTurns.set(tabId, { kind: request.kind, deliveryId: delivery.id, nonceLine, scope: request.scope, session, sessionId,
-          promptsBefore: reader.desktopPromptCount, reporting: request.reporting, takenOver: false, ...(request.occurrenceId ? { occurrenceId: request.occurrenceId } : {}) })
-        reader.expectExactDesktopPrompt(nonceLine)
-        request.began?.(delivery.id)
-        return true
-      },
-      // The paste itself is input, which ends the delivery revision `ready` was taken at; ok() rechecks the bound recipient.
-      beforeEnter: () => {
-        const run = desktopSendTurns.get(tabId)
-        return run?.deliveryId === delivery.id && !run.takenOver && ok()
-      },
-      aborted: () => abortDesktopSend(tabId, delivery.id),
-    })
-    if (result.result === 'sent' && begun) {
-      journal.submitted(delivery.id)
-      confirmDesktopSend(tabId, delivery.id)
-      broadcastState()
-      return 'sent'
+    let scheduleBegun = false, pasteAuthorized = false
+    const cleanUnsent = (): void => {
+      const state = journal.get(delivery.id)?.state
+      if (state !== 'queued' && state !== 'submitting') return
+      // A failure inside journal.begin may leave its intent behind. This gate never authorized the paste.
+      if (state === 'submitting') journal.notSubmitted(delivery.id)
+      if (scheduleBegun) { request.notBegun?.(); scheduleBegun = false }
+      journal.removeUnsent(delivery.id)
     }
-    // Never typed: the row is cancelled, and the next try takes a new revision of the same scope.
-    if (journal.get(delivery.id)?.state === 'queued') journal.discard(delivery.id)
-    return result.result === 'refused' ? 'refused' : 'busy'
+    try {
+      const result = sendSessionTask(tabId, delivery.text, false, {
+        beforePaste: () => {
+          if (!ready() || !ok()) return false
+          if (request.beforeBegin) {
+            if (!request.beforeBegin()) return false
+            scheduleBegun = true
+          }
+          if (!journal.begin(delivery.id, () => ready() && ok())) return false
+          desktopSendTurns.set(tabId, { kind: request.kind, deliveryId: delivery.id, nonceLine, scope: request.scope, session, sessionId,
+            promptsBefore: reader.desktopPromptCount, reporting: request.reporting, takenOver: false, recorded: false, ...(request.occurrenceId ? { occurrenceId: request.occurrenceId } : {}) })
+          reader.expectExactDesktopPrompt(nonceLine)
+          request.began?.(delivery.id)
+          pasteAuthorized = true
+          return true
+        },
+        // The paste itself ends the delivery revision `ready` was taken at. Recheck the bound recipient before Enter.
+        beforeEnter: () => {
+          const run = desktopSendTurns.get(tabId)
+          try { return run?.deliveryId === delivery.id && !run.takenOver && ok() }
+          catch (error) { reportDesktopSendFailure(error); return false }
+        },
+        aborted: () => abortDesktopSend(tabId, delivery.id),
+      })
+      if (result.result === 'sent' && pasteAuthorized) {
+        journal.submitted(delivery.id)
+        return 'sent'
+      }
+      return result.result === 'refused' ? 'refused' : 'busy'
+    } finally {
+      if (pasteAuthorized) {
+        confirmDesktopSend(tabId, delivery.id)
+        broadcastState()
+      } else {
+        try { cleanUnsent() }
+        catch (error) { unsentDesktopSends.set(delivery.id, cleanUnsent); reportDesktopSendFailure(error) }
+      }
+    }
   } finally { desktopSendsStarting.delete(tabId) }
 }
 
@@ -4690,16 +4723,21 @@ function keepGoingLoopOf(scope: string): KeepGoingLoop | null {
   return null
 }
 /** The person discarded it by their own action: cancelled, its occurrence settled, its scope retired once resolved. */
-function discardDesktopSend(run: Pick<DesktopSendTurn, 'kind' | 'deliveryId' | 'scope' | 'occurrenceId'>): void {
+function discardDesktopSend(run: DesktopSendTurn): void {
   const journal = deliveryJournal
   if (!journal) return
   try {
     journal.uncertain(run.deliveryId)
     const state = journal.get(run.deliveryId)?.state
-    if (state === 'uncertain' || state === 'queued') journal.discard(run.deliveryId)
-  } catch { /* the row moved on; reconciliation below decides */ }
-  if (run.kind === 'schedule' && run.occurrenceId) workflowSchedules()?.settle(run.occurrenceId, 'skipped')
-  retireDesktopSendScope(run.scope)
+    if (state !== 'uncertain' && state !== 'queued') return
+    if (run.kind === 'schedule' && run.occurrenceId) {
+      const store = workflowSchedules()
+      if (!store) return
+      store.settle(run.occurrenceId, 'skipped', false, run.recorded)
+    }
+    journal.discard(run.deliveryId)
+    retireDesktopSendScope(run.scope)
+  } catch (error) { reportDesktopSendFailure(error) }
 }
 /** Retires a scope whose owner is done with it: a stopped keep-going activation or a settled occurrence. */
 function retireDesktopSendScope(scope: string): void {
@@ -4724,11 +4762,14 @@ function abortDesktopSend(tabId: string, deliveryId: string): void {
   meetingReaders.get(tabId)?.cancelExpectedDesktopPrompt()
   const loop = run.kind === 'keep-going' ? keepGoingLoopOf(run.scope) : null
   if (loop?.inFlight === deliveryId) loop.inFlight = null
-  const schedule = run.occurrenceId ? workflowSchedules()?.get(parseScheduleScope(run.scope)?.scheduleId ?? '') : null
-  const person = run.takenOver || (loop !== null && loop.stopped !== null && PERSON_STOPS.includes(loop.stopped)) || schedule?.endReason === 'deleted'
+  let scheduleDeleted = false
+  try { scheduleDeleted = run.occurrenceId !== undefined && workflowSchedules()?.get(parseScheduleScope(run.scope)?.scheduleId ?? '')?.endReason === 'deleted' }
+  catch (error) { reportDesktopSendFailure(error) }
+  const person = run.takenOver || (loop !== null && loop.stopped !== null && PERSON_STOPS.includes(loop.stopped)) || scheduleDeleted
   if (person) discardDesktopSend(run)
   else {
-    deliveryJournal?.uncertain(deliveryId)
+    try { deliveryJournal?.uncertain(deliveryId) }
+    catch (error) { reportDesktopSendFailure(error) }
     if (loop) stopKeepGoing(loop, 'changed')
   }
   broadcastState()
@@ -4743,25 +4784,30 @@ async function sessionRecordedPrompt(sessionId: string, nonceLine: string): Prom
   if (!isValidSessionId(sessionId) || !nonceLine) return none
   let text: string
   try { text = await readFile(join(copilotSessionRoot(process.env), sessionId, 'events.jsonl'), 'utf8') } catch { return none }
-  let interaction: string | null = null, recorded = false, final: string | null = null
+  const reader = new MeetingTurnReader()
+  const activity = new SessionActivityTracker()
+  let recorded = false
   for (const line of text.split('\n')) {
-    if (!line.includes('"user.message"') && !(recorded && line.includes('"assistant.message"'))) continue
-    try {
-      const record = JSON.parse(line) as { type?: unknown; data?: { content?: unknown; interactionId?: unknown; phase?: unknown } }
-      const data = record.data
-      if (record.type === 'user.message' && typeof data?.content === 'string' && promptFirstLine(data.content) === nonceLine) {
-        recorded = true; interaction = typeof data.interactionId === 'string' ? data.interactionId : null; final = null
-      } else if (record.type === 'assistant.message' && interaction !== null && data?.interactionId === interaction
-        && data.phase === 'final_answer' && typeof data.content === 'string') final = data.content
-    } catch { /* a partial last line */ }
+    if (!recorded) {
+      if (!line.includes('"user.message"')) continue
+      reader.expectExactDesktopPrompt(nonceLine)
+      const prompt = reader.consume(line)
+      recorded = prompt !== null && promptFirstLine(prompt.content) === nonceLine
+      continue
+    }
+    if (reader.consume(line)) break // The next root prompt starts a different interaction.
+    if (activity.consume(line) !== 'idle') continue
+    const turn = reader.finish()
+    return { recorded, done: Boolean(turn?.interactionId && turn.nonce === nonceLine && turn.end === 'final' && markerInFinal(turn.finalMessage)) }
   }
-  return { recorded, done: markerInFinal(final) }
+  return { recorded, done: false }
 }
 
 /** The session recorded a desktop send's prompt: a scheduled one counts towards its schedule from now on. */
 function desktopSendRecorded(tabId: string, content: string): void {
   const run = desktopSendTurns.get(tabId)
-  if (run?.kind !== 'schedule' || !run.occurrenceId || promptFirstLine(content) !== run.nonceLine) return
+  if (run?.kind !== 'schedule' || run.takenOver || !run.occurrenceId || promptFirstLine(content) !== run.nonceLine) return
+  run.recorded = true
   // A failed write here is not fatal: settling the answer, or discarding the handoff (which reads the session's log),
   // counts the prompt instead.
   try { workflowSchedules()?.recorded(run.occurrenceId) } catch { /* counted when it settles */ }
@@ -4933,18 +4979,26 @@ function desktopSendTick(): void {
     if (!loop.active) continue
     const reason = keepGoingCheck(loop)
     if (reason) { stopKeepGoing(loop, reason); changed = true; continue }
-    if (loop.isDue(now)) void nudgeKeepGoing(loop)
+    if (loop.isDue(now)) void nudgeKeepGoing(loop).catch(error => { loop.backOff(Date.now()); reportDesktopSendFailure(error) })
   }
   const store = workflowSchedules()
-  if (store) {
+  if (now >= scheduleRetryAt) {
+    for (const [id, clean] of unsentDesktopSends) {
+      try { clean(); unsentDesktopSends.delete(id); changed = true }
+      catch (error) { reportDesktopSendFailure(error); if (Date.now() < scheduleRetryAt) break }
+    }
+  }
+  if (store && Date.now() >= scheduleRetryAt) {
     try {
       for (const schedule of store.list()) {
         if (schedule.state !== 'active') continue
         const action = scheduleTick(schedule, store.pending(schedule.id) !== null, now)
         if (action.kind !== 'none') { store.apply(schedule.id, action); changed = true }
       }
-      for (const occurrence of store.unsettled()) if (occurrence.state === 'minted' && occurrence.hold === null && occurrence.dueAt <= now) void sendOccurrence(store, occurrence)
-    } catch { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.'; changed = true }
+      for (const occurrence of store.unsettled()) if (occurrence.state === 'minted' && occurrence.hold === null && occurrence.dueAt <= now) void sendOccurrence(store, occurrence).catch(reportDesktopSendFailure)
+    } catch (error) {
+      if (!pauseForScheduleLock(error)) { scheduleError = 'Scheduled prompts stopped after a storage failure. Restart Desktop to recover.'; changed = true }
+    }
   }
   if (changed) broadcastState()
 }
@@ -11981,8 +12035,8 @@ ipcMain.handle('desktop:schedule-occurrence', (event, id: unknown, action: unkno
     if (!store.release(id)) throw new Error('This scheduled prompt is not waiting for you.')
   } else {
     const scope = scheduleScope(occurrence.scheduleId, id)
-    deliveryJournal?.cancelScope(scope)
     store.settle(id, 'discarded')
+    deliveryJournal?.cancelScope(scope)
     retireDesktopSendScope(scope)
   }
   broadcastState()
@@ -12000,7 +12054,7 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     // A prompt the CLI recorded while Desktop was not reading its log (a restart in between) still used its slot.
     const log = ref ? await sessionRecordedPrompt(target.sessionId, promptFirstLine(target.text)) : { recorded: false, done: false }
     const journal = deliveryJournal
-    if (!journal) throw new Error('Handoff history is unavailable')
+    if (!journal || deliveryError) throw new Error('Handoff history is unavailable')
     // It may have moved on while the log was read: only a handoff still waiting for a decision is discarded.
     const live = journal.get(id)?.state
     if (live !== 'queued' && live !== 'uncertain') throw new Error('This handoff is not waiting for a decision.')
