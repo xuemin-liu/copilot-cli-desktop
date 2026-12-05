@@ -1,5 +1,6 @@
 // Real Electron IPC/preload, React and xterm mouse-click regression. Only the
 // main handlers are fixtures; file resolution is covered by main-lifecycle tests.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'

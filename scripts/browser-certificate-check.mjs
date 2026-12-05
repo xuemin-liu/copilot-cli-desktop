@@ -1,4 +1,5 @@
 // Isolated real Electron/Chromium check of the certificate warning, against HTTPS servers with certificates that do not match.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createServer as createHttpServer } from 'node:http'

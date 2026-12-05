@@ -1,4 +1,5 @@
 // Real Electron: the main window's page process is killed, and the window comes back with its sessions.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'

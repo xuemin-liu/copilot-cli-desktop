@@ -1,5 +1,6 @@
 // Real Electron/Chromium check: DevTools settings and address-bar history carry from one session's browser to the next,
 // both while the first session is open and after an app restart that prunes the closed sessions' partitions.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

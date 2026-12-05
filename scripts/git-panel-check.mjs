@@ -1,5 +1,6 @@
 // The Git panel in real Electron: the real React panel, the real preload bridge and IPC, a real GitService and real git.
 // Drives it with native mouse input against three throwaway repositories and saves a screenshot.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, realpathSync } from 'node:fs'
@@ -127,7 +128,7 @@ if (!process.versions.electron) {
       const message = `commit ${index}`
       stream += `commit refs/heads/main\ncommitter Check <check@example.com> ${1_700_000_000 + index} +0000\ndata ${message.length}\n${message}\n${index === 1 ? 'M 100644 inline base.txt\ndata 5\nbase\n' : ''}\n`
     }
-    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, env: process.env, input: stream })
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, env: process.env, input: stream, stdio: 'pipe' })
     git(delta, 'reset', '-q', '--hard', 'main')
     for (let index = 0; index < 31; index++) await writeFile(join(delta, `extra-${index}.txt`), `extra ${index}\n`)
     git(delta, 'add', '.')
@@ -1236,7 +1237,7 @@ ${point.missing}`)
       'commit refs/heads/side', 'committer Check <check@example.com> ' + (1_700_100_000 + i) + ' +0000',
       'data 4', 'side', ...(i === 0 ? ['from ' + rootCommit] : []), '',
     ].join('\n')).join('\n')
-    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, input: side + '\n' })
+    execFileSync('git', ['fast-import', '--quiet'], { cwd: delta, input: side + '\n', stdio: 'pipe' })
     const merge = git(delta, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-p', 'side', '-m', 'shallow merge').trim()
     git(delta, 'branch', 'shallow-merge', merge)
     const shallow = join(workspace, 'shallow')

@@ -4,6 +4,7 @@
 // "the CLI stored the session" is staged by writing the file each one would write; what the desktop then starts is read
 // from the real processes' command lines. Antigravity uses Node's REPL as a local agy executable fixture.
 // Skips when either Claude Code or Codex CLI is not installed.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
@@ -145,8 +146,8 @@ if (!process.versions.electron) {
       try {
         return process.platform === 'win32'
           ? execFileSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
-              ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { encoding: 'utf8', windowsHide: true }).trim() || null
-          : execFileSync('ps', ['-o', 'args=', '-p', String(Number(pid))], { encoding: 'utf8' }).trim() || null
+              ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").CommandLine`], { encoding: 'utf8', windowsHide: true, stdio: 'pipe' }).trim() || null
+          : execFileSync('ps', ['-o', 'args=', '-p', String(Number(pid))], { encoding: 'utf8', stdio: 'pipe' }).trim() || null
       } catch { return null }
     }
     const savedTabs = async () => JSON.parse(await readFile(join(userData, 'desktop.json'), 'utf8')).profiles[0].tabs

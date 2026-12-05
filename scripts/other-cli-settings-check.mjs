@@ -5,6 +5,7 @@
 //  2. A new tab whose workspace model the installed agy does not list is refused before any process starts.
 //  3. A saved tab with that setting, restored on startup, does not launch; it shows a notice naming the field.
 //  4. "Use … settings" clears just that field on the tab, starts it, and the next restart keeps working.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
@@ -54,7 +55,7 @@ if (!process.versions.electron) {
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const repo = join(directory, 'project')
     await mkdir(repo, { recursive: true })
-    execFileSync('git', ['init', '-q'], { cwd: repo })
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'pipe' })
 
     const { resolveAgentCli } = await import('../dist/src/main/agent-cli.js')
     const fixture = await resolveAgentCli('antigravity')

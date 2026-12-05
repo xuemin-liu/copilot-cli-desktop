@@ -1,4 +1,5 @@
 // Authenticated ticket-style fixture. Uses isolated Electron profiles, no model calls.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createServer } from 'node:http'

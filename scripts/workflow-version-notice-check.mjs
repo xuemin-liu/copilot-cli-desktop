@@ -1,4 +1,5 @@
 // Real Electron with the installed Copilot CLI: the Tasks panel says so when that CLI is not the verified version.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'

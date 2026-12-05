@@ -4,6 +4,7 @@
 // Covered: the seat is started interactively in its own checkout, given a first prompt, and joined by the desktop once
 // it can take messages; the first round waits for it; its review and its vote count; a message that cannot be typed
 // into it takes the seat out of the meeting with the reason, instead of holding the round; nothing is left behind.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
