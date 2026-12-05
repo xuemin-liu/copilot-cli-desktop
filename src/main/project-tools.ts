@@ -1058,16 +1058,11 @@ export class ProjectToolService {
     const finish = (): void => { this.releasing.delete(owner); this.refreshConnections() }
     if (!project) return finish
     try {
-      // A kept Git tab comes back with what its window holds now, including an edit not yet sent (the frame close does the
-      // same). Not while a Git write runs: the window that clears a committed message must see the write finish.
+      // A kept Git tab comes back with what its window holds when it closes, including an edit not yet sent (the frame close
+      // does the same). Not while a Git write runs: the window that clears a committed message must see the write finish.
       const keptGit = (): ToolTab[] => unload ? project.tabs.filter(tab => tab.ownerId === owner && tab.kind === 'git' && this.detachedTool(tab)) : []
       const refuseWhileWriting = (): void => { if (keptGit().length > 0 && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE) }
       refuseWhileWriting()
-      if (keptGit().length > 0) {
-        await Promise.all(keptGit().map(tab => this.options.windows?.flush?.(tab.id).catch(() => undefined)))
-        // A write can start while the windows save: check again before anything closes.
-        refuseWhileWriting()
-      }
       const group = this.groups.get(profileId)
       // Include popups created while a beforeunload dialog is open.
       while (group) {
@@ -1080,8 +1075,12 @@ export class ProjectToolService {
           delete tab.pageId; delete tab.resource; delete tab.detached; delete tab.error
         } finally { this.suspendingPages.delete(tab.id) }
       }
-      // And after any wait for the session's pages to close.
-      refuseWhileWriting()
+      // Saved after the session's pages close: the Git window stays editable while a page asks whether to leave.
+      if (keptGit().length > 0) {
+        await Promise.all(keptGit().map(tab => this.options.windows?.flush?.(tab.id).catch(() => undefined)))
+        // A write can start meanwhile: check again right before the windows close.
+        refuseWhileWriting()
+      }
       for (const tab of [...project.tabs].filter(tab => tab.ownerId === owner)) {
         // The session's tab windows close with it; a kept tab is docked again for when the session comes back.
         if (this.detachedTool(tab)) { this.options.windows?.close(tab.id); delete tab.detached }

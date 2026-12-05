@@ -39,7 +39,8 @@ Direct inspection of Codex confirmed a New tab entry point, a + button, multiple
   for it: terminal output, File watches and `file-changed`, Git subscriptions and events, and MyTerminal dialogs go to
   that window, and the main window's requests for it are refused (a late fit is a no-op). Main decides by the tab, with a
   split pane resolving to the tab it split. The window acts on its own tab only, whichever session or project is in
-  front. **Return to panel** (or Ctrl+W) brings the tab's project and session forward and shows it; closing the window
+  front. **Return to panel** (or Ctrl+W, except while focus is in a terminal, which keeps Ctrl+W for its shell) brings the
+  tab's project and session forward and shows it; closing the window
   by its frame docks it quietly. A Git tab's commit message drafts are kept in main per repository and sent before any
   move, and its window does not move or close while a Git write runs. Sending to a session's prompt is disabled in these
   windows. A restart restores every tab docked.

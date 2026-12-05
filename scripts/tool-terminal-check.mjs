@@ -104,10 +104,17 @@ if (!process.versions.electron) {
         assert.deepEqual(order, [['flush', git.id]], 'a write started while saving: the window stays')
         assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, true, 'and the tab stays in it')
         gitBusy = false; busyDuringFlush = false
+        // The session's browser page asks whether to leave first; the Git window stays editable meanwhile, so it is saved
+        // after that answer (a stand-in browser group with one page of the session's).
+        let pages = [{ id: 7 }]
+        windowed.groups.set('p1', { generation: 'g', browser: { pageList: () => pages, openerOf: () => undefined, selectUiPage() {}, setBounds() {}, dispose: async () => {},
+          closePage: async id => { await delay(50); order.push(['page', id]); pages = pages.filter(page => page.id !== id); return true } } })
+        windowed.projects.get('p1').tabs.push({ id: 'page-tab', kind: 'browser', ownerId: owner, pageId: 7, title: 'page' })
         order.length = 0
         const finishUnload = await windowed.releaseSession('tab-1', true)
         finishUnload?.()
-        assert.deepEqual(order, [['flush', git.id], ['close', git.id]], 'the kept Git window is flushed, then closed')
+        windowed.groups.delete('p1')
+        assert.deepEqual(order, [['page', 7], ['flush', git.id], ['close', git.id]], 'the kept Git window is flushed after the page closes, then closed')
         const kept = windowed.state().projects[0].tabs.find(tab => tab.id === git.id)
         assert.ok(kept, 'unloading keeps the tab'); assert.equal(kept.detached, undefined, 'and docks it')
         // Closing the session drops the tab and its drafts: nothing is flushed.
