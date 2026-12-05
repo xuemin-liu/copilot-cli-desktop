@@ -303,7 +303,8 @@ export function createMyTerminalHost(profileId: string, id: string, changed: (st
       const history = received?.then(frames => {
         if (!stopped) for (const frame of frames) handoffs.set(frame.id, frame)
       }).catch(report)
-      void Promise.all([settings, history]).then(() => { if (!stopped) void poll() })
+      if (settings || history) void Promise.all([settings, history]).then(() => { if (!stopped) void poll() })
+      else void poll()
     },
     stop() { stopped = true; unsubscribeOutput?.(); pendingOutput.clear(); if (timer) clearTimeout(timer); timer = undefined; if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visibilityChanged) },
   }
