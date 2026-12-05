@@ -68,10 +68,11 @@ if (!process.versions.electron) {
       // A session's tab in its own window goes back to that session's panel, which only the main window shows: while the
       // session is in its own window too, Return refuses and leaves the tab's window where it is.
       {
-        const owner = '11111111-1111-4111-8111-111111111111', closed = [], activated = []
+        const owner = '11111111-1111-4111-8111-111111111111', closed = [], activated = [], order = []
         let ownerOut = true
         const windowed = new ProjectToolService({ ...options, userData: join(out, `windowed-${Date.now()}`),
-          windows: { open() {}, close(id) { closed.push(id) }, focus: () => true, window: () => null },
+          windows: { open() {}, close(id) { closed.push(id); order.push(['close', id]) }, focus: () => true, window: () => null,
+            flush: async id => { await delay(50); order.push(['flush', id]) } },
           ownerPanelShown: (_profileId, id) => !(ownerOut && id === owner),
           activateProject: async (profileId, ownerId) => { activated.push([profileId, ownerId]) } })
         windowed.showProject('p1')
@@ -91,6 +92,20 @@ if (!process.versions.electron) {
         assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, undefined)
         assert.deepEqual(closed, [git.id])
         assert.deepEqual(activated, [['p1', owner]])
+        // Unloading the session keeps its Git tab: its window sends what it holds (an edit not yet sent) before it closes.
+        await windowed.action('p1', { type: 'pop-out', id: git.id }, { ownerId: owner })
+        order.length = 0
+        const finishUnload = await windowed.releaseSession('tab-1', true)
+        finishUnload?.()
+        assert.deepEqual(order, [['flush', git.id], ['close', git.id]], 'the kept Git window is flushed, then closed')
+        const kept = windowed.state().projects[0].tabs.find(tab => tab.id === git.id)
+        assert.ok(kept, 'unloading keeps the tab'); assert.equal(kept.detached, undefined, 'and docks it')
+        // Closing the session drops the tab and its drafts: nothing is flushed.
+        await windowed.action('p1', { type: 'pop-out', id: git.id }, { ownerId: owner })
+        order.length = 0
+        const finishClose = await windowed.releaseSession('tab-1', false)
+        finishClose?.()
+        assert.deepEqual(order, [['close', git.id]], 'a closed session does not wait for its Git window')
         await windowed.dispose()
       }
       const env = await prepareBrowserSessionEnvironment(join(out, `sessions-${Date.now()}`), 'tab-1', process.env)

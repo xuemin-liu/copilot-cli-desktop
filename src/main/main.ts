@@ -449,7 +449,13 @@ function projectTools(): ProjectToolService {
       const owner = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
       return !owner || !sessionWindows.has(owner.id)
     },
-    windows: { open: (profileId, tab) => { toolWindows.open(profileId, tab) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id) },
+    windows: {
+      open: (profileId, tab) => { toolWindows.open(profileId, tab) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
+      flush: async id => {
+        const entry = toolWindows.list().find(item => item.tabId === id)
+        if (entry && !await requestToolWindowFlush(entry)) operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
+      },
+    },
     gitBusy: id => gitService?.hasPendingWrites(id) ?? false,
     defaults: () => ({ shared: desktopConfig.browserProfile === 'shared', overrides: desktopConfig.browserOverrides }),
     browserOptions: () => ({ history: sharedBrowserHistory(), sitePermissions: sharedSitePermissions(), zoom: sharedBrowserZoom(), reportError: logBrowserError,
@@ -490,20 +496,7 @@ async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promis
     if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
     return false
   }
-  // A window still loading has nothing typed in it: what main keeps is already the latest.
-  if (entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
-  const requestId = randomUUID()
-  const flushed = await new Promise<boolean>(resolve => {
-    const settle = (value: boolean): void => {
-      clearTimeout(timer); pendingToolFlushes.delete(requestId); entry.window.off('closed', gone); resolve(value)
-    }
-    const gone = (): void => settle(true)
-    const timer = setTimeout(() => settle(false), 2_000)
-    pendingToolFlushes.set(requestId, () => settle(true))
-    // Closed another way meanwhile (Return, the tab closing, quitting): the tab has already moved, so nothing is owed.
-    entry.window.once('closed', gone)
-    entry.window.webContents.send('desktop:tool-window-flush', requestId)
-  })
+  const flushed = await requestToolWindowFlush(entry)
   if (entry.window.isDestroyed() || shuttingDown() || toolWindows.window(entry.tabId) !== entry.window) return true
   // Another Git tab of the workspace can start a write while this one saves: check again before the tab moves.
   if (gitService?.hasPendingWrites(entry.profileId)) {
@@ -514,6 +507,26 @@ async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promis
     operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
   }
   return true
+}
+/**
+ * Ask a Git tab's window to send its drafts now (not after the 300 ms pause) and wait until main has them.
+ * True when saved or nothing was owed (still loading, or the window closed another way meanwhile); false after 2 s.
+ */
+async function requestToolWindowFlush(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
+  // A window still loading has nothing typed in it: what main keeps is already the latest.
+  if (entry.kind !== 'git' || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
+  const requestId = randomUUID()
+  return new Promise<boolean>(resolve => {
+    const settle = (value: boolean): void => {
+      clearTimeout(timer); pendingToolFlushes.delete(requestId); entry.window.off('closed', gone); resolve(value)
+    }
+    const gone = (): void => settle(true)
+    const timer = setTimeout(() => settle(false), 2_000)
+    pendingToolFlushes.set(requestId, () => settle(true))
+    // Closed another way meanwhile (Return, the tab closing, quitting): the tab has already moved, so nothing is owed.
+    entry.window.once('closed', gone)
+    entry.window.webContents.send('desktop:tool-window-flush', requestId)
+  })
 }
 function operationNotice(message: string): void {
   workflowNotice = message

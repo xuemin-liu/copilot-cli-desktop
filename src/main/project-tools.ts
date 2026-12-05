@@ -39,6 +39,8 @@ export interface ToolWindowHost {
   close(tabId: string): void
   focus(tabId: string): boolean
   window(tabId: string): BrowserWindow | null
+  /** Have the tab's window save what it holds (a Git tab's drafts) before it is closed; resolves when it has, or gave up. */
+  flush?(tabId: string): Promise<void>
 }
 interface PanelProject extends ProjectTools {
   layouts: Record<string, PanelLayout>
@@ -1067,6 +1069,11 @@ export class ProjectToolService {
           if (!await group.browser.closePage(tab.pageId)) { finish(); return null }
           delete tab.pageId; delete tab.resource; delete tab.detached; delete tab.error
         } finally { this.suspendingPages.delete(tab.id) }
+      }
+      // A kept Git tab comes back with what its window holds now, including an edit not yet sent (the frame close does the same).
+      if (unload) {
+        const kept = project.tabs.filter(tab => tab.ownerId === owner && tab.kind === 'git' && this.detachedTool(tab))
+        await Promise.all(kept.map(tab => this.options.windows?.flush?.(tab.id).catch(() => undefined)))
       }
       for (const tab of [...project.tabs].filter(tab => tab.ownerId === owner)) {
         // The session's tab windows close with it; a kept tab is docked again for when the session comes back.
