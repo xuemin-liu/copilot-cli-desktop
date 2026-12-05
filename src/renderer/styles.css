@@ -2322,7 +2322,8 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .keep-going-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .keep-going-title { font-weight: 600; }
 .keep-going-status { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
-.keep-going-note { flex: 1 1 240px; margin: 0; color: #a9b2c0; }
+.keep-going-note { margin: 0; color: #a9b2c0; }
+.keep-going-row > .keep-going-note { flex: 1 1 240px; }
 .keep-going-field { display: inline-flex; align-items: center; gap: 4px; }
 .keep-going-bar select, .keep-going-bar input, .keep-going-bar textarea { padding: 2px 6px; border: 1px solid #34404f; border-radius: 4px; background: #0b121c; color: inherit; font: inherit; }
 .keep-going-bar input[type="number"] { width: 64px; }
