@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent, JSX } from 'react'
-import type { DesktopSessionTab } from '../../main/types.js'
+import type { DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleEnd, ScheduleView } from '../../main/workflow-schedules.js'
 import { keepGoingSignals, keepGoingStatus, nextTimeOfDay, scheduleLabel } from '../keep-going-format.js'
@@ -9,12 +9,13 @@ import { sendHeldPrompt } from '../held-prompt.js'
 const message = (error: unknown): string => error instanceof Error ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '') : String(error)
 
 /** Keep going and scheduled prompts for one Copilot session (docs/keep-going.md, docs/scheduled-prompts.md). */
-export function KeepGoingBar({ tab, loop, schedules, storeError = null, now: fixedNow }: {
+export function KeepGoingBar({ tab, loop, schedules, availability, storeError = null, now: fixedNow }: {
   tab: DesktopSessionTab
   /** Scheduled prompts are unavailable (their history could not be opened or saved). */
   storeError?: string | null
   loop: KeepGoingView | undefined
   schedules: readonly ScheduleView[]
+  availability: DesktopSendAvailability | undefined
   now?: number
 }): JSX.Element {
   const [clock, setClock] = useState(() => Date.now())
@@ -33,6 +34,10 @@ export function KeepGoingBar({ tab, loop, schedules, storeError = null, now: fix
   const run = (work: Promise<unknown>): void => { setError(null); void work.catch((reason: unknown) => setError(message(reason))) }
   const active = loop !== undefined && loop.state !== 'stopped'
   const mine = schedules.filter(schedule => schedule.sessionId === tab.lastSessionId)
+  const startReason = availability ? availability.start : 'Checking this session’s compatibility…'
+  const scheduleReason = availability ? availability.schedule : startReason
+  const moreReason = availability ? availability.allowMore : startReason
+  const reasons = [...new Set([active ? null : startReason, loop?.canAllowMore ? moreReason : null, scheduleReason])]
   return <section className="keep-going-bar" aria-label={`Keep going: ${tab.title}`}>
     <div className="keep-going-row">
       <span className="keep-going-title">Keep going</span>
@@ -51,25 +56,31 @@ export function KeepGoingBar({ tab, loop, schedules, storeError = null, now: fix
         </label>
         <input className="keep-going-message" type="text" maxLength={500} placeholder="Extra words for each nudge (optional)" aria-label="Extra words for each nudge"
           value={extra} onChange={event => setExtra(event.target.value)} />
-        <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.setKeepGoing(tab.id, true, { delaySeconds: delay, budget, message: extra.trim() }))}>Start</button>
+        <button type="button" className="meeting-bar-button" disabled={startReason !== null} title={startReason ?? undefined}
+          onClick={() => run(window.copilotDesktop.setKeepGoing(tab.id, true, { delaySeconds: delay, budget, message: extra.trim() }))}>Start</button>
         {loop?.canAllowMore
-          && <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'more'))}>Allow {Math.min(10, loop.ceiling - loop.budget)} more</button>}
+          && <button type="button" className="meeting-bar-button" disabled={moreReason !== null} title={moreReason ?? undefined}
+            onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'more'))}>Allow {Math.min(10, loop.ceiling - loop.budget)} more</button>}
         {loop && <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.keepGoingAction(tab.id, 'dismiss'))}>Dismiss</button>}
       </>}
-      <button type="button" className="meeting-bar-button" aria-expanded={scheduling} onClick={() => setScheduling(open => !open)}>Schedule a prompt…</button>
+      <button type="button" className="meeting-bar-button" aria-expanded={scheduling} disabled={!scheduling && scheduleReason !== null}
+        title={scheduleReason ?? undefined} onClick={() => setScheduling(open => !open)}>Schedule a prompt…</button>
     </div>
+    {reasons.map(reason => reason && reason !== storeError && <p className="keep-going-error" role="status" key={reason}>{reason}</p>)}
     {mine.length > 0 && <ul className="keep-going-schedules" aria-label="Scheduled prompts">
       {mine.map(schedule => <li key={schedule.id}>
         <span className="keep-going-preview" title={schedule.preview}>{schedule.preview}</span>
         <span>{scheduleLabel(schedule)}</span>
         {schedule.pending?.hold && <>
-          <button type="button" className="meeting-bar-button" onClick={() => run(sendHeldPrompt(schedule.pending!.id))}>Send now</button>
+          <button type="button" className="meeting-bar-button" disabled={Boolean(schedule.pending.sendBlocked)} title={schedule.pending.sendBlocked}
+            onClick={() => run(sendHeldPrompt(schedule.pending!.id))}>Send now</button>
+          {schedule.pending.sendBlocked && <span>{schedule.pending.sendBlocked}</span>}
           <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.scheduleOccurrenceAction(schedule.pending!.id, 'discard'))}>Discard</button>
         </>}
         <button type="button" className="meeting-bar-button" onClick={() => run(window.copilotDesktop.deleteSchedule(schedule.id))}>{schedule.state === 'active' ? 'Delete' : 'Remove'}</button>
       </li>)}
     </ul>}
-    {scheduling && <ScheduleForm tabId={tab.id} now={now} onDone={() => setScheduling(false)} onError={setError} />}
+    {scheduling && <ScheduleForm tabId={tab.id} now={now} blocked={scheduleReason} onDone={() => setScheduling(false)} onError={setError} />}
     {storeError && <p className="keep-going-error" role="status">{storeError}</p>}
     {error && <p className="keep-going-error" role="alert">{error}</p>}
   </section>
@@ -78,7 +89,9 @@ export function KeepGoingBar({ tab, loop, schedules, storeError = null, now: fix
 type When = 'in' | 'at' | 'every'
 type EndChoice = 'none' | 'count' | 'until' | 'marker'
 
-export function ScheduleForm({ tabId, now, onDone, onError }: { tabId: string; now: number; onDone(): void; onError(message: string | null): void }): JSX.Element {
+export function ScheduleForm({ tabId, now, blocked = null, onDone, onError }: {
+  tabId: string; now: number; blocked?: string | null; onDone(): void; onError(message: string | null): void
+}): JSX.Element {
   const [text, setText] = useState('')
   const [when, setWhen] = useState<When>('in')
   const [minutes, setMinutes] = useState(30)
@@ -88,6 +101,7 @@ export function ScheduleForm({ tabId, now, onDone, onError }: { tabId: string; n
   const [until, setUntil] = useState('18:00')
   const submit = (event: FormEvent): void => {
     event.preventDefault()
+    if (blocked) return
     onError(null)
     const current = Date.now()
     let at: number
@@ -131,7 +145,7 @@ export function ScheduleForm({ tabId, now, onDone, onError }: { tabId: string; n
         {end === 'count' && <input type="number" min={1} max={1_000} value={count} aria-label="Times" onChange={event => setCount(Math.max(1, Math.round(Number(event.target.value) || 1)))} />}
         {end === 'until' && <input type="time" value={until} aria-label="End time" onChange={event => setUntil(event.target.value)} />}
       </>}
-      <button type="submit" className="meeting-bar-button">Schedule</button>
+      <button type="submit" className="meeting-bar-button" disabled={blocked !== null} title={blocked ?? undefined}>Schedule</button>
       <button type="button" className="meeting-bar-button" onClick={onDone}>Cancel</button>
     </div>
     <p className="keep-going-note">Sent only while this session is idle and Desktop is running. A time missed while Desktop was closed or the computer slept waits for you in Needs you.</p>

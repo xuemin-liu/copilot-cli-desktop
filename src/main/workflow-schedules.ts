@@ -400,7 +400,7 @@ export interface ScheduleView {
   state: Schedule['state']
   endReason: ScheduleEndReason | null
   /** The occurrence in progress or waiting for the person. */
-  pending: { id: string; dueAt: number; state: Occurrence['state']; hold: OccurrenceHold | null } | null
+  pending: { id: string; dueAt: number; state: Occurrence['state']; hold: OccurrenceHold | null; sendBlocked?: string } | null
 }
 
 export function scheduleViews(schedules: readonly Schedule[], occurrences: readonly Occurrence[]): ScheduleView[] {

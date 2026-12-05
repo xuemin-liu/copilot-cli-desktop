@@ -45,10 +45,11 @@ export function NeedsYou({ items, compact, onExpand, onActivate, onOpenSession }
     {open && <ul>{items.map(item => <li key={item.key}><button type="button" onClick={() => activate(item)}><strong>{item.title}</strong><span>{item.reasons.join(' · ')}</span></button>
       {item.held?.map(prompt => <span key={prompt.id} className="needs-you-actions">
         <span className="needs-you-held" title={prompt.preview}>{prompt.preview} · {prompt.hold === 'missed' ? 'missed' : 'due'} {clockTime(prompt.dueAt)}</span>
-        <button type="button" className="meeting-bar-button" aria-label={`Send now: ${prompt.preview}`}
+        <button type="button" className="meeting-bar-button" aria-label={`Send now: ${prompt.preview}`} disabled={Boolean(prompt.sendBlocked)} title={prompt.sendBlocked}
           onClick={() => { setFailure(null); void sendHeldPrompt(prompt.id).catch((error: unknown) => setFailure(heldPromptError(error))) }}>Send now</button>
         <button type="button" className="meeting-bar-button" aria-label={`Discard: ${prompt.preview}`}
           onClick={() => { setFailure(null); void window.copilotDesktop.scheduleOccurrenceAction(prompt.id, 'discard').catch((error: unknown) => setFailure(heldPromptError(error))) }}>Discard</button>
+        {prompt.sendBlocked && <span>{prompt.sendBlocked}</span>}
       </span>)}</li>)}</ul>}
   </section>
 }

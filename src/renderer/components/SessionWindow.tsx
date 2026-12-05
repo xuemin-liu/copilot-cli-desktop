@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { JSX } from 'react'
-import type { DesktopControlTabView, DesktopSessionTab } from '../../main/types.js'
+import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { OperationError } from './OperationError.js'
@@ -11,10 +11,11 @@ import { keepGoingAvailable } from '../keep-going-format.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, schedules = [], scheduleError = null }: {
+export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null }: {
   tab: DesktopSessionTab
   scheduleError?: string | null
   keepGoing?: KeepGoingView | undefined
+  desktopSendAvailability?: DesktopSendAvailability | undefined
   schedules?: readonly ScheduleView[]
   desktopControl?: { allowed: boolean; ready: boolean; view: DesktopControlTabView | undefined }
   error: string | null
@@ -46,7 +47,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
       <button type="button" onClick={onReturn} title="Return without stopping the session (Ctrl+W)">Return to main window</button>
     </header>
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
-    {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} schedules={schedules} storeError={scheduleError} />}
+    {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
     {browserError && <OperationError message={browserError} onDismiss={() => setBrowserError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
     <SessionTerminal tab={tab} active onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />

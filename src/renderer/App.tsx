@@ -546,7 +546,8 @@ export function App(): JSX.Element {
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
     return tab ? <SessionWindow tab={tab} error={operationError}
-      keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
+      keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
+      schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
       onDismissError={() => setOperationError(null)}
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
@@ -715,6 +716,7 @@ export function App(): JSX.Element {
             desktopControlReadyTabIds={state.desktopControlReadyTabIds ?? []}
             desktopControl={state.desktopControl ?? {}}
             keepGoing={state.keepGoing ?? []}
+            desktopSendAvailability={state.desktopSendAvailability ?? {}}
             schedules={state.schedules ?? []}
             scheduleError={state.scheduleError ?? null}
             onPopOut={(tabId) => handleOperation(window.copilotDesktop.popOutTab(tabId))}

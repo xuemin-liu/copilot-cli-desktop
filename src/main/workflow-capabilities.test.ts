@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { automaticWorkVersionRefusal, isWorkflowCliVersion, supportsTaskReporting, WORKFLOW_CLI_VERSION, workflowCliVersionNotice } from './workflow-capabilities.js'
+import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, supportsTaskReporting, WORKFLOW_CLI_VERSION, workflowCliVersionNotice } from './workflow-capabilities.js'
 
 test('only the verified CLI version turns the workflow features on, and the match is exact', () => {
   assert.equal(isWorkflowCliVersion(WORKFLOW_CLI_VERSION), true)
@@ -34,4 +34,14 @@ test('another installed version is explained by name, with what it turns off; th
   assert.equal(automaticWorkVersionRefusal(WORKFLOW_CLI_VERSION), null)
   assert.equal(automaticWorkVersionRefusal(null), null)
   assert.equal(automaticWorkVersionRefusal('1.0.114'), `Automatic work is verified with Copilot CLI ${WORKFLOW_CLI_VERSION} only, and version 1.0.114 is installed`)
+})
+
+test('desktop sends explain missing, unsupported and conflicting session versions', () => {
+  assert.equal(desktopSendVersionRefusal(WORKFLOW_CLI_VERSION), null)
+  assert.equal(desktopSendVersionRefusal(WORKFLOW_CLI_VERSION, WORKFLOW_CLI_VERSION), null)
+  assert.match(desktopSendVersionRefusal(null)!, /version is unknown/)
+  assert.match(desktopSendVersionRefusal('1.0.106')!, /runs Copilot CLI 1\.0\.106/)
+  const conflict = desktopSendVersionRefusal(WORKFLOW_CLI_VERSION, '1.0.106')!
+  assert.match(conflict, /reports Copilot CLI 1\.0\.106/)
+  assert.ok(conflict.includes(`launch check found ${WORKFLOW_CLI_VERSION}`))
 })

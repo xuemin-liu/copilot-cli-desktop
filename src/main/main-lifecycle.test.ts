@@ -7933,6 +7933,27 @@ async function desktopSendSession(h:Harness,directory:string){
 }
 const promptLine=(text:string)=>text.split('\n')[0]
 
+test('keep-going controls and handlers use the same session eligibility while scheduling remains available during a pause', async () => fixture(async (h, directory) => {
+  const { tab } = await desktopSendSession(h, directory)
+  const availability = async () => (await h.request('desktop:get-state')).desktopSendAvailability![tab]!
+  const schedule = { text: 'Check the build', kind: 'once', at: Date.now() + 60_000 }
+  assert.deepEqual(await availability(), { start: null, allowMore: null, schedule: null })
+
+  h.enableTasks(tab, false)
+  const blocked = await availability()
+  assert.match(blocked.start!, /CLI version is unknown.*1\.0\.105/)
+  assert.equal(blocked.schedule, blocked.start)
+  await assert.rejects(async () => h.request('desktop:keep-going-set', tab, true), { message: blocked.start! })
+  await assert.rejects(async () => h.request('desktop:schedule-create', tab, schedule), { message: blocked.schedule! })
+
+  h.enableTasks(tab)
+  await h.request('desktop:automation-pause', true)
+  assert.deepEqual(await availability(), { start: 'Automatic work is paused.', allowMore: null, schedule: null })
+  await assert.rejects(async () => h.request('desktop:keep-going-set', tab, true), { message: 'Automatic work is paused.' })
+  await h.request('desktop:schedule-create', tab, schedule)
+  assert.equal((await h.request('desktop:get-state')).schedules?.length, 1)
+}))
+
 test('keep going nudges a bound idle session with a nonce, continues after tool work, and stops on the done marker',async()=>fixture(async(h,directory)=>{
   const {tab,spawn,turn,ready,typed}=await desktopSendSession(h,directory)
   await turn('w1','Work through the list','Item one is done.');await ready()

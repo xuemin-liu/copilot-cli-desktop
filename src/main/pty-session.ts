@@ -86,6 +86,7 @@ export class PtySession extends EventEmitter {
   private bindingRefresh: Promise<void> | null = null
   private bindingTimer: NodeJS.Timeout | null = null
   private bindingStartedAt = 0
+  private freshSessionVersionValue: string | null = null
   private deliveryRevision = 0
   private initialDeliverySessionId: string | null
   private pendingSessionId: string | null = null
@@ -153,9 +154,15 @@ export class PtySession extends EventEmitter {
   }
 
   get bindingDiagnostic(): SessionBinding { return this.bindingState }
+  /** Version reported by a root start record written during this PTY's lifetime. Resumes do not report it. */
+  get freshSessionVersion(): string | null { return this.freshSessionVersionValue }
   get bindingOwnershipDiagnostic(): SessionBindingReader['diagnostic'] | null { return this.bindingReader?.diagnostic ?? null }
   get sessionBindingPending(): boolean { return this.pendingSessionId !== null }
   get sessionBindingReady(): boolean { return this.pendingSessionId === null && (this.bindingState.kind === 'unavailable' || (this.bindingState.kind === 'bound' && this.bindingState.deliveryReady)) }
+
+  private get deliveryBindingId(): string | null {
+    return this.bindingState.kind === 'bound' && this.sessionBindingReady ? this.bindingState.sessionId : null
+  }
 
   /** A cached monitoring inventory cannot prove the shared terminal's recipient. Verify immediately before each
    * outbox pump, then invalidate the result if any input, output or binding change happens while other tabs await I/O. */
@@ -171,7 +178,9 @@ export class PtySession extends EventEmitter {
     catch { verified = { kind: 'deferred' } }
     if (!unchanged()) return () => false
     // This check changes delivery readiness only. Monitoring and user-turn authorization keep their own lifecycle.
+    const previous = this.deliveryBindingId
     this.bindingState = verified
+    if (previous !== this.deliveryBindingId) this.emit('delivery-binding-changed')
     if (verified.kind === 'unavailable' && this.initialDeliverySessionId === sessionId && this.bindingReader.initialRecipientReady) {
       const initialReady = await this.bindingReader.initialRecipientReady(sessionId)
       return () => initialReady && unchanged() && this.initialDeliverySessionId === sessionId && this.bindingState.kind === 'unavailable'
@@ -236,6 +245,7 @@ export class PtySession extends EventEmitter {
       await this.bindingRefresh
       if (requestSessionId === undefined) return
     }
+    const previousDeliveryBinding = this.deliveryBindingId
     const work = (async () => {
       let binding: SessionBinding
       try { binding = await this.bindingReader!.read(this.lastKnownSessionId, requestSessionId) }
@@ -278,7 +288,10 @@ export class PtySession extends EventEmitter {
       }
     })
     this.bindingRefresh = work
-    try { await work } finally { if (this.bindingRefresh === work) this.bindingRefresh = null }
+    try { await work } finally {
+      if (this.bindingRefresh === work) this.bindingRefresh = null
+      if (previousDeliveryBinding !== this.deliveryBindingId) this.emit('delivery-binding-changed')
+    }
   }
 
   private stopBindingWatch(): void {
@@ -329,6 +342,19 @@ export class PtySession extends EventEmitter {
     this.emit('permission-monitor-error', String(error))
   }
 
+  private noteFreshSessionVersion(line: string, sessionId: string): void {
+    if (this.freshSessionVersionValue !== null || !line.includes('session.start')) return
+    try {
+      const record = JSON.parse(line)
+      const version: unknown = record.data?.copilotVersion
+      if (record.type !== 'session.start' || record.agentId || record.data?.parentToolCallId || record.data?.detachedFromSpawningParentSessionId
+        || record.data?.sessionId !== sessionId || !(Date.parse(record.data?.startTime) >= this.bindingStartedAt)
+        || typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) return
+      this.freshSessionVersionValue = version
+      this.emit('delivery-binding-changed')
+    } catch { /* A malformed record supplies no version evidence. */ }
+  }
+
   private async attachPermissionMonitor(sessionId: string, replayHistory: boolean | number = true): Promise<void> {
     if (this.options.monitorSessionPermissions !== true) return
     this.permissionMonitor?.stop()
@@ -360,6 +386,7 @@ export class PtySession extends EventEmitter {
       },
       (line, live, recordEnd) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
+        if (live) this.noteFreshSessionVersion(line, sessionId)
         this.emit('session-record', line, live, recordEnd)
       },
       replayHistory,
@@ -467,7 +494,11 @@ export class PtySession extends EventEmitter {
 
     pty.onData((data: string) => {
       this.recordOutput(data)
+      const hadBracketedPaste = this.bracketedPaste
       this.bracketedPasteTracker.note(data)
+      if (!hadBracketedPaste && this.bracketedPaste && this.lastKnownSessionId !== null && this.bindingReader && this.deliveryBindingId === null) {
+        void this.refreshSessionBinding()
+      }
       // PTY reads can split a prompt or session-id banner at any byte boundary.
       // Scan a bounded rolling stream so the heuristics see text spanning
       // adjacent reads rather than treating transport chunks as message lines.
