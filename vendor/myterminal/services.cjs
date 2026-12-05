@@ -42,6 +42,7 @@ module.exports = class MyTerminalServices {
     }
     this.ssh = new SshManager()
     this.tunnels = new TunnelManager()
+    this.tunnels._emit = (_event, channelId) => dependencies.tunnelChanged?.(channelId)
     this.handlers = new Map()
     this.outputs = new Map()
     this.temporary = new Map()
@@ -88,6 +89,7 @@ module.exports = class MyTerminalServices {
     if (!METHODS.has(method) || !Array.isArray(args) || args.length > 8) throw new Error('Unsupported MyTerminal operation')
     if (/^(sftp:|logging:(start|stop|status)|tunnel:(start|stopByChannel)|ssh:ping)/.test(method) && (!validId(args[0]) || !owns(args[0]))) throw new Error('Terminal does not belong to this project')
     if (method.startsWith('tunnelConfigs:') && !validId(args[0])) throw new Error('Invalid connection ID')
+    if (method === 'tunnel:list') return this.tunnels.list().filter(tunnel => owns(tunnel.channelId))
     if (method === 'tunnel:stop') {
       const tunnel = this.tunnels.tunnels.get(args[0])
       if (tunnel && !owns(tunnel.channelId)) throw new Error('Tunnel does not belong to this terminal')

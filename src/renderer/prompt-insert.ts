@@ -11,7 +11,7 @@ export function promptInsertText(text: string, bracketedPaste: boolean): string 
 /** Dispatch an insert to whatever terminal pane owns the tab in this window. The pane that took it cancels the event, so
  * the return value says whether anything did: false when no pane for that tab lives here (a popped-out session owns its
  * terminal in another window). A dispatch is never taken as delivery by itself. */
-export function dispatchPromptInsert(target: EventTarget, detail: { tabId: string; text?: string; image?: true; focus?: true }): boolean {
+export function dispatchPromptInsert(target: EventTarget, detail: { tabId: string; text?: string; image?: true; focus?: true; requestId?: string }): boolean {
   return !target.dispatchEvent(new CustomEvent(INSERT_PROMPT_EVENT, { detail, cancelable: true }))
 }
 

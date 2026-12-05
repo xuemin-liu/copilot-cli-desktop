@@ -6,6 +6,27 @@ import net from 'node:net'
 import { once } from 'node:events'
 import { fixture, delay, listen, until } from './myterminal-ssh-fixture.mjs'
 
+test('tunnel invalidation follows the SSH channel and lists only owned tunnels', async () => {
+  const events = []
+  const f = await fixture({ tunnelChanged: channel => events.push(channel) })
+  try {
+    const pty = await f.service.spawn('terminal', 'saved', new AbortController().signal)
+    const probe = net.createServer()
+    const port = await listen(probe)
+    await new Promise(resolve => probe.close(resolve))
+    const result = await f.invoke('tunnel:start', 'terminal', 'local-fixture', { type: 'dynamic', localPort: port })
+    assert.equal(result.tunnelId, 'local-fixture')
+    assert.deepEqual(events, ['terminal'])
+    const belongsTo = channel => f.service.invoke('tunnel:list', [], id => id === channel)
+    assert.deepEqual(await belongsTo('second'), [])
+    assert.deepEqual((await belongsTo('terminal')).map(tunnel => tunnel.id), ['local-fixture'])
+    pty.kill()
+    await until(() => events.length === 2)
+    assert.deepEqual(events, ['terminal', 'terminal'])
+    assert.deepEqual(await belongsTo('terminal'), [])
+  } finally { await f.close() }
+})
+
 test('reused services encrypt/redact connections, merge backups, scope snippets and reject arbitrary operations', async () => {
   const f = await fixture()
   try {

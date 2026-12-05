@@ -3,8 +3,9 @@
 // (also after the main window switches project); a File tab's watch survives moving; a Git tab gets repository
 // changes in its window and its typed commit message survives a frame close, Return and pop-out without any wait.
 import assert from 'node:assert/strict'
+import net from 'node:net'
 import { spawn, execFileSync } from 'node:child_process'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 const out = resolve('test-results/tool-window')
@@ -17,7 +18,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow, ipcMain } = await import('electron')
+  const { app, BrowserWindow, dialog, ipcMain, screen } = await import('electron')
   // If the launcher is gone (a timeout killed it), its pipes are broken: stop the run rather than raise an error dialog for each write.
   for (const stream of [process.stdout, process.stderr]) stream.on('error', error => { if (error?.code === 'EPIPE') app.exit(1) })
   const directory = join(out, `run-${Date.now()}`)
@@ -29,6 +30,23 @@ if (!process.versions.electron) {
     process.env.COPILOT_HOME = join(directory, 'copilot-home')
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const workspace = join(directory, 'workspace'); await mkdir(workspace)
+    await writeFile(join(directory, 'copilot-home', 'config.json'), JSON.stringify({ trustedFolders: [workspace, directory] }))
+    const { createCheckModelServer } = await import('./check-model-server.mjs')
+    let promptsSubmitted = 0
+    const model = createCheckModelServer({ reply: request => {
+      if (JSON.stringify(request.messages ?? []).includes('TOOL_CONTEXT')) promptsSubmitted++
+    } })
+    await new Promise(resolve => model.listen(0, '127.0.0.1', resolve))
+    Object.assign(process.env, { COPILOT_OFFLINE: 'true', COPILOT_PROVIDER_TYPE: 'openai', COPILOT_MODEL: 'ui-check-model',
+      COPILOT_PROVIDER_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, OPENAI_API_KEY: 'tool-window-fixture-only' })
+    const originalDialog = dialog.showMessageBox
+    let confirmPrompt = async () => ({ response: 1 })
+    dialog.showMessageBox = (...args) => {
+      const title = args.at(-1)?.title
+      if (title === 'Add to session prompt') return confirmPrompt()
+      if (title === 'Trust SSH host?') return Promise.resolve({ response: 1 })
+      return originalDialog(...args)
+    }
     execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
     execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'start'], { cwd: workspace, stdio: 'pipe' })
     await writeFile(join(workspace, 'note.md'), 'first version\n')
@@ -55,10 +73,25 @@ if (!process.versions.electron) {
     const project = async () => (await ui('window.copilotDesktop.toolsState()')).projects.find(entry => entry.profileId === p1.id)
     const tabOf = async id => (await project()).tabs.find(tab => tab.id === id)
     const toolWindows = () => BrowserWindow.getAllWindows().filter(window => window !== win && !window.isDestroyed() && window.webContents.getURL().endsWith('index.html'))
-    const popOut = async (id, label) => {
+    const popOut = async (id, label, drag = false) => {
       await until(`document.querySelector('.workspace-tools:not([hidden]) [title="Open in new window"]')`, `${label}: open-in-window button`)
       const before = new Set(toolWindows())
-      await ui(`document.querySelector('.workspace-tools:not([hidden]) [title="Open in new window"]').click()`)
+      if (drag) {
+        await ui(`(() => {
+          const item = document.querySelector('[data-tab-id="${id}"]').closest('.tool-tab')
+          const dataTransfer = new DataTransfer()
+          item.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer }))
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+          item.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer, clientX: -10, clientY: -10, screenX: 50, screenY: 50 }))
+        })()`)
+        assert.equal((await tabOf(id)).detached, undefined, 'Escape cancels the tool drag')
+        await ui(`(() => {
+          const item = document.querySelector('[data-tab-id="${id}"]').closest('.tool-tab')
+          const dataTransfer = new DataTransfer()
+          item.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer }))
+          item.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer, clientX: -10, clientY: -10, screenX: 50, screenY: 50 }))
+        })()`)
+      } else await ui(`document.querySelector('.workspace-tools:not([hidden]) [title="Open in new window"]').click()`)
       let window
       await waitFor(() => (window = toolWindows().find(entry => !before.has(entry))), `${label}: its window opens`)
       await waitFor(() => !window.webContents.isLoading(), `${label}: window loads`, window.webContents)
@@ -81,7 +114,16 @@ if (!process.versions.electron) {
       const split = (await ui(`window.copilotDesktop.toolTerminal(${P}, {action:'split', id:${T}})`)).id
       await waitFor(async () => (await read(win.webContents, split)).status === 'running', 'split pane runs')
       const generation = (await read(win.webContents)).generation
-      let tw = await popOut(terminal.id, 'terminal')
+      let tw = await popOut(terminal.id, 'terminal', true)
+      const area = screen.getDisplayMatching(tw.getBounds()).workArea
+      tw.setBounds({ x: area.x + 20, y: area.y + 20, width: 680, height: 510 })
+      const savedBounds = tw.getNormalBounds()
+      await waitFor(async () => {
+        const data = await readFile(join(directory, 'userdata', 'workspace-tool-tabs-v2.json'), 'utf8').catch(() => '')
+        if (!data) return false
+        const saved = JSON.parse(data).projects.find(project => project.profileId === p1.id)?.tabs.find(tab => tab.id === terminal.id)?.windowBounds
+        return saved && Object.entries(savedBounds).every(([key, value]) => Math.abs(saved[key] - value) <= 1)
+      }, 'normal bounds are saved to the workspace manifest')
       await until('document.querySelector(".tool-window .tool-terminal-panel .xterm")', 'terminal shows in its window', tw.webContents)
       // The main window's view of it is refused; a late fit from it is a harmless no-op.
       await assert.rejects(read(win.webContents), /own window/)
@@ -101,11 +143,35 @@ if (!process.versions.electron) {
       await delay(600)
       assert.equal(tw.isDestroyed(), false, 'Ctrl+W in a terminal window does not return the tab')
       assert.equal((await tabOf(terminal.id)).detached, true)
-      const addToPrompt = await run(tw.webContents, `document.querySelector('.tool-window button[title="Return this tab to the panel to send it to a session"]')?.disabled`)
-      assert.equal(addToPrompt, true, 'Add to prompt is off in a tab window, and says why')
+      const addToPrompt = await run(tw.webContents, `document.querySelector('.tool-window button[title="Open a session in this workspace first"]')?.disabled`)
+      assert.equal(addToPrompt, true, 'Add to prompt is off while the workspace has no eligible session')
+      await assert.rejects(ui(`window.copilotDesktop.insertToolPrompt({tabId:'tab-1',text:'Wrong sender'})`), /Invalid tool prompt request/)
       // Another window may not reach this terminal.
       await assert.rejects(run(tw.webContents, `window.copilotDesktop.toolsAction(${JSON.stringify(p2.id)}, {type:'add',kind:'local'})`), /own tab|Invalid tools request/)
       await ui(`window.copilotDesktop.activateProfile(${P})`)
+      const created = await ui(`window.copilotDesktop.createTab('new', ${P})`)
+      const target = JSON.stringify(created.activeTabId)
+      await until('document.body.innerText.includes("open sidebar")', 'target CLI prompt ready')
+      await waitFor(async () => (await run(tw.webContents, 'window.copilotDesktop.toolWindowState()')).promptTarget?.id === created.activeTabId, 'detached tool sees the new target', tw.webContents)
+      confirmPrompt = async () => ({ response: 0 })
+      assert.deepEqual(await run(tw.webContents, `window.copilotDesktop.insertToolPrompt({tabId:${target},text:'CANCELLED_TOOL_CONTEXT'})`), { result: 'cancelled' })
+      confirmPrompt = async () => ({ response: 1 })
+      assert.deepEqual(await run(tw.webContents, `window.copilotDesktop.insertToolPrompt({tabId:${target},text:'DOCKED_TOOL_CONTEXT'})`), { result: 'pasted' })
+      await until('document.body.innerText.includes("DOCKED_TOOL_CONTEXT")', 'confirmed text reaches the docked prompt')
+      await ui(`window.copilotDesktop.popOutTab(${target})`)
+      let sessionWindow
+      await waitFor(() => (sessionWindow = toolWindows().find(window => window !== tw)), 'session opens in its own window')
+      await until('document.body.innerText.includes("DOCKED_TOOL_CONTEXT")', 'detached session prompt ready', sessionWindow.webContents)
+      assert.deepEqual(await run(tw.webContents, `window.copilotDesktop.insertToolPrompt({tabId:${target},text:'POPPED_TOOL_CONTEXT'})`), { result: 'pasted' })
+      await until('document.body.innerText.includes("POPPED_TOOL_CONTEXT")', 'confirmed text reaches the popped-out prompt', sessionWindow.webContents)
+      confirmPrompt = async () => {
+        await ui(`window.copilotDesktop.unloadTab(${target})`)
+        return { response: 1 }
+      }
+      assert.equal((await run(tw.webContents, `window.copilotDesktop.insertToolPrompt({tabId:${target},text:'STALE_TOOL_CONTEXT'})`)).result, 'refused')
+      assert.equal(promptsSubmitted, 0, 'pasting the confirmed text does not submit a prompt')
+      confirmPrompt = async () => ({ response: 1 })
+      result.promptHandoff = true
       // Return to panel: the window goes, the tab is docked and shown, the same process keeps running.
       await run(tw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
       await closed(tw)
@@ -115,6 +181,7 @@ if (!process.versions.electron) {
       assert.ok((await read(win.webContents)).output.includes('TOOLWIN_MAIN'))
       // A frame close docks it too.
       tw = await popOut(terminal.id, 'terminal again')
+      await waitFor(() => Object.entries(savedBounds).every(([key, value]) => Math.abs(tw.getNormalBounds()[key] - value) <= 1), 'terminal window reopens at its normal bounds', tw.webContents)
       tw.close(); await closed(tw)
       await waitFor(async () => !(await tabOf(terminal.id)).detached, 'frame close docks the terminal')
       assert.equal((await read(win.webContents)).generation, generation)
@@ -157,7 +224,7 @@ if (!process.versions.electron) {
       await writeFile(join(workspace, 'fresh.txt'), 'new file\n')
       gw.focus()
       await until('document.querySelector(".tool-window .git-panel")?.innerText.includes("fresh.txt")', 'repository change reaches the window', gw.webContents)
-      assert.equal(await run(gw.webContents, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Draft with Copilot')?.title`), 'Return this tab to the panel to send it to a session', 'Draft with Copilot says why it is off')
+      assert.equal(await run(gw.webContents, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Draft with Copilot')?.title`), 'Open a session in this workspace first', 'Draft with Copilot says why it is off')
       assert.equal(await run(gw.webContents, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Draft with Copilot')?.disabled`), true)
       // The last keystroke, then the frame closes at once: no debounce wait.
       await type(gw.webContents, 'typed in the window, then closed')
@@ -257,10 +324,81 @@ if (!process.versions.electron) {
       await ui(`window.copilotDesktop.toolsAction(${P}, {type:'close', id:${JSON.stringify(git.id)}})`)
       await closed(gw)
       result.git = true
+
+      // The terminal's display history extends beyond the main process's replay buffer, including for its split.
+      const { fixture, listen } = await import('./myterminal-ssh-fixture.mjs')
+      const ssh = await fixture()
+      const terminalFeatures = handlers.get('desktop:myterminal')
+      handlers.set('desktop:myterminal', async (event, profile, method, args) => {
+        if (method === 'settings:get' && event.sender !== win.webContents) await delay(650)
+        return terminalFeatures(event, profile, method, args)
+      })
+      try {
+        const feature = (contents, method, ...args) => run(contents, `window.copilotDesktop.myTerminal(${P}, ${JSON.stringify(method)}, ${JSON.stringify(args)})`)
+        const settingsId = 'window-ssh'
+        await feature(win.webContents, 'sessions:save', { id: settingsId, name: 'Window fixture', host: '127.0.0.1', port: ssh.port, username: 'tester', password: 'secret', authType: 'password' })
+        await feature(win.webContents, 'settings:set', { defaultScrollback: 25_000, osc52ClipboardEnabled: true })
+        const root = await ui(`window.copilotDesktop.toolTerminal(${P}, {action:'create',kind:'ssh',config:{transport:'managed',connectionId:'${settingsId}',host:'127.0.0.1'}})`)
+        const half = await ui(`window.copilotDesktop.toolTerminal(${P}, {action:'split',id:${JSON.stringify(root.id)}})`)
+        const panel = `#tool-content-${root.id}:not([hidden])`
+        const count = (contents, selector, channel, marker) => run(contents, `(() => {
+          const child = document.querySelector(${JSON.stringify(`${selector} .terminal-toolbar`)});
+          if (!child) return 0;
+          let fiber = child[Object.keys(child).find(key => key.startsWith('__reactFiber'))];
+          for (; fiber; fiber = fiber.return) {
+            const terminal = fiber.memoizedProps?.host?.getTerminal?.(${JSON.stringify(channel)});
+            if (!terminal) continue;
+            const buffer = terminal.buffer.active;
+            let count = 0;
+            for (let i = 0; i < buffer.length; i++) if (buffer.getLine(i)?.translateToString(true).includes(${JSON.stringify(marker)})) count++;
+            return count;
+          }
+          return 0;
+        })()`)
+        const assertHistory = async (contents, selector, mark) => {
+          for (const channel of [root.id, half.id]) {
+            await waitFor(async () => (await count(contents, selector, channel, mark)) > 0, `both channels show ${mark}`, contents)
+            assert.equal(await count(contents, selector, channel, mark), 1, 'stream data appears exactly once')
+          }
+        }
+        await waitFor(() => ssh.shells === 2, 'both managed SSH streams are open')
+        await assertHistory(win.webContents, panel, 'SSH_READY')
+        const progress = Array.from({ length: 12_000 }, (_, index) => '\x1b[0m'.repeat(11) + `WINDOW_ROW_${index}\r\n`).join('')
+        ssh.broadcast('WINDOW_SCROLL_START\r\n' + progress + 'WINDOW_SCROLL_END\r\n')
+        await assertHistory(win.webContents, panel, 'WINDOW_SCROLL_END')
+        for (const channel of [root.id, half.id]) {
+          assert.equal((await read(win.webContents, channel)).output.includes('WINDOW_SCROLL_START'), false, 'the main replay already discarded the early marker')
+        }
+        await assertHistory(win.webContents, panel, 'WINDOW_SCROLL_START')
+        const portProbe = net.createServer()
+        const localPort = await listen(portProbe)
+        await new Promise(resolve => portProbe.close(resolve))
+        const config = { type: 'dynamic', localPort }
+        await feature(win.webContents, 'tunnelConfigs:set', settingsId, [{ id: 'check-tunnel', type: 'dynamic', config }])
+        await feature(win.webContents, 'tunnel:start', root.id, `${root.id}-check-tunnel`, config)
+        const sshWindow = await popOut(root.id, 'SSH terminal')
+        await assertHistory(sshWindow.webContents, '.tool-window', 'WINDOW_SCROLL_START')
+        ssh.broadcast('WINDOW_SCROLL_DELTA\r\n')
+        await assertHistory(sshWindow.webContents, '.tool-window', 'WINDOW_SCROLL_DELTA')
+        await until('document.querySelector(\'button[title="Port forwarding"]\')', 'SSH window tunnel controls', sshWindow.webContents)
+        await run(sshWindow.webContents, `document.querySelector('button[title="Port forwarding"]').click()`)
+        await until('document.querySelector(".tunnel-item.running")', 'running tunnel is visible in the detached panel', sshWindow.webContents)
+        await feature(sshWindow.webContents, 'tunnel:stop', `${root.id}-check-tunnel`)
+        await until('document.querySelector(".tunnel-item") && !document.querySelector(".tunnel-item.running")', 'status updates in the detached window', sshWindow.webContents)
+        sshWindow.close(); await closed(sshWindow)
+        await ui(`window.copilotDesktop.toolsAction(${P}, {type:'select',id:${JSON.stringify(root.id)}})`)
+        await assertHistory(win.webContents, panel, 'WINDOW_SCROLL_START')
+        await assertHistory(win.webContents, panel, 'WINDOW_SCROLL_DELTA')
+        result.scrollback = true
+        result.tunnelStatus = true
+      } finally { handlers.set('desktop:myterminal', terminalFeatures); await ssh.close() }
       await writeFile(join(directory, 'result.json'), JSON.stringify({ passed: true, ...result }, null, 2))
       console.log('Tool window actual-app check passed:', directory)
     } finally {
       for (const tab of (await project())?.tabs ?? []) await ui(`window.copilotDesktop.toolsAction(${P},{type:'close',id:${JSON.stringify(tab.id)}})`).catch(() => {})
+      dialog.showMessageBox = originalDialog
+      model.closeAllConnections()
+      await new Promise(resolve => model.close(resolve))
       app.quit()
     }
   }

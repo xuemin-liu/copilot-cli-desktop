@@ -39,12 +39,18 @@ export interface CopilotDesktopBridge {
   toolsState(initialWidth?: number): Promise<import('../main/tool-tabs.js').ToolsState>
   toolsAction(profileId: string, action: import('../main/tool-tabs.js').ToolsAction): Promise<import('../main/tool-tabs.js').ToolsState>
   onToolTerminalOutput(listener: (profileId: string, state: import('../main/tool-terminal.js').TerminalSnapshot) => void): () => void
+  onToolTunnelsChanged(listener: (profileId: string, channelId: string) => void): () => void
+  toolTerminalHandoff(profileId: string, tabId: string, frames: import('../main/tool-terminal.js').TerminalViewHandoff[]): Promise<void>
+  toolTerminalHandoffRead(profileId: string, tabId: string): Promise<import('../main/tool-terminal.js').TerminalViewHandoff[]>
   toolTerminal(profileId: string, request: Record<string, unknown>): Promise<unknown>
   myTerminal(profileId: string, method: string, args: unknown[]): Promise<unknown>
   myTerminalDrop(profileId: string): Promise<string[]>
   onToolsChanged(listener: (state: import('../main/tool-tabs.js').ToolsState) => void): () => void
   /** In a window that shows one tool tab: that tab and what its panel needs; null in any other window. */
   toolWindowState(): Promise<import('./tool-window-state.js').ToolWindowState | null>
+  insertToolPrompt(request: import('./tool-window-state.js').ToolPromptInsert): Promise<import('./tool-window-state.js').ToolPromptResult>
+  onToolPromptRequest(listener: (requestId: string, tabId: string) => void): () => void
+  acceptToolPrompt(requestId: string, tabId: string): Promise<boolean>
   onToolWindowChanged(listener: (state: import('./tool-window-state.js').ToolWindowState) => void): () => void
   onToolWindowNotice(listener: (message: string) => void): () => void
   /** Main asks a Git tab's window for its drafts before the window closes; answer with toolWindowFlushed. */

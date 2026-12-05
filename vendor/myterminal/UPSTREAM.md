@@ -83,6 +83,10 @@ window policy. Logging now imports `stripAnsi` directly from the pinned `termina
 metadata supplies MyTerminal's original label and SFTP host/port bookmark key without exposing credentials.
 `scripts/myterminal-parity-app-check.mjs` exercises these paths in the real application with an isolated SSH server.
 
+The terminal components expose primary and split xterm instances to the Desktop host for an in-memory
+scrollback handoff when the tab moves to another window. The host restores the buffer before streaming
+new PTY output. Tunnel changes invalidate the owning channel's list in the renderer that currently shows it.
+
 ## Updating the snapshot
 
 This snapshot does not automatically track changes in the separate MyTerminal repository.

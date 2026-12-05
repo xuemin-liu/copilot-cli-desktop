@@ -38,6 +38,7 @@ class TunnelManager {
 
       server.listen(config.localPort, '127.0.0.1', () => {
         this.tunnels.set(tunnelId, { server, type: 'local', config, connections, channelId })
+        this._emit('tunnel:changed', channelId)
         resolve({ tunnelId, localPort: config.localPort })
       })
     })
@@ -73,6 +74,7 @@ class TunnelManager {
           onTcpConnection,
           channelId,
         })
+        this._emit('tunnel:changed', channelId)
         resolve({ tunnelId, remotePort: config.remotePort })
       })
     })
@@ -145,6 +147,7 @@ class TunnelManager {
 
       server.listen(config.localPort, '127.0.0.1', () => {
         this.tunnels.set(tunnelId, { server, type: 'dynamic', config, connections, channelId })
+        this._emit('tunnel:changed', channelId)
         resolve({ tunnelId, localPort: config.localPort })
       })
     })
@@ -162,6 +165,7 @@ class TunnelManager {
       try { tunnel.sshClient.unforwardIn(tunnel.config.remoteBindAddress || '127.0.0.1', tunnel.config.remotePort) } catch (_) {}
     }
     this.tunnels.delete(tunnelId)
+    this._emit('tunnel:changed', tunnel.channelId)
   }
 
   // Stop all tunnels belonging to a specific SSH channel
