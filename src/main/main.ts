@@ -1,6 +1,7 @@
 import { readPrFeedbackPage } from './pr-feedback-page.js'
-import { ProjectToolService } from './project-tools.js'
-import type { ToolFile, ToolsAction } from './tool-tabs.js'
+import { ProjectToolService, toolWindowActor } from './project-tools.js'
+import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
+import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
 import { automaticWorkVersionRefusal, isWorkflowCliVersion, supportsTaskReporting, WORKFLOW_CLI_VERSION } from './workflow-capabilities.js'
 import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
 import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
@@ -443,20 +444,157 @@ function projectTools(): ProjectToolService {
       return main.id
     },
     currentProject: () => desktopConfig.activeProfileId ?? null,
-    activateProject: async (id, ownerId) => {
-      await activateProfile(id)
-      const owner = ownerId && tabsState.tabs.find(tab => tab.workspaceProfileId === id && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
-      if (owner) {
-        lastDockedToolSession.set(id, owner.id)
-        selectSessionInMain(owner.id)
-      }
+    activateProject: activateToolProject,
+    ownerPanelShown: (profileId, ownerId) => {
+      const owner = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
+      return !owner || !sessionWindows.has(owner.id)
     },
+    windows: {
+      open: (profileId, tab) => { toolWindows.open(profileId, tab) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
+      flush: async id => {
+        const entry = toolWindows.list().find(item => item.tabId === id)
+        if (entry && !await requestToolWindowFlush(entry)) operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
+      },
+    },
+    gitBusy: id => gitService?.hasPendingWrites(id) ?? false,
     defaults: () => ({ shared: desktopConfig.browserProfile === 'shared', overrides: desktopConfig.browserOverrides }),
     browserOptions: () => ({ history: sharedBrowserHistory(), sitePermissions: sharedSitePermissions(), zoom: sharedBrowserZoom(), reportError: logBrowserError,
       onAppShortcut: name => { if (name === 'git-toggle') { toggleGitPanel(); return true } return false } }),
-    changed: () => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:tools-changed', projectToolService?.state()) },
+    changed: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('desktop:tools-changed', projectToolService?.state())
+      notifyToolWindows()
+    },
     error: error => logBrowserError(String(error)),
   })
+}
+/** Bring a workspace forward in the main window, with the session that owns a tool tab (its browser profile id), if any. */
+async function activateToolProject(id: string, ownerId?: string): Promise<void> {
+  await activateProfile(id)
+  const owner = ownerId && tabsState.tabs.find(tab => tab.workspaceProfileId === id && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
+  if (owner) {
+    lastDockedToolSession.set(id, owner.id)
+    selectSessionInMain(owner.id)
+  }
+}
+
+// --- Windows of detached tool tabs (Git, File, terminals) ------------------------
+const toolWindows: ToolWindows<BrowserWindow> = new ToolWindows<BrowserWindow>({
+  create: (profileId, tab) => createToolWindow(profileId, tab.id, tab.kind),
+  docked: (profileId, tabId, failure) => {
+    projectToolService?.toolWindowGone(profileId, tabId, failure)
+    recomputeGitPause()
+  },
+  beforeClose: entry => toolWindowMayClose(entry),
+  shuttingDown: () => shuttingDown(),
+  error: error => logBrowserError(String(error)),
+})
+const pendingToolFlushes = new Map<string, () => void>()
+/** A frame close of a Git tab's window: refused while a Git write runs, otherwise its drafts are saved first. */
+async function toolWindowMayClose(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
+  if (entry.kind !== 'git') return true
+  if (gitService?.hasPendingWrites(entry.profileId)) {
+    if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
+    return false
+  }
+  const flushed = await requestToolWindowFlush(entry)
+  if (entry.window.isDestroyed() || shuttingDown() || toolWindows.window(entry.tabId) !== entry.window) return true
+  // Another Git tab of the workspace can start a write while this one saves: check again before the tab moves.
+  if (gitService?.hasPendingWrites(entry.profileId)) {
+    if (!entry.window.isDestroyed()) entry.window.webContents.send('desktop:tool-window-notice', GIT_BUSY_MESSAGE)
+    return false
+  }
+  if (!flushed) {
+    operationNotice('The latest commit message edit in the closed Git window may not have been saved.')
+  }
+  return true
+}
+/**
+ * Ask a Git tab's window to send its drafts now (not after the 300 ms pause) and wait until main has them.
+ * True when saved or nothing was owed (still loading, or the window closed another way meanwhile); false after 2 s.
+ */
+async function requestToolWindowFlush(entry: ToolWindowEntry<BrowserWindow>): Promise<boolean> {
+  // A window still loading has nothing typed in it: what main keeps is already the latest.
+  if (entry.kind !== 'git' || entry.window.isDestroyed() || entry.window.webContents.isLoading()) return true
+  const requestId = randomUUID()
+  return new Promise<boolean>(resolve => {
+    const settle = (value: boolean): void => {
+      clearTimeout(timer); pendingToolFlushes.delete(requestId); entry.window.off('closed', gone); resolve(value)
+    }
+    const gone = (): void => settle(true)
+    const timer = setTimeout(() => settle(false), 2_000)
+    pendingToolFlushes.set(requestId, () => settle(true))
+    // Closed another way meanwhile (Return, the tab closing, quitting): the tab has already moved, so nothing is owed.
+    entry.window.once('closed', gone)
+    entry.window.webContents.send('desktop:tool-window-flush', requestId)
+  })
+}
+function operationNotice(message: string): void {
+  workflowNotice = message
+  broadcastState()
+}
+function toolWindowTitle(profileId: string, tabId: string): string {
+  const tab = projectToolService?.detachedTab(profileId, tabId)
+  return `${tab?.label || tab?.title || 'Tab'} — Copilot CLI Desktop`
+}
+/** What a tool tab's window shows: its tab, and the workspace facts its panel needs. Null for any other window. */
+function toolWindowState(sender: Electron.WebContents): Record<string, unknown> | null {
+  const entry = toolWindows.forSender(sender)
+  if (!entry || !projectToolService) return null
+  const tab = projectToolService.detachedTab(entry.profileId, entry.tabId)
+  if (!tab) return null
+  const profile = desktopConfig.profiles.find(item => item.id === entry.profileId)
+  const sessions = tabsState.tabs.filter(item => item.workspaceProfileId === entry.profileId)
+  const owner = tab.ownerId ? sessions.find(item => item.browserProfileId === tab.ownerId) : undefined
+  return {
+    profileId: entry.profileId, tab, folder: profile?.path ?? null, general: Boolean(profile?.general),
+    worktreeSessions: sessions.flatMap(item => item.worktree ? [{ path: item.worktree.path, title: item.title }] : []),
+    sessionWorktreePath: owner?.worktree?.path ?? owner?.launchWorktreePath ?? null,
+    ownerTitle: owner?.title ?? null,
+  }
+}
+function notifyToolWindows(): void {
+  for (const entry of toolWindows.list()) {
+    const state = toolWindowState(entry.window.webContents)
+    if (!state) continue
+    entry.window.setTitle(toolWindowTitle(entry.profileId, entry.tabId))
+    entry.window.webContents.send('desktop:tool-window-changed', state)
+  }
+}
+function mainWindowShown(): boolean {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized())
+}
+function gitWindowShown(): boolean {
+  return toolWindows.list().some(entry => entry.kind === 'git' && entry.window.isVisible() && !entry.window.isMinimized())
+}
+/** Git refreshes while the main window or a Git tab's window is on screen, and pauses when none is. */
+function recomputeGitPause(): void {
+  gitService?.setPaused(!mainWindowShown() && !gitWindowShown())
+}
+/** The main window or a tool tab's window, by its webContents id. */
+function shellWindowByContentsId(id: number): BrowserWindow | null {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id === id) return mainWindow
+  return toolWindows.list().find(entry => entry.window.webContents.id === id)?.window ?? null
+}
+function createToolWindow(profileId: string, tabId: string, kind: string): BrowserWindow {
+  if (shuttingDown()) throw new Error('The application is shutting down')
+  const window = new BrowserWindow({
+    width: kind === 'git' ? 1000 : 900, height: 720, minWidth: 420, minHeight: 300,
+    show: false, backgroundColor: '#0b1020', icon: iconPath(),
+    title: toolWindowTitle(profileId, tabId),
+    webPreferences: { preload: preloadPath(), contextIsolation: true, nodeIntegration: false, sandbox: true, devTools: !app.isPackaged },
+  })
+  hardenPopoutWindow(window)
+  // A File tab shows email bodies in a sandboxed srcdoc frame, as in the main window; no other frame may load.
+  window.webContents.on('will-frame-navigate', event => {
+    if (!event.isMainFrame && event.url !== 'about:srcdoc') event.preventDefault()
+  })
+  window.webContents.on('render-process-gone', () => { if (!window.isDestroyed()) window.destroy() })
+  window.once('ready-to-show', () => { if (!window.isDestroyed()) focusSessionWindow(window) })
+  window.on('focus', () => { if (kind === 'git') gitService?.requestRefresh(profileId) })
+  for (const event of ['show', 'hide', 'minimize', 'restore'] as const) window.on(event as 'show', () => recomputeGitPause())
+  window.on('closed', () => recomputeGitPause())
+  window.loadFile(rendererPath('index.html')).catch(error => toolWindows.fail(tabId, error))
+  return window
 }
 const logBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
 // Shared by every session's browser and kept across launches, like one Chrome profile.
@@ -720,12 +858,10 @@ function gitServiceInstance(): GitService | null {
     trustStore: gitTrustStore(),
     resolveProject: (profileId) => desktopConfig.profiles.find((profile) => profile.id === profileId)?.path ?? null,
     onProgress: (subscriberId, profileId, event) => {
-      const window = mainWindow
-      if (window && !window.isDestroyed() && window.webContents.id === subscriberId) window.webContents.send('desktop:git-progress', { profileId, event })
+      shellWindowByContentsId(subscriberId)?.webContents.send('desktop:git-progress', { profileId, event })
     },
     onChanged: (subscriberId, profileId, view) => {
-      const window = mainWindow
-      if (window && !window.isDestroyed() && window.webContents.id === subscriberId) window.webContents.send('desktop:git-changed', { profileId, view })
+      shellWindowByContentsId(subscriberId)?.webContents.send('desktop:git-changed', { profileId, view })
     },
     // A branch switch rewrites files, so it is refused while a session in the project is working and otherwise confirmed in a native window.
     sessionActivity: (profileId) => projectActivity(tabsState.tabs, profileId, Date.now()),
@@ -746,8 +882,9 @@ function gitServiceInstance(): GitService | null {
     // Discarding saves a copy of each tracked file here first, and sends untracked files to the Recycle Bin (never deletes them outright).
     snapshotDirectory: join(app.getPath('userData'), 'git-discarded'),
     trash: (absolutePath) => shell.trashItem(absolutePath),
-    confirm: async (_profileId, request) => {
-      const window = mainWindow
+    confirm: async (_profileId, request, subscriberId) => {
+      // Asked over the window the request came from: a Git tab's own window, or the main one.
+      const window = (subscriberId === undefined ? null : shellWindowByContentsId(subscriberId)) ?? mainWindow
       if (!window || window.isDestroyed()) return false
       const answer = await dialog.showMessageBox(window, {
         type: request.danger ? 'warning' : 'question', buttons: [request.confirmLabel, 'Cancel'], defaultId: 1, cancelId: 1, noLink: true,
@@ -756,7 +893,8 @@ function gitServiceInstance(): GitService | null {
       return answer.response === 0
     },
     // Hidden or minimized windows (including tray mode), shutdown and migration all pause refreshing.
-    shouldPause: () => shuttingDown() || !mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized(),
+    // A Git tab in its own window keeps refreshing while that window is on screen.
+    shouldPause: () => shuttingDown() || (!mainWindowShown() && !gitWindowShown()),
   })
   return gitService
 }
@@ -10579,7 +10717,11 @@ function installApplicationMenu(): void {
         {
           label: 'Unload Active Session',
           enabled: !shuttingDown() && tabsState.tabs.some(tab => tab.id === menuTabId && !tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant'),
-          click: () => menuTabId && observe(unloadSessionTab(menuTabId), 'Could not unload session tab'),
+          // A refusal the person can act on (a Git write in the session's Git window) is shown, not only logged.
+          click: () => menuTabId && observe(unloadSessionTab(menuTabId).catch((error: unknown) => {
+            if (error instanceof Error && error.message === GIT_BUSY_MESSAGE) operationNotice(GIT_BUSY_MESSAGE)
+            throw error
+          }), 'Could not unload session tab'),
         },
         ...(mac ? [] : [settingsItem, { type: 'separator' as const }, quitItem]),
       ],
@@ -10633,6 +10775,7 @@ function installApplicationMenu(): void {
   // On Windows/Linux this setter installs the menu on every existing window.
   // Remove it again from pop-outs, including its main-window accelerators.
   for (const window of sessionWindows.values()) if (!window.isDestroyed()) window.setMenu(null)
+  for (const { window } of toolWindows.list()) window.setMenu(null)
 }
 
 function createWindow(
@@ -10679,7 +10822,7 @@ function createWindow(
   })
   // A hidden window (tray mode) or a minimized one must not keep running git.
   window.on('hide', () => {
-    gitService?.setPaused(true)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
   })
   // Ctrl+Shift+G toggles the Git panel. Handled here, before the page sees the key, so the terminal never receives ^G.
@@ -10690,15 +10833,15 @@ function createWindow(
     toggleGitPanel()
   })
   window.on('minimize', () => {
-    gitService?.setPaused(true)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(false)
   })
   window.on('show', () => {
-    gitService?.setPaused(false)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(true)
   })
   window.on('restore', () => {
-    gitService?.setPaused(false)
+    recomputeGitPause()
     cliQuotaService?.noteWindowVisibility(true)
   })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -10999,22 +11142,61 @@ ipcMain.handle('desktop:tools-state', (event, width: unknown) => {
 })
 ipcMain.handle('desktop:tools-action', async (event, profileId: unknown, action: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
+  const windowed = toolWindows.forSender(event.sender)
+  if ((event.sender !== mainWindow?.webContents && !windowed) || typeof profileId !== 'string' || !action || typeof action !== 'object' || typeof (action as { type?: unknown }).type !== 'string') throw new Error('Invalid tools request')
+  if (windowed) {
+    // A tab's own window returns, renames or closes that tab only.
+    const request = action as { type: string; id?: unknown }
+    if (profileId !== windowed.profileId || request.id !== windowed.tabId) throw new Error('This window can only change its own tab')
+    if (request.type === 'return') { await projectTools().returnToolToPanel(profileId, windowed.tabId); return null }
+    const { expectedOwnerId: _ignored, ...own } = action as ToolsAction
+    await projectTools().action(profileId, own as ToolsAction, toolWindowActor(windowed.tabId))
+    return null
+  }
   return projectTools().action(profileId, action as ToolsAction)
+})
+ipcMain.handle('desktop:tool-window-state', (event) => {
+  assertTrustedIpcSender(event)
+  return toolWindowState(event.sender)
+})
+ipcMain.handle('desktop:tool-window-flushed', (event, requestId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof requestId === 'string' && toolWindows.forSender(event.sender)) pendingToolFlushes.get(requestId)?.()
+})
+ipcMain.handle('desktop:git-drafts', (event, profileId: unknown, tabId: unknown, drafts: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
+  projectTools().setGitDrafts(profileId, tabId, drafts, event.sender.id)
+})
+ipcMain.handle('desktop:git-drafts-read', (event, profileId: unknown, tabId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof tabId !== 'string') throw new Error('Invalid Git tab')
+  return projectTools().gitDraftsFor(profileId, tabId, event.sender.id)
 })
 ipcMain.handle('desktop:tool-terminal', (event, profileId: unknown, request: unknown) => {
   assertTrustedIpcSender(event)
+  const windowed = toolWindows.forSender(event.sender)
+  if (windowed) {
+    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId) throw new Error('Terminal does not belong to this window')
+    return projectTools().terminalAction(windowed.profileId, request, toolWindowActor(windowed.tabId))
+  }
   if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || (profileId !== desktopConfig.activeProfileId && !['read', 'resize'].includes(String((request as { action?: unknown } | null)?.action)))) throw new Error('Terminal controls belong to the current project in the main window')
   return projectTools().terminalAction(profileId, request)
 })
 ipcMain.handle('desktop:myterminal', (event, profileId: unknown, method: unknown, args: unknown) => {
   assertTrustedIpcSender(event)
+  const windowed = toolWindows.forSender(event.sender)
+  if (windowed) {
+    if (!isTerminalKind(windowed.kind) || profileId !== windowed.profileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to this window\'s terminal')
+    return projectTools().terminalFeature(windowed.profileId, method, args, windowed.tabId, windowed.window)
+  }
   if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || typeof method !== 'string' || !Array.isArray(args)) throw new Error('Terminal features belong to the current project')
-  return projectTools().terminalFeature(profileId, method, args)
+  return projectTools().terminalFeature(profileId, method, args, undefined, mainWindow)
 })
 ipcMain.handle('desktop:myterminal-drop', (event, profileId: unknown, paths: unknown) => {
   assertTrustedIpcSender(event)
-  if (event.sender !== mainWindow?.webContents || typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
+  const windowed = toolWindows.forSender(event.sender)
+  if ((windowed ? !isTerminalKind(windowed.kind) || profileId !== windowed.profileId : (event.sender !== mainWindow?.webContents || profileId !== desktopConfig.activeProfileId)) || typeof profileId !== 'string' || !Array.isArray(paths) || paths.length > 1000 || !paths.every(path => typeof path === 'string')) throw new Error('Invalid terminal file drop')
   projectTools().terminalDrop(profileId, paths)
 })
 ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
@@ -11092,6 +11274,11 @@ registerGitIpc({
   service: gitServiceInstance,
   assertTrustedSender: (event: GitIpcEvent) => assertTrustedIpcSender(event as unknown as IpcMainInvokeEvent),
   isMainWindowSender: (event: GitIpcEvent) => mainWindow !== null && !mainWindow.isDestroyed() && mainWindow.webContents.id === event.sender.id,
+  // A Git tab's own window reaches its own workspace only.
+  isGitWindowSender: (event: GitIpcEvent, profileId: string) => {
+    const entry = toolWindows.forSender(event.sender)
+    return Boolean(entry && entry.kind === 'git' && entry.profileId === profileId)
+  },
   // The Turns tab reads the store only while the feature is on: turning it off deletes the snapshots.
   checkpoints: async () => desktopConfig.turnCheckpoints ? (await turnCheckpointRuntime())?.store ?? null : null,
 })
@@ -12236,8 +12423,10 @@ async function revalidateFileTabs(): Promise<void> {
     const { trusted } = await trustedFile(tab.profileId, tab.id).catch(() => ({ trusted: false }))
     if (!trusted) tools.watchFile(tab.profileId, tab.id, null)
   }
-  if (!mainWindow || mainWindow.isDestroyed()) return
-  for (const tab of tabs) mainWindow.webContents.send('desktop:file-changed', tab.id)
+  for (const tab of tabs) {
+    const window = tools.renderWindow(tab.profileId, tab.id)
+    if (window && !window.isDestroyed()) window.webContents.send('desktop:file-changed', tab.id)
+  }
 }
 /**
  * Which workspace root holds a real (link-resolved) path. A root can be known by a path that is not its real one (a
@@ -12258,6 +12447,12 @@ async function locateInRealRoots(roots: readonly string[], real: string): Promis
 function assertMainWindowSender(event: IpcMainInvokeEvent): void {
   assertTrustedIpcSender(event)
   if (event.sender !== mainWindow?.webContents) throw new Error('File tabs belong to the main window')
+}
+/** A File tab's request comes from the window that shows it: the main window while docked, its own window once detached. */
+function assertFileTabSender(event: IpcMainInvokeEvent, profileId: unknown, toolTabId: unknown): void {
+  assertTrustedIpcSender(event)
+  if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
+  if (!projectTools().rendersTab(profileId, toolTabId, event.sender.id)) throw new Error('This file tab is shown in another window')
 }
 /**
  * Open a clicked path in a File tab. `source` says where the click was: a session terminal (relative paths start at the
@@ -12282,7 +12477,10 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     const cwd = tab.remote ? null : tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath
     base = cwd && hostPath.isAbsolute(cwd) && roots.some(root => isSameOrInside(cwd, root)) ? cwd : roots[0]!
   } else {
-    if (event.sender !== mainWindow?.webContents || typeof from.profileId !== 'string') throw new Error('Invalid file request')
+    // A link in a File tab's or Git tab's own window opens in its workspace's panel, as from the main window.
+    const windowed = toolWindows.forSender(event.sender)
+    if ((event.sender !== mainWindow?.webContents && !(windowed && windowed.profileId === from.profileId && (typeof from.fileTabId !== 'string' || from.fileTabId === windowed.tabId)))
+      || typeof from.profileId !== 'string') throw new Error('Invalid file request')
     profile = desktopConfig.profiles.find(item => item.id === from.profileId)
     if (!profile) throw new Error('The workspace is unavailable')
     if (typeof from.fileTabId === 'string') {
@@ -12314,30 +12512,40 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   const info = await Promise.race([stat(resolved.absolute).catch(() => null), new Promise<null>(done => { setTimeout(() => done(null), 3_000).unref() })])
   if (!info) return { ok: false, reason: 'missing' }
   const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null | undefined
-  if (!info.isFile() || where?.reveal === true || event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId) {
+  const fromToolWindow = from.tabId === undefined ? toolWindows.forSender(event.sender) : undefined
+  if (!info.isFile() || where?.reveal === true || (!fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
     shell.showItemInFolder(resolved.absolute)
     return { ok: true, revealed: true }
   }
   const position = (value: unknown): number | undefined => typeof value === 'number' && Number.isInteger(value) && value > 0 && value <= 10_000_000 ? value : undefined
   const line = position(where?.line), column = position(where?.column)
+  if (fromToolWindow) {
+    // Opened in the workspace's panel: its workspace, and the session owning the tab the link was in, come forward first.
+    await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
+  }
+  let windowed = false
   try {
     // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
-    projectTools().openFile(profile.id, { root: located.root, path: resolved.canonical, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) })
+    windowed = projectTools().openFile(profile.id, { root: located.root, path: resolved.canonical, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) }).windowed === true
   } catch (error) {
     if (error instanceof Error && error.message.includes('files are already open')) return { ok: false, reason: 'limit', message: error.message }
     throw error
   }
+  if (fromToolWindow && !windowed && mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.show(); mainWindow.focus()
+  }
   return { ok: true }
 })
 ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown): Promise<FileViewResult> => {
-  assertMainWindowSender(event)
+  assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   if (!trusted) return { status: 'root-missing' }
   return readFileView(file.root, file.path, typeof known === 'string' && known.length <= 64 ? known : null)
 })
 let openingEmailAttachment = false
 ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: unknown, toolTabId: unknown, digest: unknown, index: unknown): Promise<void> => {
-  assertMainWindowSender(event)
+  assertFileTabSender(event, profileId, toolTabId)
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string' || typeof digest !== 'string' || typeof index !== 'number') throw new Error('Invalid attachment request')
   if (openingEmailAttachment) throw new Error('An email attachment is already opening')
   openingEmailAttachment = true
@@ -12355,24 +12563,28 @@ ipcMain.handle('desktop:file-open-email-attachment', async (event, profileId: un
   } finally { openingEmailAttachment = false }
 })
 ipcMain.handle('desktop:file-asset', async (event, profileId: unknown, toolTabId: unknown, href: unknown): Promise<string | null> => {
-  assertMainWindowSender(event)
+  assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   return trusted && typeof href === 'string' ? readFileAsset(file.root, file.path, href) : null
 })
 ipcMain.handle('desktop:viewer-asset', async (event, kind: unknown, filename: unknown): Promise<Uint8Array> => {
-  assertMainWindowSender(event)
+  // PDF resources, for a File tab in the main window or in its own window.
+  if (toolWindows.forSender(event.sender)?.kind === 'file') assertTrustedIpcSender(event)
+  else assertMainWindowSender(event)
   return readViewerAsset(rendererPath('pdf'), kind, filename)
 })
 ipcMain.handle('desktop:file-watch', async (event, profileId: unknown, toolTabId: unknown, on: unknown): Promise<void> => {
-  assertMainWindowSender(event)
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents && !toolWindows.forSender(event.sender)) throw new Error('File tabs belong to the window that shows them')
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
-  // Stopping never fails: the panel stops watching as it goes away, which can be after its tab closed.
-  if (on !== true) { projectTools().watchFile(profileId, toolTabId, null); return }
+  // Stopping never fails: the panel stops watching as it goes away, which can be after its tab closed. Main ignores a
+  // start or stop from a window that no longer shows the tab, and checks again once the file is resolved.
+  if (on !== true) { projectTools().watchFile(profileId, toolTabId, null, event.sender.id); return }
   const { file, trusted } = await trustedFile(profileId, toolTabId)
-  projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null)
+  projectTools().watchFile(profileId, toolTabId, trusted ? hostPath.resolve(file.root, file.path) : null, event.sender.id)
 })
 ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTabId: unknown, command: unknown): Promise<void> => {
-  assertMainWindowSender(event)
+  assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
   const resolved = trusted ? await resolveInRoot(file.root, file.path) : null
   if (!resolved?.ok) throw new Error('The file is no longer available')

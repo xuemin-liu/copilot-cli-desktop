@@ -13,6 +13,7 @@ import { GitResolveBar, folderWithin, resolveBlocker } from './GitResolveBar.js'
 import type { ResolveTarget } from './GitResolveBar.js'
 import { errorMessage } from '../errors.js'
 import { insertIntoPrompt } from '../prompt-insert.js'
+import { registerGitDraftFlusher } from '../git-drafts.js'
 import { GitCommitBox } from './GitCommitBox.js'
 import type { AmendState } from './GitCommitBox.js'
 import { GitSyncBar } from './GitSyncBar.js'
@@ -24,6 +25,8 @@ import type { WorktreeSession } from './GitWorktreeList.js'
 import type { DiffCommentAnchor } from './GitDiffView.js'
 import { anchorMovedComments, bucketKey, moveCommentBucket, orderedComments, pruneCommentBuckets, removeCommentBucket, updateCommentBucket } from '../diff-comments.js'
 import type { DiffCommentBuckets } from '../diff-comments.js'
+import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
+import type { GitHandoff, GitHandoffBucket } from '../../main/tool-tabs.js'
 import { GitReviewCard } from './GitReviewCard.js'
 import { Splitter } from './Splitter.js'
 import { TRASH_LABEL, isMac, isShortcutModifier } from '../platform.js'
@@ -57,6 +60,10 @@ export interface GitPanelProps {
   /** How a resolve task reaches a session and claims the repository: sent when it is safe to, otherwise pasted. Defaults to
    * main's `gitResolve`, then `insert`. */
   sendTask?: (repoId: string, tabId: string, text: string) => Promise<TaskDelivery>
+  /** The workspace Git tab this panel shows: its commit message drafts are kept in main, so they move with the tab between windows. */
+  toolTabId?: string | undefined
+  /** Why nothing can be sent to a session from here, shown on the controls that would (a tab in its own window). */
+  promptUnavailable?: string | undefined
 }
 
 /** What became of a task for a session. */
@@ -335,6 +342,164 @@ export function acquireGitProjectSubscription(
   }
 }
 
+interface GitHandoffState {
+  repos: readonly GitRepoSummary[] | null
+  messages: Record<string, string>
+  setMessages(update: (current: Record<string, string>) => Record<string, string>): void
+  untouched: Map<string, string>
+  amendRepoId: string | null
+  /** The commit Amend was turned on for (or brought with the tab): a move carries this one, not whatever HEAD is now. */
+  amendTarget: { current: AmendTarget | null }
+  /** True while Amend is the one a move brought: it stays bound to that commit and branch and turns off when either moves on. */
+  amendRestored: { current: boolean }
+  setAmendRepoId(update: (current: string | null) => string | null): void
+  comments: DiffCommentBuckets
+  setComments(update: (current: DiffCommentBuckets) => DiffCommentBuckets): void
+  /** The amend target did not survive the move: the last commit changed meanwhile. */
+  amendLost(repoId: string, what: AmendLost): void
+}
+const handoffBucketKey = (bucket: { repo: string; staged: boolean; path: string }): string => `${bucket.repo}\0${bucket.staged ? 's' : 'w'}\0${bucket.path}`
+
+/** This panel's Git state as a handoff: everything keyed by repository path, since the next panel has its own repo ids. */
+/** The commit and branch (null: detached HEAD) Amend was turned on for. */
+export interface AmendTarget { headOid: string; branch: string | null }
+type AmendLost = 'commit' | 'branch'
+const branchOf = (repo: GitRepoSummary): string | null => repo.detached ? null : repo.branch
+/** What changed under a restored Amend: its commit first, then its branch (a switch to another branch at the same commit). */
+const amendLostBy = (repo: GitRepoSummary, target: AmendTarget): AmendLost | null =>
+  repo.headOid !== target.headOid ? 'commit' : branchOf(repo) !== target.branch ? 'branch' : null
+const amendLostMessage = (what: AmendLost): string =>
+  `Amend was turned off: ${what === 'branch' ? 'the branch' : 'the last commit'} changed while this tab moved.`
+export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'amendTarget' | 'comments'>): GitHandoff {
+  const pathOf = (id: string): string | undefined => state.repos?.find(repo => repo.id === id)?.relativePath
+  const amendRepo = state.amendRepoId ? state.repos?.find(repo => repo.id === state.amendRepoId) : undefined
+  const comments: GitHandoffBucket[] = []
+  let diffTexts = 0
+  for (const bucket of state.comments.values()) {
+    const repo = pathOf(bucket.repoId)
+    if (repo === undefined) continue
+    // The diff a bucket was written against only drives the "diff changed" warning: very large ones are left behind.
+    const keepDiff = bucket.diffText !== null && bucket.diffText.length <= GIT_HANDOFF_LIMITS.diffText && diffTexts + bucket.diffText.length <= GIT_HANDOFF_LIMITS.total / 2
+    if (keepDiff) diffTexts += bucket.diffText!.length
+    comments.push({ repo, path: bucket.path, staged: bucket.staged, diffText: keepDiff ? bucket.diffText : null,
+      items: [...bucket.items], pending: [...bucket.pending], unanchored: [...bucket.unanchored] })
+  }
+  return {
+    messages: { ...state.messages },
+    untouched: Object.fromEntries(state.untouched),
+    amend: amendRepo && state.amendTarget.current ? { repo: amendRepo.relativePath, ...state.amendTarget.current } : null,
+    comments,
+  }
+}
+
+/**
+ * Keep a workspace Git tab's commit message drafts, amend target and diff comments in main as they change, so they move
+ * with the tab between windows however the window it leaves closes. The saved state comes back when the panel mounts:
+ * messages at once (what is typed meanwhile wins), the amend target and comments once the repositories are listed, and
+ * Amend only while the last commit is still the one it was turned on for. Nothing is sent before the saved state is read,
+ * so an empty panel never replaces it, and what could not be placed yet is sent on with the panel's own state.
+ */
+function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, state: GitHandoffState): void {
+  const latest = useRef(state)
+  latest.current = state
+  const loaded = useRef<Promise<void> | null>(null)
+  // Saved state not yet placed in this panel (its repositories are not listed yet).
+  const unplaced = useRef<GitHandoff | null>(null)
+  // Saved messages merged into state but not rendered yet: a send meanwhile includes them, so it never drops them.
+  const unrendered = useRef<Record<string, string> | null>(null)
+  // The amend target and comments placed in state but not rendered yet, carried the same way until a render shows them.
+  const placing = useRef<{ at: number; amend: GitHandoff['amend']; comments: GitHandoffBucket[] } | null>(null)
+  const renders = useRef(0)
+  renders.current++
+  // Bumped when the saved state arrives, so it is placed whether the repositories were listed before or after.
+  const [arrived, setArrived] = useState(0)
+  const push = useCallback(async (): Promise<void> => {
+    if (!toolTabId || !loaded.current) return
+    // A failed read rejects here: what main keeps is not replaced by a panel that never saw it.
+    await loaded.current
+    const own = gitHandoffOf(latest.current)
+    if (unrendered.current) own.messages = { ...unrendered.current, ...own.messages }
+    const carry = (handoff: GitHandoff, carried: Pick<GitHandoff, 'amend' | 'comments'> & { untouched?: Record<string, string> }): GitHandoff => ({
+      ...handoff,
+      untouched: { ...carried.untouched, ...handoff.untouched },
+      amend: handoff.amend ?? carried.amend,
+      comments: [...handoff.comments, ...carried.comments.filter(bucket => !handoff.comments.some(mine => handoffBucketKey(mine) === handoffBucketKey(bucket)))],
+    })
+    let handoff = own
+    if (placing.current) handoff = carry(handoff, placing.current)
+    if (unplaced.current) handoff = carry(handoff, unplaced.current)
+    await window.copilotDesktop.gitDrafts(profileId, toolTabId, handoff)
+  }, [profileId, toolTabId])
+  useEffect(() => {
+    if (!toolTabId) { loaded.current = null; unplaced.current = null; return }
+    let live = true
+    const read = (): Promise<void> => window.copilotDesktop.gitDraftsRead(profileId, toolTabId).then(saved => {
+      if (!live || !saved) return
+      unrendered.current = saved.messages
+      latest.current.setMessages(current => ({ ...saved.messages, ...current }))
+      unplaced.current = saved
+      setArrived(count => count + 1)
+    })
+    const first = read()
+    // A failed read is tried once more; a send waits on it and fails (unacknowledged) if it still cannot read.
+    first.catch(() => {
+      if (!live || loaded.current !== first) return
+      const retry = read()
+      retry.catch(() => undefined)
+      loaded.current = retry
+    })
+    loaded.current = first
+    return () => { live = false }
+  }, [profileId, toolTabId])
+  // The saved messages are rendered once every one of their repositories has a message in state.
+  useEffect(() => {
+    if (unrendered.current && Object.keys(unrendered.current).every(path => path in state.messages)) unrendered.current = null
+  }, [state.messages])
+  // Place the amend target and comments once both the saved state and the repositories they name are here, in either order.
+  const repos = state.repos
+  useEffect(() => {
+    const saved = unplaced.current
+    if (!saved || !repos) return
+    unplaced.current = null
+    const byPath = new Map(repos.map(repo => [repo.relativePath, repo]))
+    const current = latest.current
+    for (const [path, text] of Object.entries(saved.untouched)) if (!current.untouched.has(path)) current.untouched.set(path, text)
+    let amend: GitHandoff['amend'] = null
+    if (saved.amend) {
+      const repo = byPath.get(saved.amend.repo)
+      const target = { headOid: saved.amend.headOid, branch: saved.amend.branch }
+      const lost = repo ? amendLostBy(repo, target) : null
+      if (repo && lost === null && current.amendRepoId === null) {
+        amend = saved.amend
+        current.amendTarget.current = target
+        current.amendRestored.current = true
+        current.setAmendRepoId(mine => mine ?? repo.id)
+      } else if (repo && lost !== null) current.amendLost(repo.id, lost)
+    }
+    const comments = saved.comments.filter(bucket => byPath.has(bucket.repo))
+    placing.current = { at: renders.current, amend, comments }
+    if (comments.length > 0) current.setComments(buckets => {
+      const next = new Map(buckets)
+      for (const bucket of saved.comments) {
+        const repo = byPath.get(bucket.repo)
+        if (!repo) continue
+        const target = { repoId: repo.id, path: bucket.path, staged: bucket.staged }
+        const key = bucketKey(target)
+        if (!next.has(key)) next.set(key, { ...target, diffText: bucket.diffText, items: new Map(bucket.items), pending: bucket.pending, unanchored: bucket.unanchored })
+      }
+      return next
+    })
+  }, [repos, arrived])
+  // A render after the placement shows it: the panel's own state carries it from then on.
+  useEffect(() => { if (placing.current && renders.current > placing.current.at) placing.current = null })
+  useEffect(() => {
+    if (!toolTabId) return
+    const timer = setTimeout(() => { void push().catch(() => undefined) }, 300)
+    return () => clearTimeout(timer)
+  }, [state.messages, state.amendRepoId, state.comments, repos, push, toolTabId])
+  useEffect(() => toolTabId ? registerGitDraftFlusher(toolTabId, push) : undefined, [toolTabId, push])
+}
+
 /** Opens the project in the main process, follows its pushed changes, and closes it again on unmount. */
 function useGitProject(profileId: string, folder?: string) {
   const [project, setProject] = useState({ profileId, state: initialGitProject })
@@ -589,7 +754,8 @@ function EntryGroup({ title, entries, codeOf, staged, selection, marked, multipl
   )
 }
 
-export function GitPanel({ profileId, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [] }: GitPanelProps): JSX.Element {
+export function GitPanel({ profileId, folder, selectionKey = profileId, promptTarget, takeover = false, active = true, embedded = false, onClose, insert = insertIntoPrompt, sendTask, sessionWorktreePath = null, worktreeSessions = [], toolTabId, promptUnavailable }: GitPanelProps): JSX.Element {
+  const noPromptTarget = promptUnavailable ?? 'Open a session in this window first'
   const currentPromptTarget = useRef(promptTarget)
   useLayoutEffect(() => {
     currentPromptTarget.current = promptTarget
@@ -651,10 +817,16 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const followedWorktree = useRef<string | null>(null)
   // Amend: whether the box is amending the last commit, and what is known about that commit.
   const [amendRepoId, setAmendRepoId] = useState<string | null>(null)
+  const amendTarget = useRef<AmendTarget | null>(null)
+  const amendRestored = useRef(false)
   const [headCommit, setHeadCommit] = useState<{ repoId: string; headOid: string; info: GitHeadCommitView } | null>(null)
   const amendPrefill = useRef(false)
   // Repository selection can leave the prefilled message behind after it exits amend mode.
   const untouchedAmendDrafts = useRef(new Map<string, string>())
+  useGitDraftHandoff(profileId, toolTabId, {
+    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendTarget, amendRestored, setAmendRepoId, comments, setComments,
+    amendLost: (lostRepo, what) => updateFeedback(lostRepo, { area: 'commit', error: amendLostMessage(what) }),
+  })
   // Set when a push finds the branch has no upstream: the person picks the remote and confirms before anything is sent.
   const [publish, setPublish] = useState<{ repoId: string; branch: string; headOid: string; remotes: string[]; remote: string } | null>(null)
   const [pullFailure, setPullFailure] = useState<PullFailure | null>(null)
@@ -938,7 +1110,9 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const message = draftOf(messages, messageKey)
   const commitAttempt: CommitAttempt | null = repo && currentStatus ? {
     repoId: repo.id, generation: currentStatus.generation, message,
-    branch: repo.detached ? null : repo.branch, headOid: repo.headOid, amend: amending,
+    amend: amending,
+    // A restored Amend names the commit and branch its draft was written for, so main refuses it if either has moved on.
+    ...(amending && amendRestored.current && amendTarget.current ? amendTarget.current : { branch: branchOf(repo), headOid: repo.headOid }),
   } : null
   const requestedCommit = hookApproval?.attempt
   const hooks = requestedCommit && commitAttempt
@@ -1084,6 +1258,8 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
 
   // Turning Amend on puts the last message in an empty box (so it can be edited); turning it off removes it again if it is untouched.
   const toggleAmend = (on: boolean): void => {
+    amendTarget.current = on && repo?.headOid ? { headOid: repo.headOid, branch: branchOf(repo) } : null
+    amendRestored.current = false
     setAmendRepoId(on ? repoId : null)
     setHooks(null)
     if (on) amendPrefill.current = message.trim() === ''
@@ -1096,6 +1272,17 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     untouchedAmendDrafts.current.set(repo.relativePath, headCommit.info.message)
     setMessages(current => ({ ...current, [repo.relativePath]: headCommit.info.message }))
   }, [amending, headCommit, repo?.headOid]) // eslint-disable-line react-hooks/exhaustive-deps
+  // A restored Amend whose commit or branch is no longer current (fresh Git data after it was placed) turns off: choose Amend again.
+  // This panel's own writes are left alone; a successful commit turns Amend off itself.
+  useEffect(() => {
+    const lost = amending && amendRestored.current && repo && operation === null && amendTarget.current ? amendLostBy(repo, amendTarget.current) : null
+    if (!repo || lost === null) return
+    amendRestored.current = false
+    amendTarget.current = null
+    setAmendRepoId(current => current === repo.id ? null : current)
+    setHooks(null)
+    updateFeedback(repo.id, { area: 'commit', error: amendLostMessage(lost) })
+  }, [amending, repo?.id, repo?.headOid, repo?.branch, repo?.detached, operation]) // eslint-disable-line react-hooks/exhaustive-deps
   const amendInfo = headCommit && headCommit.repoId === repoId && headCommit.headOid === repo?.headOid ? headCommit.info : null
   const amendState: AmendState | null = repo && repo.headOid !== null ? {
     on: amending,
@@ -1251,7 +1438,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
           {ready && situation && repo.branch && !copilotWriting && (
             <GitResolveBar situation={situation} branch={repo.branch} upstream={repo.upstream} folder={repo.folder} target={promptTarget}
               outside={promptTarget?.cwd ? !folderWithin(repo.folder, promptTarget.cwd) : false}
-              blocker={resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
+              blocker={!promptTarget && promptUnavailable ? `${promptUnavailable}.` : resolveBlocker(promptTarget, operation !== null, resolveSending)} onResolve={resolveWithCopilot} />
           )}
           {copilotWriting && <p className="git-message git-message-info" role="status">{lockedReason}</p>}
           {repo.state === 'needs-review' && <GitReviewCard items={repo.reviewItems} working={working} onTrust={trust} />}
@@ -1352,7 +1539,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                     <GitCommitBox stagedCount={currentStatus.staged.length} conflictCount={currentStatus.conflicted.length}
                       message={message} onMessageChange={setMessage} busy={visibleOperation?.kind ?? null} progress={visibleOperation ? progress : ''}
                       canDraft={canInsert && currentStatus.staged.length > 0 && !working}
-                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : 'Open a session in this window first'}
+                      draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
                       onDraft={draftMessage} onCommit={() => commit(null)} onCancel={cancelWrite}
                       hooks={hooks?.names ?? null} onApproveHooks={() => { if (hooks) commit(hooks) }} onDismissHooks={() => setHooks(null)}
                       amend={amendState} onToggleAmend={toggleAmend} lockedReason={lockedReason} />
@@ -1376,7 +1563,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                         </button>
                         <button type="button" className="git-diff-open-file" onClick={openSelectedFile} title="Open this file in a File tab">Open file</button>
                         <button type="button" className="git-diff-add-prompt" disabled={!canInsert || !diff || diff.key !== diffKey} onClick={addToPrompt}
-                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : 'Open a session in this window first'}>
+                          title={canInsert ? `Put this diff in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                           Add to prompt
                         </button>
                       </div>
@@ -1404,7 +1591,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                             <ul>{activeComments.unanchored.map((comment, index) => <li key={index}>{comment.text}</li>)}</ul>
                           </div>}
                           <button type="button" disabled={!canInsert || pendingComments > 0} onClick={addCommentsToPrompt}
-                            title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : 'Open a session in this window first'}>
+                            title={canInsert ? `Put these comments in the prompt box of “${promptTarget?.title}”` : noPromptTarget}>
                             Add comments to prompt
                           </button>
                           <button type="button" onClick={clearComments} title="Remove every comment on this file">Clear</button>

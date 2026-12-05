@@ -8,7 +8,9 @@ import { insertIntoPrompt } from '../prompt-insert.js'
 import { SettingsDialog } from '../../../vendor/myterminal/desktop-renderer.mjs'
 
 /** Desktop lifecycle and current-session action; terminal behavior comes from MyTerminal. */
-export function ToolTerminalPanel({ profileId, tab, active, promptTargetId }: { profileId: string; tab: ToolTab; active: boolean; promptTargetId: string | null }): JSX.Element {
+export function ToolTerminalPanel({ profileId, tab, active, promptTargetId, promptUnavailable }: { profileId: string; tab: ToolTab; active: boolean; promptTargetId: string | null
+  /** Why Add to prompt is off, when it is off for a reason other than there being no session (a tab in its own window). */
+  promptUnavailable?: string }): JSX.Element {
   const [state, setState] = useState<Snapshot | null>(null), [error, setError] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [attached, setAttached] = useState(false)
@@ -33,7 +35,7 @@ export function ToolTerminalPanel({ profileId, tab, active, promptTargetId }: { 
     {attached && <div className="tool-terminal-screen">
       <TerminalTab tab={descriptor} isActive={active} host={{ ...host, status: state?.status, generation: state?.generation, reconnectCountdown: state?.reconnectCountdown, remoteTools: tab.terminal?.transport === 'managed', toolbar: <>
         <button type="button" title="Terminal settings and backup" onClick={() => setSettingsOpen(true)}>⚙</button>
-        <button type="button" title="Add selected text, or recent output, to the current session" disabled={!promptTargetId} onClick={addToPrompt}>Add to prompt</button></> }} />
+        <button type="button" title={promptTargetId || !promptUnavailable ? 'Add selected text, or recent output, to the current session' : promptUnavailable} disabled={!promptTargetId} onClick={addToPrompt}>Add to prompt</button></> }} />
     </div>}
     {settingsOpen && active && <SettingsDialog host={host} onClose={() => setSettingsOpen(false)} />}
     {error && <div className="tool-terminal-error" role="alert">{error}<button type="button" aria-label="Dismiss terminal error" onClick={() => setError('')}>×</button></div>}

@@ -2336,3 +2336,11 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .needs-you .needs-you-actions { display: flex; align-items: center; gap: 6px; padding: 2px 0 4px 8px; }
 .needs-you .needs-you-held { display: inline; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c7d3e0; }
 .needs-you .needs-you-actions button { width: auto; }
+
+/* A Git, File or terminal tab in a window of its own. */
+.tool-window { display:flex; flex-direction:column; height:100vh; min-width:0; background:#10151e; }
+.tool-window-header { display:flex; align-items:center; gap:8px; padding:6px 10px; border-bottom:1px solid #303640; }
+.tool-window-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
+.tool-window-owner { color:#9aa4b2; font-size:12px; white-space:nowrap; }
+.tool-window-body { position:relative; display:flex; flex:1; min-height:0; min-width:0; }
+.tool-window-body > .git-panel, .tool-window-body > .file-panel, .tool-window-body > .tool-terminal-host { flex:1; }

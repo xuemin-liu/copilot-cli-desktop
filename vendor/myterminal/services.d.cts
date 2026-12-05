@@ -1,8 +1,10 @@
 import type { BrowserWindow } from 'electron'
 import type { PtyLike } from '../../src/main/pty-backend.js'
 declare class MyTerminalServices {
-  constructor(directory: string, owner: () => BrowserWindow | null)
-  invoke(method: string, args: unknown[], owns: (id: string) => boolean): Promise<unknown>
+  /** `owner(terminalId)` is the window showing that terminal; with no id, the main window. */
+  constructor(directory: string, owner: (terminalId?: string) => BrowserWindow | null)
+  /** Dialogs the request opens are parented on `parent` when given. */
+  invoke(method: string, args: unknown[], owns: (id: string) => boolean, parent?: BrowserWindow | null): Promise<unknown>
   createTemporary(config: unknown): import('../../src/main/tool-tabs.js').TerminalConfig
   connectionMetadata(id: string): import('../../src/main/tool-tabs.js').TerminalConfig
   forgetTemporary(id: string): void

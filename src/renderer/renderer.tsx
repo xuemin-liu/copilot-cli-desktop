@@ -1,6 +1,13 @@
 import { createRoot } from 'react-dom/client'
 import { App } from './App.js'
+import { ToolWindow } from './components/ToolWindow.js'
 
 const container = document.getElementById('root')
 if (!container) throw new Error('Missing #root element')
-createRoot(container).render(<App />)
+const root = createRoot(container)
+// The same page serves the main window, a session's own window and a tool tab's own window. Main says which tab a tool
+// window shows; every other window gets null and runs the app.
+void window.copilotDesktop.toolWindowState().then(
+  tool => root.render(tool ? <ToolWindow initial={tool} /> : <App />),
+  () => root.render(<App />),
+)

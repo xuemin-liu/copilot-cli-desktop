@@ -61,7 +61,7 @@ export interface GitServiceOptions {
    * profile id is the one asking; a session in another profile can run in the same folder, so it is not a filter. */
   liveSessionFolders?(profileId: string): ReadonlyArray<string | null>
   /** Ask the person in a native window. Without it, anything that needs a confirmation is refused. */
-  confirm?(profileId: string, request: GitConfirmRequest): Promise<boolean>
+  confirm?(profileId: string, request: GitConfirmRequest, subscriberId?: number): Promise<boolean>
   /** A folder the app owns, where a copy of each tracked file is saved before its changes are discarded. Without it none can be. */
   snapshotDirectory?: string
   /** Move a file or folder to the Recycle Bin. Without it no untracked item can be discarded. */
@@ -115,6 +115,8 @@ interface RepoRuntime {
   statusView: GitRepoStatusView | null
   /** Tail of this repository's write queue: writes run one at a time, in order. */
   writeQueue: Promise<unknown>
+  /** Writes queued or running on this repository. */
+  pendingWrites: number
   /** Cancel handle of the write running now, if any. */
   writeAbort: AbortController | null
   /** For a worktree: the id of the repository it belongs to. */
@@ -481,7 +483,7 @@ export class GitService {
       project.repos.set(key, {
         id: `repo-${this.nextRepoNumber++}`, discovered: found, state: 'ready', error: null, scan: null, worktreeOfId: null,
         generation: 0, signature: '', status: null, entries: new Map(), statusView: null,
-        writeQueue: Promise.resolve(), writeAbort: null, merging: false, contentStamp: '',
+        writeQueue: Promise.resolve(), pendingWrites: 0, writeAbort: null, merging: false, contentStamp: '',
       })
     }
     for (const key of [...project.repos.keys()]) if (!seen.has(key)) project.repos.delete(key)
@@ -885,9 +887,18 @@ export class GitService {
         if (repo.writeAbort === controller) repo.writeAbort = null
       }
     }
+    repo.pendingWrites++
     const result = repo.writeQueue.then(run, run)
-    repo.writeQueue = result.catch(() => undefined)
+    repo.writeQueue = result.catch(() => undefined).finally(() => { repo.pendingWrites-- })
     return result
+  }
+
+  /** Whether a write is queued or running in any repository of the workspace, for any panel showing it. */
+  hasPendingWrites(profileId: string): boolean {
+    for (const mine of this.subscriptions.values()) {
+      for (const repo of mine.get(profileId)?.repos.values() ?? []) if (repo.pendingWrites > 0) return true
+    }
+    return false
   }
 
   /** The repository's folder, for a caller that hands it to a session (Resolve with Copilot). Throws for an unknown id. */
@@ -1222,7 +1233,7 @@ export class GitService {
         detail: `${target.path} will be deleted, including files Git ignores there (build output, node_modules, local .env files).\n\n`
           + `Its branch${target.branch ? ` "${target.branch}"` : ''} is merged and is kept. If the worktree has uncommitted changes, Git refuses and nothing is deleted.`,
         confirmLabel: 'Remove worktree', danger: true,
-      })
+      }, subscriberId)
       if (!confirmed) return this.outcome({ ok: false, reason: 'cancelled', message: 'Not removed.', status: repo.statusView })
       const emit = this.emitter(subscriberId, profileId, repoId, 'worktree-remove')
       let result: GitRunResult
@@ -1316,7 +1327,7 @@ export class GitService {
           detail: `${repo.discovered.relativePath === '.' ? 'This repository' : repo.discovered.relativePath} will move from "${branch.head ?? 'a detached commit'}" to "${name}", and the files in your folder will change to match it.\n\n`
             + (changes > 0 ? `${changes} uncommitted change${changes === 1 ? '' : 's'} stay in your folder. If any of them would be overwritten, Git refuses and nothing is changed.` : 'There are no uncommitted changes.'),
           confirmLabel: 'Switch branch',
-        })
+        }, subscriberId)
         if (!confirmed) return this.outcome({ ok: false, reason: 'cancelled', message: 'Not switched.', status: repo.statusView })
       }
 
@@ -1424,7 +1435,7 @@ export class GitService {
           + (tracked.length > 0 ? `Tracked files go back to their last committed or staged version. A copy of what is on disk now is saved first.\n` : '')
           + (untracked.length > 0 ? `Untracked items are moved to the ${TRASH_NAME}.` : ''),
         confirmLabel: 'Discard', danger: true,
-      })
+      }, subscriberId)
       if (!confirmed) return this.outcome({ ok: false, reason: 'cancelled', message: 'Nothing was discarded.', status: repo.statusView })
 
       // The window may have been open for a while: the list, the session and the files can all have moved.

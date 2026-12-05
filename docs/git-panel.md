@@ -262,6 +262,8 @@ unrecognized editing key makes the caret position uncertain, that submission is 
   credentials in other files are replaced with `[REDACTED]`, in quoted comment lines too.
   This is a safeguard for the common shapes, not a guarantee.
 - If the active session is open in its own window, the buttons are disabled: the panel lives in the main window.
+- In a Git tab opened in its own window (↗ in the tools panel), these buttons and **Resolve with Copilot** are disabled and
+  say "Return this tab to the panel to send it to a session".
 
 ## Worktree sessions
 
@@ -320,9 +322,13 @@ error and is never opened. This is checked again before every command, not only 
 ## Requirements and limits
 
 - **Git for Windows 2.30 or newer** on the machine. Without it the panel says so and the rest of the app is unaffected.
-- The panel runs Git only while it is open and the window is visible. Hiding the window to the tray, minimizing it, or
-  closing the panel stops all of it.
-- Only the main window has the panel; a session popped out to its own window does not.
+- The panel runs Git only while it is open and its window is visible. Hiding the window to the tray, minimizing it, or
+  closing the panel stops all of it; a Git tab in its own window keeps refreshing while that window is on screen.
+- A session popped out to its own window has no panel. The Git tab itself can open in its own window (↗ in the tools
+  panel). Its commit message drafts move with it, however that window is closed, and so do saved diff comments and Amend.
+  Amend stays only for the commit and branch it was turned on for: if either changed while the tab moved (another
+  terminal committed, or switched to another branch at the same commit), Amend turns off and says so. While a commit,
+  sync or other Git write runs, the tab does not move and its window does not close.
 - A very narrow window gives the panel the whole area instead of squeezing the terminal; closing it returns the session.
 - A sidebar summary is not in the panel (it would need
   Git to run in the background while the panel is closed, which the panel deliberately does not do).

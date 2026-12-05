@@ -1,5 +1,6 @@
 // Desktop ownership adapter. Feature implementations remain in the pinned electron sources.
 const { createHash, randomUUID } = require('node:crypto')
+const { AsyncLocalStorage } = require('node:async_hooks')
 const path = require('node:path')
 const { stripAnsi } = require('./src/utils/terminalUtils.js')
 const registerServices = require('./electron/main')
@@ -46,10 +47,13 @@ module.exports = class MyTerminalServices {
     this.temporary = new Map()
     this.pendingTunnels = new Set()
     this.disposed = false
+    // owner(terminalId?) is the window a terminal is shown in; without an id, the app's main window.
     this.owner = owner
     this.electron = electron
+    // The window whose request is being handled: its dialogs open over it, not over whatever window the services first saw.
+    this.requester = new AsyncLocalStorage()
     const registry = { handle: (key, fn) => this.handlers.set(key, fn), on: (key, fn) => this.handlers.set(key, fn) }
-    this.services = registerServices({ ...electron, ipcMain: registry, store, sshManager: this.ssh, tunnelManager: this.tunnels, mainWindow: owner() })
+    this.services = registerServices({ ...electron, dialog: this.parentedDialog(electron.dialog), ipcMain: registry, store, sshManager: this.ssh, tunnelManager: this.tunnels, mainWindow: owner() })
     this.ssh._emit = (event, id, data) => {
       const output = this.outputs.get(id)
       if (event === 'ssh:data') output?.data(data)
@@ -60,7 +64,26 @@ module.exports = class MyTerminalServices {
       }
     }
   }
-  async invoke(method, args = [], owns = () => false) {
+  /** Dialogs parented on the requesting window: a window argument (even null) is replaced, an options-only call gains one. */
+  parentedDialog(dialog) {
+    if (!dialog) return dialog
+    const parent = () => {
+      const win = this.requester.getStore() ?? this.owner()
+      return win && !(typeof win.isDestroyed === 'function' && win.isDestroyed()) ? win : null
+    }
+    const isWindow = value => value === null || value === undefined || (typeof value === 'object' && typeof value.isDestroyed === 'function')
+    const wrap = name => (...args) => {
+      const options = args.length > 1 || isWindow(args[0]) ? args[1] : args[0]
+      const win = parent()
+      return win ? dialog[name](win, options) : dialog[name](options)
+    }
+    return Object.assign(Object.create(dialog), { showOpenDialog: wrap('showOpenDialog'), showSaveDialog: wrap('showSaveDialog'), showMessageBox: wrap('showMessageBox') })
+  }
+  /** `parent` is the window that asked, when the caller knows it; dialogs the request opens are parented on it. */
+  invoke(method, args = [], owns = () => false, parent = null) {
+    return parent ? this.requester.run(parent, () => this.invokeChecked(method, args, owns)) : this.invokeChecked(method, args, owns)
+  }
+  async invokeChecked(method, args = [], owns = () => false) {
     if (this.disposed) throw new Error('Terminal project closed')
     if (!METHODS.has(method) || !Array.isArray(args) || args.length > 8) throw new Error('Unsupported MyTerminal operation')
     if (/^(sftp:|logging:(start|stop|status)|tunnel:(start|stopByChannel)|ssh:ping)/.test(method) && (!validId(args[0]) || !owns(args[0]))) throw new Error('Terminal does not belong to this project')
@@ -103,7 +126,7 @@ module.exports = class MyTerminalServices {
     this.handlers.get('fs:createDropAuthorizationToken')(event)
     this.handlers.get('fs:authorizeDroppedPaths')({}, { token: event.returnValue, paths })
   }
-  verifier(host, port, signal) {
+  verifier(host, port, signal, terminalId) {
     return (key, accept) => {
       const fingerprint = 'SHA256:' + createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
       const id = `${host}:${port || 22}`
@@ -113,7 +136,9 @@ module.exports = class MyTerminalServices {
       const options = { type: 'warning', title: known[id] ? 'SSH host key changed' : 'Trust SSH host?',
         message: `${id}\n${fingerprint}`, detail: known[id] ? `Previous fingerprint: ${known[id]}\nVerify this change with the server administrator before trusting it.` : 'Verify this fingerprint with the server administrator.',
         buttons: ['Cancel', 'Trust host'], defaultId: 0, cancelId: 0, noLink: true }
-      const win = this.owner()
+      // The window that shows this terminal, so the question appears where it was connected from.
+      const candidate = this.owner(terminalId)
+      const win = candidate && !(typeof candidate.isDestroyed === 'function' && candidate.isDestroyed()) ? candidate : null
       Promise.resolve(win ? this.electron.dialog.showMessageBox(win, options) : this.electron.dialog.showMessageBox(options)).then(result => {
         if (signal.aborted || this.disposed || result.response !== 1) { accept(false); return }
         const updated = this.store.get('known-hosts', {}); updated[id] = fingerprint; this.store.set('known-hosts', updated); accept(true)
@@ -152,7 +177,7 @@ module.exports = class MyTerminalServices {
     try {
       await this.ssh.connect(id, { ...config, signal,
         keepaliveInterval: this.store.get('settings-prefs', {}).keepaliveInterval || 10000,
-        hostVerifier: this.verifier(config.host, config.port, signal), jumpHostVerifier: this.verifier(config.jumpHost, config.jumpPort, signal) })
+        hostVerifier: this.verifier(config.host, config.port, signal, id), jumpHostVerifier: this.verifier(config.jumpHost, config.jumpPort, signal, id) })
     } catch (error) { cleanup(); throw error }
     return { pid: undefined, onData(fn) { dataListener = fn; if (buffer) { fn(buffer); buffer = '' } },
       onExit(fn) { exitListener = fn; if (ended !== undefined) fn({ exitCode: ended }) },

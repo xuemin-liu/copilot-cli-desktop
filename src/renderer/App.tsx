@@ -696,7 +696,7 @@ export function App(): JSX.Element {
             onPeek={updatePeekReviewer}
             onError={setOperationError}
           />
-          <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools}
+          <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError}
             obscured={inputDialog !== null || history !== null || closeConfirm !== null || sidebarProjectsOpen || fanOutNotice !== null}>
           <SessionWorkspace tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
             peekTabId={activePeekTabId}

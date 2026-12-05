@@ -1,0 +1,267 @@
+// Actual-app check: Git, File and terminal tabs of the workspace panel open in a window of their own and come back.
+// Covers the handoffs in both directions: terminal output, input and its split pane follow the window that shows it
+// (also after the main window switches project); a File tab's watch survives moving; a Git tab gets repository
+// changes in its window and its typed commit message survives a frame close, Return and pop-out without any wait.
+import assert from 'node:assert/strict'
+import { spawn, execFileSync } from 'node:child_process'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+const out = resolve('test-results/tool-window')
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+if (!process.versions.electron) {
+  await mkdir(out, { recursive: true })
+  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url), ...process.argv.slice(2)], { env, stdio: 'inherit', windowsHide: true })
+  const timer = setTimeout(() => child.kill(), 240_000)
+  try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
+  finally { clearTimeout(timer) }
+} else {
+  const { app, BrowserWindow, ipcMain } = await import('electron')
+  // If the launcher is gone (a timeout killed it), its pipes are broken: stop the run rather than raise an error dialog for each write.
+  for (const stream of [process.stdout, process.stderr]) stream.on('error', error => { if (error?.code === 'EPIPE') app.exit(1) })
+  const directory = join(out, `run-${Date.now()}`)
+  app.setPath('userData', join(directory, 'userdata'))
+  void run().catch(error => { console.error(error); app.exit(1) })
+  async function run() {
+    await mkdir(join(directory, 'userdata'), { recursive: true })
+    await mkdir(join(directory, 'copilot-home'), { recursive: true })
+    process.env.COPILOT_HOME = join(directory, 'copilot-home')
+    process.env.COPILOT_DISABLE_KEYTAR = '1'
+    const workspace = join(directory, 'workspace'); await mkdir(workspace)
+    execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
+    execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'start'], { cwd: workspace, stdio: 'pipe' })
+    await writeFile(join(workspace, 'note.md'), 'first version\n')
+    const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
+    const p1 = createWorkspaceProfile(workspace), p2 = createWorkspaceProfile(directory)
+    await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,
+      closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
+    await import('../dist/src/main/main.js')
+    await app.whenReady()
+    let win
+    for (let index = 0; index < 150 && !win; index++) { win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
+    assert.ok(win)
+    win.setContentSize(1500, 900)
+    const run = (contents, code) => contents.executeJavaScript(code).catch(error => { throw new Error(`${error}\n${code}`) })
+    const ui = code => run(win.webContents, code)
+    const waitFor = async (test, label, contents = win.webContents) => {
+      const end = Date.now() + 45_000 // generous: reviewers run this while other Electron checks load the machine
+      while (Date.now() < end) { if (await test()) return; await delay(40) }
+      if (!contents.isDestroyed()) await writeFile(join(directory, 'failure.png'), (await contents.capturePage()).toPNG())
+      throw new Error(`Timed out: ${label}${contents.isDestroyed() ? '' : `\n${await run(contents, 'document.body.innerText').catch(() => '')}`}`)
+    }
+    const until = (code, label, contents = win.webContents) => waitFor(async () => Boolean(await run(contents, `Boolean(${code})`)), label, contents)
+    const P = JSON.stringify(p1.id)
+    const project = async () => (await ui('window.copilotDesktop.toolsState()')).projects.find(entry => entry.profileId === p1.id)
+    const tabOf = async id => (await project()).tabs.find(tab => tab.id === id)
+    const toolWindows = () => BrowserWindow.getAllWindows().filter(window => window !== win && !window.isDestroyed() && window.webContents.getURL().endsWith('index.html'))
+    const popOut = async (id, label) => {
+      await until(`document.querySelector('.workspace-tools:not([hidden]) [title="Open in new window"]')`, `${label}: open-in-window button`)
+      const before = new Set(toolWindows())
+      await ui(`document.querySelector('.workspace-tools:not([hidden]) [title="Open in new window"]').click()`)
+      let window
+      await waitFor(() => (window = toolWindows().find(entry => !before.has(entry))), `${label}: its window opens`)
+      await waitFor(() => !window.webContents.isLoading(), `${label}: window loads`, window.webContents)
+      await until('document.querySelector(".tool-window")', `${label}: tool window renders`, window.webContents)
+      assert.equal((await tabOf(id)).detached, true, `${label}: tab is detached`)
+      await until(`!document.querySelector('#tool-content-${id}')`, `${label}: panel no longer renders the tab`)
+      return window
+    }
+    const closed = window => waitFor(() => window.isDestroyed(), 'window closes')
+    const result = {}
+    await until('document.querySelector(".session-pane")', 'initial CLI tab')
+    await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
+    try {
+      // ---- Terminal with a split pane -------------------------------------------------------------------
+      await ui(`window.copilotDesktop.toolsAction(${P}, {type:'add',kind:'local'})`)
+      const terminal = (await project()).tabs.find(tab => tab.kind === 'local')
+      const T = JSON.stringify(terminal.id)
+      const read = (contents, id = terminal.id) => run(contents, `window.copilotDesktop.toolTerminal(${P}, {action:'read', id:${JSON.stringify(id)}})`)
+      await waitFor(async () => (await read(win.webContents)).status === 'running', 'terminal runs')
+      const split = (await ui(`window.copilotDesktop.toolTerminal(${P}, {action:'split', id:${T}})`)).id
+      await waitFor(async () => (await read(win.webContents, split)).status === 'running', 'split pane runs')
+      const generation = (await read(win.webContents)).generation
+      let tw = await popOut(terminal.id, 'terminal')
+      await until('document.querySelector(".tool-window .tool-terminal-panel .xterm")', 'terminal shows in its window', tw.webContents)
+      // The main window's view of it is refused; a late fit from it is a harmless no-op.
+      await assert.rejects(read(win.webContents), /own window/)
+      assert.deepEqual(await ui(`window.copilotDesktop.toolTerminal(${P}, {action:'resize', id:${T}, cols:80, rows:24})`), { ok: true })
+      await assert.rejects(ui(`window.copilotDesktop.toolTerminal(${P}, {action:'write', id:${JSON.stringify(split)}, text:'x'})`), /own window/)
+      // The main window moves to another project; the window keeps its terminal.
+      await ui(`window.copilotDesktop.activateProfile(${JSON.stringify(p2.id)})`)
+      await run(tw.webContents, `window.copilotDesktop.toolTerminal(${P}, {action:'write', id:${T}, text:'echo TOOLWIN_MAIN\\r'})`)
+      await run(tw.webContents, `window.copilotDesktop.toolTerminal(${P}, {action:'write', id:${JSON.stringify(split)}, text:'echo TOOLWIN_SPLIT\\r'})`)
+      await waitFor(async () => (await read(tw.webContents)).output.includes('TOOLWIN_MAIN'), 'window types into its terminal', tw.webContents)
+      await waitFor(async () => (await read(tw.webContents, split)).output.includes('TOOLWIN_SPLIT'), 'window types into the split pane', tw.webContents)
+      await until('document.querySelector(".tool-window .xterm-rows")?.innerText.includes("TOOLWIN_MAIN")', 'pushed output reaches the window', tw.webContents)
+      // Ctrl+W belongs to the shell in a terminal window (delete word): the window stays and the tab stays out.
+      tw.focus(); tw.webContents.focus()
+      await run(tw.webContents, `document.querySelector('.tool-window .xterm-helper-textarea').focus()`)
+      for (const type of ['keyDown', 'keyUp']) tw.webContents.sendInputEvent({ type, keyCode: 'W', modifiers: ['control'] })
+      await delay(600)
+      assert.equal(tw.isDestroyed(), false, 'Ctrl+W in a terminal window does not return the tab')
+      assert.equal((await tabOf(terminal.id)).detached, true)
+      const addToPrompt = await run(tw.webContents, `document.querySelector('.tool-window button[title="Return this tab to the panel to send it to a session"]')?.disabled`)
+      assert.equal(addToPrompt, true, 'Add to prompt is off in a tab window, and says why')
+      // Another window may not reach this terminal.
+      await assert.rejects(run(tw.webContents, `window.copilotDesktop.toolsAction(${JSON.stringify(p2.id)}, {type:'add',kind:'local'})`), /own tab|Invalid tools request/)
+      await ui(`window.copilotDesktop.activateProfile(${P})`)
+      // Return to panel: the window goes, the tab is docked and shown, the same process keeps running.
+      await run(tw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+      await closed(tw)
+      await waitFor(async () => !(await tabOf(terminal.id)).detached && (await project()).activeId === terminal.id, 'terminal docked and selected')
+      await until(`document.querySelector('#tool-content-${terminal.id}:not([hidden]) .xterm')`, 'panel shows the terminal again')
+      assert.equal((await read(win.webContents)).generation, generation, 'the shell was never restarted')
+      assert.ok((await read(win.webContents)).output.includes('TOOLWIN_MAIN'))
+      // A frame close docks it too.
+      tw = await popOut(terminal.id, 'terminal again')
+      tw.close(); await closed(tw)
+      await waitFor(async () => !(await tabOf(terminal.id)).detached, 'frame close docks the terminal')
+      assert.equal((await read(win.webContents)).generation, generation)
+      result.terminal = true
+
+      // ---- File tab: its watch follows the window that shows it ---------------------------------------
+      await ui(`window.copilotDesktop.openFile({profileId:${P}, folder:${JSON.stringify(workspace)}}, 'note.md')`)
+      const file = (await project()).tabs.find(tab => tab.kind === 'file')
+      await until(`document.querySelector('#tool-content-${file.id}:not([hidden])')?.innerText.includes('first version')`, 'file shows in the panel')
+      let fw = await popOut(file.id, 'file')
+      await until('document.querySelector(".tool-window .file-panel")?.innerText.includes("first version")', 'file shows in its window', fw.webContents)
+      await assert.rejects(ui(`window.copilotDesktop.fileRead(${P}, ${JSON.stringify(file.id)})`), /another window/)
+      // A late stop from the main window does not stop the window's watch.
+      await ui(`window.copilotDesktop.fileWatch(${P}, ${JSON.stringify(file.id)}, false)`)
+      await delay(300)
+      await writeFile(join(workspace, 'note.md'), 'second version\n')
+      await until('document.querySelector(".tool-window .file-panel")?.innerText.includes("second version")', 'the window sees the file change', fw.webContents)
+      fw.close(); await closed(fw)
+      await waitFor(async () => !(await tabOf(file.id)).detached, 'frame close docks the file')
+      await ui(`window.copilotDesktop.toolsAction(${P}, {type:'select', id:${JSON.stringify(file.id)}})`)
+      await until(`document.querySelector('#tool-content-${file.id}:not([hidden])')?.innerText.includes('second version')`, 'file shows in the panel again')
+      await delay(300)
+      await writeFile(join(workspace, 'note.md'), 'third version\n')
+      await until(`document.querySelector('#tool-content-${file.id}:not([hidden])')?.innerText.includes('third version')`, 'the panel watches it again')
+      result.file = true
+
+      // ---- Git tab: repository changes reach its window; drafts survive every way of moving ---------------
+      // A staged file, so the commit box (and Draft with Copilot) shows.
+      execFileSync('git', ['add', 'note.md'], { cwd: workspace, stdio: 'pipe' })
+      await ui(`window.copilotDesktop.toolsAction(${P}, {type:'add',kind:'git'})`)
+      const git = (await project()).tabs.find(tab => tab.kind === 'git')
+      const box = '[aria-label="Commit message"]'
+      const type = (contents, text) => run(contents, `(() => { const box = document.querySelector('${box}'); const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; set.call(box, ${JSON.stringify(text)}); box.dispatchEvent(new Event('input', { bubbles: true })); })()`)
+      const message = contents => run(contents, `document.querySelector('${box}')?.value`)
+      await until(`document.querySelector('.tool-git-host:not([hidden]) ${box}')`, 'Git panel ready')
+      await type(win.webContents, 'typed in the panel')
+      let gw = await popOut(git.id, 'git')
+      await until(`document.querySelector('${box}')`, 'Git panel ready in its window', gw.webContents)
+      await waitFor(async () => await message(gw.webContents) === 'typed in the panel', 'pop-out carries the draft', gw.webContents)
+      await writeFile(join(workspace, 'fresh.txt'), 'new file\n')
+      gw.focus()
+      await until('document.querySelector(".tool-window .git-panel")?.innerText.includes("fresh.txt")', 'repository change reaches the window', gw.webContents)
+      assert.equal(await run(gw.webContents, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Draft with Copilot')?.title`), 'Return this tab to the panel to send it to a session', 'Draft with Copilot says why it is off')
+      assert.equal(await run(gw.webContents, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Draft with Copilot')?.disabled`), true)
+      // The last keystroke, then the frame closes at once: no debounce wait.
+      await type(gw.webContents, 'typed in the window, then closed')
+      gw.close(); await closed(gw)
+      await waitFor(async () => !(await tabOf(git.id)).detached, 'frame close docks Git')
+      await ui(`window.copilotDesktop.toolsAction(${P}, {type:'select', id:${JSON.stringify(git.id)}})`)
+      await waitFor(async () => await message(win.webContents) === 'typed in the window, then closed', 'frame close keeps the last edit')
+      // Return to panel keeps the last edit too.
+      gw = await popOut(git.id, 'git again')
+      await until(`document.querySelector('${box}')`, 'Git panel ready again', gw.webContents)
+      await type(gw.webContents, 'typed, then returned')
+      await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+      await closed(gw)
+      await waitFor(async () => await message(win.webContents) === 'typed, then returned', 'Return keeps the last edit')
+      // And a pop-out right after typing in the panel.
+      await type(win.webContents, 'typed, then popped out')
+      gw = await popOut(git.id, 'git third')
+      await waitFor(async () => await message(gw.webContents) === 'typed, then popped out', 'pop-out right after typing keeps it', gw.webContents)
+      // Amend and a saved diff comment move with the tab: the destination amends (not a new commit) and shows the comment.
+      const buttonText = (contents, prefix) => run(contents, `[...document.querySelectorAll('button')].find(b => b.textContent.startsWith(${JSON.stringify(prefix)}))?.textContent ?? null`)
+      const openNote = contents => run(contents, `[...document.querySelectorAll('.git-entry')].find(b => b.innerText.includes('note.md')).click()`)
+      await run(gw.webContents, `document.querySelector('.git-amend-toggle input').click()`)
+      await waitFor(async () => (await buttonText(gw.webContents, 'Amend commit')) !== null, 'amend turned on in the window', gw.webContents)
+      await openNote(gw.webContents)
+      await until('document.querySelector(".git-diff-gutter")', 'diff shown in the window', gw.webContents)
+      await run(gw.webContents, `document.querySelector('.git-diff-gutter').click()`)
+      await until('document.querySelector(".git-diff-comment-input")', 'comment editor', gw.webContents)
+      await run(gw.webContents, `(() => { const box = document.querySelector('.git-diff-comment-input'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, 'carried comment'); box.dispatchEvent(new Event('input', { bubbles: true })); })()`)
+      await run(gw.webContents, `[...document.querySelectorAll('.git-diff-comment-actions button')].find(b => b.textContent === 'Save').click()`)
+      await until('document.querySelector(".git-diff-comment-text")?.textContent === "carried comment"', 'comment saved in the window', gw.webContents)
+      // The saved state reaches the panel after its repositories are listed: it is still placed.
+      const handlers = ipcMain._invokeHandlers
+      assert.ok(handlers?.get('desktop:git-drafts-read'), 'the drafts read handler can be delayed for this step')
+      const readDrafts = handlers.get('desktop:git-drafts-read')
+      let delayedReads = 0
+      handlers.set('desktop:git-drafts-read', async (...args) => {
+        delayedReads++
+        await until(`document.querySelector('.tool-git-host:not([hidden]) .git-entry')`, 'repositories listed before the saved state arrives')
+        await delay(300)
+        return readDrafts(...args)
+      })
+      try {
+        await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+        await closed(gw)
+        await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) !== null && (await buttonText(win.webContents, 'Commit ')) === null, 'Return keeps Amend on')
+      } finally { handlers.set('desktop:git-drafts-read', readDrafts) }
+      assert.ok(delayedReads > 0, 'the panel read its saved state after listing repositories')
+      assert.equal(await ui(`document.querySelector('.tool-git-host:not([hidden]) .git-amend-toggle input').checked`), true)
+      await openNote(win.webContents)
+      await until('document.querySelector(".tool-git-host:not([hidden]) .git-diff-comment-text")?.textContent === "carried comment"', 'Return keeps the diff comment')
+      gw = await popOut(git.id, 'git fourth')
+      await waitFor(async () => (await buttonText(gw.webContents, 'Amend commit')) !== null, 'pop-out keeps Amend on', gw.webContents)
+      result.amendAndComments = true
+      // HEAD moves after the panel lists its repositories and before the saved state is applied: Amend turns off, never amending the new commit.
+      let movedHead = false
+      handlers.set('desktop:git-drafts-read', async (...args) => {
+        await until(`document.querySelector('.tool-git-host:not([hidden]) .git-entry')`, 'repositories listed before HEAD moves')
+        if (!movedHead) {
+          movedHead = true
+          execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'moved on'], { cwd: workspace, stdio: 'pipe' })
+        }
+        return readDrafts(...args)
+      })
+      try {
+        await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+        await closed(gw)
+        await waitFor(async () => (await ui(`[...document.querySelectorAll('.tool-git-host:not([hidden]) .git-feedback')].some(f => f.innerText.includes('Amend was turned off: the last commit changed'))`)) === true, 'a HEAD change after listing turns the restored Amend off')
+        await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) === null, 'no Amend commit button once HEAD moved')
+      } finally { handlers.set('desktop:git-drafts-read', readDrafts) }
+      assert.equal(movedHead, true)
+      assert.equal(await ui(`document.querySelector('.tool-git-host:not([hidden]) .git-amend-toggle input')?.checked ?? false`), false)
+      gw = await popOut(git.id, 'git fifth')
+      result.amendHeadMoved = true
+      // A switch to another branch at the same commit, also after listing and before the saved state is applied: Amend turns off too.
+      await until(`document.querySelector('.git-amend-toggle input')?.checked === false`, 'Amend can be turned on again in the window', gw.webContents)
+      await run(gw.webContents, `document.querySelector('.git-amend-toggle input').click()`)
+      await waitFor(async () => (await buttonText(gw.webContents, 'Amend commit')) !== null, 'amend turned on again in the window', gw.webContents)
+      let switched = false
+      handlers.set('desktop:git-drafts-read', async (...args) => {
+        await until(`document.querySelector('.tool-git-host:not([hidden]) .git-entry')`, 'repositories listed before the branch changes')
+        if (!switched) {
+          switched = true
+          execFileSync('git', ['switch', '-q', '-c', 'side'], { cwd: workspace, stdio: 'pipe' })
+        }
+        return readDrafts(...args)
+      })
+      try {
+        await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+        await closed(gw)
+        await waitFor(async () => (await ui(`[...document.querySelectorAll('.tool-git-host:not([hidden]) .git-feedback')].some(f => f.innerText.includes('Amend was turned off: the branch changed'))`)) === true, 'a branch switch at the same commit turns the restored Amend off')
+        await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) === null, 'no Amend commit button once the branch changed')
+      } finally { handlers.set('desktop:git-drafts-read', readDrafts) }
+      assert.equal(switched, true)
+      gw = await popOut(git.id, 'git sixth')
+      result.amendBranchMoved = true
+      // Closing the tab from the main window closes its window.
+      await ui(`window.copilotDesktop.toolsAction(${P}, {type:'close', id:${JSON.stringify(git.id)}})`)
+      await closed(gw)
+      result.git = true
+      await writeFile(join(directory, 'result.json'), JSON.stringify({ passed: true, ...result }, null, 2))
+      console.log('Tool window actual-app check passed:', directory)
+    } finally {
+      for (const tab of (await project())?.tabs ?? []) await ui(`window.copilotDesktop.toolsAction(${P},{type:'close',id:${JSON.stringify(tab.id)}})`).catch(() => {})
+      app.quit()
+    }
+  }
+}
