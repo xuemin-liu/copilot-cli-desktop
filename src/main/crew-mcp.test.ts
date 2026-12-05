@@ -122,3 +122,89 @@ test('Crew MCP refuses browser origins, invalid hosts and unbounded requests', a
     assert.equal((await fetch(view.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body })).status, status)
   }
 })
+
+test('Crew task waits wake on committed dependencies and end when pairing is displaced', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'crew-mcp-tasks-'))
+  const store = new CrewStore(join(folder, 'crew.json'))
+  const server = new CrewMcpServer(store)
+  t.after(async () => { await server.close(); await rm(folder, { recursive: true, force: true }) })
+  await server.listen(0)
+  const { id: crew } = await store.create('Schedule work')
+  const { url } = await server.desktopView(crew, [first, second])
+  assert.ok(url)
+  const a = await initialize(url)
+  const b = await initialize(url)
+  await server.pair((await call(url, a, 'crew_join')).code, crew, first, livePeer)
+  await server.pair((await call(url, b, 'crew_join')).code, crew, second, livePeer)
+  const alpha = (await call(url, a, 'crew_list')).you
+  const beta = (await call(url, b, 'crew_list')).you
+  const firstTask = await store.saveTask(crew, { title: 'Build', instructions: 'Build it', assigneeId: alpha.id, prerequisites: [] })
+  const nextTask = await store.saveTask(crew, { title: 'Review', instructions: 'Review it', assigneeId: beta.id, prerequisites: [firstTask] })
+  await store.updateTaskBoard(crew, { action: 'start' })
+
+  async function untilWaiting(): Promise<void> {
+    for (let tries = 0; tries < 100; tries++) {
+      if ((await server.desktopView(crew, [])).selected?.members.some(member => member.id === beta.id && member.waiting)) return
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.fail('The Crew wait did not register.')
+  }
+
+  const waiting = call(url, b, 'crew_wait', { waitSeconds: 5 })
+  await untilWaiting()
+  assert.match((await call(url, b, 'crew_wait', { waitSeconds: 0 })).error, /already has an open task wait/)
+  const status = await call(url, b, 'crew_status')
+  assert.equal(status.tasks[1].status, 'waiting')
+  assert.equal(status.readyOrWaitingForPrerequisites, 1)
+  const { attempt: claimed } = await call(url, a, 'crew_wait', { waitSeconds: 0 })
+  assert.equal(claimed.taskId, firstTask)
+  const artifact = await call(url, a, 'crew_publish', {
+    attemptId: claimed.attemptId, requestId: 'result-1', kind: 'commit', title: 'Build commit', value: 'abcdef1',
+  })
+  await call(url, a, 'crew_done', { attemptId: claimed.attemptId, note: 'Delivered' })
+  const { attempt: dependency } = await waiting
+  assert.equal(dependency.taskId, nextTask)
+  assert.deepEqual(dependency.prerequisites[0].artifacts, [artifact])
+  await call(url, b, 'crew_done', { attemptId: dependency.attemptId })
+  assert.equal((await call(url, b, 'crew_status')).readyOrWaitingForPrerequisites, 0)
+
+  const abandoned = call(url, b, 'crew_wait', { waitSeconds: 15 })
+  await untilWaiting()
+  const replacement = await initialize(url)
+  const nextCode = (await call(url, replacement, 'crew_join')).code
+  await server.pair(nextCode, crew, second, livePeer)
+  assert.match((await abandoned).error, /wait ended/)
+  assert.equal((await call(url, replacement, 'crew_list')).you.id, beta.id)
+  assert.equal((await call(url, replacement, 'crew_wait', { waitSeconds: 0 })).attempt, null)
+})
+
+test('a restarted Crew server rejects completion from an interrupted attempt after pairing again', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'crew-mcp-restart-'))
+  const filename = join(folder, 'crew.json')
+  const store = new CrewStore(filename)
+  const firstServer = new CrewMcpServer(store)
+  const restarted = new CrewMcpServer(new CrewStore(filename))
+  t.after(async () => {
+    await firstServer.close()
+    await restarted.close()
+    await rm(folder, { recursive: true, force: true })
+  })
+  await firstServer.listen(0)
+  const { id: crew } = await store.create('Restart work')
+  const initial = (await firstServer.desktopView(crew, [first])).url!
+  const connection = await initialize(initial)
+  await firstServer.pair((await call(initial, connection, 'crew_join')).code, crew, first, livePeer)
+  const member = (await call(initial, connection, 'crew_list')).you
+  await store.saveTask(crew, { title: 'Build', instructions: 'Build it', assigneeId: member.id, prerequisites: [] })
+  await store.updateTaskBoard(crew, { action: 'start' })
+  const { attempt } = await call(initial, connection, 'crew_wait', { waitSeconds: 0 })
+  await firstServer.close()
+  await restarted.listen(0)
+  const currentUrl = (await restarted.desktopView(crew, [first])).url!
+  const newConnection = await initialize(currentUrl)
+  await restarted.pair((await call(currentUrl, newConnection, 'crew_join')).code, crew, { ...first, tabId: 'tab-15' }, livePeer)
+  assert.equal((await call(currentUrl, newConnection, 'crew_list')).you.id, member.id)
+  assert.equal((await call(currentUrl, newConnection, 'crew_status')).tasks[0].status, 'interrupted')
+  assert.match((await call(currentUrl, newConnection, 'crew_done', { attemptId: attempt.attemptId })).error, /ended/)
+  assert.equal((await call(currentUrl, newConnection, 'crew_wait', { waitSeconds: 0 })).attempt, null)
+})

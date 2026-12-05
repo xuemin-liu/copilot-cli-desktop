@@ -3,6 +3,7 @@ import type { FormEvent, JSX } from 'react'
 import type { CrewDesktopView } from '../../main/crew.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { errorMessage } from '../errors.js'
+import { CrewTaskPanel } from './CrewTaskPanel.js'
 
 export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
   const box = useRef<HTMLDialogElement>(null)
@@ -15,6 +16,7 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+  const [section, setSection] = useState<'messages' | 'tasks'>('messages')
   const selected = crewId === null || view?.selected?.id === crewId ? view?.selected : null
   const selectedTabId = view?.tabs.some(tab => tab.tabId === tabId) ? tabId : ''
   const pairingCode = code.trim().toUpperCase()
@@ -75,7 +77,7 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
   }
 
   function remove(): void {
-    if (!selected || !window.confirm('Remove this Crew and its message history?')) return
+    if (!selected || !window.confirm('Remove this Crew and its messages, tasks, and artifacts?')) return
     void run(async () => {
       await window.copilotDesktop.crew.remove(selected.id)
       setCrewId(null)
@@ -120,6 +122,13 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
         </details>
       )}
       {selected && (
+        <div className="crew-sections" role="group" aria-label="Crew section">
+          <button type="button" aria-pressed={section === 'messages'} disabled={pending} onClick={() => setSection('messages')}>Messages</button>
+          <button type="button" aria-pressed={section === 'tasks'} disabled={pending} onClick={() => setSection('tasks')}>Tasks</button>
+        </div>
+      )}
+      {selected && section === 'tasks' && <CrewTaskPanel key={selected.id} crew={selected} pending={pending} run={run} />}
+      {selected && section === 'messages' && (
         <div className="crew-grid">
           <section aria-labelledby="crew-members">
             <h3 id="crew-members">Members</h3>
@@ -129,7 +138,7 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
                   <div>
                     <strong>{member.title}</strong>
                     <small>{member.workspace} · {sessionCliLabel(member.provider)}{member.model && ` · ${member.model}`}</small>
-                    <small>{member.connected ? 'Connected' : 'Disconnected'}</small>
+                    <small>{member.waiting ? 'Waiting for work' : member.connected ? 'Connected' : 'Disconnected'}</small>
                   </div>
                   <button type="button" aria-label={`Remove ${member.title} from Crew`} disabled={pending}
                     onClick={() => void run(() => window.copilotDesktop.crew.leave(selected.id, member.id))}>Remove</button>

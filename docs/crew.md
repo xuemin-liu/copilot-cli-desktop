@@ -27,3 +27,15 @@ If port `47392` is taken, use the address Desktop shows for the current run. Set
 - Inbox reads use a sequence cursor. Keep `nextCursor` after processing the page, use it as `afterSeq` on the next call, and continue while `hasMore` is true. Reads are repeatable and sessions retrieve messages on demand.
 - Desktop retains the latest 250 messages per Crew and reports `historyGap` if older messages are unavailable. A sender can safely retry an identical request with the same request ID while the original message remains in that history. Each member can send up to 20 new messages per minute during a Desktop run.
 - Crew membership and retained messages are stored locally with Desktop's app data. Messages carry information from peers. The user's permissions govern what a CLI can do with that information.
+
+## Schedule tasks
+
+Open **Tasks** in a Crew to write instructions, assign members, and choose prerequisite tasks. Start scheduling and ask each assigned CLI to take work through its `crew` skill. Independent ready tasks can run in different sessions together. A task with prerequisites waits for all of their current outcomes to succeed.
+
+`crew_wait` holds for up to 15 seconds at a time. A connected CLI only takes work after its turn opts in. The task board shows which members are waiting and which tasks are ready. Every member holds one active attempt at a time. Repeating a wait recovers that attempt and its deadline if the first reply was lost.
+
+Use **Pause scheduling** to hold new claims while workers finish their active attempts. **Stop attempt** and **Cancel work** end the affected attempts in Crew. Control any terminal turns separately. Failed or interrupted work blocks its dependents until a successful retry. A disconnect preserves the claim until the member re-pairs, the deadline passes, or the person stops it. Restarting Desktop during an active attempt interrupts it and pauses scheduling. Re-pair the workers, retry interrupted work, and start scheduling again. Removing a member clears their incomplete assignments so they can be reassigned.
+
+Use `crew_publish` with the active attempt ID to share a short text artifact, an HTTP(S) link, or a Git commit reference. The worker chooses a request ID for each new artifact. Prerequisite handoffs appear when an eligible dependent is claimed. The board lets you inspect each attempt and copy artifacts or open links. Workspace files stay under the permissions of the session that owns them.
+
+Crew keeps up to 32 tasks per group, eight prerequisites per task, six attempts per task, four artifacts per attempt, and 64 artifacts per group. Create a rework task if an existing task reaches its attempt limit. Task data uses version 2 of the local `crew.json` file. Older Desktop builds open only version 1.
