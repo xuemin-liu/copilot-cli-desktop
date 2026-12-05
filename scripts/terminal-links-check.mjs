@@ -51,6 +51,8 @@ if (!process.versions.electron) {
   } finally { clearTimeout(timeout) }
 } else {
   const { app, BrowserWindow, ipcMain } = await import('electron')
+  // Keep xterm rendering while another desktop window covers the inactive fixture.
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
   app.setPath('userData', join(artifacts, 'user-data'))
   void run().catch(error => { console.error(error); app.exit(1) })
   async function run() {
@@ -102,13 +104,16 @@ if (!process.versions.electron) {
     }
     const notice = () => ui('document.querySelector(".terminal-link-error")?.textContent ?? null')
     const preview = () => ui('document.querySelector(".terminal-link-preview")?.textContent ?? null')
-    const locate = async text => {
+    const locate = async (text, { exactRow = false } = {}) => {
       window.webContents.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 })
       await delay(100)
       const point = await ui(`(() => {
         const text = ${JSON.stringify(text)};
         const normalize = value => value.replace(/\\u00a0/g, ' ');
-        const row = Array.from(document.querySelectorAll('.xterm-rows > div')).find(row => normalize(row.textContent).includes(text));
+        const row = Array.from(document.querySelectorAll('.xterm-rows > div')).find(row => {
+          const rendered = normalize(row.textContent);
+          return ${exactRow} ? rendered.trimEnd() === text : rendered.includes(text);
+        });
         if (!row) throw new Error('Missing row: ' + text);
         let offset = normalize(row.textContent).indexOf(text) + 3;
         const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
@@ -131,8 +136,8 @@ if (!process.versions.electron) {
       await delay(150)
       return point
     }
-    const clickLink = async (text, modifiers = []) => {
-      const point = await locate(text)
+    const clickLink = async (text, modifiers = [], options) => {
+      const point = await locate(text, options)
       window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, modifiers, ...point })
       window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, modifiers, ...point })
       await delay(100)
@@ -147,6 +152,7 @@ if (!process.versions.electron) {
       // From here on nothing changes the window, so nothing may change the terminal's size: not a click, not a notice.
       const size = sizes.at(-1)
       assert.ok(size, 'the terminal reported its size once it was laid out')
+      const initialContentSize = window.getContentSize()
       const terminalBox = () => ui('(() => { const r = document.querySelector(".terminal-viewport").getBoundingClientRect(); return [Math.round(r.top), Math.round(r.height), Math.round(r.width)].join() })()')
       const box = await terminalBox()
       sizes.length = 0
@@ -413,6 +419,45 @@ if (!process.versions.electron) {
       assert.equal(resumedTrack.clearOfText && resumedTrack.thumbFits, true, 'after resuming the thumb fits again')
       assert.equal(resumedTrack.outerOverflow, 'hidden', 'resuming removes the outer native scrollbars')
       assert.deepEqual(resumedTrack.outerOffset, [0, 0], 'resuming resets both scroll offsets from the frozen view')
+
+      const wrapCols = Number(size.split('x')[0])
+      window.webContents.setZoomFactor(1)
+      window.setContentSize(...initialContentSize)
+      await until(() => Number(sizes.at(-1).split('x')[0]) === wrapCols, 'unzoomed terminal refits for wrapped click cases')
+      const widePrefix = './wideSegment/'
+      const wideFirstRow = widePrefix + 'a'.repeat(wrapCols - widePrefix.length - 1)
+      const wideSecondRow = '界target.ts:42:7'
+      const locationPrefix = 'src/locationSegment/'
+      const locationFirstRow = locationPrefix + 'b'.repeat(wrapCols - locationPrefix.length - '.ts'.length) + '.ts'
+      const locationSecondRow = ':43:8'
+      const oscFirstRow = 'docs/'
+      const oscSecondRow = 'sub/target.ts'
+      const oscPath = oscFirstRow + oscSecondRow
+      window.webContents.send('desktop:tab-output', { tabId: 'tab-1', sequence: 4,
+        // Clear scrollback and restore mouse reporting after the full reset above.
+        data: '\u001b[3J\u001b[2J\u001b[H\u001b[?1003h\u001b[?1006h' + [
+          wideFirstRow + wideSecondRow,
+          locationFirstRow + locationSecondRow,
+          hyperlink(`${oscFirstRow}\r\n${oscSecondRow}`, `${oscPath}:12:3`),
+        ].join('\r\n'),
+      })
+      for (const [first, second, text, line, column] of [
+        [wideFirstRow, wideSecondRow, wideFirstRow + '界target.ts', 42, 7],
+        [locationFirstRow, locationSecondRow, locationFirstRow, 43, 8],
+        [oscFirstRow, oscSecondRow, oscPath, 12, 3],
+      ]) {
+        await until(() => ui(`(() => {
+          const rows = Array.from(document.querySelectorAll('.xterm-rows > div'), row => row.textContent.replace(/\\u00a0/g, ' ').trimEnd());
+          const first = rows.indexOf(${JSON.stringify(first)});
+          return first >= 0 && rows[first + 1] === ${JSON.stringify(second)};
+        })()`), `adjacent terminal rows for ${second}`)
+        for (const row of [first, second]) {
+          written.length = 0
+          await clickLink(row, [], { exactRow: true })
+          assert.deepEqual(calls.splice(0), [{ type: 'path', tabId: 'tab-1', text, location: { line, column } }], `click on ${row}`)
+          assert.deepEqual(written.filter(leftButton), [], 'wrapped link clicks are consumed')
+        }
+      }
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, checks: ['URL click', 'neutral missing file notice', 'notice over the terminal without resizing it', 'dismiss notice', 'workspace rejection alert', 'real IPC error formatting', 'backtick path with spaces', 'path inside inline-code command', 'line and column passed on', 'Ctrl click reveals', 'OSC 8 relative file and web links', 'OSC 8 hover destination preview', 'right-click does not open embedded link', 'unsupported OSC 8 protocols ignored', 'rejected file:// OSC 8 preserves visible path fallback', 'success clears notice', 'pending feedback', 'stale rejection ignored', 'deactivation clears pending and completed notices', 'no unhandled rejections', 'React StrictMode cleanup', 'persistent aligned and draggable scrollback thumb'] }, null, 2))
       console.log('PASS: Electron terminal links, feedback, and live and stopped scrollbars')

@@ -119,8 +119,21 @@ test('a path link keeps the line and column it points at', () => {
   assert.deepEqual(where(String.raw`C:\repo\src\main.ts:42:7`), [{ text: String.raw`C:\repo\src\main.ts`, line: 42, column: 7 }])
   assert.deepEqual(where('/home/me/app/src/main.ts:12:4'), [{ text: '/home/me/app/src/main.ts', line: 12, column: 4 }])
   assert.deepEqual(where('see src/app.ts for details'), [{ text: 'src/app.ts', line: undefined, column: undefined }])
-  const bare = scanLineForLinks('src/app.ts:42:7')[0]!
-  assert.equal(bare.end - bare.start, 'src/app.ts'.length, 'the underline covers the path, not its location')
+})
+
+test('unquoted path ranges include valid locations and exclude surrounding punctuation', () => {
+  for (const [line, clickable] of [
+    ['at src/app.ts:42.', 'src/app.ts:42'],
+    ['(./src/app.ts:42:7)', './src/app.ts:42:7'],
+    ['src/app.ts(12,5): error', 'src/app.ts(12,5)'],
+    ['(./src/app.ts(12,5))', './src/app.ts(12,5)'],
+    ['src/app.ts:0', 'src/app.ts'],
+    ['src/app.ts(0,5)', 'src/app.ts'],
+  ] as const) {
+    const [link] = scanLineForLinks(line)
+    assert.ok(link, line)
+    assert.equal(line.slice(link.start, link.end), clickable, line)
+  }
 })
 
 test('scanLineForLinks keeps a backtick-delimited URL on the URL handler', () => {
@@ -207,6 +220,34 @@ test('buildLogicalLine reassembles and maps a URL across a soft wrap', () => {
   assert.equal(link?.text, 'https://example.com/very/long/path')
   assert.deepEqual(logicalFromRowTwo.cells[link!.start], { row: 0, column: 4, width: 1 })
   assert.deepEqual(logicalFromRowTwo.cells[link!.end - 1], { row: 1, column: 16, width: 1 })
+})
+
+test('buildLogicalLine skips xterm padding before a wide character on either wrapped row', () => {
+  const first = {
+    isWrapped: false,
+    getCell: (column: number) => ({ getChars: () => 'abc'[column] ?? '', getWidth: () => 1 }),
+  }
+  const second: BufferLineLike = {
+    isWrapped: true,
+    getCell: (column) => column < 2 ? { getChars: () => column === 0 ? '界' : '', getWidth: () => column === 0 ? 2 : 0 } : undefined,
+  }
+  const lines = [first, second]
+  for (const clickedRow of [0, 1]) {
+    const logical = buildLogicalLine((row) => lines[row], 4, clickedRow)
+    assert.equal(logical.text, 'abc界')
+    assert.equal(logical.cells.length, logical.text.length)
+    assert.deepEqual(logical.cells[3], { row: 1, column: 0, width: 2 })
+  }
+
+  const displayed = (firstRow: BufferLineLike, secondRow: BufferLineLike, clickedRow = 0) => {
+    const rows = [firstRow, secondRow]
+    return buildLogicalLine((row) => rows[row], 4, clickedRow).text
+  }
+  assert.equal(displayed(asciiLine('abc '), second), 'abc 界', 'preserves a printed space before a wide character')
+  assert.equal(displayed(first, asciiLine('d', true)), 'abc d', 'preserves an empty cell before a narrow character')
+  const hardBreak = { ...second, isWrapped: false }
+  assert.equal(displayed(first, hardBreak), 'abc ', 'preserves the end of a hard-broken row')
+  assert.equal(displayed(first, hardBreak, 1), '界', 'starts a new logical line at a hard break')
 })
 
 test('buildLogicalLine maps a wide character inside a link to its full display width', () => {
