@@ -187,6 +187,18 @@ test('a short invitation, for an agent that has the meeting tools, names only th
   assert.ok(!guestHostInvitation({ token, helper, tools: true, toolsOnly: true, folder: null }).includes('changes: true'), 'no folder, no changes')
 })
 
+test('co-work invitations distinguish the work scope for tool and helper attendees', () => {
+  for (const toolsOnly of [true, false]) {
+    const invitation = guestInvitation({
+      meetingId: 'K7QF', role: 'fixtures', token: 'b'.repeat(64), helper: 'meeting-guest', tools: true, toolsOnly, coWork: true,
+    })
+    assert.match(invitation, /co-work meeting K7QF/)
+    assert.match(invitation, /your person must authorize edits/i)
+    assert.doesNotMatch(invitation, /review only/i)
+    if (!toolsOnly) assert.match(invitation, /meeting-guest reply -File/)
+  }
+})
+
 /** The patch a host seat's folder gives, in these tests. */
 const FOLDER_PATCH = 'diff --git a/login.cfg b/login.cfg\n--- a/login.cfg\n+++ b/login.cfg\n-retry = 1\n+retry = 3\n'
 

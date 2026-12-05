@@ -303,6 +303,12 @@ test('the helper sends a PR review file and a PR read, and pr-review needs its f
     assert.notEqual((await run('pr-review')).code, 0, 'a review needs its file')
     assert.notEqual((await run('pr-read', '-File', join(directory, 'review.json'))).code, 0, 'a read takes no file')
     assert.equal(calls.length, 2)
+    const coWork = await run('start', '-CoWork', '-Topic', 'Coordinate the tests', '-File', join(directory, 'review.json'))
+    assert.equal(coWork.code, 0, coWork.stderr)
+    assert.equal(calls.at(-1)?.command, 'start')
+    assert.equal(calls.at(-1)?.request.coWork, true)
+    assert.notEqual((await run('start', '-CoWork', '-Reviewers', '-File', join(directory, 'review.json'))).code, 0)
+    assert.equal(calls.length, 3)
   } finally { await server.close(); await rm(directory, { recursive: true, force: true }) }
 })
 

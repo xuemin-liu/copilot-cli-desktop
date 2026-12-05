@@ -83,6 +83,7 @@ export interface MeetingCost { aiCredits: number; premiumRequests: number }
 
 export interface MeetingView {
   id: string
+  coWork?: true
   hostTabId: string
   hostTitle: string
   /** An outside agent hosts it; filled in by main, like a participant's `guest`. */
@@ -178,6 +179,7 @@ type HeldPost = { kind: 'round' | 'propose-close'; text: string; changes: string
 
 interface Meeting {
   id: string
+  coWork: boolean
   folder: string
   topic: string
   host: Party
@@ -239,7 +241,7 @@ interface Meeting {
 
 interface FailedTurn { round: number; kind: MeetingDeliveryKind; tries: number; error: string; since: number }
 
-export interface StartMeeting { topic: string; post: string; changes: string | null }
+export interface StartMeeting { topic: string; post: string; changes: string | null; coWork?: boolean }
 
 export interface JoinOptions {
   role?: string | null
@@ -256,6 +258,7 @@ interface SavedParty { sessionId: string | null; title: string; folder: string |
 interface SavedMeeting {
   version: 1
   id: string
+  coWork?: true
   topic: string
   host: SavedParty
   participants: Array<SavedParty & { joinedRound: number; reply: Reply | null; awaited: boolean; missed: number }>
@@ -312,16 +315,21 @@ export class MeetingHub {
     return this.meetings.get(id)?.folder ?? null
   }
 
+  isCoWork(id: string): boolean {
+    return this.meetings.get(id)?.coWork === true
+  }
+
   /** The exact proposal that received a positive vote in this host's meeting. */
   agreedPost(id: string, hostTabId: string): string | null {
     const meeting = this.meetings.get(id)
-    return meeting?.host.tabId === hostTabId && meeting.outcome === 'agreed' ? meeting.post : null
+    return meeting?.host.tabId === hostTabId && !meeting.coWork && meeting.outcome === 'agreed' ? meeting.post : null
   }
 
   views(): MeetingView[] {
     this.forgetOldMeetings()
     return [...this.meetings.values()].map((meeting) => ({
       id: meeting.id,
+      ...(meeting.coWork ? { coWork: true as const } : {}),
       hostTabId: meeting.host.tabId,
       hostTitle: meeting.host.title,
       topic: meeting.topic,
@@ -354,6 +362,7 @@ export class MeetingHub {
     const id = this.newId((candidate) => this.meetings.has(candidate) || this.effects.folderExists?.(candidate) === true)
     const meeting: Meeting = {
       id,
+      coWork: request.coWork === true,
       folder: join(this.root(), id),
       topic: cleanTopic(request.topic),
       host: { tabId: host.tabId, title: host.title, folder: host.folder, role: null, counted: usage ?? NO_USAGE },
@@ -378,7 +387,7 @@ export class MeetingHub {
       outcome: null,
       closedAt: null,
       cancelTimer: null,
-      transcript: `# Meeting ${id}\n\nHost: session ${partyLabel(host)}\nTopic: ${cleanTopic(request.topic) || 'not given'}\n`,
+      transcript: `# ${request.coWork ? 'Co-work meeting' : 'Meeting'} ${id}\n\nHost: session ${partyLabel(host)}\nTopic: ${cleanTopic(request.topic) || 'not given'}\n`,
       outstanding: new Map(),
       cost: { ...NO_USAGE },
       gathering: false,
@@ -432,7 +441,7 @@ export class MeetingHub {
    */
   hold(id: string): boolean {
     const meeting = this.meetings.get(id)
-    if (!meeting || meeting.stage !== 'waiting' || meeting.participants.size > 0) return false
+    if (!meeting || meeting.coWork || meeting.stage !== 'waiting' || meeting.participants.size > 0) return false
     meeting.gathering = true
     this.changed(meeting)
     return true
@@ -533,7 +542,7 @@ export class MeetingHub {
       meeting.stage = 'host'
       meeting.remindedHost = true
       meeting.failedTurns.delete(meeting.host.tabId)
-      this.send(meeting, meeting.host.tabId, 'reminder', reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies))
+      this.send(meeting, meeting.host.tabId, 'reminder', reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies, meeting.coWork))
     }
     this.changed(meeting)
   }
@@ -788,6 +797,7 @@ export class MeetingHub {
     const bySession = new Map<string, string>()
     const meeting: Meeting = {
       id: state.id,
+      coWork: state.coWork === true,
       folder,
       topic: state.topic,
       host: { tabId: host.tabId, title: host.title, folder: host.folder ?? state.host.folder, role: null, counted: state.host.counted },
@@ -891,6 +901,7 @@ export class MeetingHub {
     return {
       version: 1,
       id: meeting.id,
+      ...(meeting.coWork ? { coWork: true as const } : {}),
       topic: meeting.topic,
       host: saved(meeting.host),
       participants: [...meeting.participants.values()].map((participant) => ({
@@ -1009,8 +1020,8 @@ export class MeetingHub {
     const role = meeting.participants.get(tabId)?.role ?? null
     const deferral = this.deferralActive(meeting)
     const text = meeting.vote
-      ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role, deferral })
-      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral })
+      ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role, deferral, coWork: meeting.coWork })
+      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork })
     this.send(meeting, tabId, meeting.vote ? 'vote' : 'post', text)
   }
 
@@ -1027,7 +1038,7 @@ export class MeetingHub {
     // Those that may be taken out for silence count the round they let pass; the round ends as usual first.
     const silent = [...meeting.awaiting].flatMap((tabId) => {
       const participant = meeting.participants.get(tabId)
-      if (!participant || this.effects.dropsWhenSilent?.(tabId) !== true) return []
+      if (meeting.coWork || !participant || this.effects.dropsWhenSilent?.(tabId) !== true) return []
       participant.missed++
       return participant.missed >= MAX_SILENT_ROUNDS ? [participant] : []
     })
@@ -1065,35 +1076,35 @@ export class MeetingHub {
       meeting.late = []
       meeting.discussing = false
       meeting.reviewed = null
-      this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, reviewed, late, collected))
+      this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, reviewed, late, collected, meeting.coWork))
       this.toHost(meeting, reviewed, late, collected)
       return
     }
-    // With two or more reviews, and the setting on, each reviewer first answers the others' reviews.
-    const reviewers = [...meeting.participants.values()].filter((participant) => meeting.replies.get(participant.tabId)?.text)
-    if (!meeting.vote && this.settings().discussion === true && reviewers.length >= 2) {
-      this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, collected, []))
-      const reviewOf = new Map(reviewers.map((reviewer) => [reviewer.tabId, view(reviewer)]))
+    // Co-work attendees always have a pass to answer peer requests. Reviews use the discussion setting.
+    const responders = [...meeting.participants.values()].filter((participant) => meeting.replies.get(participant.tabId)?.text)
+    if (!meeting.vote && (meeting.coWork || this.settings().discussion === true) && responders.length >= 2) {
+      this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, collected, [], null, meeting.coWork))
+      const replyOf = new Map(responders.map((participant) => [participant.tabId, view(participant)]))
       meeting.discussing = true
       meeting.reviewed = collected
       meeting.replies = new Map()
-      meeting.awaiting = new Set(reviewers.map((participant) => participant.tabId))
+      meeting.awaiting = new Set(responders.map((participant) => participant.tabId))
       meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.settings().roundTimeoutMinutes * 60_000)
-      this.appendTranscript(meeting, `Round ${meeting.round}: discussion`, `${reviewers.length} reviewers answer each other.`)
-      for (const reviewer of reviewers) {
-        const others = reviewers.filter((other) => other.tabId !== reviewer.tabId).map((other) => reviewOf.get(other.tabId)!)
-        this.send(meeting, reviewer.tabId, 'discussion', discussionMessage({ id: meeting.id, round: meeting.round, others, folder: meeting.folder, role: reviewer.role ?? null }))
+      this.appendTranscript(meeting, `Round ${meeting.round}: discussion`, `${responders.length} ${meeting.coWork ? 'attendees' : 'reviewers'} answer each other.`)
+      for (const participant of responders) {
+        const others = responders.filter((other) => other.tabId !== participant.tabId).map((other) => replyOf.get(other.tabId)!)
+        this.send(meeting, participant.tabId, 'discussion', discussionMessage({ id: meeting.id, round: meeting.round, others, folder: meeting.folder, role: participant.role ?? null, coWork: meeting.coWork }))
       }
       this.changed(meeting)
       return
     }
     const late = meeting.late
     meeting.late = []
-    this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, collected, late))
+    this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, collected, late, null, meeting.coWork))
     if (meeting.vote && collected.length > 0 && collected.every((reply) => reply.vote === 'agree')) {
       // The votes may carry follow-ups even if the setting was turned off while they were cast: point the host at them.
-      const followUps = this.deferralActive(meeting) || collected.some((reply) => /^\s*(?:[-*]\s+)?Follow-up:/im.test(reply.text ?? ''))
-      this.send(meeting, meeting.host.tabId, 'agreed', agreedMessage(meeting.id, meeting.round, collected.length, meeting.folder, followUps))
+      const followUps = !meeting.coWork && (this.deferralActive(meeting) || collected.some((reply) => /^\s*(?:[-*]\s+)?Follow-up:/im.test(reply.text ?? '')))
+      this.send(meeting, meeting.host.tabId, 'agreed', agreedMessage(meeting.id, meeting.round, collected.length, meeting.folder, followUps, meeting.coWork))
       this.close(meeting, 'agreed')
       return
     }
@@ -1103,7 +1114,7 @@ export class MeetingHub {
   private toHost(meeting: Meeting, replies: MeetingReplyView[], late: MeetingReplyView[], discussion: MeetingReplyView[] | null): void {
     meeting.stage = 'host'
     meeting.remindedHost = false
-    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting) }))
+    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting), coWork: meeting.coWork }))
     this.changed(meeting)
   }
 
@@ -1112,13 +1123,13 @@ export class MeetingHub {
    * the count includes it; for a vote it is the review rounds before it. Read live, as the setting can change.
    */
   private deferralActive(meeting: Meeting): boolean {
-    return minorDeferralActive(this.settings().minorDeferralRounds, meeting.reviewRounds)
+    return !meeting.coWork && minorDeferralActive(this.settings().minorDeferralRounds, meeting.reviewRounds)
   }
 
   private hostSilent(meeting: Meeting): void {
     if (!meeting.remindedHost) {
       meeting.remindedHost = true
-      this.send(meeting, meeting.host.tabId, 'reminder', reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies))
+      this.send(meeting, meeting.host.tabId, 'reminder', reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies, meeting.coWork))
       this.changed(meeting)
       return
     }
@@ -1241,6 +1252,7 @@ function deliveryOf(value: unknown, meetingId: string): MeetingDelivery | null {
 /** A saved meeting as written by `snapshot`; anything malformed is not restored. The file is the desktop's own, but on disk. */
 function readSavedMeeting(value: unknown): SavedMeeting | null {
   if (!isRecord(value) || value.version !== 1 || typeof value.id !== 'string' || !MEETING_ID_PATTERN.test(value.id)) return null
+  if (value.coWork !== undefined && value.coWork !== true) return null
   const id = value.id
   const stage = STAGES.find((candidate) => candidate === value.stage)
   const round = roundOf(value.round)
@@ -1267,6 +1279,7 @@ function readSavedMeeting(value: unknown): SavedMeeting | null {
   return {
     version: 1,
     id,
+    ...(value.coWork === true ? { coWork: true as const } : {}),
     topic: cleanTopic(text(value.topic, 1000) ?? ''),
     host,
     participants,

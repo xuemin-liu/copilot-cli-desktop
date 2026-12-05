@@ -71,7 +71,9 @@ export function meetingStageLabel(meeting: MeetingView, titleOf: (tabId: string)
     case 'waiting': return meeting.participants.length ? 'Waiting for the host' : 'Waiting for someone to join'
     case 'reviewing': {
       const waiting = meeting.waitingFor.map(titleOf)
-      return `${meeting.discussing ? 'Reviewers answering each other' : meeting.vote ? 'Voting' : 'Reviewing'}${waiting.length ? ` · waiting for ${waiting.join(', ')}` : ''}`
+      const stage = meeting.discussing ? (meeting.coWork ? 'Attendees answering each other' : 'Reviewers answering each other')
+        : meeting.vote ? 'Voting' : meeting.coWork ? 'Working' : 'Reviewing'
+      return `${stage}${waiting.length ? ` · waiting for ${waiting.join(', ')}` : ''}`
     }
     case 'host': return 'Waiting for the host\'s answer'
     case 'paused': return meeting.pauseReason === 'round-limit' ? `Paused at the ${meeting.maxRounds}-round limit` : 'Paused: the host did not answer'
@@ -154,19 +156,19 @@ export function MeetingBar({ meetings, tabs, activeTabId, focusedPeekTabId = nul
         // Only a session whose CLI is running can take the material; a stopped one has to be resumed first.
         // A tab running another CLI joins as an outside agent, by the meeting's id, not from this list.
         const candidates = tabs.filter((tab) => !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && !busy.has(tab.id) && (tab.status === 'running' || tab.status === 'approval-needed'))
-        const roleFor = (tabId: string | null): 'Host' | 'Reviewer' | null => (
+        const roleFor = (tabId: string | null): 'Host' | 'Reviewer' | 'Attendee' | null => (
           !tabId ? null
             : isHostTab(meeting, tabId) ? 'Host'
-            : isParticipantTab(meeting, tabId) ? 'Reviewer'
+            : isParticipantTab(meeting, tabId) ? (meeting.coWork ? 'Attendee' : 'Reviewer')
             : null
         )
         const role = roleFor(focusedPeekTabId) ?? roleFor(activeTabId) ?? `Hosted by ${meeting.hostTitle}`
         return (
           <section key={meeting.id} className={`meeting-bar meeting-bar-${meeting.stage}`} aria-label={`Meeting ${meeting.id}`}>
-            <span className="meeting-bar-id">Meeting {meeting.id}</span>
+            <span className="meeting-bar-id">{meeting.coWork ? 'Co-work' : 'Meeting'} {meeting.id}</span>
             <span className="meeting-bar-detail">
               {role} · {meetingRoundLabel(meeting)} · {meetingStageLabel(meeting, titleOf)}
-              {meeting.participants.length > 0 && ` · reviewers: ${meeting.participants.map(named).join(', ')}`}
+              {meeting.participants.length > 0 && ` · ${meeting.coWork ? 'attendees' : 'reviewers'}: ${meeting.participants.map(named).join(', ')}`}
               {` · ${formatMeetingCost(meeting.cost, guests.length > 0)}`}
             </span>
             {open && candidates.length > 0 && (<>
@@ -241,7 +243,9 @@ export function MeetingBar({ meetings, tabs, activeTabId, focusedPeekTabId = nul
                 <span className="meeting-bar-note">
                   {invited === meeting.id
                     ? 'Invitation copied. Paste it into the agent on this computer; unused, it expires in 15 minutes.'
-                    : 'The agent\'s own model provider sees the plan, the patch and the other reviews. Run it in a mode that asks before editing files.'}
+                    : meeting.coWork
+                      ? 'The agent’s model provider sees the goal, attached changes and other replies. Give the agent its own workspace and work scope.'
+                      : 'The agent\'s own model provider sees the plan, the patch and the other reviews. Run it in a mode that asks before editing files.'}
                 </span>
                 {toolsUrl && (
                   <span className="meeting-bar-note meeting-bar-tools">

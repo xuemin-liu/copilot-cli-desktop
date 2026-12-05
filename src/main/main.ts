@@ -5479,6 +5479,7 @@ async function askMeetingGrant(question: GrantQuestion): Promise<GrantAnswer> {
 const guestDeps: GuestDeps = {
   ready: () => guestsReady,
   isOpen: (id) => meetingHub.isOpen(id),
+  isCoWork: (id) => meetingHub.isCoWork(id),
   join: (seat) => {
     if (meetingReviewerPlacesUsed(seat.meetingId) > MAX_MEETING_PARTICIPANTS) {
       return `Meeting ${seat.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
@@ -5499,8 +5500,8 @@ const guestDeps: GuestDeps = {
     const paths = roundPaths(folder, round)
     return readFile(name === 'transcript' ? paths.transcript : paths[name], 'utf8').catch(() => null)
   },
-  start: (seat, topic, post, changes) => {
-    try { return { meetingId: meetingHub.start({ tabId: seat.id, title: guestHostTitle(seat), folder: seat.folder }, { topic, post, changes }).id } }
+  start: (seat, topic, post, changes, coWork) => {
+    try { return { meetingId: meetingHub.start({ tabId: seat.id, title: guestHostTitle(seat), folder: seat.folder }, { topic, post, changes, coWork: coWork === true }).id } }
     catch (error) { if (error instanceof MeetingError) return { error: error.message }; throw error }
   },
   post: (seat, kind, text, changes) => {
@@ -7347,6 +7348,7 @@ function meetingReviewerPlacesUsed(meetingId: string): number {
  */
 async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hasChanges: boolean; hostTabId?: string }): Promise<string> {
   const { meetingId } = options
+  if (meetingHub.isCoWork(meetingId)) return 'Invite co-work attendees manually.'
   if (!meetingHub.hold(meetingId)) return 'Hidden reviewers were not started: the meeting already has reviewers.'
   const refuse = (reason: string): string => { meetingHub.release(meetingId); return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".` }
   const resolved = options.hostTabId !== undefined
@@ -8579,10 +8581,12 @@ type NativeDelivery = Awaited<ReturnType<typeof prepareNativeDelivery>>
 async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, request: MeetingRequest, fromPerson: boolean, delivery?: NativeDelivery): Promise<MeetingResponse> {
   const tabId = tab.id
   session.commitSessionBinding()
-  const meeting = meetingHub.start(meetingParty(tabId), { topic: request.topic, post: request.text, changes: request.changes }, meetingReader(tabId).usage)
+  const meeting = meetingHub.start(meetingParty(tabId), {
+    topic: request.topic, post: request.text, changes: request.changes, coWork: request.coWork === true,
+  }, meetingReader(tabId).usage)
   if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
   const binding = session.bindingDiagnostic
-  if (fromPerson && !delivery && !tab.cli && binding.kind === 'bound' && session.sessionBindingReady) {
+  if (fromPerson && !meeting.coWork && !delivery && !tab.cli && binding.kind === 'bound' && session.sessionBindingReady) {
     followUpConfirmations.record(tabId, { meetingId: meeting.id, sessionId: binding.sessionId, profileId: tab.workspaceProfileId, now: Date.now() })
   } else followUpConfirmations.clear(tabId)
   linkTaskContext(tabId,{meetingId:meeting.id})
@@ -8596,7 +8600,9 @@ async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, r
     const reviewers = await startMeetingReviewers({ meetingId: meeting.id, desktopTag: null, folder: null, hasChanges: request.changes !== null, hostTabId: tabId }).catch((error) => `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
     return { ok: true, message: `Meeting ${meeting.id} is open. ${reviewers} ${nextStep('Tell the person the meeting id')}` }
   }
-  return { ok: true, message: `Meeting ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should review it`)}` }
+  const meetingName = meeting.coWork ? 'Co-work meeting' : 'Meeting'
+  const purpose = meeting.coWork ? 'work on it' : 'review it'
+  return { ok: true, message: `${meetingName} ${meeting.id} is open. ${nextStep(`Tell the person to say "join meeting ${meeting.id}" in each session that should ${purpose}`)}` }
 }
 
 /** Wait for the person outside the command queue, then refresh and start inside it. */
@@ -8810,7 +8816,10 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         session.commitSessionBinding()
         joinMeetingFromPrompt(tabId, join, reader.usage)
         const pause = meetingRecipientPause(session)
-        return { ok: true, message: `Joined meeting ${join.id} as a reviewer.${pause ? ` Tell the person this, then end your turn: "${meetingPauseForPerson(pause)}"` : ''}` }
+        const joined = target.coWork
+          ? `Joined co-work meeting ${join.id} as an attendee. Work within the scope your person authorized.`
+          : `Joined meeting ${join.id} as a reviewer.`
+        return { ok: true, message: `${joined}${pause ? ` Tell the person this, then end your turn: "${meetingPauseForPerson(pause)}"` : ''}` }
       }
       case 'start': {
         const session = callerSession
@@ -8823,6 +8832,10 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         const reader = meetingReader(tabId)
         const rejection = reader.startRejection
         if (signal?.aborted) return { ok: false, message: 'The meeting request was cancelled.' }
+        if (request.coWork && (request.reviewers || agreedStart || rejection ||
+          !/^\s*(?:[/$]co-work(?:\s|$)|(?:please\s+)?(?:start|host|open)\s+(?:a\s+)?co-work meeting\b)/i.test(reader.activePersonPrompt ?? ''))) {
+          return { ok: false, message: 'Start co-work from a new request from the person, using the co-work skill and manual invitations.' }
+        }
         if (agreedStart) {
           const binding = session.bindingDiagnostic
           if (binding.kind !== 'bound' || binding.sessionId !== agreedStart.destinationSessionId) return FOLLOW_UP_CONFIRMATION_EXPIRED
@@ -8855,7 +8868,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           const target = readDeliveryTarget(request.text)
           const binding = session.bindingDiagnostic
           const cwd = session.sessionCwd
-          if (!target || !request.reviewers || request.changes !== null || binding.kind !== 'bound' || !session.sessionBindingReady || cwd === null) {
+          if (request.coWork || !target || !request.reviewers || request.changes !== null || binding.kind !== 'bound' || !session.sessionBindingReady || cwd === null) {
             return { ok: false, message: 'Start the delivery meeting with reviewers, a bound plan target, and no attached changes.' }
           }
           delivery = await prepareNativeDelivery(resolve(cwd), currentTab.workspaceProfileId, binding.sessionId, target)
@@ -8927,7 +8940,8 @@ function meetingStatus(partyId: string): string {
   const rounds = view.round > view.maxRounds
     ? `round ${view.round}, ${view.vote ? 'a close vote ' : ''}past the limit of ${view.maxRounds}`
     : `round ${view.round} of at most ${view.maxRounds}`
-  return `Meeting ${view.id}: you are the ${current!.role}; ${rounds}, ${view.stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} reviewer(s). ${meetingWaitingOn(view, partyId)}`
+  const stage = view.coWork && view.stage === 'reviewing' && !view.vote ? (view.discussing ? 'discussion' : 'working') : view.stage
+  return `${view.coWork ? 'Co-work meeting' : 'Meeting'} ${view.id}: you are the ${current!.role}; ${rounds}, ${stage}${view.vote ? ' (vote)' : ''}; ${view.participants.length} ${view.coWork ? 'attendee(s)' : 'reviewer(s)'}. ${meetingWaitingOn(view, partyId)}`
 }
 
 function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<typeof joinRequest>>, usage: MeetingTurnReader['usage']): void {
@@ -12408,7 +12422,9 @@ ipcMain.handle('desktop:meeting-invite', async (event, meetingId: unknown, name:
   const { seat, token } = guestMailbox.invite(meetingId, name, typeof role === 'string' ? role : null)
   await mkdir(guestSeatFolder(guestRoot(), seat.id), { recursive: true })
   const helper = join(guestRoot(), process.platform === 'win32' ? 'meeting-guest.ps1' : 'meeting-guest.sh')
-  const invitation = guestInvitation({ meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true })
+  const invitation = guestInvitation({
+    meetingId, role: seat.role, token, helper: guestHelperCommand(helper), tools: guestMcp.url() !== null, toolsOnly: short === true, coWork: meetingHub.isCoWork(meetingId),
+  })
   clipboard.writeText(invitation)
   return invitation
 })

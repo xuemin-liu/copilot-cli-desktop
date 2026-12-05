@@ -225,7 +225,7 @@ with isolated homes, and a local executable fixture for `agy`.
 ## Bundled skills picker
 
 Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
-`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting` and `deliver-pr`. For each skill it shows what the skill
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work` and `deliver-pr`. For each skill it shows what the skill
 does, an example and the input you add, such as a pull request URL. Choosing one puts the skill's invocation in that
 session's own prompt box: `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
 It is never sent: add your input and press Enter.
@@ -328,6 +328,14 @@ sequence. Its screenshots and results are saved under `test-results/clipboard-mu
 Use `node scripts/electron-side-chat-check.mjs --clipboard-status` to compare the
 first and second copy confirmations' color and terminal-row alignment. Screenshots
 and measurements are saved under `test-results/clipboard-status/`.
+
+## Co-work meetings
+
+Choose **Skills → co-work** in a running session and give it the shared goal. That session hosts the meeting and gives you an ID.
+Use **Add session…**, **Invite outside agent…**, or tell an attendee **"join meeting K7QF"** using the ID you received.
+Give each attendee its own work scope. For example, ask one tab to implement a change in its workspace and another to update tests in a separate worktree.
+
+Attendees report progress and ask each other for specific handoffs in rounds. The host relays requests that come up during discussion in the next round. Each session works within the permissions you gave it. **Transcript** shows decisions and results, and **Stop** ends the meeting.
 
 ## Review meetings
 

@@ -163,7 +163,7 @@ interface Harness {
   corruptHandoff(tabId:string,corrupt?:boolean):void
   followupReadyFor(tabId:string):boolean
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
-    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
@@ -1090,6 +1090,34 @@ test('meeting start reads pending explicit requests after resume and repeated re
   assert.equal(desktop.ok, false)
   assert.match(desktop.message, /Desktop-generated turn/)
   assert.doesNotMatch(desktop.message, /PRIVATE/)
+}))
+
+test('native co-work start requires the person’s request and uses manual invitations', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  const path = join(directory, 'session-state', SOURCE, 'events.jsonl')
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, line('session.start', {}))
+  profile.tabs = [{ title: 'Host', lastSessionId: SOURCE }]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  await harness.restoreSaved()
+  const tabId = (await harness.request('desktop:get-state')).activeTabId!
+  const ask = (content: string, id: string) => appendFile(path, line('user.message', { content, interactionId: id })
+    + line('assistant.turn_start', { turnId: id }) + line('assistant.message', { interactionId: id, content: '', toolRequests: [{ id: 'helper' }] }))
+
+  await ask('Start a meeting to review my plan.', 'review')
+  const unauthorized = await harness.meetingCommand(tabId, 'start', undefined, 'Plan', { coWork: true })
+  assert.equal(unauthorized.ok, false)
+  assert.match(unauthorized.message, /new request from the person/)
+  await ask('/co-work Coordinate the tests', 'cowork')
+  const hidden = await harness.meetingCommand(tabId, 'start', undefined, 'Goal', { coWork: true, reviewers: true })
+  assert.equal(hidden.ok, false)
+  assert.match(hidden.message, /manual invitations/)
+  const started = await harness.meetingCommand(tabId, 'start', undefined, 'Work in each assigned workspace.', { coWork: true })
+  assert.equal(started.ok, true, started.message)
+  assert.match(started.message, /^Co-work meeting/)
+  assert.match(started.message, /each session that should work on it/)
+  assert.match((await harness.meetingCommand(tabId, 'status')).message, /Co-work meeting/)
 }))
 
 test('meeting authorization stays with each session through tab switching and process replacement', async () => fixture(async (harness, directory) => {
