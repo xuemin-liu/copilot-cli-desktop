@@ -350,6 +350,8 @@ interface GitHandoffState {
   amendRepoId: string | null
   /** The commit Amend was turned on for (or brought with the tab): a move carries this one, not whatever HEAD is now. */
   amendHead: { current: string | null }
+  /** True while Amend is the one a move brought: it stays bound to that commit and turns off when HEAD moves on. */
+  amendRestored: { current: boolean }
   setAmendRepoId(update: (current: string | null) => string | null): void
   comments: DiffCommentBuckets
   setComments(update: (current: DiffCommentBuckets) => DiffCommentBuckets): void
@@ -459,6 +461,7 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
       if (repo && repo.headOid === saved.amend.headOid && current.amendRepoId === null) {
         amend = saved.amend
         current.amendHead.current = saved.amend.headOid
+        current.amendRestored.current = true
         current.setAmendRepoId(mine => mine ?? repo.id)
       } else if (repo && repo.headOid !== saved.amend.headOid) current.amendLost(repo.id)
     }
@@ -804,12 +807,13 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   // Amend: whether the box is amending the last commit, and what is known about that commit.
   const [amendRepoId, setAmendRepoId] = useState<string | null>(null)
   const amendHead = useRef<string | null>(null)
+  const amendRestored = useRef(false)
   const [headCommit, setHeadCommit] = useState<{ repoId: string; headOid: string; info: GitHeadCommitView } | null>(null)
   const amendPrefill = useRef(false)
   // Repository selection can leave the prefilled message behind after it exits amend mode.
   const untouchedAmendDrafts = useRef(new Map<string, string>())
   useGitDraftHandoff(profileId, toolTabId, {
-    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendHead, setAmendRepoId, comments, setComments,
+    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendHead, amendRestored, setAmendRepoId, comments, setComments,
     amendLost: lostRepo => updateFeedback(lostRepo, { area: 'commit', error: 'Amend was turned off: the last commit changed while this tab moved.' }),
   })
   // Set when a push finds the branch has no upstream: the person picks the remote and confirms before anything is sent.
@@ -1095,7 +1099,9 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const message = draftOf(messages, messageKey)
   const commitAttempt: CommitAttempt | null = repo && currentStatus ? {
     repoId: repo.id, generation: currentStatus.generation, message,
-    branch: repo.detached ? null : repo.branch, headOid: repo.headOid, amend: amending,
+    branch: repo.detached ? null : repo.branch, amend: amending,
+    // A restored Amend names the commit its draft was written for, so main refuses it if HEAD has moved on.
+    headOid: amending && amendRestored.current ? amendHead.current : repo.headOid,
   } : null
   const requestedCommit = hookApproval?.attempt
   const hooks = requestedCommit && commitAttempt
@@ -1242,6 +1248,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   // Turning Amend on puts the last message in an empty box (so it can be edited); turning it off removes it again if it is untouched.
   const toggleAmend = (on: boolean): void => {
     amendHead.current = on ? repo?.headOid ?? null : null
+    amendRestored.current = false
     setAmendRepoId(on ? repoId : null)
     setHooks(null)
     if (on) amendPrefill.current = message.trim() === ''
@@ -1254,6 +1261,16 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     untouchedAmendDrafts.current.set(repo.relativePath, headCommit.info.message)
     setMessages(current => ({ ...current, [repo.relativePath]: headCommit.info.message }))
   }, [amending, headCommit, repo?.headOid]) // eslint-disable-line react-hooks/exhaustive-deps
+  // A restored Amend whose commit is no longer HEAD (fresh Git data after it was placed) turns off: choose Amend again for the new commit.
+  // This panel's own writes are left alone; a successful commit turns Amend off itself.
+  useEffect(() => {
+    if (!amending || !amendRestored.current || !repo || operation !== null || repo.headOid === amendHead.current) return
+    amendRestored.current = false
+    amendHead.current = null
+    setAmendRepoId(current => current === repo.id ? null : current)
+    setHooks(null)
+    updateFeedback(repo.id, { area: 'commit', error: 'Amend was turned off: the last commit changed while this tab moved.' })
+  }, [amending, repo?.id, repo?.headOid, operation]) // eslint-disable-line react-hooks/exhaustive-deps
   const amendInfo = headCommit && headCommit.repoId === repoId && headCommit.headOid === repo?.headOid ? headCommit.info : null
   const amendState: AmendState | null = repo && repo.headOid !== null ? {
     on: amending,

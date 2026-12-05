@@ -209,6 +209,26 @@ if (!process.versions.electron) {
       gw = await popOut(git.id, 'git fourth')
       await waitFor(async () => (await buttonText(gw.webContents, 'Amend commit')) !== null, 'pop-out keeps Amend on', gw.webContents)
       result.amendAndComments = true
+      // HEAD moves after the panel lists its repositories and before the saved state is applied: Amend turns off, never amending the new commit.
+      let movedHead = false
+      handlers.set('desktop:git-drafts-read', async (...args) => {
+        await until(`document.querySelector('.tool-git-host:not([hidden]) .git-entry')`, 'repositories listed before HEAD moves')
+        if (!movedHead) {
+          movedHead = true
+          execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'moved on'], { cwd: workspace })
+        }
+        return readDrafts(...args)
+      })
+      try {
+        await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+        await closed(gw)
+        await waitFor(async () => (await ui(`[...document.querySelectorAll('.tool-git-host:not([hidden]) .git-feedback')].some(f => f.innerText.includes('Amend was turned off'))`)) === true, 'a HEAD change after listing turns the restored Amend off')
+        await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) === null, 'no Amend commit button once HEAD moved')
+      } finally { handlers.set('desktop:git-drafts-read', readDrafts) }
+      assert.equal(movedHead, true)
+      assert.equal(await ui(`document.querySelector('.tool-git-host:not([hidden]) .git-amend-toggle input')?.checked ?? false`), false)
+      gw = await popOut(git.id, 'git fifth')
+      result.amendHeadMoved = true
       // Closing the tab from the main window closes its window.
       await ui(`window.copilotDesktop.toolsAction(${P}, {type:'close', id:${JSON.stringify(git.id)}})`)
       await closed(gw)
