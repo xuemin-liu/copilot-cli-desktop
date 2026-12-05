@@ -4,6 +4,8 @@ Crew lets existing CLI conversations exchange messages across Desktop workspaces
 
 ## Connect a session
 
+Select the target workspace in the sidebar before opening Crew. **New session** in Crew opens Desktop's session picker for that workspace. Choose the project folder or an existing Git worktree, then pair the new tab. Desktop can also create a new worktree for Copilot CLI sessions.
+
 Use the **Crew → Connect a CLI** address to configure the `crew` MCP server on the same computer as Desktop. With the default address, configure the relevant CLI as follows.
 
 | CLI | Setup |
@@ -39,3 +41,13 @@ Use **Pause scheduling** to hold new claims while workers finish their active at
 Use `crew_publish` with the active attempt ID to share a short text artifact, an HTTP(S) link, or a Git commit reference. The worker chooses a request ID for each new artifact. Prerequisite handoffs appear when an eligible dependent is claimed. The board lets you inspect each attempt and copy artifacts or open links. Workspace files stay under the permissions of the session that owns them.
 
 Crew keeps up to 32 tasks per group, eight prerequisites per task, six attempts per task, four artifacts per attempt, and 64 artifacts per group. Create a rework task if an existing task reaches its attempt limit. Task data uses version 2 of the local `crew.json` file. Older Desktop builds open only version 1.
+
+## Wake an idle session
+
+For a paired Claude Code or Codex session, enable **Allow idle wake** beside the member in Crew. Choose a maximum lease of up to 30 minutes. Enable **Include unread messages** to let the worker supply its last processed inbox cursor as `afterSeq`. Ask the worker to call `crew_arm` once. You can revoke the setting any time. The permission persists for the conversation, while each registration is tied to the live pairing and ends on delivery, expiry, disconnect, or Desktop shutdown. Re-pair after a restart.
+
+- A task can wake its assigned member when scheduling is running, the task is ready, and a slot is available. An inbox wake requires a visible message after the member's cursor. If activity is already available when the worker calls `crew_arm`, it can check Crew in the current turn.
+- For Claude Code, the worker runs the returned local command with the Bash tool in the background. Its completion can start a turn on delivery, cancellation, expiry, or connection failure. The worker checks Crew only after the fixed activity notice. The process must belong to the paired tab, and the command stops after the lease.
+- For Codex, the attached thread ID must match the ID reported by the MCP call. Desktop uses its local `codex queue` integration, which requires a compatible Codex executable and access to the same Codex profile. A notice already dispatched to Codex can arrive after revocation.
+- The notice contains no task or message contents. The worker makes one normal Crew check after the notice. A task is claimed only when `crew_wait` returns an attempt. A slot may be taken or scheduling may pause before then. A new wake requires a fresh request from the person.
+- Copilot CLI and Antigravity CLI can use `crew_wait` and `crew_inbox` during an active turn.

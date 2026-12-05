@@ -30,6 +30,18 @@ if (!process.versions.electron) {
     const agy = join(bin, process.platform === 'win32' ? 'agy.exe' : 'agy')
     if (process.platform === 'win32') await copyFile(process.execPath, agy)
     else await symlink(process.execPath, agy)
+    const claudeSource = `#!/usr/bin/env node
+if (process.argv.includes('--version')) console.log('2.1.0')
+else require('node:repl').start({ prompt: '> ' })`
+    if (process.platform === 'win32') {
+      const pkg = join(bin, 'node_modules', '@anthropic-ai', 'claude-code')
+      await mkdir(pkg, { recursive: true })
+      await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', bin: { claude: 'cli.cjs' } }))
+      await writeFile(join(pkg, 'cli.cjs'), claudeSource)
+      await writeFile(join(bin, 'claude.cmd'), '@node "%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.cjs" %*\r\n')
+    } else {
+      await writeFile(join(bin, 'claude'), claudeSource, { mode: 0o755 })
+    }
     const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
     const env = {
       ...process.env, CREW_CHECK_ROOT: root,
@@ -64,7 +76,7 @@ if (!process.versions.electron) {
     const profiles = folders.map(folder => ({ ...createWorkspaceProfile(folder), defaultResumeMode: 'new' }))
     await writeDesktopConfig(join(userData, 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG, profiles, activeProfileId: profiles[0].id, closeBehavior: 'quit', trayEnabled: false,
-      notifications: false, automaticUpdateChecks: false,
+      notifications: false, automaticUpdateChecks: false, showCliUsage: false,
     })
     await import('../dist/src/main/main.js')
     await app.whenReady()
@@ -75,10 +87,15 @@ if (!process.versions.electron) {
     const agentData = join(process.env.ANTIGRAVITY_GEMINI_DIR, 'antigravity-cli')
     await mkdir(join(agentData, 'conversations'), { recursive: true })
     const openTabs = []
-    for (const profile of profiles) {
-      await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(profile.id)}, 'Crew partner', { cli: 'antigravity' })`)
+    for (const [index, profile] of profiles.entries()) {
+      const cli = index === 0 ? 'claude' : 'antigravity'
+      await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(profile.id)}, 'Crew partner', { cli: ${JSON.stringify(cli)} })`)
       const findTab = async predicate => (await ui('window.copilotDesktop.getState()')).tabs.find(predicate)
-      const tab = await until(() => findTab(tab => tab.cli === 'antigravity' && tab.workspaceProfileId === profile.id && tab.status === 'running'), 'CLI tab')
+      const tab = await until(() => findTab(tab => tab.cli === cli && tab.workspaceProfileId === profile.id && tab.status === 'running'), 'CLI tab')
+      if (cli === 'claude') {
+        openTabs.push(await until(() => findTab(candidate => candidate.id === tab.id && candidate.lastSessionId), 'Claude session available'))
+        continue
+      }
       const id = randomUUID()
       await writeFile(join(agentData, 'conversations', `${id}.db`), '')
       const db = new DatabaseSync(join(agentData, 'conversation_summaries.db'))
@@ -98,25 +115,39 @@ if (!process.versions.electron) {
     const url = await ui('window.copilotDesktop.crew.view(null).then(view => view.url)')
     assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
 
-    async function rpcFromTab(tab, method, params, session) {
+    async function readFromTab(tab, expression, label) {
       const output = join(directory, `response-${randomUUID()}.json`)
-      const options = {
-        method: 'POST', headers: { 'content-type': 'application/json', ...(session ? { 'mcp-session-id': session } : {}) },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      }
       const code = `void (async () => {
         const fs = await import('node:fs/promises');
         const output = ${JSON.stringify(output)};
         try {
-          const response = await fetch(${JSON.stringify(url)}, ${JSON.stringify(options)});
-          await fs.writeFile(output, JSON.stringify({ status: response.status, session: response.headers.get('mcp-session-id'), body: await response.json() }));
+          const result = await (${expression});
+          await fs.writeFile(output, JSON.stringify(result));
         } catch (error) { await fs.writeFile(output, JSON.stringify({ error: String(error) })); }
       })()`.replace(/\n\s*/g, ' ') + '\r'
       await ui(`window.copilotDesktop.writeTab(${JSON.stringify(tab.id)}, ${JSON.stringify(code)})`)
       return until(async () => {
         try { return JSON.parse(await readFile(output, 'utf8')) }
         catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error }
-      }, `response to ${method}`)
+      }, label)
+    }
+
+    function rpcFromTab(tab, method, params, session) {
+      const options = {
+        method: 'POST', headers: { 'content-type': 'application/json', ...(session ? { 'mcp-session-id': session } : {}) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      }
+      return readFromTab(tab, `fetch(${JSON.stringify(url)}, ${JSON.stringify(options)}).then(async response => ({
+        status: response.status, session: response.headers.get('mcp-session-id'), body: await response.json()
+      }))`, `response to ${method}`)
+    }
+
+    function wakeFromChild(tab, command) {
+      const [file, ...args] = command.split(' ').map(arg => arg === "'*'" ? '*' : arg)
+      return readFromTab(tab, `import('node:child_process').then(({ execFile }) =>
+        new Promise((accept, reject) => execFile(${JSON.stringify(file)}, ${JSON.stringify(args)}, (error, stdout) =>
+          error ? reject(error) : accept({ text: stdout })
+        )))`, 'background wake response')
     }
 
     const call = async ({ tab, session }, name, args = {}) => {
@@ -155,6 +186,28 @@ if (!process.versions.electron) {
     const wrongTab = await rpcFromTab(b.tab, 'tools/call', { name: 'crew_list' }, a.session)
     assert.equal(wrongTab.body.result.isError, true)
     assert.match(wrongTab.body.result.content[0].text, /Only the paired CLI tab/)
+    assert.equal((await call(a, 'crew_arm')).status, 'unavailable')
+    assert.equal((await call(b, 'crew_arm')).status, 'unavailable')
+    await ui(`document.querySelector('.crew-wake-controls input').click()`)
+    await until(() => ui(`!!document.querySelector('.crew-wake-controls select')`), 'Claude wake enabled')
+    await ui(`document.querySelectorAll('.crew-wake-controls input')[1].click()`)
+    await until(() => ui(`document.querySelectorAll('.crew-wake-controls input')[1]?.checked`), 'Inbox wakes enabled')
+    const arm = await call(a, 'crew_arm', { afterSeq: 0, seconds: 25 })
+    assert.equal(arm.status, 'armed')
+    const endpoint = arm.command.split(' ').at(-1)
+    const external = await fetch(endpoint, { method: 'POST', signal: AbortSignal.timeout(15_000) })
+    assert.equal(external.status, 403)
+    await external.text()
+    await until(() => ui(`document.querySelector('.crew-wake-status')?.innerText.includes('Waiting for Crew activity')`), 'wake armed')
+    const released = wakeFromChild(a.tab, arm.command)
+    await call(b, 'crew_send', { requestId: 'wake', recipientId: a.identity.id, text: 'Wake this session' })
+    const wake = await released
+    assert.match(wake.text ?? '', /^\[Copilot CLI Desktop\] Crew activity may be available\./, wake.error)
+    await until(() => ui(`document.querySelector('.crew-wake-status')?.innerText.includes('Notice sent')`), 'wake delivered')
+    const { nextCursor: cursor } = await call(a, 'crew_inbox')
+    assert.equal((await call(a, 'crew_arm', { afterSeq: cursor })).status, 'armed')
+    await ui(`document.querySelector('.crew-wake-controls input').click()`)
+    await until(() => ui(`document.querySelector('.crew-wake-status')?.innerText.includes('settings changed')`), 'wake revoked')
     await call(a, 'crew_send', { requestId: 'hello', recipientId: b.identity.id, text: 'Ready for review' })
     assert.equal((await call(b, 'crew_inbox')).messages[0].text, 'Ready for review')
     await until(() => ui(`document.querySelector('.crew-timeline')?.innerText.includes('Ready for review')`), 'direct message in timeline')
@@ -214,8 +267,8 @@ if (!process.versions.electron) {
     await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(b.tab.id)})`)
     await until(() => ui(`document.querySelector('.crew-add select').value === ''
       && document.querySelector('.crew-add button[type="submit"]').disabled`), 'closed tab can no longer be paired')
-    await ui(`document.querySelector('.crew-heading button').click()`)
-    await until(() => ui("!document.querySelector('.crew-dialog[open]')"), 'Crew dialog closed')
-    console.log('Crew pairs tab processes across workspaces, delivers messages, and schedules dependent work with retry and artifact handoff.')
+    await clickButton('.crew-heading button', 'New session')
+    await until(() => ui("!document.querySelector('.crew-dialog[open]') && !!document.querySelector('#new-session-cli')"), 'Crew opens the new session picker')
+    console.log('Crew pairs tab processes, delivers an idle wake to an authorized child, and schedules dependent work across workspaces.')
   }
 }

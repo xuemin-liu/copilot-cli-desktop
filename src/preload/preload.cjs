@@ -216,6 +216,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
     remove: (crewId) => ipcRenderer.invoke('crew:remove', crewId),
     pair: (crewId, tabId, code) => ipcRenderer.invoke('crew:pair', crewId, tabId, code),
     leave: (crewId, memberId) => ipcRenderer.invoke('crew:leave', crewId, memberId),
+    setWake: (crewId, memberId, preference) => ipcRenderer.invoke('crew:set-wake', crewId, memberId, preference),
     saveTask: (crewId, draft) => ipcRenderer.invoke('crew:save-task', crewId, draft),
     updateTasks: (crewId, change) => ipcRenderer.invoke('crew:update-tasks', crewId, change),
   },

@@ -12607,6 +12607,11 @@ ipcMain.handle('crew:leave', (event, crewId: unknown, memberId: unknown) => {
   if (typeof crewId !== 'string' || typeof memberId !== 'string') throw new Error('Select a Crew member.')
   return mcp.leave(crewId, memberId)
 })
+ipcMain.handle('crew:set-wake', (event, crewId: unknown, memberId: unknown, preference: unknown) => {
+  const { mcp } = crewForSender(event)
+  if (typeof crewId !== 'string' || typeof memberId !== 'string') throw new Error('Select a Crew member.')
+  return mcp.setWakePreference(crewId, memberId, preference)
+})
 ipcMain.handle('crew:save-task', (event, crewId: unknown, draft: unknown) => {
   const { store } = crewForSender(event)
   if (typeof crewId !== 'string') throw new Error('Select a Crew.')

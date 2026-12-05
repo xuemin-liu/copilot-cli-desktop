@@ -5,8 +5,9 @@ import { isValidSessionId } from './session-id.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 import {
   assignTask, claimTask, configureTasks, controlTasks, deleteDraft, finishTask, isTaskBoard, latestAttempt, newTaskBoard,
-  nextTaskDeadline, publishArtifact, reconcileTasks, removeTaskMember, saveTask, taskViews, type CrewTaskBoard, type CrewTaskView,
+  nextTaskDeadline, publishArtifact, reconcileTasks, removeTaskMember, saveTask, taskViews, taskWakeSlots, type CrewTaskBoard, type CrewTaskView,
 } from './crew-task-graph.js'
+import type { CrewWakeOutcome } from './crew-wake.js'
 
 const MAX_CREWS = 12
 const MAX_MEMBERS = 32
@@ -32,7 +33,17 @@ export interface CrewTab {
 export interface CrewMember extends Omit<CrewTab, 'tabId'> {
   id: string
   joinedAfter: number
+  idleWake?: CrewWakePreference
 }
+
+export const MAX_WAKE_MINUTES = 30
+
+export interface CrewWakePreference {
+  minutes: number
+  inbox: boolean
+}
+
+export const supportsCrewWake = (provider: SessionCli): boolean => provider === 'claude' || provider === 'codex'
 
 export interface CrewSummary {
   id: string
@@ -85,7 +96,7 @@ export interface CrewDesktopView {
   tabs: CrewTab[]
   selected: {
     id: string
-    members: Array<CrewMember & { connected: boolean; waiting: boolean }>
+    members: Array<CrewMember & { connected: boolean; waiting: boolean; wake: CrewWakeOutcome | null }>
     timeline: CrewMessage[]
     board: Omit<CrewTaskBoard, 'tasks'> & { tasks: CrewTaskView[] }
   } | null
@@ -113,11 +124,15 @@ function identifier(value: unknown): value is string {
   return typeof value === 'string' && isValidSessionId(value)
 }
 
+function validWakePreference(value: unknown): value is CrewWakePreference {
+  return object(value) && cursor(value.minutes) && value.minutes >= 1 && value.minutes <= MAX_WAKE_MINUTES && typeof value.inbox === 'boolean'
+}
+
 function validMember(value: unknown): value is CrewMember {
   return object(value) && identifier(value.id) && text(value.workspaceId, 120) && identifier(value.sessionId)
     && SESSION_CLIS.some(provider => provider === value.provider)
     && text(value.workspace, MAX_LABEL) && text(value.title, MAX_LABEL) && (value.model === null || text(value.model, MAX_LABEL))
-    && cursor(value.joinedAfter)
+    && cursor(value.joinedAfter) && (value.idleWake === undefined || validWakePreference(value.idleWake))
 }
 
 function namedMember(value: unknown): boolean {
@@ -183,7 +198,30 @@ function findMember(crew: StoredCrew, id: string): CrewMember {
 }
 
 const publicMember = ({ id, title, workspace, provider, model }: CrewMember) => ({ id, title, workspace, provider, model })
-type Mutation<T> = { value: T; changed?: false; committed?: () => void }
+type WakeChange = { kind: 'task' | 'inbox'; crewIds: readonly string[] }
+type Mutation<T> = { value: T; changed?: false; committed?: () => void; wake?: WakeChange }
+
+function inboxStart(crew: StoredCrew, member: CrewMember, after: unknown, limit: unknown = MAX_PAGE): number {
+  if (!cursor(after) || after > crew.lastSequence || !cursor(limit) || limit < 1 || limit > MAX_PAGE) {
+    throw new Error(`Use an afterSeq cursor from this Crew and a limit from 1 to ${MAX_PAGE}.`)
+  }
+  return Math.max(after, member.joinedAfter)
+}
+
+function visibleMessage(message: CrewMessage, memberId: string, start: number): boolean {
+  return message.sequence > start && (message.recipient === null || message.recipient.id === memberId)
+}
+
+function wakeAvailability(crew: StoredCrew, member: CrewMember, after: unknown) {
+  const start = after === undefined ? undefined : inboxStart(crew, member, after)
+  return {
+    slots: taskWakeSlots(crew.board, member.id, crewMemberIds(crew)),
+    inbox: start !== undefined && crew.history.some(message => message.sender.id !== member.id && visibleMessage(message, member.id, start)),
+    afterSeq: typeof after === 'number' ? after : undefined,
+  }
+}
+
+type WakeObserver = (change: WakeChange, read: (identity: CrewIdentity, after: number | undefined) => ReturnType<typeof wakeAvailability> | null) => void
 
 /** The Desktop owns one writer. Mutations only become visible after the atomic file replacement. */
 export class CrewStore {
@@ -195,6 +233,7 @@ export class CrewStore {
   private closed = false
   private revision = 0
   private readonly taskWaiters = new Set<() => void>()
+  private wakeObserver: WakeObserver | undefined
 
   constructor(private readonly filename: string, private readonly now = Date.now) {}
 
@@ -212,12 +251,17 @@ export class CrewStore {
   private mutate<T>(change: (state: CrewFile) => Mutation<T>): Promise<T> {
     const operation = this.writes.then(async () => {
       const state = structuredClone(await this.load())
-      const { value, changed, committed } = change(state)
+      const { value, changed, committed, wake } = change(state)
       if (changed !== false) {
         try { await writeFileAtomic(this.filename, JSON.stringify(state)) }
         catch (error) { throw new Error('Crew data could not be saved. Try again.', { cause: error }) }
         this.loaded = Promise.resolve(state)
         committed?.()
+        if (wake) this.wakeObserver?.(wake, (identity, after) => {
+          const crew = state.crews.find(candidate => candidate.id === identity.crewId)
+          const member = crew?.members.find(candidate => candidate.id === identity.memberId)
+          return crew && member ? wakeAvailability(crew, member, after) : null
+        })
       }
       return value
     })
@@ -226,6 +270,30 @@ export class CrewStore {
   }
 
   async flush(): Promise<void> { await this.writes }
+
+  observeWake(observer?: WakeObserver): void { this.wakeObserver = observer }
+
+  async withWakeAvailability<T>(identity: CrewIdentity, after: unknown,
+    use: (member: CrewMember, availability: ReturnType<typeof wakeAvailability>) => T): Promise<T> {
+    await this.readTaskState()
+    return this.mutate(state => {
+      const crew = findCrew(state, identity.crewId)
+      const member = findMember(crew, identity.memberId)
+      return { value: use(member, wakeAvailability(crew, member, after)), changed: false }
+    })
+  }
+
+  setWakePreference(identity: CrewIdentity, preference: unknown): Promise<void> {
+    return this.mutate(state => {
+      const member = findMember(findCrew(state, identity.crewId), identity.memberId)
+      if (preference === null) delete member.idleWake
+      else {
+        if (!supportsCrewWake(member.provider) || !validWakePreference(preference)) throw new Error('Choose a supported session and a wake lease from 1 to 30 minutes.')
+        member.idleWake = { minutes: preference.minutes, inbox: preference.inbox }
+      }
+      return { value: undefined }
+    })
+  }
 
   async close(): Promise<void> {
     this.closed = true
@@ -245,12 +313,12 @@ export class CrewStore {
 
   private async reconcileBoards(restart: boolean): Promise<void> {
     await this.mutate(state => {
-      let changed = false
+      const crewIds: string[] = []
       const now = this.now()
       for (const crew of state.crews) {
-        if (reconcileTasks(crew.board, now, restart)) changed = true
+        if (reconcileTasks(crew.board, now, restart)) crewIds.push(crew.id)
       }
-      if (changed) return { value: undefined, committed: () => { this.notifyTaskChange(); this.scheduleDeadline(state) } }
+      if (crewIds.length) return { value: undefined, wake: { kind: 'task', crewIds }, committed: () => { this.notifyTaskChange(); this.scheduleDeadline(state) } }
       this.scheduleDeadline(state)
       return { value: undefined, changed: false }
     })
@@ -310,15 +378,16 @@ export class CrewStore {
       const expired = reconcileTasks(crew.board, now, false)
       const recovered = expired ? structuredClone(crew.board) : null
       const committed = (): void => { this.notifyTaskChange(); this.scheduleDeadline(state) }
+      const wake = { kind: 'task', crewIds: [crewId] } as const
       try {
         const result = change(crew, now)
         const value = { value: result.value }
-        return result.changed === false && !expired ? { value, changed: false } : { value, committed }
+        return result.changed === false && !expired ? { value, changed: false } : { value, committed, wake }
       } catch (error) {
         // Persist expiry even when the caller tried to use the newly interrupted attempt.
         if (!recovered) throw error
         crew.board = recovered
-        return { value: { error }, committed }
+        return { value: { error }, committed, wake }
       }
     })
     if ('error' in outcome) throw outcome.error
@@ -449,7 +518,8 @@ export class CrewStore {
       findMember(crew, memberId)
       crew.members = crew.members.filter(member => member.id !== memberId)
       const changed = removeTaskMember(crew.board, memberId, this.now())
-      return changed ? { value: undefined, committed: () => { this.notifyTaskChange(); this.scheduleDeadline(state) } } : { value: undefined }
+      return changed ? { value: undefined, wake: { kind: 'task', crewIds: [crewId] },
+        committed: () => { this.notifyTaskChange(); this.scheduleDeadline(state) } } : { value: undefined }
     })
     this.recentSends.delete(memberId)
   }
@@ -471,13 +541,10 @@ export class CrewStore {
   async inbox(identity: CrewIdentity, after: unknown = 0, limit: unknown = MAX_PAGE): Promise<CrewInboxPage> {
     const crew = findCrew(await this.load(), identity.crewId)
     const member = findMember(crew, identity.memberId)
-    if (!cursor(after) || after > crew.lastSequence || !cursor(limit) || limit < 1 || limit > MAX_PAGE) {
-      throw new Error(`Use an afterSeq cursor from this Crew and a limit from 1 to ${MAX_PAGE}.`)
-    }
-    const start = Math.max(after, member.joinedAfter)
+    const start = inboxStart(crew, member, after, limit)
     const earliest = crew.history[0]?.sequence ?? crew.lastSequence + 1
-    const visible = crew.history.filter(message => message.sequence > start && (message.recipient === null || message.recipient.id === member.id))
-    const page = visible.slice(0, limit)
+    const visible = crew.history.filter(message => visibleMessage(message, member.id, start))
+    const page = visible.slice(0, Number(limit))
     const hasMore = visible.length > page.length
     return {
       messages: page.map(publicMessage),
@@ -513,7 +580,8 @@ export class CrewStore {
       }
       crew.history.push(message)
       if (crew.history.length > MAX_HISTORY) crew.history.shift()
-      return { value: publicMessage(message), committed: () => { this.recentSends.set(sender.id, [...recent, now]) } }
+      return { value: publicMessage(message), wake: { kind: 'inbox', crewIds: [crew.id] },
+        committed: () => { this.recentSends.set(sender.id, [...recent, now]) } }
     })
   }
 }

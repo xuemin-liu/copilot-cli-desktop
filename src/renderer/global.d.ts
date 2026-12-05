@@ -211,6 +211,7 @@ export interface CopilotDesktopBridge {
     remove(crewId: string): Promise<void>
     pair(crewId: string, tabId: string, code: string): Promise<void>
     leave(crewId: string, memberId: string): Promise<void>
+    setWake(crewId: string, memberId: string, preference: import('../main/crew.js').CrewWakePreference | null): Promise<void>
     saveTask(crewId: string, draft: { id?: string; title: string; instructions: string; assigneeId: string | null; prerequisites: string[] }): Promise<string>
     updateTasks(crewId: string, change: {
       action: 'start' | 'pause' | 'cancel' | 'stop' | 'retry' | 'delete' | 'assign' | 'configure'
