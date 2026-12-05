@@ -1852,6 +1852,10 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .git-hooks p { margin: 0 0 6px; overflow-wrap: anywhere; }
 .git-hooks-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .git-hooks-actions .primary-button { min-height: 28px; font-size: 12px; padding: 0 12px; }
+.git-selected-confirm { padding: 8px 10px; border: 1px solid #3b4656; border-radius: 6px; }
+.git-selected-confirm p { margin: 0; }
+.git-selected-confirm ul { max-height: 140px; overflow: auto; padding-inline-start: 22px; overflow-wrap: anywhere; }
+.git-message-warning { color: #e6bd83; }
 
 .session-meeting-chip { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 8px; background: #1f3b4d; color: #bfe3ff; font-size: 10px; font-weight: 500; white-space: nowrap; vertical-align: middle; }
 .session-meeting-chip.session-meeting-paused { background: #4d3a1f; color: #ffdcae; }

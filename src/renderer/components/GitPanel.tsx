@@ -89,7 +89,7 @@ type Tab = 'changes' | 'turns' | 'history' | 'branches'
 interface Selection { repoId: string; path: string; staged: boolean }
 interface RepoError { repoId: string; message: string }
 type FeedbackArea = 'sync' | 'files' | 'commit' | 'branch' | 'worktree' | 'diff' | 'trust'
-interface RepoFeedback { area: FeedbackArea; notice?: string; error?: string; output?: string }
+interface RepoFeedback { area: FeedbackArea; notice?: string; error?: string; warning?: string | undefined; output?: string }
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'discard' | 'worktree' | GitSyncKind
 interface CommitAttempt {
   repoId: string
@@ -98,8 +98,15 @@ interface CommitAttempt {
   branch: string | null
   headOid: string | null
   amend: boolean
+  entryIds?: readonly string[]
 }
 interface HookApproval { attempt: CommitAttempt; names: string[]; hash: string }
+
+function sameCommitAttempt(a: CommitAttempt | null | undefined, b: CommitAttempt | null): boolean {
+  return Boolean(a && b && a.repoId === b.repoId && a.generation === b.generation && a.message === b.message
+    && a.amend === b.amend && a.branch === b.branch && a.headOid === b.headOid
+    && a.entryIds?.length === b.entryIds?.length && (!a.entryIds || a.entryIds.every((id, index) => id === b.entryIds?.[index])))
+}
 
 const writeArea: Record<WriteKind, FeedbackArea> = {
   fetch: 'sync', pull: 'sync', push: 'sync', stage: 'files', unstage: 'files', discard: 'files',
@@ -110,6 +117,7 @@ function GitFeedback({ feedback }: { feedback: RepoFeedback }): JSX.Element {
   return <div className="git-feedback" data-area={feedback.area}>
     {feedback.error && <p className="git-message git-message-error" role="alert">{feedback.error}</p>}
     {feedback.notice && <p className="git-message git-message-info" role="status">{feedback.notice}</p>}
+    {feedback.warning && <p className="git-message git-message-warning" role="alert">{feedback.warning}</p>}
     {feedback.output && <GitOutput text={feedback.output} />}
   </div>
 }
@@ -805,6 +813,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const operationRepo = useRef<string | null>(null)
   const [progress, setProgress] = useState('')
   const [hookApproval, setHooks] = useState<HookApproval | null>(null)
+  const [selectedCommitConfirmation, setSelectedCommitConfirmation] = useState<CommitAttempt | null>(null)
   // Branches: the list for the selected repository, a draft per repository, and a counter that reloads the list after a change.
   const [branches, setBranches] = useState<{
     repoId: string; headOid: string | null; branch: string | null; reload: number; items: GitBranchView[] | null; error: string | null
@@ -1119,12 +1128,6 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     // A restored Amend names the commit and branch its draft was written for, so main refuses it if either has moved on.
     ...(amending && amendRestored.current && amendTarget.current ? amendTarget.current : { branch: branchOf(repo), headOid: repo.headOid }),
   } : null
-  const requestedCommit = hookApproval?.attempt
-  const hooks = requestedCommit && commitAttempt
-    && requestedCommit.repoId === commitAttempt.repoId
-    && requestedCommit.generation === commitAttempt.generation && requestedCommit.generation === repo?.generation
-    && requestedCommit.message === commitAttempt.message && requestedCommit.amend === commitAttempt.amend
-    && requestedCommit.branch === commitAttempt.branch && requestedCommit.headOid === commitAttempt.headOid ? hookApproval : null
   const setMessage = (value: string): void => {
     if (value !== message) setHooks(null)
     if (value.trim() !== untouchedAmendDrafts.current.get(messageKey)?.trim()) untouchedAmendDrafts.current.delete(messageKey)
@@ -1177,11 +1180,12 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
       }
       const output = readableOutput(result.output).trimEnd()
       if (result.ok) {
-        updateFeedback(owner.id, { area, notice: result.message, output })
+        updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
         if (kind === 'commit') {
           untouchedAmendDrafts.current.delete(owner.key)
-          setMessages(current => ({ ...current, [owner.key]: '' }))
+          setMessages(current => options.attempt?.entryIds && current[owner.key] !== options.attempt.message
+            ? current : { ...current, [owner.key]: '' })
           setAmendRepoId(current => current === owner.id ? null : current)
         }
         if (kind === 'worktree') setBranchReload(count => count + 1)
@@ -1246,12 +1250,17 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     runWrite('discard', { id: repo.id, key: repo.relativePath }, () => window.copilotDesktop.gitDiscard(profileId, repo.id, ids, generation))
   }
 
-  const commit = (approval: HookApproval | null): void => {
-    const attempt = approval?.attempt ?? commitAttempt
+  const commit = (approval: HookApproval | null, selected?: CommitAttempt): void => {
+    const attempt = approval?.attempt ?? selected ?? commitAttempt
     if (!repo || !attempt || attempt.repoId !== repo.id || (approval && approval !== hooks)) return
     const { repoId, generation, branch, headOid, message } = attempt
     const hash = approval?.hash ?? null
     const owner = { id: repoId, key: repo.relativePath }
+    setSelectedCommitConfirmation(null)
+    if (attempt.entryIds) {
+      runWrite('commit', owner, () => window.copilotDesktop.gitCommitSelected(profileId, repoId, attempt.entryIds!, message, generation, hash, { branch, headOid }), { attempt })
+      return
+    }
     if (attempt.amend) {
       if (headOid === null) return
       runWrite('commit', owner, () => window.copilotDesktop.gitAmend(profileId, repoId, message, generation, hash, { branch, headOid }), { attempt })
@@ -1307,7 +1316,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
         <GitOutput text={progress} live />
       </div>
     }
-    return feedback?.area === area && (feedback.notice || feedback.error || feedback.output)
+    return feedback?.area === area && (feedback.notice || feedback.error || feedback.warning || feedback.output)
       ? <GitFeedback key={repoId} feedback={feedback} /> : null
   }
 
@@ -1331,6 +1340,19 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     setMarks(null)
   }
   const markedNow = marks ? markedEntries(marks, marks.side, sideEntries(marks.side)) : []
+  const stagedSelection = marks?.side === 'staged' && markedNow.length > 0 ? markedNow
+    : selection?.staged && selection.repoId === repoId ? stagedFiles.filter(entry => entry.path === selection.path) : []
+  const selectedCommitAttempt: CommitAttempt | null = commitAttempt && !amending && stagedSelection.length > 0
+    ? { ...commitAttempt, entryIds: stagedSelection.map(entry => entry.id) } : null
+  const requestedCommit = hookApproval?.attempt
+  const hooks = requestedCommit?.generation === repo?.generation && sameCommitAttempt(requestedCommit, requestedCommit?.entryIds ? selectedCommitAttempt : commitAttempt)
+    ? hookApproval : null
+  const selectedCommitConfirmedContext = selectedCommitConfirmation?.generation === repo?.generation
+    && sameCommitAttempt(selectedCommitConfirmation, selectedCommitAttempt)
+  useEffect(() => {
+    if (selectedCommitConfirmation && !selectedCommitConfirmedContext) setSelectedCommitConfirmation(null)
+    if (hookApproval?.attempt.entryIds && !hooks) setHooks(null)
+  }, [selectedCommitConfirmation, selectedCommitConfirmedContext, hookApproval, hooks])
   const several = markedNow.length > 1 ? markedNow : []
   const markedPaths = new Set(markedNow.map(entry => entry.path))
   const groupMarks = (side: MarkSide): ReadonlySet<string> | null => marks?.side === side ? markedPaths : null
@@ -1547,6 +1569,15 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                       canDraft={canInsert && currentStatus.staged.length > 0 && !working}
                       draftTitle={canInsert ? 'Put a prompt in the session asking Copilot to write a commit message for the staged files' : noPromptTarget}
                       onDraft={draftMessage} onCommit={() => commit(null)} onCancel={cancelWrite}
+                      selected={stagedSelection.length === 0 ? undefined : {
+                        paths: stagedSelection.map(entry => entry.originalPath ? `${entry.originalPath} → ${entry.path}` : entry.path),
+                        confirming: selectedCommitConfirmedContext,
+                        onRequest: () => setSelectedCommitConfirmation(selectedCommitAttempt),
+                        onConfirm: () => {
+                          if (selectedCommitConfirmedContext && selectedCommitConfirmation) commit(null, selectedCommitConfirmation)
+                        },
+                        onCancel: () => setSelectedCommitConfirmation(null),
+                      }}
                       hooks={hooks?.names ?? null} onApproveHooks={() => { if (hooks) commit(hooks) }} onDismissHooks={() => setHooks(null)}
                       amend={amendState} onToggleAmend={toggleAmend} lockedReason={lockedReason} />
                   )}

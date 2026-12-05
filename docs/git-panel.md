@@ -40,6 +40,10 @@ Git shows the latest operation result for each repository beside the controls th
   file it does not apply to (the bar then says **Discard 2**, for example).
 - **Commit** takes the message you type (Ctrl+Enter also commits) and records exactly that text, whatever it contains. It is
   refused, with a reason, when nothing is staged, the message is empty or conflicts are unresolved.
+- **Commit selected staged files…** confirms the paths selected in **Staged** and creates a local commit with their staged
+  versions and the message in the box. Other staged versions and unstaged edits stay available. Approved hooks can make
+  their usual edits. If the commit lands and Desktop cannot safely synchronize the index afterward, it shows the commit
+  and asks you to review the staged files.
 - Git has to know who you are. If `user.name` or `user.email` is missing the panel says so and shows the two commands to run;
   it never changes your Git configuration.
 - **Hooks.** A commit runs the repository's own hook files (`pre-commit`, `commit-msg`, and the few others a commit can
