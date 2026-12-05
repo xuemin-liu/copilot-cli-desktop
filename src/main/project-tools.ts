@@ -701,7 +701,8 @@ export class ProjectToolService {
   /** Watch a File tab's file while its panel shows it; `path` null stops watching. */
   watchFile(profileId: string, id: string, path: string | null, senderId?: number): void {
     // Only the renderer that shows the tab now changes its watch: a late start or stop from the window it left is ignored.
-    if (senderId !== undefined && this.projects.get(profileId)?.tabs.some(tab => tab.id === id) && !this.rendersTab(profileId, id, senderId)) return
+    // A pair this workspace does not have is ignored too: the tab's own close or removal already stopped its watch.
+    if (senderId !== undefined && (!this.projects.get(profileId)?.tabs.some(tab => tab.id === id) || !this.rendersTab(profileId, id, senderId))) return
     if (path === null || this.stopping) { this.fileWatchers.unwatch(id); return }
     this.fileTab(profileId, id)
     this.fileWatchers.watch(id, path)
@@ -1069,7 +1070,8 @@ export class ProjectToolService {
       }
       for (const tab of [...project.tabs].filter(tab => tab.ownerId === owner)) {
         // The session's tab windows close with it; a kept tab is docked again for when the session comes back.
-        if (this.detachedTool(tab)) { this.options.windows?.close(tab.id); delete tab.detached; this.fileWatchers.unwatch(tab.id) }
+        if (this.detachedTool(tab)) { this.options.windows?.close(tab.id); delete tab.detached }
+        this.fileWatchers.unwatch(tab.id)
         this.closeSplit(profileId, tab.id)
         this.closeTerminal(profileId, tab.id)
         if (!unload || tab.kind === 'new' || tab.terminal?.temporary) {

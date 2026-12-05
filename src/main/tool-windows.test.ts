@@ -147,6 +147,8 @@ test('a Git handoff is kept whole, by repository path, or refused whole', () => 
   assert.equal(validGitHandoff({ ...handoff(), amend: { repo: '', headOid: 'HEAD~1' } }), null, 'the amend target is a commit id')
   assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], items: [['k', { ...comment, side: 'both' }]] }] }), null)
   assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], diffText: 'd'.repeat(GIT_HANDOFF_LIMITS.diffText + 1) }] }), null)
+  const longLine = { ...comment, quote: '+' + 'y'.repeat(110_000) }
+  assert.ok(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], items: [['k', longLine]] }] }), 'a short comment on a long diff line moves')
   assert.equal(validGitHandoff({ messages: {} }), null)
   assert.equal(validGitHandoff(['a']), null)
   assert.equal(validGitHandoff(null), null)
@@ -158,13 +160,15 @@ test('a Git handoff is kept whole, by repository path, or refused whole', () => 
 test('a Git panel hands off its amend target and comments by repository path, not by its own repo ids', () => {
   const repos = [{ id: 'repo-7', relativePath: 'app', headOid: HEAD }, { id: 'repo-8', relativePath: 'lib', headOid: null }] as unknown as GitRepoSummary[]
   const bucket = (repoId: string, diffText: string | null): DiffCommentBucket => ({ repoId, path: 'a.ts', staged: true, diffText, items: new Map([['k', comment]]), pending: [], unanchored: [] })
-  const out = gitHandoffOf({ repos, messages: { app: 'fix' }, untouched: new Map([['app', 'fix']]), amendRepoId: 'repo-7',
+  // Amend was turned on for commit B; HEAD has since moved to A. The move carries B, so the destination turns Amend off.
+  const chosen = 'b'.repeat(40)
+  const out = gitHandoffOf({ repos, messages: { app: 'fix' }, untouched: new Map([['app', 'fix']]), amendRepoId: 'repo-7', amendHead: { current: chosen },
     comments: new Map([['1', bucket('repo-7', 'd'.repeat(GIT_HANDOFF_LIMITS.diffText + 1))], ['2', bucket('repo-gone', '+x')]]) })
-  assert.deepEqual(out.amend, { repo: 'app', headOid: HEAD })
+  assert.deepEqual(out.amend, { repo: 'app', headOid: chosen }, 'the commit Amend was turned on for, not the current HEAD')
   assert.deepEqual(out.untouched, { app: 'fix' })
   assert.equal(out.comments.length, 1, 'a bucket of a repository no longer listed is not sent')
   assert.equal(out.comments[0]!.repo, 'app')
   assert.equal(out.comments[0]!.diffText, null, 'a diff too large to carry leaves only the comments')
   assert.ok(validGitHandoff(out))
-  assert.equal(gitHandoffOf({ repos, messages: {}, untouched: new Map(), amendRepoId: 'repo-8', comments: new Map() }).amend, null, 'no commit, no amend')
+  assert.equal(gitHandoffOf({ repos, messages: {}, untouched: new Map(), amendRepoId: 'repo-8', amendHead: { current: null }, comments: new Map() }).amend, null, 'no commit, no amend')
 })

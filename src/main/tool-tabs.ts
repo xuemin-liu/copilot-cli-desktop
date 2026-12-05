@@ -63,7 +63,8 @@ export function validGitHandoff(value: unknown): GitHandoff | null {
     if (!item || typeof item !== 'object' || Array.isArray(item) || ++comments > L.comments) return null
     const c = item as Record<string, unknown>
     if ((c.side !== 'new' && c.side !== 'old') || !(c.line === null || Number.isSafeInteger(c.line)) || typeof c.redacted !== 'boolean'
-      || !Number.isSafeInteger(c.index) || !text(c.quote) || !text(c.text)) return null
+      // The quote is the whole diff line (it re-anchors the comment), so it is bounded like the diff, not like a message.
+      || !Number.isSafeInteger(c.index) || !text(c.quote, L.diffText) || !text(c.text)) return null
     return { side: c.side, line: c.line as number | null, quote: c.quote, redacted: c.redacted, index: c.index as number, text: c.text }
   }
   const list = (item: unknown): GitHandoffComment[] | null => {

@@ -348,6 +348,8 @@ interface GitHandoffState {
   setMessages(update: (current: Record<string, string>) => Record<string, string>): void
   untouched: Map<string, string>
   amendRepoId: string | null
+  /** The commit Amend was turned on for (or brought with the tab): a move carries this one, not whatever HEAD is now. */
+  amendHead: { current: string | null }
   setAmendRepoId(update: (current: string | null) => string | null): void
   comments: DiffCommentBuckets
   setComments(update: (current: DiffCommentBuckets) => DiffCommentBuckets): void
@@ -357,7 +359,7 @@ interface GitHandoffState {
 const handoffBucketKey = (bucket: { repo: string; staged: boolean; path: string }): string => `${bucket.repo}\0${bucket.staged ? 's' : 'w'}\0${bucket.path}`
 
 /** This panel's Git state as a handoff: everything keyed by repository path, since the next panel has its own repo ids. */
-export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'comments'>): GitHandoff {
+export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' | 'untouched' | 'amendRepoId' | 'amendHead' | 'comments'>): GitHandoff {
   const pathOf = (id: string): string | undefined => state.repos?.find(repo => repo.id === id)?.relativePath
   const amendRepo = state.amendRepoId ? state.repos?.find(repo => repo.id === state.amendRepoId) : undefined
   const comments: GitHandoffBucket[] = []
@@ -374,7 +376,7 @@ export function gitHandoffOf(state: Pick<GitHandoffState, 'repos' | 'messages' |
   return {
     messages: { ...state.messages },
     untouched: Object.fromEntries(state.untouched),
-    amend: amendRepo?.headOid ? { repo: amendRepo.relativePath, headOid: amendRepo.headOid } : null,
+    amend: amendRepo && state.amendHead.current ? { repo: amendRepo.relativePath, headOid: state.amendHead.current } : null,
     comments,
   }
 }
@@ -394,18 +396,27 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
   const unplaced = useRef<GitHandoff | null>(null)
   // Saved messages merged into state but not rendered yet: a send meanwhile includes them, so it never drops them.
   const unrendered = useRef<Record<string, string> | null>(null)
+  // The amend target and comments placed in state but not rendered yet, carried the same way until a render shows them.
+  const placing = useRef<{ at: number; amend: GitHandoff['amend']; comments: GitHandoffBucket[] } | null>(null)
+  const renders = useRef(0)
+  renders.current++
+  // Bumped when the saved state arrives, so it is placed whether the repositories were listed before or after.
+  const [arrived, setArrived] = useState(0)
   const push = useCallback(async (): Promise<void> => {
     if (!toolTabId || !loaded.current) return
     // A failed read rejects here: what main keeps is not replaced by a panel that never saw it.
     await loaded.current
-    const own = gitHandoffOf(latest.current), carried = unplaced.current
+    const own = gitHandoffOf(latest.current)
     if (unrendered.current) own.messages = { ...unrendered.current, ...own.messages }
-    const handoff = carried ? {
-      ...own,
-      untouched: { ...carried.untouched, ...own.untouched },
-      amend: own.amend ?? carried.amend,
-      comments: [...own.comments, ...carried.comments.filter(bucket => !own.comments.some(mine => handoffBucketKey(mine) === handoffBucketKey(bucket)))],
-    } : own
+    const carry = (handoff: GitHandoff, carried: Pick<GitHandoff, 'amend' | 'comments'> & { untouched?: Record<string, string> }): GitHandoff => ({
+      ...handoff,
+      untouched: { ...carried.untouched, ...handoff.untouched },
+      amend: handoff.amend ?? carried.amend,
+      comments: [...handoff.comments, ...carried.comments.filter(bucket => !handoff.comments.some(mine => handoffBucketKey(mine) === handoffBucketKey(bucket)))],
+    })
+    let handoff = own
+    if (placing.current) handoff = carry(handoff, placing.current)
+    if (unplaced.current) handoff = carry(handoff, unplaced.current)
     await window.copilotDesktop.gitDrafts(profileId, toolTabId, handoff)
   }, [profileId, toolTabId])
   useEffect(() => {
@@ -416,10 +427,16 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
       unrendered.current = saved.messages
       latest.current.setMessages(current => ({ ...saved.messages, ...current }))
       unplaced.current = saved
+      setArrived(count => count + 1)
     })
     const first = read()
-    // Not an unhandled rejection; the next send tries the read again, and fails (unacknowledged) if it still cannot.
-    first.catch(() => { if (live && loaded.current === first) loaded.current = read() })
+    // A failed read is tried once more; a send waits on it and fails (unacknowledged) if it still cannot read.
+    first.catch(() => {
+      if (!live || loaded.current !== first) return
+      const retry = read()
+      retry.catch(() => undefined)
+      loaded.current = retry
+    })
     loaded.current = first
     return () => { live = false }
   }, [profileId, toolTabId])
@@ -427,7 +444,7 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
   useEffect(() => {
     if (unrendered.current && Object.keys(unrendered.current).every(path => path in state.messages)) unrendered.current = null
   }, [state.messages])
-  // Place the amend target and comments once the repositories they name are listed.
+  // Place the amend target and comments once both the saved state and the repositories they name are here, in either order.
   const repos = state.repos
   useEffect(() => {
     const saved = unplaced.current
@@ -436,12 +453,18 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
     const byPath = new Map(repos.map(repo => [repo.relativePath, repo]))
     const current = latest.current
     for (const [path, text] of Object.entries(saved.untouched)) if (!current.untouched.has(path)) current.untouched.set(path, text)
+    let amend: GitHandoff['amend'] = null
     if (saved.amend) {
       const repo = byPath.get(saved.amend.repo)
-      if (repo && repo.headOid === saved.amend.headOid) current.setAmendRepoId(mine => mine ?? repo.id)
-      else if (repo) current.amendLost(repo.id)
+      if (repo && repo.headOid === saved.amend.headOid && current.amendRepoId === null) {
+        amend = saved.amend
+        current.amendHead.current = saved.amend.headOid
+        current.setAmendRepoId(mine => mine ?? repo.id)
+      } else if (repo && repo.headOid !== saved.amend.headOid) current.amendLost(repo.id)
     }
-    if (saved.comments.length > 0) current.setComments(buckets => {
+    const comments = saved.comments.filter(bucket => byPath.has(bucket.repo))
+    placing.current = { at: renders.current, amend, comments }
+    if (comments.length > 0) current.setComments(buckets => {
       const next = new Map(buckets)
       for (const bucket of saved.comments) {
         const repo = byPath.get(bucket.repo)
@@ -452,7 +475,9 @@ function useGitDraftHandoff(profileId: string, toolTabId: string | undefined, st
       }
       return next
     })
-  }, [repos])
+  }, [repos, arrived])
+  // A render after the placement shows it: the panel's own state carries it from then on.
+  useEffect(() => { if (placing.current && renders.current > placing.current.at) placing.current = null })
   useEffect(() => {
     if (!toolTabId) return
     const timer = setTimeout(() => { void push().catch(() => undefined) }, 300)
@@ -778,12 +803,13 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const followedWorktree = useRef<string | null>(null)
   // Amend: whether the box is amending the last commit, and what is known about that commit.
   const [amendRepoId, setAmendRepoId] = useState<string | null>(null)
+  const amendHead = useRef<string | null>(null)
   const [headCommit, setHeadCommit] = useState<{ repoId: string; headOid: string; info: GitHeadCommitView } | null>(null)
   const amendPrefill = useRef(false)
   // Repository selection can leave the prefilled message behind after it exits amend mode.
   const untouchedAmendDrafts = useRef(new Map<string, string>())
   useGitDraftHandoff(profileId, toolTabId, {
-    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, setAmendRepoId, comments, setComments,
+    repos: view?.repos ?? null, messages, setMessages, untouched: untouchedAmendDrafts.current, amendRepoId, amendHead, setAmendRepoId, comments, setComments,
     amendLost: lostRepo => updateFeedback(lostRepo, { area: 'commit', error: 'Amend was turned off: the last commit changed while this tab moved.' }),
   })
   // Set when a push finds the branch has no upstream: the person picks the remote and confirms before anything is sent.
@@ -1215,6 +1241,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
 
   // Turning Amend on puts the last message in an empty box (so it can be edited); turning it off removes it again if it is untouched.
   const toggleAmend = (on: boolean): void => {
+    amendHead.current = on ? repo?.headOid ?? null : null
     setAmendRepoId(on ? repoId : null)
     setHooks(null)
     if (on) amendPrefill.current = message.trim() === ''

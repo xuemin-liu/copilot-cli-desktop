@@ -17,7 +17,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow } = await import('electron')
+  const { app, BrowserWindow, ipcMain } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -92,6 +92,13 @@ if (!process.versions.electron) {
       await waitFor(async () => (await read(tw.webContents)).output.includes('TOOLWIN_MAIN'), 'window types into its terminal', tw.webContents)
       await waitFor(async () => (await read(tw.webContents, split)).output.includes('TOOLWIN_SPLIT'), 'window types into the split pane', tw.webContents)
       await until('document.querySelector(".tool-window .xterm-rows")?.innerText.includes("TOOLWIN_MAIN")', 'pushed output reaches the window', tw.webContents)
+      // Ctrl+W belongs to the shell in a terminal window (delete word): the window stays and the tab stays out.
+      tw.focus(); tw.webContents.focus()
+      await run(tw.webContents, `document.querySelector('.tool-window .xterm-helper-textarea').focus()`)
+      for (const type of ['keyDown', 'keyUp']) tw.webContents.sendInputEvent({ type, keyCode: 'W', modifiers: ['control'] })
+      await delay(600)
+      assert.equal(tw.isDestroyed(), false, 'Ctrl+W in a terminal window does not return the tab')
+      assert.equal((await tabOf(terminal.id)).detached, true)
       const addToPrompt = await run(tw.webContents, `document.querySelector('.tool-window button[title="Return this tab to the panel to send it to a session"]')?.disabled`)
       assert.equal(addToPrompt, true, 'Add to prompt is off in a tab window, and says why')
       // Another window may not reach this terminal.
@@ -179,9 +186,23 @@ if (!process.versions.electron) {
       await run(gw.webContents, `(() => { const box = document.querySelector('.git-diff-comment-input'); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, 'carried comment'); box.dispatchEvent(new Event('input', { bubbles: true })); })()`)
       await run(gw.webContents, `[...document.querySelectorAll('.git-diff-comment-actions button')].find(b => b.textContent === 'Save').click()`)
       await until('document.querySelector(".git-diff-comment-text")?.textContent === "carried comment"', 'comment saved in the window', gw.webContents)
-      await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
-      await closed(gw)
-      await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) !== null && (await buttonText(win.webContents, 'Commit ')) === null, 'Return keeps Amend on')
+      // The saved state reaches the panel after its repositories are listed: it is still placed.
+      const handlers = ipcMain._invokeHandlers
+      assert.ok(handlers?.get('desktop:git-drafts-read'), 'the drafts read handler can be delayed for this step')
+      const readDrafts = handlers.get('desktop:git-drafts-read')
+      let delayedReads = 0
+      handlers.set('desktop:git-drafts-read', async (...args) => {
+        delayedReads++
+        await until(`document.querySelector('.tool-git-host:not([hidden]) .git-entry')`, 'repositories listed before the saved state arrives')
+        await delay(300)
+        return readDrafts(...args)
+      })
+      try {
+        await run(gw.webContents, `[...document.querySelectorAll('.tool-window-header button')].find(b => b.textContent === 'Return to panel').click()`)
+        await closed(gw)
+        await waitFor(async () => (await buttonText(win.webContents, 'Amend commit')) !== null && (await buttonText(win.webContents, 'Commit ')) === null, 'Return keeps Amend on')
+      } finally { handlers.set('desktop:git-drafts-read', readDrafts) }
+      assert.ok(delayedReads > 0, 'the panel read its saved state after listing repositories')
       assert.equal(await ui(`document.querySelector('.tool-git-host:not([hidden]) .git-amend-toggle input').checked`), true)
       await openNote(win.webContents)
       await until('document.querySelector(".tool-git-host:not([hidden]) .git-diff-comment-text")?.textContent === "carried comment"', 'Return keeps the diff comment')

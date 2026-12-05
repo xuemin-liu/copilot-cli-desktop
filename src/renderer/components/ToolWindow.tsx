@@ -34,6 +34,8 @@ export function ToolWindow({ initial }: { initial: ToolWindowState }): JSX.Eleme
   }, [profileId, tab.id, tab.kind])
   useEffect(() => {
     const keydown = (event: KeyboardEvent): void => {
+      // A terminal keeps the key for its shell (delete word, vim and tmux windows), as it does in the panel.
+      if (event.target instanceof Element && event.target.closest('.tool-terminal-panel')) return
       if (isShortcutModifier(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'w') {
         event.preventDefault(); event.stopPropagation()
         act('return')
@@ -47,7 +49,7 @@ export function ToolWindow({ initial }: { initial: ToolWindowState }): JSX.Eleme
     <header className="tool-window-header">
       <span className="tool-window-title" title={title}>{title}</span>
       <span className="tool-window-owner">{state.ownerTitle ? `Session: ${state.ownerTitle}` : 'Workspace'}</span>
-      <button type="button" onClick={() => act('return')} title="Put this tab back in the workspace panel (Ctrl+W)">Return to panel</button>
+      <button type="button" onClick={() => act('return')} title={isTerminalKind(tab.kind) ? 'Put this tab back in the workspace panel' : 'Put this tab back in the workspace panel (Ctrl+W)'}>Return to panel</button>
     </header>
     {notice && <OperationError message={notice} onDismiss={() => setNotice(null)} />}
     {error && <OperationError message={error} onDismiss={() => setError(null)} />}
