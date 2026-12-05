@@ -225,7 +225,7 @@ with isolated homes, and a local executable fixture for `agy`.
 ## Bundled skills picker
 
 Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
-`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting` and `deliver-pr`. For each skill it shows what the skill
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `deliver-pr`, and `crew`. For each skill it shows what the skill
 does, an example and the input you add, such as a pull request URL. Choosing one puts the skill's invocation in that
 session's own prompt box: `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
 It is never sent: add your input and press Enter.
@@ -240,6 +240,10 @@ It is never sent: add your input and press Enter.
   (close it with Esc). Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions and
   reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
+
+## Crew
+
+Open **Crew** in the sidebar to create a shared objective, pair CLI conversations across workspaces, and see their message timeline. Paired sessions can discover members, send direct messages, broadcast, and read their inbox. [Set up Crew for your CLI.](docs/crew.md)
 
 ## Session windows
 

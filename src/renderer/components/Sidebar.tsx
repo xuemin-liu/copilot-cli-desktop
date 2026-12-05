@@ -10,7 +10,7 @@ import { sessionCliLabel, type OtherCli, type SessionCli } from '../../main/sess
 import { CLI_QUOTA_WARN_PERCENT, applyTabQuotaDiagnostic, evaluateCliQuotaSeverity, formatQuotaReset, type CliQuotasState } from '../../main/cli-quota-types.js'
 import { formatActivityLabel, formatElapsed } from '../../main/activity-label.js'
 import { SessionQuotaDetails } from './SessionQuotaDetails.js'
-import { RemoveIcon, WorkspaceChevronIcon } from './Icons.js'
+import { RemoveIcon, SideChatIcon, WorkspaceChevronIcon } from './Icons.js'
 import { workflowAttention } from '../../main/workflow-attention.js'
 import { NeedsYou } from './NeedsYou.js'
 import { WorkflowTasks } from './WorkflowTasks.js'
@@ -141,6 +141,7 @@ export interface SidebarProps {
   onOpenHistory: () => void
   onConnectRemote: () => void
   onOpenSettings: () => void
+  onOpenCrew?: () => void
 }
 
 export function Sidebar({
@@ -180,6 +181,7 @@ export function Sidebar({
   onOpenHistory,
   onConnectRemote,
   onOpenSettings,
+  onOpenCrew,
 }: SidebarProps): JSX.Element {
   const [searchOpen, setSearchOpen] = useState(false)
   const [query, setQuery] = useState('')
@@ -841,6 +843,10 @@ export function Sidebar({
           <span>{PERMISSION_PRESET_INFO[configuredOnly].label} applies to newly created sessions</span>
         </div>
       ) : null}
+      {onOpenCrew && <button type="button" className="sidebar-settings" aria-label="Crew" title="Crew" onClick={onOpenCrew}>
+        <SideChatIcon />
+        <span>Crew</span>
+      </button>}
       <button type="button" className="sidebar-settings" aria-label="Settings" title="Settings" onClick={onOpenSettings}>
         <span aria-hidden="true">⚙</span>
         <span>Settings</span>

@@ -210,6 +210,13 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   fanOutReadiness: (tabId) => ipcRenderer.invoke('desktop:fan-out-readiness', tabId),
   getTabSnapshot: (tabId) => ipcRenderer.invoke('desktop:get-tab-snapshot', tabId),
   openSettings: () => ipcRenderer.invoke('desktop:open-settings'),
+  crew: {
+    view: (crewId) => ipcRenderer.invoke('crew:view', crewId),
+    create: (objective) => ipcRenderer.invoke('crew:create', objective),
+    remove: (crewId) => ipcRenderer.invoke('crew:remove', crewId),
+    pair: (crewId, tabId, code) => ipcRenderer.invoke('crew:pair', crewId, tabId, code),
+    leave: (crewId, memberId) => ipcRenderer.invoke('crew:leave', crewId, memberId),
+  },
   showSessionLog: (tabId) => ipcRenderer.invoke('desktop:show-session-log', tabId),
   readClipboardText: () => ipcRenderer.invoke('desktop:read-clipboard-text'),
   copyText: (text) => ipcRenderer.invoke('desktop:copy-text', text),
