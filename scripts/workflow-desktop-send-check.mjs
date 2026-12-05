@@ -15,8 +15,8 @@ import { PromptDraft } from '../dist/src/main/session-name-sync.js'
 import { dialogOnScreen, sessionTaskDecision, taskPasteSequence } from '../dist/src/main/session-task.js'
 import { createCheckModelServer } from './check-model-server.mjs'
 
-async function waitFor(probe, description) {
-  for (const deadline = Date.now() + 60_000; Date.now() < deadline; await delay(100)) {
+async function waitFor(probe, description, timeout = 60_000) {
+  for (const deadline = Date.now() + timeout; Date.now() < deadline; await delay(100)) {
     const value = await probe()
     if (value) return value
   }
@@ -28,7 +28,7 @@ assert.ok(cli.version, 'A local Copilot CLI is required')
 const root = await mkdtemp(join(tmpdir(), 'workflow-desktop-send-'))
 const home = join(root, 'copilot')
 const id = randomUUID()
-const nonce = desktopNonceLine('keep-going', newNonce())
+const nonce = desktopNonceLine('keep going', newNonce())
 const prompt = `${nonce}\nContinue the disposable compatibility check.`
 const reader = new MeetingTurnReader()
 const draft = new PromptDraft()
@@ -76,6 +76,8 @@ try {
   type(taskPasteSequence('Start the disposable compatibility check.'))
   await delay(300)
   type('\r')
+  await waitFor(() => session.bindingDiagnostic.kind === 'bound' && session.bindingDiagnostic.deliveryReady,
+    'binding to refresh after the fresh conversation first appeared', 15_000)
   await waitFor(bound, 'verified ownership of the fresh conversation')
   await waitFor(() => turns.some(turn => !turn.desktop && turn.end === 'final') && idle(), 'the first completed human turn and idle prompt')
   const records = (await readFile(join(home, 'session-state', id, 'events.jsonl'), 'utf8')).split('\n')

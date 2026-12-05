@@ -373,6 +373,7 @@ export class PtySession extends EventEmitter {
           this.setStatus('running')
         }
         this.emit('activity', activity)
+        if (activity === 'idle' && this.bindingReader && this.deliveryBindingId === null) void this.refreshSessionBinding()
       },
       (detail) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
@@ -381,8 +382,15 @@ export class PtySession extends EventEmitter {
       },
       (cwd) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
+        const firstFolder = this.sessionCwdValue === null && cwd !== null
         this.sessionCwdValue = cwd
         this.emit('session-cwd', cwd)
+        // A new conversation may have no CLI lock until its first prompt creates its log.
+        if (firstFolder && this.bindingReader && this.deliveryBindingId === null) {
+          setTimeout(() => {
+            if (this.deliveryBindingId === null) void this.refreshSessionBinding()
+          }, 750).unref()
+        }
       },
       (line, live, recordEnd) => {
         if (this.permissionMonitor !== monitor || this.stopping || this.exitHandled) return
@@ -496,7 +504,7 @@ export class PtySession extends EventEmitter {
       this.recordOutput(data)
       const hadBracketedPaste = this.bracketedPaste
       this.bracketedPasteTracker.note(data)
-      if (!hadBracketedPaste && this.bracketedPaste && this.lastKnownSessionId !== null && this.bindingReader && this.deliveryBindingId === null) {
+      if (!hadBracketedPaste && this.bracketedPaste && this.sessionCwdValue !== null && this.bindingReader && this.deliveryBindingId === null) {
         void this.refreshSessionBinding()
       }
       // PTY reads can split a prompt or session-id banner at any byte boundary.
