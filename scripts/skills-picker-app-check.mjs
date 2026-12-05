@@ -218,7 +218,7 @@ function startRepl() {
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(one.id)})`)
     await until(`[...document.querySelectorAll('.bundled-skills-toggle')].some(button => button.getClientRects().length > 0)`, 'Skills button visible')
     await ui(`[...document.querySelectorAll('.bundled-skills-toggle')].find(button => button.getClientRects().length > 0).click()`)
-    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'deliver-pr']
+    const skillNames = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'deliver-pr', 'crew']
     const menuListed = `document.querySelectorAll('.bundled-skills-item').length === ${skillNames.length}`
     await until(menuListed, 'all bundled skills listed')
     const listed = await ui(`[...document.querySelectorAll('.bundled-skills-item')].map(item => item.innerText)`)

@@ -13,6 +13,7 @@ import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
 import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
 import { readToolDockPreferences } from './tool-dock-state.js'
 import { OperationError } from './components/OperationError.js'
+import { CrewDialog } from './components/CrewDialog.js'
 import { MeetingBar } from './components/MeetingBar.js'
 import { ReviewerBar } from './components/ReviewerBar.js'
 import { regularTabCount, resolvePeekHostAndTab } from '../main/session-tab-machine.js'
@@ -86,6 +87,7 @@ export function App(): JSX.Element {
   const [loading, setLoading] = useState(true)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem('sidebar-collapsed') === 'true')
   const [sidebarProjectsOpen, setSidebarProjectsOpen] = useState(false)
+  const [crewOpen, setCrewOpen] = useState(false)
   const [cliQuotas, setCliQuotas] = useState<CliQuotasState>(() => emptyCliQuotasState(true))
   useEffect(() => {
     let active = true
@@ -655,11 +657,13 @@ export function App(): JSX.Element {
         onCreateTab={(profileId) => openNewSession(profileId)}
         onCreateTabWithAttachments={() => openNewSession(null, true)}
         onFanOut={() => setInputDialog({ kind: 'fan-out', value: '', count: 3, pending: false, error: null })}
+        onOpenCrew={() => setCrewOpen(true)}
         onOpenSettings={() => void window.copilotDesktop.openSettings()}
         onResumePicker={() => handleOperation(window.copilotDesktop.createTab('picker'))}
         onOpenHistory={openHistory}
         onConnectRemote={() => setInputDialog({ kind: 'remote', value: '', pending: false, error: null })}
       />
+      {crewOpen && <CrewDialog onClose={() => setCrewOpen(false)} />}
       <main className="main-content">
         {state.resolution?.version === null && state.tabs.length > 0 && (
           <DiagnosticsView

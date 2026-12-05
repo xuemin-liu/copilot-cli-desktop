@@ -167,7 +167,7 @@ import { OTHER_CLIS, SESSION_CLIS, isReviewerCli, sessionCliLabel, type OtherCli
 import { nativeCliUpdatesDisabledByEnvironment, withNativeCliUpdatePreference } from './cli-update-preferences.js'
 import { checkCodexNpmUpdate, type CodexUpdateState } from './codex-npm-update.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
-import { killProcessTree } from './process-tree.js'
+import { killProcessTree, ownedProcessIds } from './process-tree.js'
 import {
   fetchForgePullEvidence,
   hashSeatReceiptToken,
@@ -216,6 +216,8 @@ import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
 import { listStoredSessions, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
 import { isValidSessionId } from './session-id.js'
+import { CrewStore, sameCrewConversation, type CrewTab } from './crew.js'
+import { CrewMcpServer, DEFAULT_CREW_MCP_PORT } from './crew-mcp.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
 import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type SessionTaskSend, dialogOnScreen, isPassiveTerminalInput } from './session-task.js'
@@ -841,6 +843,8 @@ interface ManagedTab {
 let tabsState: TabsState = EMPTY_TABS_STATE
 const sessionNavigation = new SessionNavigation()
 const managedTabs = new Map<string, ManagedTab>()
+let crewStore: CrewStore | null = null
+let crewMcp: CrewMcpServer | null = null
 // An unloaded profile is not an empty profile. Keep saved entries until their
 // replacement process starts successfully, including across failed attempts.
 const profilesWithSessionTabs = new Set<string>()
@@ -3018,6 +3022,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     if (managedTabs.get(id)?.session !== session) return
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
     if (previous && previous !== sessionId) {
+      crewMcp?.detachTab(id)
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
       cancelHeldInput(id,true)
@@ -3043,6 +3048,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   session.on('exit', (exit: PtySessionExit) => {
     if (managedTabs.get(id)?.session === session) {
       // Not for a session a restart already replaced: the tab's open turn would be the new session's.
+      crewMcp?.detachTab(id)
       noteTurn((turns) => turns.tabClosed(id))
       void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
       void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
@@ -12533,6 +12539,75 @@ ipcMain.handle('desktop:get-tab-snapshot', (event, tabId: unknown) => {
   if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
   return { data: managedTabs.get(tabId)?.session.recentOutputText ?? '', sequence: sessionOutputSequences.get(tabId) ?? 0 }
 })
+function crewTab(tab: DesktopSessionTab): CrewTab | null {
+  const profile = desktopConfig.profiles.find(profile => profile.id === tab.workspaceProfileId)
+  const session = managedTabs.get(tab.id)?.session
+  if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer || tab.sessionPermissionPreset === 'read-only'
+    || !profile || !session?.acceptsInput || session.sessionBindingPending || !tab.lastSessionId
+    || session.lastSessionId !== tab.lastSessionId || !isValidSessionId(tab.lastSessionId)) return null
+  const model = tab.cli ? tab.otherCliConfig?.model : profile.launch.model
+  return {
+    tabId: tab.id, workspaceId: profile.id, sessionId: tab.lastSessionId, provider: tab.cli ?? 'copilot',
+    workspace: profile.name.trim().slice(0, 120) || 'Workspace',
+    title: tab.title.trim().slice(0, 120) || 'Session',
+    model: model?.trim().slice(0, 120) || null,
+  }
+}
+
+function crewForSender(event: IpcMainInvokeEvent): { store: CrewStore; mcp: CrewMcpServer } {
+  assertTrustedIpcSender(event)
+  if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
+    throw new Error('Open Crew from the main Desktop window.')
+  }
+  if (!crewStore || !crewMcp || shuttingDown()) throw new Error('Crew is unavailable right now.')
+  return { store: crewStore, mcp: crewMcp }
+}
+
+ipcMain.handle('crew:view', (event, selected: unknown) => {
+  const { mcp } = crewForSender(event)
+  if (selected !== null && typeof selected !== 'string') throw new Error('Invalid Crew selection.')
+  return mcp.desktopView(selected, tabsState.tabs.flatMap(tab => crewTab(tab) ?? []))
+})
+ipcMain.handle('crew:create', (event, objective: unknown) => {
+  return crewForSender(event).store.create(objective)
+})
+ipcMain.handle('crew:remove', (event, crewId: unknown) => {
+  const { store } = crewForSender(event)
+  if (typeof crewId !== 'string') throw new Error('Invalid Crew selection.')
+  return store.remove(crewId)
+})
+ipcMain.handle('crew:pair', (event, crewId: unknown, tabId: unknown, code: unknown) => {
+  const { mcp } = crewForSender(event)
+  if (typeof crewId !== 'string' || typeof tabId !== 'string') throw new Error('Select a Crew and an open session.')
+  const candidate = tabsState.tabs.find(tab => tab.id === tabId)
+  const tab = candidate && crewTab(candidate)
+  const session = managedTabs.get(tabId)?.session
+  const pid = session?.processId
+  if (!tab || !session || !pid) throw new Error('Select an open session that has started a conversation.')
+  const isCurrent = (): boolean => {
+    if (shuttingDown() || managedTabs.get(tabId)?.session !== session) return false
+    const candidate = tabsState.tabs.find(candidate => candidate.id === tabId)
+    const current = candidate && crewTab(candidate)
+    return session.processId === pid && !!current && sameCrewConversation(tab, current)
+  }
+  return mcp.pair(code, crewId, tab, {
+    isCurrent,
+    ownsSocket: async (clientPort, serverPort) => {
+      if (!isCurrent()) return false
+      const directPeer = await loopbackPeerPid(clientPort, serverPort, [pid])
+      if (directPeer === pid) return isCurrent()
+      const descendants = await ownedProcessIds(pid)
+      descendants.delete(pid)
+      return await loopbackPeerPid(clientPort, serverPort, [...descendants]) !== null && isCurrent()
+    },
+  })
+})
+ipcMain.handle('crew:leave', (event, crewId: unknown, memberId: unknown) => {
+  const { mcp } = crewForSender(event)
+  if (typeof crewId !== 'string' || typeof memberId !== 'string') throw new Error('Select a Crew member.')
+  return mcp.leave(crewId, memberId)
+})
+
 ipcMain.handle('desktop:open-settings', (event) => {
   assertTrustedIpcSender(event, true)
   return showSettingsWindow()
@@ -13611,6 +13686,10 @@ if (!app.requestSingleInstanceLock()) {
     credentialStore = new SecureCredentialStore(protectedCredentialPath(), protectedStorage(safeStorage), (message) => void writeAppLog(message))
 
     await startGuestMcp()
+    crewStore = new CrewStore(join(app.getPath('userData'), 'crew.json'))
+    crewMcp = new CrewMcpServer(crewStore)
+    const crewPort = Number(process.env.COPILOT_DESKTOP_CREW_MCP_PORT ?? DEFAULT_CREW_MCP_PORT)
+    await crewMcp.listen(Number.isInteger(crewPort) && crewPort >= 0 && crewPort <= 65535 ? crewPort : DEFAULT_CREW_MCP_PORT)
     const startHidden = process.argv.includes(BACKGROUND_START_ARGUMENT)
     startCliQuotaCollection(packageSmokeTest)
     if (!packageSmokeTest) {
@@ -13719,7 +13798,7 @@ app.on('before-quit', (event) => {
       cliQuotaService = null
       meetingHub.dispose()
       // Open meetings are saved as they stand, for the next start to restore.
-      await Promise.allSettled([projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
+      await Promise.allSettled([projectToolService?.dispose(), service?.stop(), quotaService?.stop(), meetingControl.close(), guestMcp.close(), crewMcp?.close(), ...meetingWrites.values(), guestSeatsWrite, desktopControl?.dispose()])
       desktopOverlay?.dispose()
       await removeBrowserLaunch(app.getPath('userData'), launchId)
         .catch(error => writeAppLog(`Could not remove browser helpers on quit: ${String(error)}`))
