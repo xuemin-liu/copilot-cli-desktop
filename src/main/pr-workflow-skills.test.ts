@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -15,6 +16,43 @@ import { GUEST_MCP_TOOLS } from './meeting-guest-mcp.js'
 import { SESSION_CLIS } from './session-cli.js'
 
 const BUNDLED_PR_TOOLS = resolve('resources', 'pr-workflows')
+
+test('archives only unchanged Desktop-managed Crew skills and preserves existing backups', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pr-workflow-retired-crew-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const env = { COPILOT_HOME: join(root, 'copilot'), CLAUDE_CONFIG_DIR: join(root, 'claude'),
+    CODEX_HOME: join(root, 'codex'), ANTIGRAVITY_GEMINI_DIR: join(root, 'antigravity') }
+  const original = '# Original Crew skill\n'
+  const marker = { managedBy: 'copilot-cli-desktop', skill: 'crew',
+    sha256: createHash('sha256').update(original).digest('hex') }
+  for (const cli of SESSION_CLIS) {
+    const { skillsDir, backupsDir } = cliSkillsLocations(cli, env, root)
+    const crewDir = join(skillsDir, 'crew')
+    await mkdir(crewDir, { recursive: true })
+    const content = cli === 'claude' ? '# Customized Crew skill\n' : original
+    await writeFile(join(crewDir, 'SKILL.md'), content)
+    if (cli !== 'codex') await writeFile(join(crewDir, MANAGED_SKILL_MARKER_FILE), JSON.stringify(marker))
+    if (cli === 'antigravity') await writeFile(join(crewDir, 'notes.md'), 'User notes')
+    if (cli === 'copilot') {
+      await mkdir(join(backupsDir, 'crew'), { recursive: true })
+      await writeFile(join(backupsDir, 'crew', 'SKILL.md'), '# Previous backup\n')
+    }
+
+    await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+    assert.ok((await readdir(skillsDir)).includes('review-pr'))
+    if (cli === 'copilot') {
+      await assert.rejects(lstat(crewDir), { code: 'ENOENT' })
+      assert.equal(await readFile(join(backupsDir, 'crew', 'SKILL.md'), 'utf8'), '# Previous backup\n')
+      assert.equal(await readFile(join(backupsDir, 'crew-2', 'SKILL.md'), 'utf8'), original)
+      assert.deepEqual(JSON.parse(await readFile(join(backupsDir, 'crew-2', MANAGED_SKILL_MARKER_FILE), 'utf8')), marker)
+      await provisionPrWorkflowSkillsForCli(cli, BUNDLED_PR_TOOLS, env, root)
+      assert.deepEqual((await readdir(backupsDir)).sort(), ['crew', 'crew-2'])
+    } else {
+      assert.equal(await readFile(join(crewDir, 'SKILL.md'), 'utf8'), content)
+      await assert.rejects(lstat(backupsDir), { code: 'ENOENT' })
+    }
+  }
+})
 
 test('provisions every bundled skill across Copilot, Claude, Codex, and Antigravity', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'pr-workflow-skills-'))

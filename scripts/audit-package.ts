@@ -25,8 +25,8 @@ const resourcesRoot = macApp ? join(unpackedRoot, 'Contents', 'Resources') : joi
 const asarPath = join(resourcesRoot, 'app.asar')
 const unpackedAsarRoot = join(resourcesRoot, 'app.asar.unpacked')
 
-for (const file of ['pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'skills/fix-pr/SKILL.md', 'skills/review-pr/SKILL.md', 'skills/review-and-fix-pr/SKILL.md', 'skills/review-meeting/SKILL.md', 'skills/host-meeting/SKILL.md', 'skills/deliver-pr/SKILL.md', 'skills/crew/SKILL.md']) {
-  if (!existsSync(join(resourcesRoot, 'pr-workflows', file))) throw new Error('Packaged workflow resource missing: ' + file)
+for (const file of ['pr-forge.mjs', 'pr-seat-receipt.mjs', 'pr-poll.mjs', 'pr-approve.mjs', 'skills/fix-pr/SKILL.md', 'skills/review-pr/SKILL.md', 'skills/review-and-fix-pr/SKILL.md', 'skills/review-meeting/SKILL.md', 'skills/host-meeting/SKILL.md', 'skills/deliver-pr/SKILL.md']) {
+  if (!existsSync(join(resourcesRoot, 'pr-workflows', file))) throw new Error('Packaged PR workflow missing: ' + file)
 }
 
 if (!existsSync(asarPath)) throw new Error(`Packaged application archive is missing: ${asarPath}`)

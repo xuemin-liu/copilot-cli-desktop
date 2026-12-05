@@ -42,7 +42,6 @@
     "session-switch:check": "node scripts/session-project-switch-check.mjs",
     "session-name:check": "node scripts/session-name-dialog-check.mjs",
     "other-cli:check": "npm run build && node scripts/other-cli-tabs-check.mjs",
-    "crew:check": "npm run build && node scripts/crew-app-check.mjs",
     "skills-picker:check": "npm run build && node scripts/skills-picker-app-check.mjs",
     "pr-workflows:check": "npm run build && node scripts/pr-workflows-e2e-check.mjs",
     "review-meeting:check": "npm run build && node scripts/review-meeting-e2e-check.mjs",

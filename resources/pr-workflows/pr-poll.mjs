@@ -336,7 +336,7 @@ async function evaluateOnce({ prArg, stateFile }) {
 async function main() {
   if (argv[0] === '--guide') {
     const role = argv[1]
-    const guides = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'deliver-pr', 'crew']
+    const guides = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'deliver-pr']
     if (argv.length !== 2 || !guides.includes(role)) {
       console.error(`usage: pr-poll.mjs --guide ${guides.join('|')}`)
       process.exitCode = 2

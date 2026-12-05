@@ -6,7 +6,6 @@ import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
 import type { ReviewTier, TieredReviewSettings } from '../main/tiered-review-settings.js'
 import type { SessionCli, SessionCliChoice } from '../main/session-cli.js'
-import type { CrewDesktopView, CrewSummary } from '../main/crew.js'
 import type { PrWorkflowSkillName, SkillInsertDecision } from '../main/bundled-skills.js'
 import type { CliModelOption } from '../main/cli-model-catalog.js'
 import type { CredentialName } from '../main/secure-credentials.js'
@@ -205,22 +204,6 @@ export interface CopilotDesktopBridge {
   fanOutReadiness(tabId: string): Promise<import('../main/fan-out-readiness.js').FanOutReadiness>
   getTabSnapshot(tabId: string): Promise<{ data: string; sequence: number }>
   openSettings(): Promise<void>
-  crew: {
-    view(crewId: string | null): Promise<CrewDesktopView>
-    create(objective: string): Promise<CrewSummary>
-    remove(crewId: string): Promise<void>
-    pair(crewId: string, tabId: string, code: string): Promise<void>
-    leave(crewId: string, memberId: string): Promise<void>
-    setWake(crewId: string, memberId: string, preference: import('../main/crew.js').CrewWakePreference | null): Promise<void>
-    saveTask(crewId: string, draft: { id?: string; title: string; instructions: string; assigneeId: string | null; prerequisites: string[] }): Promise<string>
-    updateTasks(crewId: string, change: {
-      action: 'start' | 'pause' | 'cancel' | 'stop' | 'retry' | 'delete' | 'assign' | 'configure'
-      taskId?: string
-      assigneeId?: string | null
-      concurrency?: number
-      minutes?: number
-    }): Promise<void>
-  }
   showSessionLog(tabId: string): Promise<void>
   readClipboardText(): Promise<string>
   copyText(text: string): Promise<void>

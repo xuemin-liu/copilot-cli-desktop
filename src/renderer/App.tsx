@@ -13,7 +13,6 @@ import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
 import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
 import { readToolDockPreferences } from './tool-dock-state.js'
 import { OperationError } from './components/OperationError.js'
-import { CrewDialog } from './components/CrewDialog.js'
 import { MeetingBar } from './components/MeetingBar.js'
 import { ReviewerBar } from './components/ReviewerBar.js'
 import { regularTabCount, resolvePeekHostAndTab } from '../main/session-tab-machine.js'
@@ -87,7 +86,6 @@ export function App(): JSX.Element {
   const [loading, setLoading] = useState(true)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem('sidebar-collapsed') === 'true')
   const [sidebarProjectsOpen, setSidebarProjectsOpen] = useState(false)
-  const [crewOpen, setCrewOpen] = useState(false)
   const [cliQuotas, setCliQuotas] = useState<CliQuotasState>(() => emptyCliQuotasState(true))
   useEffect(() => {
     let active = true
@@ -105,7 +103,7 @@ export function App(): JSX.Element {
   closeConfirmRef.current = closeConfirm
   const nextCloseRequestId = useRef(1)
   const anyModalOpenRef = useRef(false)
-  anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null || crewOpen
+  anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null
   const [tools, setTools] = useState<ToolsState>({ projects: [], connections: [] })
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
   const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject) }
@@ -261,9 +259,8 @@ export function App(): JSX.Element {
     void window.copilotDesktop.showBrowserInMain(tabId).catch(error => setOperationError(errorMessage(error)))
   }
   /** Every way to start a fresh session asks for its name first; an open dialog is left as it is. */
-  const openNewSession = (profileId: string | null = null, attachments = false, fromCrew = false): void => {
-    if ((!fromCrew && anyModalOpenRef.current) || closeConfirmRef.current !== null) return
-    if (fromCrew) setCrewOpen(false)
+  const openNewSession = (profileId: string | null = null, attachments = false): void => {
+    if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
     setInputDialog((current) => current ?? { kind: 'new-session', profileId, attachments, value: '', worktree: null, worktreePath: null, sharedOverrides: null, cli: 'copilot', pending: false, error: null })
   }
   const openAddWorkspace = (): void => {
@@ -658,13 +655,11 @@ export function App(): JSX.Element {
         onCreateTab={(profileId) => openNewSession(profileId)}
         onCreateTabWithAttachments={() => openNewSession(null, true)}
         onFanOut={() => setInputDialog({ kind: 'fan-out', value: '', count: 3, pending: false, error: null })}
-        onOpenCrew={() => { if (!anyModalOpenRef.current) setCrewOpen(true) }}
         onOpenSettings={() => void window.copilotDesktop.openSettings()}
         onResumePicker={() => handleOperation(window.copilotDesktop.createTab('picker'))}
         onOpenHistory={openHistory}
         onConnectRemote={() => setInputDialog({ kind: 'remote', value: '', pending: false, error: null })}
       />
-      {crewOpen && <CrewDialog onClose={() => setCrewOpen(false)} onNewSession={() => openNewSession(null, false, true)} />}
       <main className="main-content">
         {state.resolution?.version === null && state.tabs.length > 0 && (
           <DiagnosticsView
