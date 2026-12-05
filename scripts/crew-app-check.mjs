@@ -128,7 +128,8 @@ if (!process.versions.electron) {
     }
     const edit = (selector, value) => ui(`(() => {
       const field = document.querySelector(${JSON.stringify(selector)});
-      const type = field instanceof HTMLSelectElement ? HTMLSelectElement : HTMLInputElement;
+      const type = field instanceof HTMLSelectElement ? HTMLSelectElement
+        : field instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement;
       Object.getOwnPropertyDescriptor(type.prototype, 'value').set.call(field, ${JSON.stringify(value)});
       field.dispatchEvent(new Event(type === HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
     })()`)
@@ -159,6 +160,52 @@ if (!process.versions.electron) {
     await until(() => ui(`document.querySelector('.crew-timeline')?.innerText.includes('Ready for review')`), 'direct message in timeline')
     await mkdir(resolve('test-results'), { recursive: true })
     await writeFile(resolve('test-results/crew-panel.png'), (await main.webContents.capturePage()).toPNG())
+
+    const clickButton = (selector, title) => ui(`[...document.querySelectorAll(${JSON.stringify(selector)})]
+      .find(button => button.textContent.trim() === ${JSON.stringify(title)}).click()`)
+    await clickButton('.crew-sections button', 'Tasks')
+    async function addTask(title, member, prerequisites = []) {
+      await clickButton('.crew-task-board button', 'New task')
+      await edit('.crew-task-editor input', title)
+      await edit('.crew-task-editor textarea', `Implement ${title}.`)
+      await edit('.crew-task-editor select', member.identity.id)
+      for (const prerequisite of prerequisites) {
+        await ui(`[...document.querySelectorAll('.crew-task-prerequisite')]
+          .find(label => label.textContent.trim() === ${JSON.stringify(prerequisite)})
+          .querySelector('input').click()`)
+      }
+      await clickButton('.crew-task-editor button', 'Save task')
+      await until(() => ui(`[...document.querySelectorAll('.crew-task-row > div strong')]
+        .some(label => label.textContent === ${JSON.stringify(title)})`), `task ${title} created`)
+    }
+    await addTask('Build API', a)
+    await addTask('Build UI', b)
+    await addTask('Integrate', a, ['Build API', 'Build UI'])
+    await clickButton('.crew-task-board button', 'Start scheduling')
+    await until(() => ui(`document.querySelector('.crew-task-board').innerText.includes('Pause scheduling')`), 'scheduler started')
+    const [firstTask, secondTask] = await Promise.all([call(a, 'crew_wait', { waitSeconds: 0 }), call(b, 'crew_wait', { waitSeconds: 0 })])
+    assert.equal(firstTask.attempt.title, 'Build API')
+    assert.equal(secondTask.attempt.title, 'Build UI')
+    const artifact = await call(a, 'crew_publish', { attemptId: firstTask.attempt.attemptId, requestId: 'interface', kind: 'text', title: 'API contract', value: 'GET /projects' })
+    await call(a, 'crew_done', { attemptId: firstTask.attempt.attemptId })
+    assert.equal((await call(a, 'crew_wait', { waitSeconds: 0 })).attempt, null)
+    await call(b, 'crew_fail', { attemptId: secondTask.attempt.attemptId, note: 'UI test failed' })
+    await until(() => ui(`[...document.querySelectorAll('.crew-task-row')].some(row =>
+      row.innerText.includes('Integrate') && row.innerText.includes('Blocked by prerequisites'))`), 'failed prerequisite visible')
+    await clickButton('.crew-task-row button', 'Retry')
+    await until(() => ui(`[...document.querySelectorAll('.crew-task-row')].some(row =>
+      row.innerText.includes('Build UI') && row.innerText.includes('Ready'))`), 'UI task ready after retry')
+    const { attempt: retry } = await call(b, 'crew_wait', { waitSeconds: 0 })
+    assert.notEqual(retry.attemptId, secondTask.attempt.attemptId)
+    await call(b, 'crew_done', { attemptId: retry.attemptId })
+    const { attempt: integration } = await call(a, 'crew_wait', { waitSeconds: 0 })
+    assert.equal(integration.title, 'Integrate')
+    assert.deepEqual(integration.prerequisites[0].artifacts, [artifact])
+    await call(a, 'crew_done', { attemptId: integration.attemptId })
+    await until(() => ui(`[...document.querySelectorAll('.crew-task-row')]
+      .every(row => row.querySelector('.crew-message-header span').textContent === 'Succeeded')`), 'all task outcomes complete')
+    await writeFile(resolve('test-results/crew-tasks.png'), (await main.webContents.capturePage()).toPNG())
+    await clickButton('.crew-sections button', 'Messages')
     await edit('.crew-add select', b.tab.id)
     await edit('.crew-add input', 'A1B2C3D4')
     assert.equal(await ui(`document.querySelector('.crew-add button[type="submit"]').disabled`), false)
@@ -167,6 +214,6 @@ if (!process.versions.electron) {
       && document.querySelector('.crew-add button[type="submit"]').disabled`), 'closed tab can no longer be paired')
     await ui(`document.querySelector('.crew-heading button').click()`)
     await until(() => ui("!document.querySelector('.crew-dialog[open]')"), 'Crew dialog closed')
-    console.log('Crew pairs live sockets across workspaces, delivers messages, and rejects a different tab.')
+    console.log('Crew pairs tab processes across workspaces, delivers messages, and schedules dependent work with retry and artifact handoff.')
   }
 }

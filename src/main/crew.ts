@@ -3,6 +3,10 @@ import { readFile } from 'node:fs/promises'
 import { writeFileAtomic } from './atomic-file.js'
 import { isValidSessionId } from './session-id.js'
 import { SESSION_CLIS, type SessionCli } from './session-cli.js'
+import {
+  assignTask, claimTask, configureTasks, controlTasks, deleteDraft, finishTask, isTaskBoard, latestAttempt, newTaskBoard,
+  nextTaskDeadline, publishArtifact, reconcileTasks, removeTaskMember, saveTask, taskViews, type CrewTaskBoard, type CrewTaskView,
+} from './crew-task-graph.js'
 
 const MAX_CREWS = 12
 const MAX_MEMBERS = 32
@@ -47,14 +51,18 @@ interface StoredMessage extends CrewMessage {
   requestId: string
 }
 
-interface StoredCrew extends CrewSummary {
+interface MessagingCrew extends CrewSummary {
   members: CrewMember[]
   history: StoredMessage[]
   lastSequence: number
 }
 
+interface StoredCrew extends MessagingCrew {
+  board: CrewTaskBoard
+}
+
 interface CrewFile {
-  version: 1
+  version: 2
   crews: StoredCrew[]
 }
 
@@ -77,8 +85,9 @@ export interface CrewDesktopView {
   tabs: CrewTab[]
   selected: {
     id: string
-    members: Array<CrewMember & { connected: boolean }>
+    members: Array<CrewMember & { connected: boolean; waiting: boolean }>
     timeline: CrewMessage[]
+    board: Omit<CrewTaskBoard, 'tasks'> & { tasks: CrewTaskView[] }
   } | null
 }
 
@@ -122,7 +131,7 @@ function validMessage(value: unknown): value is StoredMessage {
     && typeof value.requestId === 'string' && REQUEST_ID.test(value.requestId)
 }
 
-function validCrew(value: unknown): value is StoredCrew {
+function validMessagingCrew(value: unknown): value is MessagingCrew {
   if (!object(value) || !identifier(value.id) || !text(value.objective, MAX_LABEL) || !cursor(value.lastSequence)
     || !Array.isArray(value.members) || value.members.length > MAX_MEMBERS || !value.members.every(validMember)
     || !Array.isArray(value.history) || value.history.length > MAX_HISTORY || !value.history.every(validMessage)) return false
@@ -132,10 +141,29 @@ function validCrew(value: unknown): value is StoredCrew {
     && value.history.every((message, index, history) => message.sequence === lastSequence - history.length + index + 1)
 }
 
-function validFile(value: unknown): value is CrewFile {
-  return object(value) && value.version === 1 && Array.isArray(value.crews)
-    && value.crews.length <= MAX_CREWS && value.crews.every(validCrew)
-    && new Set(value.crews.map(crew => crew.id)).size === value.crews.length
+function validStoredCrew(value: unknown): value is StoredCrew {
+  if (!object(value) || !validMessagingCrew(value) || !isTaskBoard(value.board)) return false
+  const memberIds = crewMemberIds(value)
+  return value.board.tasks.every(task => task.assigneeId === null || memberIds.has(task.assigneeId)
+    || latestAttempt(task)?.outcome === 'succeeded')
+}
+
+function parseCrewFile(value: unknown): CrewFile {
+  if (!object(value) || !Array.isArray(value.crews) || value.crews.length > MAX_CREWS) {
+    throw new Error('Unsupported or invalid Crew data.')
+  }
+  const crews = value.crews
+  if (value.version === 1 && crews.every(validMessagingCrew) && new Set(crews.map(crew => crew.id)).size === crews.length) {
+    return { version: 2, crews: crews.map(crew => ({ ...crew, board: newTaskBoard() })) }
+  }
+  if (value.version === 2 && crews.every(validStoredCrew) && new Set(crews.map(crew => crew.id)).size === crews.length) {
+    return { version: 2, crews }
+  }
+  throw new Error('Unsupported or invalid Crew data.')
+}
+
+function crewMemberIds(crew: MessagingCrew): ReadonlySet<string> {
+  return new Set(crew.members.map(member => member.id))
 }
 
 function publicMessage({ sequence, sender, recipient, text, sentAt }: StoredMessage): CrewMessage {
@@ -155,29 +183,33 @@ function findMember(crew: StoredCrew, id: string): CrewMember {
 }
 
 const publicMember = ({ id, title, workspace, provider, model }: CrewMember) => ({ id, title, workspace, provider, model })
+type Mutation<T> = { value: T; changed?: false; committed?: () => void }
 
 /** The Desktop owns one writer. Mutations only become visible after the atomic file replacement. */
 export class CrewStore {
   private loaded: Promise<CrewFile> | null = null
   private writes: Promise<unknown> = Promise.resolve()
   private readonly recentSends = new Map<string, number[]>()
+  private startup: Promise<void> | null = null
+  private deadlineTimer: ReturnType<typeof setTimeout> | null = null
+  private closed = false
+  private revision = 0
+  private readonly taskWaiters = new Set<() => void>()
 
   constructor(private readonly filename: string, private readonly now = Date.now) {}
 
   private load(): Promise<CrewFile> {
     this.loaded ??= readFile(this.filename, 'utf8').then(raw => {
-      const state: unknown = JSON.parse(raw)
-      if (!validFile(state)) throw new Error('Unsupported or invalid Crew data.')
-      return state
+      return parseCrewFile(JSON.parse(raw))
     }).catch((error: unknown): CrewFile => {
-      if (object(error) && error.code === 'ENOENT') return { version: 1, crews: [] }
+      if (object(error) && error.code === 'ENOENT') return { version: 2, crews: [] }
       this.loaded = null
       throw new Error(`Crew data could not be loaded. Check ${this.filename} and try again.`, { cause: error })
     })
     return this.loaded
   }
 
-  private mutate<T>(change: (state: CrewFile) => { value: T; changed?: false; committed?: () => void }): Promise<T> {
+  private mutate<T>(change: (state: CrewFile) => Mutation<T>): Promise<T> {
     const operation = this.writes.then(async () => {
       const state = structuredClone(await this.load())
       const { value, changed, committed } = change(state)
@@ -195,12 +227,173 @@ export class CrewStore {
 
   async flush(): Promise<void> { await this.writes }
 
+  async close(): Promise<void> {
+    this.closed = true
+    if (this.deadlineTimer) clearTimeout(this.deadlineTimer)
+    this.deadlineTimer = null
+    for (const wake of this.taskWaiters) wake()
+    await this.flush()
+  }
+
+  initializeTasks(): Promise<void> {
+    this.startup ??= this.reconcileBoards(true).catch(error => {
+      this.startup = null
+      throw error
+    })
+    return this.startup
+  }
+
+  private async reconcileBoards(restart: boolean): Promise<void> {
+    await this.mutate(state => {
+      let changed = false
+      const now = this.now()
+      for (const crew of state.crews) {
+        if (reconcileTasks(crew.board, now, restart)) changed = true
+      }
+      if (changed) return { value: undefined, committed: () => { this.notifyTaskChange(); this.scheduleDeadline(state) } }
+      this.scheduleDeadline(state)
+      return { value: undefined, changed: false }
+    })
+  }
+
+  private scheduleDeadline(state: CrewFile): void {
+    if (this.deadlineTimer) clearTimeout(this.deadlineTimer)
+    this.deadlineTimer = null
+    const next = state.crews.reduce((earliest, crew) => Math.min(earliest, nextTaskDeadline(crew.board)), Infinity)
+    if (this.closed || !Number.isFinite(next)) return
+    this.deadlineTimer = setTimeout(() => this.expireTasks(), Math.max(0, next - this.now()))
+    this.deadlineTimer.unref()
+  }
+
+  private expireTasks(): void {
+    this.deadlineTimer = null
+    if (this.closed) return
+    void this.reconcileBoards(false).catch(() => {
+      if (this.closed || this.deadlineTimer) return
+      this.deadlineTimer = setTimeout(() => this.expireTasks(), 5000)
+      this.deadlineTimer.unref()
+    })
+  }
+
+  private notifyTaskChange(): void {
+    this.revision += 1
+    for (const wake of this.taskWaiters) wake()
+  }
+
+  get taskRevision(): number { return this.revision }
+
+  waitForTaskChange(previous: number, milliseconds: number, signal: AbortSignal): Promise<boolean> {
+    if (this.closed || signal.aborted || milliseconds <= 0) return Promise.resolve(false)
+    if (this.revision !== previous) return Promise.resolve(true)
+    return new Promise(resolve => {
+      const finish = (changed: boolean): void => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', abort)
+        this.taskWaiters.delete(wake)
+        resolve(changed)
+      }
+      const abort = (): void => finish(false)
+      const wake = (): void => finish(!this.closed && !signal.aborted)
+      const timer = setTimeout(abort, milliseconds)
+      timer.unref()
+      this.taskWaiters.add(wake)
+      signal.addEventListener('abort', abort, { once: true })
+    })
+  }
+
+  private async taskMutation<T>(crewId: string, change: (crew: StoredCrew, now: number) => Mutation<T>): Promise<T> {
+    await this.initializeTasks()
+    const outcome = await this.mutate<{ value: T } | { error: unknown }>(state => {
+      if (this.closed) throw new Error('Crew is shutting down.')
+      const crew = findCrew(state, crewId)
+      const now = this.now()
+      const expired = reconcileTasks(crew.board, now, false)
+      const recovered = expired ? structuredClone(crew.board) : null
+      const committed = (): void => { this.notifyTaskChange(); this.scheduleDeadline(state) }
+      try {
+        const result = change(crew, now)
+        const value = { value: result.value }
+        return result.changed === false && !expired ? { value, changed: false } : { value, committed }
+      } catch (error) {
+        // Persist expiry even when the caller tried to use the newly interrupted attempt.
+        if (!recovered) throw error
+        crew.board = recovered
+        return { value: { error }, committed }
+      }
+    })
+    if ('error' in outcome) throw outcome.error
+    return outcome.value
+  }
+
+  saveTask(crewId: string, input: unknown): Promise<string> {
+    return this.taskMutation(crewId, crew => ({ value: saveTask(crew.board, input, crewMemberIds(crew)) }))
+  }
+
+  updateTaskBoard(crewId: string, input: unknown): Promise<void> {
+    return this.taskMutation(crewId, (crew, now) => {
+      if (!object(input)) throw new Error('Invalid Crew task request.')
+      switch (input.action) {
+        case 'assign': assignTask(crew.board, input.taskId, input.assigneeId, crewMemberIds(crew)); break
+        case 'delete': deleteDraft(crew.board, input.taskId); break
+        case 'configure': configureTasks(crew.board, input.concurrency, input.minutes); break
+        default: controlTasks(crew.board, input.action, input.taskId, now)
+      }
+      return { value: undefined }
+    })
+  }
+
+  async tasks(identity: CrewIdentity, offset: unknown = 0, limit: unknown = 8, taskId?: unknown) {
+    await this.initializeTasks()
+    const crew = findCrew(await this.load(), identity.crewId)
+    findMember(crew, identity.memberId)
+    const tasks = taskViews(crew.board, crewMemberIds(crew))
+    if (!cursor(offset) || !cursor(limit) || limit < 1 || limit > 8) throw new Error('Choose a page size from 1 to 8 and a valid offset.')
+    if (taskId !== undefined) {
+      const task = tasks.find(task => task.id === taskId)
+      if (!task || offset > task.attempts.length) throw new Error('Choose a task from this Crew and a valid attempt offset.')
+      const { attempts, instructions: _instructions, ...summary } = task
+      const page = attempts.slice(offset, offset + limit)
+      const next = offset + page.length
+      return { task: { ...summary, attempts: page }, nextOffset: next < attempts.length ? next : null }
+    }
+    if (offset > tasks.length) throw new Error('Choose a valid task offset.')
+    const page = tasks.slice(offset, offset + limit)
+    const next = offset + page.length
+    return { mode: crew.board.mode, concurrency: crew.board.concurrency, tasks: page.map(({ instructions: _instructions, attempts, ...task }) => ({
+      ...task, latestAttempt: attempts.at(-1) ?? null,
+    })), nextOffset: next < tasks.length ? next : null }
+  }
+
+  claim(identity: CrewIdentity, isCurrent: () => boolean) {
+    return this.taskMutation(identity.crewId, (crew, now) => {
+      if (!isCurrent()) throw new Error('Pair this connection with a current Desktop session.')
+      const owner = findMember(crew, identity.memberId)
+      return claimTask(crew.board, { id: owner.id, title: owner.title }, crewMemberIds(crew), now)
+    })
+  }
+
+  finish(identity: CrewIdentity, attemptId: unknown, outcome: 'succeeded' | 'failed', note: unknown, isCurrent: () => boolean) {
+    return this.taskMutation(identity.crewId, (crew, now) => {
+      if (!isCurrent()) throw new Error('Pair this connection with a current Desktop session.')
+      findMember(crew, identity.memberId)
+      return finishTask(crew.board, identity.memberId, attemptId, outcome, note, now)
+    })
+  }
+
+  publish(identity: CrewIdentity, input: Record<string, unknown>, isCurrent: () => boolean) {
+    return this.taskMutation(identity.crewId, (crew, now) => {
+      if (!isCurrent()) throw new Error('Pair this connection with a current Desktop session.')
+      findMember(crew, identity.memberId)
+      return publishArtifact(crew.board, identity.memberId, input, now)
+    })
+  }
+
   create(objective: unknown): Promise<CrewSummary> {
     return this.mutate(state => {
       if (!text(objective, MAX_LABEL)) throw new Error('Enter a Crew objective of 1 to 120 characters.')
       if (state.crews.length >= MAX_CREWS) throw new Error(`Only ${MAX_CREWS} Crews can be kept. Remove an unused Crew first.`)
       const summary = { id: randomUUID(), objective: objective.trim() }
-      state.crews.push({ ...summary, members: [], history: [], lastSequence: 0 })
+      state.crews.push({ ...summary, members: [], history: [], lastSequence: 0, board: newTaskBoard() })
       return { value: summary }
     })
   }
@@ -210,7 +403,7 @@ export class CrewStore {
       const crew = findCrew(state, crewId)
       if (crew.members.length > 0) throw new Error('Remove the members before removing this Crew.')
       state.crews = state.crews.filter(crew => crew.id !== crewId)
-      return { value: undefined }
+      return { value: undefined, committed: () => { this.notifyTaskChange(); this.scheduleDeadline(state) } }
     })
   }
 
@@ -241,12 +434,14 @@ export class CrewStore {
       const crew = findCrew(state, crewId)
       findMember(crew, memberId)
       crew.members = crew.members.filter(member => member.id !== memberId)
-      return { value: undefined }
+      const changed = removeTaskMember(crew.board, memberId, this.now())
+      return changed ? { value: undefined, committed: () => { this.notifyTaskChange(); this.scheduleDeadline(state) } } : { value: undefined }
     })
     this.recentSends.delete(memberId)
   }
 
   async desktopView(selectedId: string | null): Promise<Pick<CrewDesktopView, 'crews'> & { selected: StoredCrew | null }> {
+    await this.initializeTasks()
     const { crews } = await this.load()
     return {
       crews: crews.map(({ id, objective }) => ({ id, objective })),

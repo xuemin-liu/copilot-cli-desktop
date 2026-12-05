@@ -12607,6 +12607,16 @@ ipcMain.handle('crew:leave', (event, crewId: unknown, memberId: unknown) => {
   if (typeof crewId !== 'string' || typeof memberId !== 'string') throw new Error('Select a Crew member.')
   return mcp.leave(crewId, memberId)
 })
+ipcMain.handle('crew:save-task', (event, crewId: unknown, draft: unknown) => {
+  const { store } = crewForSender(event)
+  if (typeof crewId !== 'string') throw new Error('Select a Crew.')
+  return store.saveTask(crewId, draft)
+})
+ipcMain.handle('crew:update-tasks', (event, crewId: unknown, change: unknown) => {
+  const { store } = crewForSender(event)
+  if (typeof crewId !== 'string') throw new Error('Select a Crew.')
+  return store.updateTaskBoard(crewId, change)
+})
 
 ipcMain.handle('desktop:open-settings', (event) => {
   assertTrustedIpcSender(event, true)

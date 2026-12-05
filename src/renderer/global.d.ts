@@ -211,6 +211,14 @@ export interface CopilotDesktopBridge {
     remove(crewId: string): Promise<void>
     pair(crewId: string, tabId: string, code: string): Promise<void>
     leave(crewId: string, memberId: string): Promise<void>
+    saveTask(crewId: string, draft: { id?: string; title: string; instructions: string; assigneeId: string | null; prerequisites: string[] }): Promise<string>
+    updateTasks(crewId: string, change: {
+      action: 'start' | 'pause' | 'cancel' | 'stop' | 'retry' | 'delete' | 'assign' | 'configure'
+      taskId?: string
+      assigneeId?: string | null
+      concurrency?: number
+      minutes?: number
+    }): Promise<void>
   }
   showSessionLog(tabId: string): Promise<void>
   readClipboardText(): Promise<string>

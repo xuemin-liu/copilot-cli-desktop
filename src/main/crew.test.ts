@@ -75,7 +75,7 @@ test('unknown store versions stay intact and can be reread after repair', async 
   t.after(() => rm(folder, { recursive: true, force: true }))
   const file = join(folder, 'crew.json')
   const store = new CrewStore(file)
-  const original = '{"version":2,"crews":[]}'
+  const original = '{"version":3,"crews":[]}'
   await writeFile(file, original)
   await assert.rejects(store.create('New Crew'), (error: Error) => error.message.includes('could not be loaded') && error.message.includes(file))
   assert.equal(await readFile(file, 'utf8'), original)

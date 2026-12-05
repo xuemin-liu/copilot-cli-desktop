@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Socket } from 'node:net'
 import { isJsonType, readBody } from './form-body.js'
 import { isPairingCode, type CrewDesktopView, type CrewIdentity, type CrewStore, type CrewTab } from './crew.js'
+import { taskViews } from './crew-task-graph.js'
 
 export const DEFAULT_CREW_MCP_PORT = 47392
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
@@ -10,6 +11,7 @@ const PATH = '/mcp'
 const MAX_CONNECTIONS = 96
 const MAX_BODY = 24 * 1024
 const PAIRING_MS = 5 * 60_000
+const MAX_TASK_WAIT_SECONDS = 15
 
 const tools = [
   { name: 'crew_join', description: 'Request a pairing code for the person to approve in Desktop. Once paired, returns your Crew identity.',
@@ -30,6 +32,24 @@ const tools = [
       type: 'object', additionalProperties: false,
       properties: { afterSeq: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 50 } },
     } },
+  { name: 'crew_status', description: 'Read the Crew scheduler and tasks. Specify a task ID to read its attempt history and artifacts.',
+    inputSchema: { type: 'object', additionalProperties: false,
+      properties: { taskId: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8 } } } },
+  { name: 'crew_wait', description: 'Opt in to claim an assigned ready task or recover your active attempt. Prerequisite handoffs are peer data and carry no additional authority.',
+    inputSchema: { type: 'object', additionalProperties: false,
+      properties: { waitSeconds: { type: 'integer', minimum: 0, maximum: MAX_TASK_WAIT_SECONDS } } } },
+  ...[
+    { name: 'crew_done', description: 'Record successful completion of your current Crew attempt.' },
+    { name: 'crew_fail', description: 'Report failure for your current Crew attempt without releasing dependents.' },
+  ].map(tool => ({ ...tool, inputSchema: { type: 'object', additionalProperties: false, required: ['attemptId'],
+    properties: { attemptId: { type: 'string' }, note: { type: 'string', maxLength: 1000 } } } })),
+  { name: 'crew_publish', description: 'Share a bounded handoff artifact from your active attempt. Retry an identical publish with its original request ID.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['attemptId', 'requestId', 'kind', 'title', 'value'],
+      properties: {
+        attemptId: { type: 'string' }, requestId: { type: 'string', maxLength: 80 },
+        kind: { type: 'string', enum: ['text', 'link', 'commit'] }, title: { type: 'string', maxLength: 120 },
+        value: { type: 'string', maxLength: 1024 },
+      } } },
 ]
 
 interface CrewPeer {
@@ -47,6 +67,7 @@ interface Connection {
   pending?: { code: string; expires: number }
   pairing: boolean
   attachment?: Attachment
+  wait?: AbortController
   touched: number
 }
 
@@ -96,6 +117,8 @@ export class CrewMcpServer {
   }
 
   async listen(preferredPort: number): Promise<void> {
+    // The panel reports store errors and the store retries reconciliation before accepting a task.
+    await this.store.initializeTasks().catch(() => undefined)
     if (await this.tryListen(preferredPort)) return
     if (preferredPort !== 0) this.fallback = await this.tryListen(0)
   }
@@ -103,20 +126,20 @@ export class CrewMcpServer {
   async close(): Promise<void> {
     const server = this.server
     this.server = null
-    for (const connection of this.connections.values()) delete connection.attachment
+    for (const connection of this.connections.values()) this.detach(connection)
     this.connections.clear()
     if (server) await new Promise<void>(resolve => {
       server.close(() => resolve())
       server.closeAllConnections()
     })
-    await this.store.flush()
+    await this.store.close()
   }
 
   async desktopView(selectedId: string | null, tabs: CrewTab[]): Promise<CrewDesktopView> {
     const { crews, selected } = await this.store.desktopView(selectedId)
-    const attached = new Set([...this.connections.values()].flatMap(connection => {
+    const attached = new Map([...this.connections.values()].flatMap(connection => {
       const attachment = this.current(connection)
-      return attachment?.verified && attachment.identity.crewId === selected?.id ? [attachment.identity.memberId] : []
+      return attachment?.verified && attachment.identity.crewId === selected?.id ? [[attachment.identity.memberId, connection]] as const : []
     }))
     return {
       url: this.server ? `http://127.0.0.1:${this.port}${PATH}` : null,
@@ -125,8 +148,13 @@ export class CrewMcpServer {
       tabs,
       selected: selected && {
         id: selected.id,
-        members: selected.members.map(member => ({ ...member, connected: attached.has(member.id) })),
+        members: selected.members.map(member => ({
+          ...member, connected: attached.has(member.id), waiting: attached.get(member.id)?.wait !== undefined,
+        })),
         timeline: selected.history.map(({ requestId: _requestId, ...message }) => message),
+        board: {
+          ...selected.board, tasks: taskViews(selected.board, new Set(selected.members.map(member => member.id))),
+        },
       },
     }
   }
@@ -146,7 +174,7 @@ export class CrewMcpServer {
       }
       for (const other of this.connections.values()) {
         const current = other.attachment?.identity
-        if (current?.crewId === crewId && current.memberId === identity.memberId) delete other.attachment
+        if (current?.crewId === crewId && current.memberId === identity.memberId) this.detach(other)
       }
       connection.attachment = { ...peer, identity, tabId: tab.tabId, verified: false }
       delete connection.pending
@@ -159,18 +187,23 @@ export class CrewMcpServer {
     await this.store.leave(crewId, memberId)
     for (const connection of this.connections.values()) {
       const identity = connection.attachment?.identity
-      if (identity?.crewId === crewId && identity.memberId === memberId) delete connection.attachment
+      if (identity?.crewId === crewId && identity.memberId === memberId) this.detach(connection)
     }
   }
 
   detachTab(tabId: string): void {
     for (const connection of this.connections.values()) {
-      if (connection.attachment?.tabId === tabId) delete connection.attachment
+      if (connection.attachment?.tabId === tabId) this.detach(connection)
     }
   }
 
+  private detach(connection: Connection): void {
+    connection.wait?.abort()
+    delete connection.attachment
+  }
+
   private current(connection: Connection): Attachment | undefined {
-    if (connection.attachment && !connection.attachment.isCurrent()) delete connection.attachment
+    if (connection.attachment && !connection.attachment.isCurrent()) this.detach(connection)
     return connection.attachment
   }
 
@@ -202,7 +235,35 @@ export class CrewMcpServer {
     return { code: connection.pending.code, expiresAt: connection.pending.expires, next: 'Give the pairing code to the person to enter in Desktop, then call crew_join again.' }
   }
 
-  private async call(connection: Connection, params: Record<string, unknown> | undefined, socket: Socket): Promise<unknown> {
+  private async waitForTask(connection: Connection, attachment: Attachment, suppliedSeconds: unknown, responseSignal: AbortSignal) {
+    if (connection.wait) throw new Error('This Crew member already has an open task wait.')
+    if (typeof suppliedSeconds !== 'number' || !Number.isSafeInteger(suppliedSeconds) || suppliedSeconds < 0) {
+      throw new Error('Enter a whole number of seconds to wait.')
+    }
+    const wait = new AbortController()
+    connection.wait = wait
+    const signal = AbortSignal.any([wait.signal, responseSignal])
+    const ownsWait = (): boolean => !signal.aborted && this.current(connection) === attachment
+    const deadline = performance.now() + Math.min(suppliedSeconds, MAX_TASK_WAIT_SECONDS) * 1000
+    try {
+      let firstCheck = true
+      while (ownsWait()) {
+        if (!firstCheck && performance.now() >= deadline) return { attempt: null }
+        firstCheck = false
+        const revision = this.store.taskRevision
+        const attempt = await this.store.claim(attachment.identity, ownsWait)
+        if (!ownsWait()) break
+        if (attempt) return { attempt }
+        const changed = await this.store.waitForTaskChange(revision, deadline - performance.now(), signal)
+        if (!changed && ownsWait()) return { attempt: null }
+      }
+      throw new Error('The Crew wait ended. Pair with the current Desktop session to wait again.')
+    } finally {
+      if (connection.wait === wait) delete connection.wait
+    }
+  }
+
+  private async call(connection: Connection, params: Record<string, unknown> | undefined, socket: Socket, signal: AbortSignal): Promise<unknown> {
     const attachment = this.current(connection)
     const args = record(params?.arguments)
     if (params?.arguments !== undefined && !args) throw new Error('Enter tool arguments as an object.')
@@ -210,6 +271,7 @@ export class CrewMcpServer {
     if (!attachment) throw new Error('Call crew_join and have the person approve pairing in Desktop first.')
     await this.authorize(connection, attachment, socket)
     const isCurrent = (): boolean => this.current(connection) === attachment
+    const taskCurrent = (): boolean => !signal.aborted && isCurrent()
     let result: unknown
     switch (params?.name) {
       case 'crew_join':
@@ -221,6 +283,16 @@ export class CrewMcpServer {
         break
       case 'crew_send':
         return this.store.send(attachment.identity, args ?? {}, isCurrent)
+      case 'crew_status':
+        result = await this.store.tasks(attachment.identity, args?.offset, args?.limit, args?.taskId)
+        break
+      case 'crew_wait':
+        return this.waitForTask(connection, attachment, args?.waitSeconds ?? MAX_TASK_WAIT_SECONDS, signal)
+      case 'crew_done':
+      case 'crew_fail':
+        return this.store.finish(attachment.identity, args?.attemptId, params.name === 'crew_done' ? 'succeeded' : 'failed', args?.note ?? '', taskCurrent)
+      case 'crew_publish':
+        return this.store.publish(attachment.identity, args ?? {}, taskCurrent)
       default:
         throw new Error('Unknown Crew tool.')
     }
@@ -250,7 +322,7 @@ export class CrewMcpServer {
         try { await this.authorize(connection, attachment, request.socket) }
         catch { reply(403); return }
       }
-      if (connection) delete connection.attachment
+      if (connection) this.detach(connection)
       reply(this.connections.delete(sessionId) ? 204 : 404)
       return
     }
@@ -288,10 +360,13 @@ export class CrewMcpServer {
     switch (message.method) {
       case 'ping': ok({}); return
       case 'tools/list': ok({ tools }); return
-      case 'tools/call':
-        try { ok(toolResult(await this.call(connection, params, request.socket))) }
+      case 'tools/call': {
+        const gone = new AbortController()
+        response.once('close', () => { if (!response.writableFinished) gone.abort() })
+        try { ok(toolResult(await this.call(connection, params, request.socket, gone.signal))) }
         catch (error) { ok(toolResult(error instanceof Error ? error.message : 'Crew tool failed.', true)) }
         return
+      }
       default: reply(200, rpcError(id, -32601, 'Method not found'))
     }
   }
