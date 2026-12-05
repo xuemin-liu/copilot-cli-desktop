@@ -1,6 +1,7 @@
 // Real Electron: closing a session via the header × or sidebar ⋯ menu prompts to confirm,
 // Shift+pointer click closes directly without prompting, keyboard Shift+Enter/Space still prompts,
 // focus is trapped and restored cleanly, and deferred / non-closing / rejected IPC replies settle safely.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'

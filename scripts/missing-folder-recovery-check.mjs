@@ -5,6 +5,7 @@
 //
 // It creates one real Copilot session (a short `copilot -p` prompt), so Copilot must be signed in. The app runs with its
 // own userData under --out and its own meeting port; the folder picker and confirmation boxes are answered in-process.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync as writeFileSyncNow } from 'node:fs'

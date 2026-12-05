@@ -1,6 +1,7 @@
 // Real Electron, real preload bridge and real git: the Git panel's main-process service end to end.
 // Boots the production main process with an isolated userData folder and no session, then drives
 // window.copilotDesktop.git* from the main window the way the panel will.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'

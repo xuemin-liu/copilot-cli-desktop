@@ -1,5 +1,6 @@
 // Selecting a session in the real app makes its project the active one: the real main process, real Copilot CLI sessions in
 // two projects, real clicks in the sidebar, and the Git panel showing the selected session's repository. Isolated data folders.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'

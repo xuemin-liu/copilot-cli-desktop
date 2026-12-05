@@ -1,6 +1,7 @@
 // Real desktop control check on a Windows desktop: the session helper, the loopback endpoint, the Win32 layer, screen
 // capture, the banner and the stop key, against a throwaway HTA window this check opens (never your own apps).
 // It moves the mouse and types into that window, so leave the mouse and keyboard alone while it runs (about 30 s).
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'

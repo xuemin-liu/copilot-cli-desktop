@@ -1,4 +1,5 @@
 // Everyday browser behavior: zoom keys, find in page, F12, address suggestions, the right-click menu and popup windows.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

@@ -1,3 +1,4 @@
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFile } from 'node:child_process'
 import { createServer } from 'node:http'

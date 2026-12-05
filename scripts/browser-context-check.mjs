@@ -1,4 +1,5 @@
 // "Attach screenshot to the prompt": the masked viewport screenshot is placed on the clipboard as an image.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

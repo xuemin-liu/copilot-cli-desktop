@@ -5,6 +5,7 @@
 //
 // Covered: the consent and its default, the held first round, a seat that joins / never joins / exits before joining /
 // exits during a vote, Retry, a declined consent, a close while a seat is starting, and that nothing is left behind.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'

@@ -1,6 +1,7 @@
 // Manual integrated UI check: real Electron, IPC and CLI, isolated data,
 // and a loopback-only mock model. Run after building with:
 // node scripts/electron-side-chat-check.mjs
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'

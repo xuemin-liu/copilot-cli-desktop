@@ -1,4 +1,5 @@
 // Real Electron pages and session transports: no renderer mock can prove resources close.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

@@ -1,6 +1,7 @@
 // Naming a new session in the real app: the real main process, real Copilot CLI sessions, real clicks and typing. Every way
 // to start a fresh session opens one dialog with the project's name greyed out as the default; OK keeps it, typing
 // replaces it, and a project that starts sessions in a worktree previews the worktree name. Isolated data folders.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'

@@ -2,6 +2,7 @@
 // Antigravity CLI (`agy`, a CLI that recognises a `/skill` only at the start of its prompt). The REPL echoes what reaches
 // its prompt and answers an Enter visibly, so the check sees exactly what was inserted, where, and that nothing was sent.
 // Every CLI home is an empty one of its own, so nothing of the person's settings is read or changed.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'

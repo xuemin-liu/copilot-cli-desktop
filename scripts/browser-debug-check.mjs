@@ -1,4 +1,5 @@
 // Isolated real Electron/Chromium check; --copilot-console additionally makes one real model request.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { createServer } from 'node:http'

@@ -1,4 +1,5 @@
 // Real Chromium regression: popup overrides must affect the first response, without showing DevTools or replaying POSTs.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'

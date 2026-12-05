@@ -1,6 +1,7 @@
 // End-to-end verification of multi-CLI PR workflow skill provisioning, environment wiring, one-shot reviewer execution,
 // remote Gitea forge evidence verification (incomplete -> retry findings -> pre-push barrier -> round 2 worktree reuse -> approved),
 // and clean worktree teardown inside the real Electron app.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -378,7 +379,7 @@ class AgyStub {
     const repo = join(directory, 'project')
     await mkdir(originBare, { recursive: true })
     await mkdir(repo, { recursive: true })
-    execFileSync('git', ['init', '--bare', '-q'], { cwd: originBare, env: process.env })
+    execFileSync('git', ['init', '--bare', '-q'], { cwd: originBare, env: process.env, stdio: 'pipe' })
     const git = (...args) =>
       execFileSync('git', args, { cwd: repo, env: process.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
     git('init', '-q')
@@ -640,7 +641,7 @@ class AgyStub {
     assert.ok(reviewerDump1.seatReceipt && reviewerDump1.seatReceipt.endsWith('seat-receipt.json'))
     assert.equal(reviewerDump1.allowHttpOrigin, giteaOrigin.toLowerCase())
     const worktreePath1 = reviewerDump1.cwd
-    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8' }).trim(), head1Sha)
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head1Sha)
 
     // Wait for Round 1 findings to settle on Gitea!
     let findingsPayload = null
@@ -724,7 +725,7 @@ class AgyStub {
     assert.ok(approvedPayload.group.seats.every((seat) => seat.verdict === 'approved' && seat.checkedOut === head2Sha))
 
     // Verify worktree was reused cleanly on Round 2 (same checkout path, updated to head2Sha)!
-    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktreePath1, encoding: 'utf8', stdio: 'pipe' }).trim(), head2Sha, 'reused Round 1 worktree cleanly at head2Sha')
 
     // A changed reviewer configuration needs fresh consent before any launch on the new head.
     await mkdir(join(repo, '.claude'), { recursive: true })

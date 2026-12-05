@@ -1,5 +1,6 @@
 // The Git panel inside the real app: the real main process, a real Copilot CLI session in a pty, the real header button,
 // the real shortcut with the terminal focused, persistence across a reload, and a narrow window. Isolated data folders.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'

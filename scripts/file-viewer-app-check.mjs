@@ -3,6 +3,7 @@
 // and checks that the tabs come back showing the right worktree's file.
 // With --asar=<path to app.asar> the main process, renderer and viewer script are the packaged ones, read from inside the
 // archive: this proves the viewer script that is loaded on first use is found in a packaged build, with no network.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdir, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises'
@@ -48,7 +49,7 @@ if (!process.versions.electron) {
       await mkdir(join(workspace, 'docs', 'img'), { recursive: true })
       await mkdir(join(workspace, 'folder with spaces'))
       await mkdir(outside)
-      execFileSync('git', ['init', '-q'], { cwd: workspace })
+      execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
       await writeFile(join(workspace, 'src', 'app.ts'), ['// main version', 'export function answer(): number {', '  const value = 42', '  return value', '}', '/* a block', '   comment */', ''].join('\n'))
       await writeFile(join(workspace, 'folder with spaces', 'notes.txt'), 'plain notes\nsecond line\n')
       await writeFile(join(workspace, 'docs', 'img', 'dot.png'), PNG)
@@ -69,9 +70,9 @@ if (!process.versions.electron) {
       await writeFile(join(outside, 'secret.txt'), 'outside secret\n')
       await writeFile(join(outside, 'secret.png'), PNG)
       await symlink(outside, join(workspace, 'escape'), 'junction')
-      execFileSync('git', ['add', 'src', 'docs'], { cwd: workspace })
-      execFileSync('git', ['-c', 'user.name=File fixture', '-c', 'user.email=file@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace })
-      execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace })
+      execFileSync('git', ['add', 'src', 'docs'], { cwd: workspace, stdio: 'pipe' })
+      execFileSync('git', ['-c', 'user.name=File fixture', '-c', 'user.email=file@example.invalid', 'commit', '-qm', 'Fixture'], { cwd: workspace, stdio: 'pipe' })
+      execFileSync('git', ['worktree', 'add', '--detach', worktree], { cwd: workspace, stdio: 'pipe' })
       await writeFile(join(worktree, 'src', 'app.ts'), '// worktree version\nexport const where = "worktree"\n')
       const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import(built('desktop-config.js'))
       const profile = createWorkspaceProfile(workspace)
@@ -122,7 +123,7 @@ if (!process.versions.electron) {
       await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('worktree version')`, 'restored worktree file')
       await shot('restored-worktree-tab.png')
       // The worktree goes away: the tab stays and says so; it is not dropped, and it does not fall back to the main file.
-      execFileSync('git', ['worktree', 'remove', '--force', worktree], { cwd: workspace })
+      execFileSync('git', ['worktree', 'remove', '--force', worktree], { cwd: workspace, stdio: 'pipe' })
       await click('Reload')
       await until(`document.querySelector(${JSON.stringify(`${panel} .file-panel-status`)})?.textContent.includes('no longer')`, 'missing root state')
       assert.equal((await fileTabs()).length, 2, 'a tab whose root is gone is kept')

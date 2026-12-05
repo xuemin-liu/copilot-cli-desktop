@@ -1,4 +1,5 @@
 // Real Electron: the Add workspace dialog owns its keyboard input and adds workspaces without starting a CLI.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'

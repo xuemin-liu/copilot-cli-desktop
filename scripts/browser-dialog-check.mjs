@@ -1,5 +1,6 @@
 // JavaScript dialogs (alert, confirm, beforeunload): the user answers them in the pane, and Testing mode handles
 // them only where a step says so. A dialog must never leave the page, the assistant or a test hanging.
+import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
