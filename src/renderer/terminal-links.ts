@@ -234,9 +234,10 @@ export function scanLineForLinks(line: string): DetectedLink[] {
     }
   }
   for (const match of line.matchAll(PATH_PATTERN)) {
-    const { text, ...location } = splitLocation(trimTrailingPunctuation(match[0]))
+    const candidate = trimTrailingPunctuation(match[0])
+    const { text, ...location } = splitLocation(candidate)
     const start = match.index
-    const end = start + text.length
+    const end = start + (location.line === undefined ? text.length : candidate.length)
     if (text.length < 3) continue
     // Only the bare form can be made of numbers alone; a path with a root (C:\, ./, /usr) is a path whatever its names.
     if (!EXPLICIT_PATH_PREFIX.test(text) && isNumbersOnly(text)) continue
@@ -288,19 +289,24 @@ export function buildLogicalLine(
   for (let guard = 0; guard < LOGICAL_LINE_ROWS; guard++) {
     const line = getLine(row)
     if (!line) break
+    const next = getLine(row + 1)
+    const wrapsBeforeWideCell = next?.isWrapped && next.getCell(0)?.getWidth() === 2
     for (let column = 0; column < cols; column++) {
       const cell = line.getCell(column)
-      // A width-0 cell is the second half of the previous (wide) cell.
-      if (!cell || cell.getWidth() === 0) continue
+      if (!cell) continue
       const width = cell.getWidth()
-      const chars = cell.getChars() || ' '
+      // A width-0 cell is the second half of the previous (wide) cell.
+      if (width === 0) continue
+      const content = cell.getChars()
+      // xterm leaves one empty column when a wide cell cannot fit before a soft wrap.
+      if (wrapsBeforeWideCell && column === cols - 1 && width === 1 && content === '') continue
+      const chars = content || ' '
       // A cell can hold more than one UTF-16 unit (a combining-mark grapheme);
       // every unit still occupies the same on-screen cell, so each shares
       // this entry's column/width for range math to stay correct either way.
       for (let index = 0; index < chars.length; index++) cells.push({ row, column, width })
       text += chars
     }
-    const next = getLine(row + 1)
     if (next?.isWrapped) {
       row += 1
       continue
