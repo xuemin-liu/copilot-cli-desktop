@@ -299,9 +299,17 @@ export interface DesktopControlTabView {
   log: Array<{ at: string; command: string; app?: string; result: 'ok' | 'refused' | 'failed'; message: string }>
 }
 
+/** Reasons the selected session cannot accept each action. Null means it can. */
+export interface DesktopSendAvailability {
+  start: string | null
+  allowMore: string | null
+  schedule: string | null
+}
+
 export interface DesktopState {
   /** Keep going loops of open tabs (keep-going.ts). Runtime-only. */
   keepGoing?: import('./keep-going.js').KeepGoingView[]
+  desktopSendAvailability?: Record<string, DesktopSendAvailability>
   /** Scheduled prompts and their pending occurrences (workflow-schedules.ts). */
   schedules?: import('./workflow-schedules.js').ScheduleView[]
   scheduleError?: string | null

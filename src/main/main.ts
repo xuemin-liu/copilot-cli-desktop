@@ -2,7 +2,7 @@ import { readPrFeedbackPage } from './pr-feedback-page.js'
 import { ProjectToolService, toolWindowActor } from './project-tools.js'
 import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
 import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
-import { automaticWorkVersionRefusal, isWorkflowCliVersion, supportsTaskReporting, WORKFLOW_CLI_VERSION } from './workflow-capabilities.js'
+import { automaticWorkVersionRefusal, desktopSendVersionRefusal, isWorkflowCliVersion, supportsTaskReporting } from './workflow-capabilities.js'
 import { KEEP_GOING_MARKER, KeepGoingLoop, PERSON_STOPS, desktopNonceLine, keepGoingView, markerInFinal, newNonce, nudgeText, type KeepGoingStop, type KeepGoingView } from './keep-going.js'
 import { SCHEDULE_LATE_MS, ScheduleRejected, WorkflowSchedules, parseScheduleScope, recoverOccurrence, scheduleScope, scheduleTick, scheduleViews, scheduledText, type ScheduleView } from './workflow-schedules.js'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
@@ -291,7 +291,7 @@ import {
   type TabsState,
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
-import type { CopilotResolution, DesktopEvent, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, WorkspaceProfile } from './types.js'
+import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, WorkspaceProfile } from './types.js'
 import { DesktopUpdateController, type DesktopUpdateState, type UpdateAdapter } from './update-controller.js'
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
@@ -1879,6 +1879,9 @@ function navigableSessionIds(): ReadonlySet<string> {
 
 function snapshot(windowSessionId?: string): DesktopState {
   const navigable = navigableSessionIds()
+  const tasks = workflowViews()
+  const schedules = scheduleViewsNow()
+  const availability = desktopSendAvailability(tasks)
   return {
     ...state,
     sessionNavigation: {
@@ -1895,7 +1898,7 @@ function snapshot(windowSessionId?: string): DesktopState {
     tempReviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()],
     tieredReviews: tieredReviews.views(),
     tieredReviewDefault: desktopConfig.tieredReview,
-    workflowTasks: workflowViews(),
+    workflowTasks: tasks,
     workflowFollowups: followupViews(),
     workflowPrPosts: prPostViews(),
     workflowPrPostsError: prPostsError,
@@ -1907,7 +1910,12 @@ function snapshot(windowSessionId?: string): DesktopState {
     workflowPausedProjects: state.profiles.filter(p=>automations?.projectPaused(p.id)).map(p=>p.id),
     workflowDeliveries: deliveryViews(),
     keepGoing: keepGoingViews(),
-    schedules: scheduleViewsNow(),
+    desktopSendAvailability: availability,
+    schedules: schedules.map(schedule => {
+      if (schedule.pending?.hold !== 'target') return schedule
+      const reason = heldRecipientRefusal(schedule.sessionId, availability).reason
+      return reason ? { ...schedule, pending: { ...schedule.pending, sendBlocked: reason } } : schedule
+    }),
     scheduleError,
     workflowDeliveryError: deliveryError??(meetingDeliveryNotices.size?`${meetingDeliveryNotices.size} meeting handoff(s) are waiting: ${[...meetingDeliveryNotices.values()][0]}. Other handoffs and recovery controls remain available.`:null),
     workflowError: workflowError ?? workflowNotice,
@@ -2767,6 +2775,9 @@ function wireSessionEvents(id: string, session: PtySession): void {
     endDesktopSends(id, 'changed')
     followUpConfirmations.clear(id)
     meetingReader(id).reset(reason)
+  })
+  session.on('delivery-binding-changed', () => {
+    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
   })
   session.on('activity', () => {
     if (managedTabs.get(id)?.session !== session) return
@@ -4375,17 +4386,18 @@ function desktopSendSnapshot(tabId: string): string | null {
 
 type DesktopSendBlock = { reason: string; kind: 'kind' | 'meeting' | 'version' | 'starting' | 'stopped' | 'unbound' | 'store' | 'paused' }
 /** Why this tab cannot take keep going or scheduled prompts now; null when it can. */
-function desktopSendBlocker(tabId: string): DesktopSendBlock | null {
+function desktopSendBlocker(tabId: string, tasks?: ReturnType<typeof workflowViews>): DesktopSendBlock | null {
   const tab = tabsState.tabs.find(t => t.id === tabId), session = managedTabs.get(tabId)?.session
   if (!tab || !session) return { kind: 'stopped', reason: 'The session is not open.' }
   if (tab.cli) return { kind: 'kind', reason: `Keep going and scheduled prompts work in Copilot sessions; this one runs ${sessionCliLabel(tab.cli)}.` }
   if (tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer) return { kind: 'kind', reason: 'This kind of session cannot take keep going or scheduled prompts.' }
-  if (tab.lastSessionId && workflowViews().some(task => task.sessionId === tab.lastSessionId && task.origin === 'automation'))
+  if (tab.lastSessionId && (tasks ?? workflowViews()).some(task => task.sessionId === tab.lastSessionId && task.origin === 'automation'))
     return { kind: 'kind', reason: 'An automatic investigation cannot take keep going or scheduled prompts.' }
   if (meetingHub.meetingOf(tabId)) return { kind: 'meeting', reason: 'This session is in a review meeting.' }
-  if (!isWorkflowCliVersion(tab.cliVersion)) return { kind: 'version', reason: `Keep going and scheduled prompts are verified with Copilot CLI ${WORKFLOW_CLI_VERSION} only.` }
   if (tab.status === 'starting') return { kind: 'starting', reason: 'The session is still starting.' }
   if (tab.status !== 'running' && tab.status !== 'approval-needed') return { kind: 'stopped', reason: 'This session is not running. Start or resume it first.' }
+  const versionRefusal = desktopSendVersionRefusal(tab.cliVersion, session.freshSessionVersion)
+  if (versionRefusal) return { kind: 'version', reason: versionRefusal }
   if (!tab.lastSessionId || !session.sessionCwd) return { kind: 'unbound', reason: 'The session has not started a conversation yet.' }
   if (!deliveryJournal || deliveryError) return { kind: 'store', reason: 'Handoff history is unavailable.' }
   if (workflowsPaused(tab.workspaceProfileId)) return { kind: 'paused', reason: 'Automatic work is paused.' }
@@ -4396,6 +4408,40 @@ function desktopSendBound(tabId: string, sessionId: string): boolean {
   const session = managedTabs.get(tabId)?.session, binding = session?.bindingDiagnostic
   return Boolean(session && binding?.kind === 'bound' && binding.sessionId === sessionId && binding.deliveryReady && session.sessionBindingReady
     && session.lastSessionId === sessionId && tabsState.tabs.find(t => t.id === tabId)?.lastSessionId === sessionId)
+}
+
+function desktopSendSetupRefusal(tabId: string, allowPaused: boolean, block: DesktopSendBlock | null): string | null {
+  if (block && (!allowPaused || block.kind !== 'paused')) return block.reason
+  const sessionId = tabsState.tabs.find(tab => tab.id === tabId)?.lastSessionId
+  if (!sessionId || !desktopSendBound(tabId, sessionId)) return 'The desktop has not verified this conversation yet. Try again in a moment.'
+  return null
+}
+
+function keepGoingStartRefusal(tabId: string, block = desktopSendBlocker(tabId)): string | null {
+  const loop = keepGoingLoops.get(tabId)
+  return desktopSendSetupRefusal(tabId, false, block)
+    ?? (loop?.active || loop?.inFlight ? 'Keep going is already on, or its last nudge is still being answered.' : null)
+}
+
+function keepGoingMoreRefusal(loop: KeepGoingLoop, block = desktopSendBlocker(loop.tabId)): string | null {
+  if (keepGoingCheck(loop, block)) return block?.reason ?? 'The session changed since keep going started. Turn keep going on again.'
+  return loop.canAllowMore ? null : 'No more nudges can be allowed for this run. Turn keep going on again.'
+}
+
+function scheduleSetupRefusal(tabId: string, block = desktopSendBlocker(tabId)): string | null {
+  return desktopSendSetupRefusal(tabId, true, block) ?? scheduleError
+}
+
+function desktopSendAvailability(tasks: ReturnType<typeof workflowViews>): Record<string, DesktopSendAvailability> {
+  return Object.fromEntries(tabsState.tabs.filter(tab => !tab.cli && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer).map(tab => {
+    const block = desktopSendBlocker(tab.id, tasks)
+    const loop = keepGoingLoops.get(tab.id)
+    return [tab.id, {
+      start: keepGoingStartRefusal(tab.id, block),
+      allowMore: loop?.canAllowMore ? keepGoingMoreRefusal(loop, block) : null,
+      schedule: scheduleSetupRefusal(tab.id, block),
+    }]
+  }))
 }
 /** Nothing else types into the tab or waits to, and its prompt is positively idle, empty and quiet. */
 function desktopSendQuiet(tabId: string, sessionId: string): boolean {
@@ -4686,10 +4732,9 @@ function finishKeepGoing(loop: KeepGoingLoop): void {
 }
 
 /** Why a running loop must stop now, or null. Checked every second and before each nudge. */
-function keepGoingCheck(loop: KeepGoingLoop): KeepGoingStop | null {
+function keepGoingCheck(loop: KeepGoingLoop, block = desktopSendBlocker(loop.tabId)): KeepGoingStop | null {
   const tab = tabsState.tabs.find(t => t.id === loop.tabId)
   if (!tab || !managedTabs.get(loop.tabId)) return 'closed'
-  const block = desktopSendBlocker(loop.tabId)
   if (block) return block.kind === 'paused' ? 'paused' : block.kind === 'store' ? 'store-error' : block.kind === 'stopped' ? 'closed' : block.kind === 'unbound' ? 'changed' : block.kind === 'version' ? 'changed' : 'unavailable'
   if (tab.lastSessionId !== loop.sessionId || desktopSendSnapshot(loop.tabId) !== loop.snapshot) return 'changed'
   if (managedTabs.get(loop.tabId)?.session.bindingDiagnostic.kind !== 'bound') return 'changed'
@@ -4821,12 +4866,10 @@ function startDesktopSendTimer(): void {
 }
 
 function enableKeepGoing(tabId: string, options: { delaySeconds?: unknown; budget?: unknown; message?: unknown }): void {
-  const block = desktopSendBlocker(tabId)
-  if (block) throw new Error(block.reason)
+  const reason = keepGoingStartRefusal(tabId)
+  if (reason) throw new Error(reason)
   const tab = tabsState.tabs.find(t => t.id === tabId)!, session = managedTabs.get(tabId)!.session, sessionId = tab.lastSessionId!
-  if (!desktopSendBound(tabId, sessionId)) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
   const current = keepGoingLoops.get(tabId)
-  if (current?.active || current?.inFlight) throw new Error('Keep going is already on, or its last nudge is still being answered.')
   const snapshot = desktopSendSnapshot(tabId)
   if (!snapshot) throw new Error('The session has not started a conversation yet.')
   const task = workflows()?.active(sessionId)
@@ -11672,9 +11715,9 @@ ipcMain.handle('desktop:keep-going-action', (event, tabId: unknown, action: unkn
   const loop = keepGoingLoops.get(tabId)
   if (!loop) return
   if (action === 'more') {
-    const blocker = keepGoingCheck(loop)
-    if (blocker) throw new Error(desktopSendBlocker(tabId)?.reason ?? 'The session changed since keep going started. Turn keep going on again.')
-    if (!loop.allowMore()) throw new Error('No more nudges can be allowed for this run. Turn keep going on again.')
+    const reason = keepGoingMoreRefusal(loop)
+    if (reason) throw new Error(reason)
+    loop.allowMore()
     if (loop.active && managedTabs.get(tabId)?.session.activity === 'idle') loop.idle(Date.now())
   } else if (!loop.active && loop.inFlight === null) {
     finishKeepGoing(loop)
@@ -11686,13 +11729,15 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string' || !KEEP_GOING_TAB.test(tabId) || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('Invalid schedule')
   const value = input as Record<string, unknown>
-  const block = desktopSendBlocker(tabId)
-  if (block && block.kind !== 'paused') throw new Error(block.reason)
+  const reason = scheduleSetupRefusal(tabId)
+  if (reason) throw new Error(reason)
   const tab = tabsState.tabs.find(t => t.id === tabId)!, snapshot = desktopSendSnapshot(tabId)
   if (!tab.lastSessionId || !snapshot) throw new Error('The session has not started a conversation yet.')
-  if (!desktopSendBound(tabId, tab.lastSessionId)) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
   const store = workflowSchedules()
-  if (!store) throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+  if (!store) {
+    if (scheduleError) broadcastState()
+    throw new Error(scheduleError ?? 'Scheduled prompts are unavailable.')
+  }
   try {
     store.create({ sessionId: tab.lastSessionId, projectId: tab.workspaceProfileId, title: tab.title, snapshot,
       text: typeof value.text === 'string' ? value.text.slice(0, 20_000) : '', kind: value.kind as 'once' | 'every', at: Number(value.at),
@@ -11701,6 +11746,7 @@ ipcMain.handle('desktop:schedule-create', (event, tabId: unknown, input: unknown
   } catch (error) {
     if (error instanceof ScheduleRejected) throw new Error(error.message)
     scheduleError = 'Scheduled prompts are unavailable: their history could not be saved.'
+    broadcastState()
     throw new Error(scheduleError)
   }
   broadcastState()
@@ -11723,16 +11769,22 @@ ipcMain.handle('desktop:schedule-delete', (event, id: unknown): void => {
  * For Send now on a prompt held because its session could not take it: the session as it is now, verified, and how it
  * differs from the one the schedule was made for (null when it does not). One that cannot take it says why.
  */
+function heldRecipientRefusal(sessionId: string, availability?: Record<string, DesktopSendAvailability>): { tab: DesktopSessionTab; reason: null } | { reason: string } {
+  const tabs = tabsState.tabs.filter(tab => tab.lastSessionId === sessionId)
+  if (tabs.length !== 1) return { reason: tabs.length ? 'Its conversation is open in more than one tab. Close the others first.' : 'Open its conversation first, then use Send now.' }
+  const tab = tabs[0]!
+  const reason = availability?.[tab.id] ? availability[tab.id]!.schedule : scheduleSetupRefusal(tab.id)
+  return reason ? { reason } : { tab, reason: null }
+}
+
 function heldRecipient(store: WorkflowSchedules, scheduleId: string): { snapshot: string; change: string | null } {
   const schedule = store.get(scheduleId)
   if (!schedule) throw new Error('This schedule no longer exists.')
-  const tabs = tabsState.tabs.filter(t => t.lastSessionId === schedule.sessionId)
-  if (tabs.length !== 1) throw new Error(tabs.length ? 'Its conversation is open in more than one tab. Close the others first.' : 'Open its conversation first, then use Send now.')
-  const tab = tabs[0]!, tabId = tab.id
-  const block = desktopSendBlocker(tabId)
-  if (block && block.kind !== 'paused') throw new Error(block.reason)
+  const recipient = heldRecipientRefusal(schedule.sessionId)
+  if (recipient.reason !== null) throw new Error(recipient.reason)
+  const { tab } = recipient, tabId = tab.id
   const snapshot = desktopSendSnapshot(tabId)
-  if (!snapshot || !desktopSendBound(tabId, schedule.sessionId)) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
+  if (!snapshot) throw new Error('The desktop has not verified this conversation yet. Try again in a moment.')
   if (snapshot === schedule.snapshot) return { snapshot, change: null }
   // `snapshot` is a digest of the conversation, folder, CLI version and permissions: the confirmation token.
   const permissions = [tab.sessionPermissionPreset ?? 'default permissions', tab.sessionPermissionMode].filter(Boolean).join(', ')

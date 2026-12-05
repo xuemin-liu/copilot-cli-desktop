@@ -9,7 +9,7 @@ import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
-import type { DesktopControlTabView } from '../../main/types.js'
+import type { DesktopControlTabView, DesktopSendAvailability } from '../../main/types.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
 import { BundledSkillsMenu } from './BundledSkillsMenu.js'
 import { sessionCloseButtonTitle, shouldSkipCloseConfirm, type SessionCloseOptions } from '../session-close-confirm.js'
@@ -48,6 +48,7 @@ interface SessionWorkspaceProps {
   desktopControl?: Record<string, DesktopControlTabView>
   /** Keep going loops and scheduled prompts, for each Copilot pane's bar. */
   keepGoing?: readonly KeepGoingView[]
+  desktopSendAvailability?: Record<string, DesktopSendAvailability>
   schedules?: readonly ScheduleView[]
   scheduleError?: string | null
   /** Optional temporary reviewer tab being peeked in the right-hand split pane without leaving the host tab. */
@@ -65,7 +66,7 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
   const focusedTabId = effectiveFocusedPeekId ?? activeTabId
@@ -215,7 +216,8 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
             {desktopPanels.has(tab.id) && !tab.sideChat && !tab.remote && !tab.cli && !tab.tempReviewer && !tab.reviewer && (desktopControlAllowed || desktopControl[tab.id]?.enabled) && (
               <DesktopControlPanel tab={tab} allowed={desktopControlAllowed} ready={desktopControlReadyTabIds.includes(tab.id)} view={desktopControl[tab.id]} />
             )}
-            {keepGoingShown(tab) && !poppedOutTabIds.includes(tab.id) && <KeepGoingBar tab={tab} loop={keepGoing.find(view => view.tabId === tab.id)} schedules={schedules} storeError={scheduleError} />}
+            {keepGoingShown(tab) && !poppedOutTabIds.includes(tab.id) && <KeepGoingBar tab={tab} loop={keepGoing.find(view => view.tabId === tab.id)}
+              availability={desktopSendAvailability[tab.id]} schedules={schedules} storeError={scheduleError} />}
             {/* A popped-out session shows its terminal and its stopped notice in its own window only. */}
             {poppedOutTabIds.includes(tab.id) ? (
               <div className="session-terminal">

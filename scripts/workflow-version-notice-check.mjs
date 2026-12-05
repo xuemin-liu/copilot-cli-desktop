@@ -57,6 +57,21 @@ if (!process.versions.electron) {
       assert.equal(note, `Task reports and automatic work are verified with Copilot CLI ${WORKFLOW_CLI_VERSION} only. Version ${installed} is installed, so automatic work is off and new sessions cannot report. Task outcomes can still be set by hand.`)
       assert.match(await ui('document.querySelector(".workflow-tasks summary").textContent'), / · reports off$/, 'the closed panel says so too')
       console.log(`PASS: CLI ${installed} is installed; the Tasks panel says task reports and automatic work are off`)
+      const tab = current.tabs.find(tab => tab.id === current.activeTabId)
+      assert.equal(tab?.cliVersion, installed, 'The session runs the unverified version')
+      const checkKeepGoing = `(() => {
+        document.querySelector('.session-keep-going-toggle').click()
+        return true
+      })()`
+      await ui(checkKeepGoing)
+      const controls = await ui(`(() => {
+        const bar = document.querySelector('.keep-going-bar')
+        const button = label => Array.from(bar.querySelectorAll('button')).find(candidate => candidate.textContent === label)
+        return { text: bar.textContent, startDisabled: button('Start').disabled, scheduleDisabled: button('Schedule a prompt…').disabled }
+      })()`)
+      assert.ok(controls.text.includes(`This session runs Copilot CLI ${tab.cliVersion}.`) || controls.text.includes(`The launch check found ${tab.cliVersion},`))
+      assert.deepEqual([controls.startDisabled, controls.scheduleDisabled], [true, true])
+      console.log('PASS: Keep going names the session version and disables Start and Schedule before either action is attempted')
     }
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.closeTab(tab.id)})()').catch(() => {})
     await delay(1000); app.exit(0)

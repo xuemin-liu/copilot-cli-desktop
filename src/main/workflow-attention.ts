@@ -13,14 +13,18 @@ export const ATTENTION_REASONS = ['Session stopped unexpectedly', 'Needs approva
   'Keep going stopped', 'Scheduled prompt missed', 'Scheduled prompt not sent'] as const
 export type AttentionReason = typeof ATTENTION_REASONS[number]
 /** A scheduled prompt held for the person, shown with its preview and due time beside Send now and Discard. */
-export interface HeldPrompt { id: string; preview: string; dueAt: number; hold: 'missed' | 'target' }
+export interface HeldPrompt { id: string; preview: string; dueAt: number; hold: 'missed' | 'target'; sendBlocked?: string }
 export interface AttentionItem { tabId: string; sessionId?: string; subjectId?:string; evidence?:string[]; title: string; reasons: AttentionReason[]; key: string; held?: HeldPrompt[] }
 /** Desktop sends that may need the person: a loop that stopped by itself, a scheduled prompt held for them. */
 export interface AttentionExtras { keepGoing?: readonly KeepGoingView[]; schedules?: readonly ScheduleView[] }
 const heldOccurrences=(schedules:readonly ScheduleView[],sessionId:string|null|undefined,hold:'missed'|'target'):ScheduleView[]=>
   schedules.filter(schedule=>schedule.sessionId===sessionId&&schedule.pending?.hold===hold)
 function scheduleActions(held:readonly ScheduleView[]):HeldPrompt[]{
-  return held.map(schedule=>({id:schedule.pending!.id,preview:schedule.preview,dueAt:schedule.pending!.dueAt,hold:schedule.pending!.hold!}))
+  return held.map(schedule => {
+    const pending = schedule.pending!
+    return { id: pending.id, preview: schedule.preview, dueAt: pending.dueAt, hold: pending.hold!,
+      ...(pending.sendBlocked ? { sendBlocked: pending.sendBlocked } : {}) }
+  })
 }
 export function attentionTitle(value: string): string {
   return redactDiagnosticText(value.replace(/[\p{Cc}\p{Cf}]/gu, '')).slice(0, 120).trim() || 'Copilot session'
