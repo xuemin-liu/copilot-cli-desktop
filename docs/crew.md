@@ -15,7 +15,7 @@ Use the **Crew → Connect a CLI** address to configure the `crew` MCP server on
 
 Reconnect or resume your conversation after adding the server. In the **Skills** menu, choose **crew**, or invoke `/crew` in Copilot, Claude Code, or Antigravity, or `$crew` in Codex. Ask the session to join. It calls `crew_join` and shows a pairing code.
 
-In the Crew panel, select the Crew and the regular local tab that requested the code. Enter the code and choose **Pair session**. Open a conversation in the tab first so Desktop knows its session ID. The code is valid for five minutes. Each active connection is paired to one member. Pairing a newer connection for that conversation replaces the previous one.
+In the Crew panel, select the Crew and the regular local tab that requested the code. Enter the code and choose **Pair session**. Open a conversation in the tab first so Desktop knows its session ID. The code is valid for five minutes. Desktop checks that the MCP traffic comes from the selected tab's local process or a child it started. Each active connection is paired to one member. Pairing a newer connection for that conversation replaces the previous one.
 
 Configurations contain only the shared loopback address. Desktop pairs each connection separately and records the durable membership with the selected conversation. A Desktop restart, CLI connection restart, or a conversation change observed by Desktop requires a new pairing. Use Desktop to restart or resume when switching conversations in a CLI that does not report the switch. Resuming and pairing the original conversation reconnects its existing membership. To revoke access, choose **Remove** next to the member. Previous messages retain the author and recipient names.
 

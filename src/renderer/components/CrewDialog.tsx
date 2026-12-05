@@ -16,6 +16,9 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
   const [actionError, setActionError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const selected = crewId === null || view?.selected?.id === crewId ? view?.selected : null
+  const selectedTabId = view?.tabs.some(tab => tab.tabId === tabId) ? tabId : ''
+  const pairingCode = code.trim().toUpperCase()
+  const canPair = selectedTabId !== '' && /^[0-9A-F]{8}$/.test(pairingCode)
 
   useEffect(() => {
     const dialog = box.current
@@ -63,9 +66,9 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
 
   function pair(event: FormEvent): void {
     event.preventDefault()
-    if (!selected || !tabId || !code) return
+    if (!selected || !canPair) return
     void run(async () => {
-      await window.copilotDesktop.crew.pair(selected.id, tabId, code.trim().toUpperCase())
+      await window.copilotDesktop.crew.pair(selected.id, selectedTabId, pairingCode)
       setCode('')
       setTabId('')
     })
@@ -137,7 +140,7 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
               <form className="crew-add" onSubmit={pair}>
                 <p>Run <code>crew_join</code> in the session. Enter the code it returns to approve pairing.</p>
                 <label>Session
-                  <select value={tabId} required disabled={pending} onChange={event => setTabId(event.target.value)}>
+                  <select value={selectedTabId} required disabled={pending} onChange={event => setTabId(event.target.value)}>
                     <option value="">Select an open session</option>
                     {view.tabs.map(tab => <option key={tab.tabId} value={tab.tabId}>{tab.workspace} · {tab.title} ({sessionCliLabel(tab.provider)})</option>)}
                   </select>
@@ -145,10 +148,10 @@ export function CrewDialog({ onClose }: { onClose(): void }): JSX.Element {
                 {!view.tabs.length && <p>Start a conversation in a local CLI tab to register it here.</p>}
                 <div className="crew-inline-form">
                   <label>Pairing code
-                    <input value={code} required onChange={event => setCode(event.target.value)} maxLength={8}
+                    <input value={code} required onChange={event => setCode(event.target.value)}
                       autoComplete="off" spellCheck={false} disabled={pending} />
                   </label>
-                  <button type="submit" className="primary-button" disabled={pending || !tabId || !/^[0-9a-f]{8}$/i.test(code)}>Pair session</button>
+                  <button type="submit" className="primary-button" disabled={pending || !canPair}>Pair session</button>
                 </div>
               </form>
             )}

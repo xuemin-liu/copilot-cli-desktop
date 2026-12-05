@@ -167,7 +167,7 @@ import { OTHER_CLIS, SESSION_CLIS, isReviewerCli, sessionCliLabel, type OtherCli
 import { nativeCliUpdatesDisabledByEnvironment, withNativeCliUpdatePreference } from './cli-update-preferences.js'
 import { checkCodexNpmUpdate, type CodexUpdateState } from './codex-npm-update.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
-import { killProcessTree } from './process-tree.js'
+import { killProcessTree, ownedProcessIds } from './process-tree.js'
 import {
   fetchForgePullEvidence,
   hashSeatReceiptToken,
@@ -12582,12 +12582,24 @@ ipcMain.handle('crew:pair', (event, crewId: unknown, tabId: unknown, code: unkno
   const candidate = tabsState.tabs.find(tab => tab.id === tabId)
   const tab = candidate && crewTab(candidate)
   const session = managedTabs.get(tabId)?.session
-  if (!tab || !session) throw new Error('Select an open session that has started a conversation.')
-  return mcp.pair(code, crewId, tab, () => {
+  const pid = session?.processId
+  if (!tab || !session || !pid) throw new Error('Select an open session that has started a conversation.')
+  const isCurrent = (): boolean => {
     if (shuttingDown() || managedTabs.get(tabId)?.session !== session) return false
     const candidate = tabsState.tabs.find(candidate => candidate.id === tabId)
     const current = candidate && crewTab(candidate)
-    return !!current && sameCrewConversation(tab, current)
+    return session.processId === pid && !!current && sameCrewConversation(tab, current)
+  }
+  return mcp.pair(code, crewId, tab, {
+    isCurrent,
+    ownsSocket: async (clientPort, serverPort) => {
+      if (!isCurrent()) return false
+      const directPeer = await loopbackPeerPid(clientPort, serverPort, [pid])
+      if (directPeer === pid) return isCurrent()
+      const descendants = await ownedProcessIds(pid)
+      descendants.delete(pid)
+      return await loopbackPeerPid(clientPort, serverPort, [...descendants]) !== null && isCurrent()
+    },
   })
 })
 ipcMain.handle('crew:leave', (event, crewId: unknown, memberId: unknown) => {

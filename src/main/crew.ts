@@ -172,7 +172,7 @@ export class CrewStore {
     }).catch((error: unknown): CrewFile => {
       if (object(error) && error.code === 'ENOENT') return { version: 1, crews: [] }
       this.loaded = null
-      throw new Error('Crew data could not be loaded. Check the Crew data file and try again.', { cause: error })
+      throw new Error(`Crew data could not be loaded. Check ${this.filename} and try again.`, { cause: error })
     })
     return this.loaded
   }
@@ -219,13 +219,20 @@ export class CrewStore {
       const crew = findCrew(state, crewId)
       if (!isCurrent()) throw new Error('This tab changed. Select the conversation again.')
       const known = crew.members.find(member => sameCrewConversation(member, tab))
-      if (known) return { value: { crewId, memberId: known.id }, changed: false }
-      if (crew.members.length >= MAX_MEMBERS) throw new Error(`A Crew can have up to ${MAX_MEMBERS} members.`)
+      if (!known && crew.members.length >= MAX_MEMBERS) throw new Error(`A Crew can have up to ${MAX_MEMBERS} members.`)
       const { workspaceId, provider, sessionId, title, workspace, model } = tab
-      const member = { id: randomUUID(), joinedAfter: crew.lastSequence, workspaceId, provider, sessionId, title, workspace, model }
+      const member = {
+        id: known?.id ?? randomUUID(), joinedAfter: known?.joinedAfter ?? crew.lastSequence,
+        workspaceId, provider, sessionId, title, workspace, model,
+      }
       if (!validMember(member)) throw new Error('The selected CLI conversation cannot be registered.')
-      crew.members.push(member)
-      return { value: { crewId, memberId: member.id } }
+      const value = { crewId, memberId: member.id }
+      if (known && known.title === title && known.workspace === workspace && known.model === model) {
+        return { value, changed: false }
+      }
+      if (known) Object.assign(known, { title, workspace, model })
+      else crew.members.push(member)
+      return { value }
     })
   }
 

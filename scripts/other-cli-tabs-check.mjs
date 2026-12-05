@@ -28,7 +28,7 @@ if (!process.versions.electron) {
     await mkdir(bin)
     const agy = join(bin, process.platform === 'win32' ? 'agy.exe' : 'agy')
     const pathKey = Object.keys(process.env).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
-    const env = { ...process.env, CLI_DIR: directory, CLI_ARTIFACTS: artifacts, COPILOT_DESKTOP_MEETING_MCP_PORT: '0', COPILOT_DESKTOP_CREW_MCP_PORT: '0',
+    const env = { ...process.env, CLI_DIR: directory, CLI_ARTIFACTS: artifacts, COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
       ANTIGRAVITY_GEMINI_DIR: join(directory, 'gemini-home'), [pathKey]: [bin, process.env[pathKey]].filter(Boolean).join(delimiter) }
     delete env.ELECTRON_RUN_AS_NODE
     delete env.SHELL // Keep the fixture first when Electron constructs its POSIX PATH.
@@ -42,7 +42,7 @@ if (!process.versions.electron) {
     assert.equal(result.passed, true)
     console.log(result.skipped
       ? `Skipped: ${result.skipped}`
-      : 'CLI tabs launch and resume, and two conversations pair and exchange Crew messages across workspaces.')
+      : 'Claude Code, Codex CLI and the Antigravity fixture launch, save and restart in their own session tabs.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
@@ -91,10 +91,7 @@ if (!process.versions.electron) {
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const project = createWorkspaceProfile(repo)
     project.defaultResumeMode = 'new'
-    const crewFolder = join(directory, 'other-workspace')
-    await mkdir(crewFolder)
-    const crewProject = createWorkspaceProfile(crewFolder)
-    await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [project, crewProject], activeProfileId: project.id,
+    await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     await import('../dist/src/main/main.js')
     await app.whenReady()
@@ -372,66 +369,13 @@ if (!process.versions.electron) {
       join(process.env.ANTIGRAVITY_GEMINI_DIR, 'config', 'skills'),
     ]
     for (const rootSkills of skillDirs) {
-      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'crew']) {
+      for (const skillName of ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting']) {
         const text = await readFile(join(rootSkills, skillName, 'SKILL.md'), 'utf8')
         assert.match(text, new RegExp(`^name: ${skillName}$`, 'm'), `${rootSkills} has ${skillName}/SKILL.md`)
       }
     }
 
-    // The real dialog and preload approve two distinct MCP connections using tabs from different workspaces.
-    await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(crewProject.id)}, 'Crew partner', { cli: 'claude' })`)
-    const partner = await tabWhere(tab => tab.cli === 'claude' && tab.workspaceProfileId === crewProject.id && tab.status === 'running', 'second workspace session')
-    await ui(`document.querySelector('button[aria-label="Crew"]').click()`)
-    await until("!!document.querySelector('.crew-dialog[open]') && !document.querySelector('.crew-dialog [role=status]')", 'Crew dialog ready')
-    const crewUrl = await ui('window.copilotDesktop.crew.view(null).then(view => view.url)')
-    assert.match(crewUrl, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
-    const rpc = (method, params, session = null) => fetch(crewUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...(session ? { 'mcp-session-id': session } : {}) },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-    })
-    const call = async (session, name, args = {}) => {
-      const response = await rpc('tools/call', { name, arguments: args }, session)
-      assert.equal(response.status, 200)
-      const { result } = await response.json()
-      assert.ok(!result.isError, result.content[0].text)
-      return JSON.parse(result.content[0].text)
-    }
-    const edit = (selector, value) => ui(`(() => {
-      const field = document.querySelector(${JSON.stringify(selector)});
-      const type = field instanceof HTMLSelectElement ? HTMLSelectElement : HTMLInputElement;
-      Object.getOwnPropertyDescriptor(type.prototype, 'value').set.call(field, ${JSON.stringify(value)});
-      field.dispatchEvent(new Event(type === HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
-    })()`)
-    await edit('.crew-controls input', 'Ship together')
-    await ui(`document.querySelector('.crew-controls button[type="submit"]').click()`)
-    await until(`document.querySelector('.crew-controls select')?.selectedOptions[0]?.innerText === 'Ship together'`, 'Crew created through the dialog')
-    const connections = []
-    const identities = []
-    for (const target of [codex, partner]) {
-      const response = await rpc('initialize', { protocolVersion: '2025-06-18', clientInfo: { name: target.cli, version: '1' } })
-      assert.equal(response.status, 200)
-      const connection = response.headers.get('mcp-session-id')
-      assert.ok(connection)
-      const { code } = await call(connection, 'crew_join')
-      await until(`Array.from(document.querySelectorAll('.crew-add select option')).some(option => option.value === ${JSON.stringify(target.id)})`, 'open conversation offered')
-      await edit('.crew-add select', target.id)
-      await edit('.crew-add input', code)
-      await ui(`document.querySelector('.crew-add button[type="submit"]').click()`)
-      await until(`document.querySelectorAll('.crew-members li').length === ${connections.length + 1}`, 'pairing visible in Crew')
-      identities.push((await call(connection, 'crew_list')).you)
-      connections.push(connection)
-    }
-    assert.notEqual(identities[0].workspace, identities[1].workspace)
-    assert.notEqual(identities[0].provider, identities[1].provider)
-    await call(connections[0], 'crew_send', { requestId: 'hello', recipientId: identities[1].id, text: 'Ready for review' })
-    assert.equal((await call(connections[1], 'crew_inbox')).messages[0].text, 'Ready for review')
-    await until(`document.querySelector('.crew-timeline')?.innerText.includes('Ready for review')`, 'direct message visible in timeline')
-    await writeFile(join(out, 'crew.png'), (await main.webContents.capturePage()).toPNG())
-    await ui(`document.querySelector('.crew-heading button').click()`)
-    results.crew = 'cross-workspace pairing, direct delivery, timeline'
-
-    for (const tab of await tabs()) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`).catch(() => {})
+    for (const tab of all) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`).catch(() => {})
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
   }

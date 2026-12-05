@@ -31,7 +31,10 @@ test('Crew inboxes are scoped to membership and reliable through retry and resta
   assert.equal((await store.members(b)).members.length, 3)
 
   const restarted = new CrewStore(file)
-  assert.deepEqual(await restarted.join(id, { ...alpha, tabId: 'tab-98' }, active), a)
+  assert.deepEqual(await restarted.join(id, { ...alpha, tabId: 'tab-98', title: 'API integration', workspace: 'Alpha services', model: 'model-a2' }, active), a)
+  assert.deepEqual((await new CrewStore(file).members(a)).you, {
+    id: a.memberId, title: 'API integration', workspace: 'Alpha services', provider: alpha.provider, model: 'model-a2',
+  })
   assert.deepEqual(await restarted.send(a, { requestId: 'direct', text: 'Private details', recipientId: b.memberId }, active), direct)
   await assert.rejects(restarted.send(a, { requestId: 'direct', text: 'Different body', recipientId: b.memberId }, active), /different message/)
   await assert.rejects(restarted.send(a, { requestId: 'self', text: 'Self send', recipientId: a.memberId }, active), /another Crew member/)
@@ -74,7 +77,7 @@ test('unknown store versions stay intact and can be reread after repair', async 
   const store = new CrewStore(file)
   const original = '{"version":2,"crews":[]}'
   await writeFile(file, original)
-  await assert.rejects(store.create('New Crew'), /could not be loaded/)
+  await assert.rejects(store.create('New Crew'), (error: Error) => error.message.includes('could not be loaded') && error.message.includes(file))
   assert.equal(await readFile(file, 'utf8'), original)
   await writeFile(file, '{"version":1,"crews":[]}')
   assert.equal((await store.create('New Crew')).objective, 'New Crew')

@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { Socket } from 'node:net'
 import { isJsonType, readBody } from './form-body.js'
 import { isPairingCode, type CrewDesktopView, type CrewIdentity, type CrewStore, type CrewTab } from './crew.js'
 
@@ -31,10 +32,15 @@ const tools = [
     } },
 ]
 
-interface Attachment {
+interface CrewPeer {
+  isCurrent: () => boolean
+  ownsSocket: (clientPort: number, serverPort: number) => Promise<boolean>
+}
+
+interface Attachment extends CrewPeer {
   identity: CrewIdentity
   tabId: string
-  isCurrent: () => boolean
+  verified: boolean
 }
 
 interface Connection {
@@ -58,12 +64,13 @@ function toolResult(value: unknown, error = false) {
   return { content: [{ type: 'text', text: error ? String(value) : JSON.stringify(value) }], ...(error ? { isError: true } : {}) }
 }
 
-/** Session capabilities stay in the HTTP transport. Pairing codes only let Desktop approve a pending connection. */
+/** Pairing selects a member. The local socket's process also has to belong to that member's tab. */
 export class CrewMcpServer {
   private server: Server | null = null
   private port = 0
   private fallback = false
   private readonly connections = new Map<string, Connection>()
+  private readonly socketOwners = new WeakMap<Socket, { attachment: Attachment; check: Promise<boolean> }>()
 
   constructor(private readonly store: CrewStore, private readonly now = Date.now) {}
 
@@ -109,7 +116,7 @@ export class CrewMcpServer {
     const { crews, selected } = await this.store.desktopView(selectedId)
     const attached = new Set([...this.connections.values()].flatMap(connection => {
       const attachment = this.current(connection)
-      return attachment && attachment.identity.crewId === selected?.id ? [attachment.identity.memberId] : []
+      return attachment?.verified && attachment.identity.crewId === selected?.id ? [attachment.identity.memberId] : []
     }))
     return {
       url: this.server ? `http://127.0.0.1:${this.port}${PATH}` : null,
@@ -124,7 +131,7 @@ export class CrewMcpServer {
     }
   }
 
-  async pair(code: unknown, crewId: string, tab: CrewTab, isCurrent: () => boolean): Promise<void> {
+  async pair(code: unknown, crewId: string, tab: CrewTab, peer: CrewPeer): Promise<void> {
     if (!isPairingCode(code)) throw new Error('Enter the eight-character pairing code from the CLI.')
     const connection = [...this.connections.values()].find(connection => connection.pending?.code === code)
     const pending = connection?.pending
@@ -133,15 +140,15 @@ export class CrewMcpServer {
     }
     connection.pairing = true
     try {
-      const identity = await this.store.join(crewId, tab, isCurrent)
-      if (![...this.connections.values()].includes(connection) || !isCurrent()) {
+      const identity = await this.store.join(crewId, tab, peer.isCurrent)
+      if (![...this.connections.values()].includes(connection) || !peer.isCurrent()) {
         throw new Error('The tab or MCP connection changed. Pair the conversation again.')
       }
       for (const other of this.connections.values()) {
         const current = other.attachment?.identity
         if (current?.crewId === crewId && current.memberId === identity.memberId) delete other.attachment
       }
-      connection.attachment = { identity, tabId: tab.tabId, isCurrent }
+      connection.attachment = { ...peer, identity, tabId: tab.tabId, verified: false }
       delete connection.pending
     } finally {
       connection.pairing = false
@@ -167,6 +174,23 @@ export class CrewMcpServer {
     return connection.attachment
   }
 
+  private async authorize(connection: Connection, attachment: Attachment, socket: Socket): Promise<void> {
+    const port = socket.remotePort
+    if (socket.remoteAddress !== '127.0.0.1' || port === undefined) throw new Error('Only the paired CLI tab can use this connection.')
+    let owner = this.socketOwners.get(socket)
+    if (owner?.attachment !== attachment) {
+      const check = attachment.ownsSocket(port, this.port).catch(() => false)
+      owner = { attachment, check }
+      this.socketOwners.set(socket, owner)
+    }
+    const ownsSocket = await owner.check
+    if (!ownsSocket && this.socketOwners.get(socket) === owner) this.socketOwners.delete(socket)
+    if (!ownsSocket || this.current(connection) !== attachment || socket.destroyed) {
+      throw new Error('Only the paired CLI tab can use this connection.')
+    }
+    attachment.verified = true
+  }
+
   private pairingRequest(connection: Connection) {
     const now = this.now()
     if (!connection.pending || (!connection.pairing && connection.pending.expires <= now)) {
@@ -178,12 +202,13 @@ export class CrewMcpServer {
     return { code: connection.pending.code, expiresAt: connection.pending.expires, next: 'Give the pairing code to the person to enter in Desktop, then call crew_join again.' }
   }
 
-  private async call(connection: Connection, params: Record<string, unknown> | undefined): Promise<unknown> {
+  private async call(connection: Connection, params: Record<string, unknown> | undefined, socket: Socket): Promise<unknown> {
     const attachment = this.current(connection)
     const args = record(params?.arguments)
     if (params?.arguments !== undefined && !args) throw new Error('Enter tool arguments as an object.')
     if (params?.name === 'crew_join' && !attachment) return this.pairingRequest(connection)
     if (!attachment) throw new Error('Call crew_join and have the person approve pairing in Desktop first.')
+    await this.authorize(connection, attachment, socket)
     const isCurrent = (): boolean => this.current(connection) === attachment
     let result: unknown
     switch (params?.name) {
@@ -220,6 +245,11 @@ export class CrewMcpServer {
     const sessionId = typeof suppliedId === 'string' ? suppliedId : ''
     if (request.method === 'DELETE') {
       const connection = this.connections.get(sessionId)
+      const attachment = connection && this.current(connection)
+      if (connection && attachment) {
+        try { await this.authorize(connection, attachment, request.socket) }
+        catch { reply(403); return }
+      }
       if (connection) delete connection.attachment
       reply(this.connections.delete(sessionId) ? 204 : 404)
       return
@@ -259,7 +289,7 @@ export class CrewMcpServer {
       case 'ping': ok({}); return
       case 'tools/list': ok({ tools }); return
       case 'tools/call':
-        try { ok(toolResult(await this.call(connection, params))) }
+        try { ok(toolResult(await this.call(connection, params, request.socket))) }
         catch (error) { ok(toolResult(error instanceof Error ? error.message : 'Crew tool failed.', true)) }
         return
       default: reply(200, rpcError(id, -32601, 'Method not found'))

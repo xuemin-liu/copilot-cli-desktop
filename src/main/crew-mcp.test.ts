@@ -9,6 +9,7 @@ import { CrewStore, type CrewTab } from './crew.js'
 
 const first: CrewTab = { tabId: 'tab-10', workspaceId: 'one', sessionId: 'abc-111', workspace: 'One', title: 'Build', provider: 'claude', model: 'a' }
 const second: CrewTab = { ...first, tabId: 'tab-11', workspaceId: 'two', sessionId: 'abc-222', workspace: 'Two', title: 'Review', model: 'b' }
+const livePeer = { isCurrent: () => true, ownsSocket: async () => true }
 
 function rpc(url: string, method: string, params?: unknown, session?: string): Promise<Response> {
   return fetch(url, {
@@ -53,15 +54,18 @@ test('Crew MCP pairs connections through Desktop and detaches stale or revoked c
   assert.match((await call(url, a, 'crew_list')).error, /approve pairing/)
   const expired = (await call(url, a, 'crew_join')).code
   now += 301_000
-  await assert.rejects(server.pair(expired, crew, first, () => true), /expired/)
+  await assert.rejects(server.pair(expired, crew, first, livePeer), /expired/)
   const codeA = (await call(url, a, 'crew_join')).code
   const codeB = (await call(url, b, 'crew_join')).code
   assert.notEqual(codeA, codeB)
 
   let current = true
-  await server.pair(codeA, crew, first, () => current)
-  await assert.rejects(server.pair(codeA, crew, second, () => true), /expired or been used/)
-  await server.pair(codeB, crew, second, () => true)
+  let socketOwned = false
+  await server.pair(codeA, crew, first, { isCurrent: () => current, ownsSocket: async () => socketOwned })
+  await assert.rejects(server.pair(codeA, crew, second, livePeer), /expired or been used/)
+  assert.match((await call(url, a, 'crew_list')).error, /Only the paired CLI tab/)
+  socketOwned = true
+  await server.pair(codeB, crew, second, livePeer)
   const alice = (await call(url, a, 'crew_join')).you
   const bob = (await call(url, b, 'crew_list')).you
   assert.notEqual(alice.id, bob.id)
@@ -78,7 +82,7 @@ test('Crew MCP pairs connections through Desktop and detaches stale or revoked c
   current = false
   assert.match((await call(url, a, 'crew_inbox')).error, /approve pairing/)
   const codeAgain = (await call(url, a, 'crew_join')).code
-  await server.pair(codeAgain, crew, { ...first, tabId: 'tab-20' }, () => true)
+  await server.pair(codeAgain, crew, { ...first, tabId: 'tab-20' }, livePeer)
   assert.equal((await call(url, a, 'crew_list')).you.id, alice.id)
   server.detachTab('tab-20')
   assert.match((await call(url, a, 'crew_list')).error, /approve pairing/)
