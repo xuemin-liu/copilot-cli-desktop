@@ -21,7 +21,7 @@ export function DeliveryQueue({ deliveries, error }: { deliveries: readonly Work
       <button type="button" onClick={() => { void window.copilotDesktop.openSessionHistory(d.sessionId).catch(() => setFailure('The linked session could not be opened.')) }}>Open session</button>
       {d.state === 'uncertain' && (desktopSendDelivery(d) ? <>
         <p>This {d.scope.startsWith('schedule:') ? 'scheduled prompt' : 'keep-going nudge'} may have already run. Inspect the linked session, then discard it here.
-          {d.scope.startsWith('schedule:') ? ' Its schedule goes on.' : ' Turn keep going on again to continue.'}</p>
+          {d.scope.startsWith('schedule:') ? ' Discarding resolves this occurrence and may end its schedule.' : ' Turn keep going on again to continue.'}</p>
         <button type="button" onClick={() => act(d.id, 'discard')}>Discard handoff</button>
       </> : <>
         <p>This input may have already run. Inspect the linked session before choosing to send it again.</p>
