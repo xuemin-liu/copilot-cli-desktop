@@ -69,10 +69,11 @@ if (!process.versions.electron) {
       // session is in its own window too, Return refuses and leaves the tab's window where it is.
       {
         const owner = '11111111-1111-4111-8111-111111111111', closed = [], activated = [], order = []
-        let ownerOut = true
+        let ownerOut = true, gitBusy = false, busyDuringFlush = false
         const windowed = new ProjectToolService({ ...options, userData: join(out, `windowed-${Date.now()}`),
           windows: { open() {}, close(id) { closed.push(id); order.push(['close', id]) }, focus: () => true, window: () => null,
-            flush: async id => { await delay(50); order.push(['flush', id]) } },
+            flush: async id => { await delay(50); order.push(['flush', id]); if (busyDuringFlush) gitBusy = true } },
+          gitBusy: () => gitBusy,
           ownerPanelShown: (_profileId, id) => !(ownerOut && id === owner),
           activateProject: async (profileId, ownerId) => { activated.push([profileId, ownerId]) } })
         windowed.showProject('p1')
@@ -94,6 +95,15 @@ if (!process.versions.electron) {
         assert.deepEqual(activated, [['p1', owner]])
         // Unloading the session keeps its Git tab: its window sends what it holds (an edit not yet sent) before it closes.
         await windowed.action('p1', { type: 'pop-out', id: git.id }, { ownerId: owner })
+        // Not while a Git write runs (its window clears a committed message when the write ends), checked again after the save.
+        order.length = 0; gitBusy = true
+        await assert.rejects(windowed.releaseSession('tab-1', true), /Wait for the Git operation to finish/)
+        assert.deepEqual(order, [], 'a running write: nothing is saved or closed')
+        order.length = 0; gitBusy = false; busyDuringFlush = true
+        await assert.rejects(windowed.releaseSession('tab-1', true), /Wait for the Git operation to finish/)
+        assert.deepEqual(order, [['flush', git.id]], 'a write started while saving: the window stays')
+        assert.equal(windowed.state().projects[0].tabs.find(tab => tab.id === git.id).detached, true, 'and the tab stays in it')
+        gitBusy = false; busyDuringFlush = false
         order.length = 0
         const finishUnload = await windowed.releaseSession('tab-1', true)
         finishUnload?.()

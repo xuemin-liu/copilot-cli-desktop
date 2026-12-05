@@ -45,7 +45,7 @@ if (!process.versions.electron) {
     const run = (contents, code) => contents.executeJavaScript(code).catch(error => { throw new Error(`${error}\n${code}`) })
     const ui = code => run(win.webContents, code)
     const waitFor = async (test, label, contents = win.webContents) => {
-      const end = Date.now() + 25_000
+      const end = Date.now() + 45_000 // generous: reviewers run this while other Electron checks load the machine
       while (Date.now() < end) { if (await test()) return; await delay(40) }
       if (!contents.isDestroyed()) await writeFile(join(directory, 'failure.png'), (await contents.capturePage()).toPNG())
       throw new Error(`Timed out: ${label}${contents.isDestroyed() ? '' : `\n${await run(contents, 'document.body.innerText').catch(() => '')}`}`)

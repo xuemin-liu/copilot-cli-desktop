@@ -10717,7 +10717,11 @@ function installApplicationMenu(): void {
         {
           label: 'Unload Active Session',
           enabled: !shuttingDown() && tabsState.tabs.some(tab => tab.id === menuTabId && !tab.remote && !tab.tempReviewer && !tab.reviewer && tab.status !== 'dormant'),
-          click: () => menuTabId && observe(unloadSessionTab(menuTabId), 'Could not unload session tab'),
+          // A refusal the person can act on (a Git write in the session's Git window) is shown, not only logged.
+          click: () => menuTabId && observe(unloadSessionTab(menuTabId).catch((error: unknown) => {
+            if (error instanceof Error && error.message === GIT_BUSY_MESSAGE) operationNotice(GIT_BUSY_MESSAGE)
+            throw error
+          }), 'Could not unload session tab'),
         },
         ...(mac ? [] : [settingsItem, { type: 'separator' as const }, quitItem]),
       ],
