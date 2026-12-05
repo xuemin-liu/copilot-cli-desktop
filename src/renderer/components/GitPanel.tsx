@@ -1316,7 +1316,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
         <GitOutput text={progress} live />
       </div>
     }
-    return feedback?.area === area && (feedback.notice || feedback.error || feedback.output)
+    return feedback?.area === area && (feedback.notice || feedback.error || feedback.warning || feedback.output)
       ? <GitFeedback key={repoId} feedback={feedback} /> : null
   }
 

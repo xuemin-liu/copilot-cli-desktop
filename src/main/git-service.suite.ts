@@ -1444,6 +1444,29 @@ shardedTest('selected commit approves hooks and preserves both hook staging and 
   assert.equal(git('diff', '--cached', '--name-only'), 'after.txt\nb.txt')
 })
 
+shardedTest('selected commit preserves hook edits that revert and unstage selected paths', { skip }, async t => {
+  const h = await harness(t, (f, project) => {
+    committed(f, project, { 'a.txt': 'original a\n', 'b.txt': 'original b\n' })
+    writeFileSync(join(project, 'a.txt'), 'original a   \n')
+    writeFileSync(join(project, 'b.txt'), 'meaningful b\n')
+    writeFileSync(join(project, 'added.txt'), 'untracked after the hook\n')
+    f.plain(project, 'add', '.')
+    hookFile(project, 'pre-commit', "printf 'original a\\n' > a.txt; git add a.txt; git rm --cached added.txt")
+  })
+  const attempt = await selectCommit(h, ['a.txt', 'b.txt', 'added.txt'])
+  const asked = await attempt.commit()
+  assert.ok(asked.hooksHash)
+  const result = await attempt.commit(asked.hooksHash)
+  assert.equal(result.ok, true, result.message)
+  assert.equal(result.warning, undefined)
+  const git = (...args: string[]) => h.fixture.plain(h.project, ...args).trim()
+  assert.equal(git('show', '--format=', '--name-only', 'HEAD'), 'b.txt')
+  assert.equal(git('show', ':a.txt'), 'original a')
+  assert.equal(git('diff', '--cached', '--name-only'), '')
+  assert.equal(git('ls-files', 'added.txt'), '')
+  assert.equal(readFileSync(join(h.project, 'added.txt'), 'utf8').trim(), 'untracked after the hook')
+})
+
 for (const disruption of ['later staging', 'index lock', 'new HEAD'] as const) {
   shardedTest('selected commit reports the actual commit and preserves the index on ' + disruption, { skip }, async t => {
     const h = await harness(t, (f, project) => {

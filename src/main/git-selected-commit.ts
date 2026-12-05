@@ -63,7 +63,7 @@ function withIndex(run: Run, path: string): Run {
 }
 
 async function gitPath(run: Run, root: string, name: string): Promise<string> {
-  const answer = gitText(await run(['rev-parse', '--path-format=absolute', '--git-path', name])).replace(/\r?\n$/, '')
+  const answer = gitText(await run(['rev-parse', '--git-path', name])).replace(/\r?\n$/, '')
   if (answer === '' || answer.includes('\0')) throw new Error('Git could not resolve the worktree index.')
   const path = resolve(root, answer)
   if (!isLocalFilesystemPath(path)) throw new Error('The worktree index is not on a local filesystem.')
@@ -133,14 +133,14 @@ async function identifyCommit(run: Run, result: GitRunResult, action: string, ex
   return null
 }
 
-/** If a hook changed a path it committed, Git's private index tells what should remain staged after the commit. */
+/** Git's private index records hook edits, including when a hook unstages a selected path. */
 async function reconcileIndex(run: Run, alternate: Run, indexPath: string, expected: GitCommitHead, original: Index,
   selected: ReadonlySet<string>, excluded: ReadonlySet<string>, commit: Commit): Promise<string | undefined> {
   const head = { ...expected, headOid: commit.hash }
   if (!await headMatches(run, head)) return 'HEAD moved after the commit. Check the current branch and staged files.'
   const committed = gitText(await run(['diff-tree', '--root', '--no-commit-id', '-r', '--name-only', '-z', '--no-renames', commit.hash]))
   const afterHook = await readIndex(alternate)
-  const candidates = new Set([...committed.split('\0').slice(0, -1), ...await stagedPaths(alternate, commit.hash)])
+  const candidates = new Set([...selected, ...committed.split('\0').slice(0, -1), ...await stagedPaths(alternate, commit.hash)])
   const changes = new Map([...candidates].filter(path => !stageMatches(original.get(path), afterHook.get(path))).map(path => [path, afterHook.get(path)]))
   if (changes.size === 0) return
 
@@ -228,16 +228,16 @@ export async function commitSelectedIndex(options: {
     await copyFile(indexPath, path)
     const original = await readIndex(alternate)
     const selected = selectedPaths(entries, original)
+    const oidLength = expected.headOid?.length ?? original.values().next().value?.oid.length
+    if (!oidLength) throw new Error('Git could not read the object format of the selected index.')
     const excluded = new Set((await stagedPaths(alternate, expected.headOid ?? undefined)).filter(path => !selected.has(path)))
     if (excluded.size > 0) {
       if (expected.headOid !== null) {
-        const reset = await alternate(['reset', '-q', '--no-refresh', expected.headOid, '--pathspec-from-file=-', '--pathspec-file-nul'], {
+        const reset = await alternate(['reset', '-q', expected.headOid, '--pathspec-from-file=-', '--pathspec-file-nul'], {
           kind: 'write', disableHooks: true, stdin: [...excluded].join('\0') + '\0',
         })
         if (!gitSucceeded(reset)) throw new Error('Git could not isolate the selected paths in the index.')
       } else {
-        const oidLength = original.values().next().value?.oid.length
-        if (!oidLength) throw new Error('Git could not read the first commit’s selected entries.')
         await updateIndex(alternate, new Map([...excluded].map(path => [path, undefined])), oidLength)
       }
     }
@@ -250,7 +250,7 @@ export async function commitSelectedIndex(options: {
     if (indexPath !== await gitPath(run, root, 'index')) throw new Error('The Git index location changed. Review the staged files and try again.')
     await ensureOrdinaryCommit(markerPaths, indexPath)
     const action = 'desktop-selected-' + randomUUID()
-    const result = await alternate(['-c', 'core.abbrev=no', ...commitArgs()], {
+    const result = await alternate(['-c', 'core.abbrev=' + oidLength, ...commitArgs()], {
       kind: 'write', stdin: message, timeoutMs: 600_000, onOutput, environment: { extra: { GIT_REFLOG_ACTION: action } },
     })
     // Cancellation can stop a post-commit hook after Git has updated the ref. Use a new signal to inspect the receipt.
