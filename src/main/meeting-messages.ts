@@ -234,6 +234,8 @@ export function digestMessage(message: DigestMessage): string {
   ]
   if (silent.length) lines.push(`No reply in time from: ${silent.map(partyLabel).join(', ')}.`)
   if (message.discussion) lines.push(`The ${participants} then read each other's replies and answered them; that discussion follows their replies.`)
+  const silentDiscussion = message.coWork ? message.discussion?.filter((reply) => reply.text === null) : null
+  if (silentDiscussion?.length) lines.push(`No discussion reply in time from: ${silentDiscussion.map(partyLabel).join(', ')}.`)
   if (message.deferral) lines.push(MEETING_HOST_DEFERRAL_NOTE)
   lines.push(
     message.coWork
@@ -269,6 +271,18 @@ export function reminderMessage(id: string, replies: string, coWork = false): st
     `${MEETING_MARKER_PREFIX}${id} · reminder · from the desktop]`,
     `Meeting ${id} is waiting for you. The ${coWork ? 'attendees' : 'reviewers'}' replies are in ${replies}. Run one of:`,
     helperCommands(coWork),
+  ].join('\n')
+}
+
+export function attendeeReminderMessage(id: string, round: number, phase: 'post' | 'discussion' | 'vote', folder: string): string {
+  const subject = phase === 'vote' ? 'vote' : phase === 'discussion' ? 'discussion reply' : 'work reply'
+  const instruction = phase === 'vote'
+    ? `Read the closing summary in ${roundPaths(folder, round).post}. Start your reply with AGREE or OBJECT.`
+    : 'Reply with your current status, any results you already have, and any blocker. Do not repeat actions you already took or restart the assignment.'
+  return [
+    `${MEETING_MARKER_PREFIX}${id} · round ${round} · follow-up · from the desktop]`,
+    `This co-work meeting is still waiting for your ${subject}.`,
+    instruction,
   ].join('\n')
 }
 

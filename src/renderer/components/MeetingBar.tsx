@@ -75,7 +75,13 @@ export function meetingStageLabel(meeting: MeetingView, titleOf: (tabId: string)
         : meeting.vote ? 'Voting' : meeting.coWork ? 'Working' : 'Reviewing'
       return `${stage}${waiting.length ? ` · waiting for ${waiting.join(', ')}` : ''}`
     }
-    case 'host': return 'Waiting for the host\'s answer'
+    case 'host': {
+      const need = meeting.hostBlock === 'delivery' ? ' · delivery pending'
+        : meeting.hostBlock === 'discarded' ? ' · handoff discarded'
+        : meeting.hostBlock === 'model' ? ' · model retries exhausted'
+        : meeting.hostBlock === 'unanswered' ? ' · automatic reminders exhausted' : ''
+      return `Waiting for the host's answer${need}`
+    }
     case 'paused': return meeting.pauseReason === 'round-limit' ? `Paused at the ${meeting.maxRounds}-round limit` : 'Paused: the host did not answer'
     case 'closed': return meeting.outcome ? OUTCOME[meeting.outcome] : 'Closed'
   }
@@ -189,7 +195,7 @@ export function MeetingBar({ meetings, tabs, activeTabId, focusedPeekTabId = nul
               <button type="button" className="meeting-bar-button" aria-expanded={inviting === meeting.id}
                 onClick={() => { setInviting(inviting === meeting.id ? null : meeting.id); setInvited(null) }}>Invite outside agent…</button>
             )}
-            {meeting.stage === 'paused' && (
+            {(meeting.stage === 'paused' || (meeting.stage === 'host' && meeting.hostBlock && meeting.hostBlock !== 'delivery')) && (
               <button type="button" className="meeting-bar-button" onClick={() => act(meeting, 'resume')}>
                 {meeting.pauseReason === 'round-limit' ? 'Allow 3 more rounds' : 'Remind the host'}
               </button>

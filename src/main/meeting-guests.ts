@@ -546,9 +546,13 @@ export class GuestMailbox {
     return Boolean(item && (item.kind === 'digest' || item.kind === 'reminder') && this.stale(seatId, item))
   }
 
+  private staleQueuedNotice(seatId: string, item: MeetingDelivery): boolean {
+    return this.staleHostNotice(seatId, item) || (item.again === true && this.stale(seatId, item))
+  }
+
   /** Whether `items` holds at least one message `take` would hand out (side-effect-free). */
   private hasDeliverableIn(seatId: string, items: readonly MeetingDelivery[]): boolean {
-    return items.some((item) => !this.staleHostNotice(seatId, item))
+    return items.some((item) => !this.staleQueuedNotice(seatId, item))
   }
 
   /** The message handed out is one a reviewer's meeting has stopped waiting for, and a deliverable one is queued behind it. */
@@ -631,8 +635,10 @@ export class GuestMailbox {
     const seat = this.seats.get(seatId)
     if (!seat || seat.closed !== null) return
     const queue = this.queue(seatId)
-    queue.items.push(delivery)
-    // A new message is worth one more wake-up, where one can still be sent: a Codex thread takes any number, while an agent
+    const alreadyQueued = delivery.id !== undefined &&
+      (queue.given?.id === delivery.id || queue.items.some(item => item.id === delivery.id))
+    if (!alreadyQueued) queue.items.push(delivery)
+    // A message or reminder is worth one more wake-up, where one can still be sent: a Codex thread takes any number, while an agent
     // woken through its background command has none left until it starts it again.
     if (seat.codexThread !== null) this.woken.delete(seatId)
     this.wake(seatId)
@@ -657,9 +663,16 @@ export class GuestMailbox {
     if (this.staleHostNotice(seatId, queue.given) || this.passedOver(seatId, queue)) {
       queue.given = null
     }
+    const given = queue.given
+    if (given && !this.stale(seatId, given)) {
+      // A Co-work follow-up asks for the same reply. Until the guest asks again, a direct reply still answers the original.
+      const followUp = queue.items.findIndex((item) => item.again && item.meetingId === given.meetingId &&
+        item.round === given.round && item.kind === given.kind && !this.staleQueuedNotice(seatId, item))
+      if (followUp >= 0) queue.given = queue.items.splice(followUp, 1)[0]!
+    }
     while (!queue.given && queue.items.length > 0) {
       const candidate = queue.items.shift()!
-      if (this.staleHostNotice(seatId, candidate)) continue
+      if (this.staleQueuedNotice(seatId, candidate)) continue
       if (
         (candidate.kind === 'post' || candidate.kind === 'vote' || candidate.kind === 'discussion')
         && this.stale(seatId, candidate)

@@ -5,7 +5,7 @@ import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
+import { CO_WORK_GRACE_MS, MeetingHub, type MeetingDelivery, type MeetingTimers } from './meeting.js'
 import {
   GUEST_ENDPOINT_FILE, GUEST_HELPER, GUEST_HELPER_SH, GUEST_PAGE_CHARS, GUEST_UNUSED_SEAT_MS, GuestMailbox, MANAGED_SEAT_RESTARTED, guestHelperCommand,
   guestDeliveryText, guestHostInvitation, guestInvitation, guestMessage, guestReplyPath, handleGuestRequest, type GuestChannel, type GuestDeps, type GuestSeat,
@@ -246,6 +246,8 @@ function meeting(): {
     changed: () => mailbox?.closeEnded((id) => hub.isOpen(id)),
     notify: () => {},
     sessionIdOf: (tabId) => tabId === 'tab-host' ? HOST_SESSION : tabId,
+    undelivered: (tabId, _meetingId, item) => tabId !== 'tab-host' && item !== undefined && mailbox.given(tabId)?.id !== item.id,
+    canNudgePending: (tabId) => tabId !== 'tab-host',
   }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), timers, () => 'K7QF')
   mailbox = new GuestMailbox(timers, () => {}, (seat, item) => guestDeliveryText(seat, item, hub.folderOf(item.meetingId), GUESTS), (seatId, item) => !hub.awaits(seatId, item))
   const deps: GuestDeps = {
@@ -273,6 +275,58 @@ function meeting(): {
     },
   }
 }
+
+test('an unpolled co-work guest host keeps one readable receipt and can recover after the nudge budget is spent', async () => {
+  const { hub, mailbox, timers, call } = meeting()
+  const host = mailbox.invite('', 'Host', null, { kind: 'host' }).seat
+  const { id } = hub.start({ tabId: host.id, title: 'Host', folder: null }, { topic: 'fixtures', post: 'Edit the fixture.', changes: null, coWork: true })
+  mailbox.started(host, id)
+  const attendee = mailbox.invite(id, 'Attendee', null).seat
+  await call(attendee, 'next')
+  await call(attendee, 'reply', { text: 'Work is complete.' })
+  const digestId = hub.outstandingHostDeliveryId(id)
+  assert.ok(digestId)
+  for (let attempt = 0; attempt < 3; attempt++) timers.advance(10 * 60_000)
+  assert.equal(hub.views()[0]?.hostBlock, 'unanswered')
+  assert.equal(hub.outstandingHostDeliveryId(id), digestId)
+  hub.resume(id)
+  assert.equal(hub.views()[0]?.hostBlock, undefined)
+  assert.match(await call(host, 'next'), /Work is complete/)
+  assert.equal(mailbox.answer(host.id)?.id, digestId)
+  assert.equal(mailbox.take(host.id), null, 'the automatic and manual nudges reused the original receipt')
+  assert.match(await call(host, 'round', { text: 'Continue with the next fixture.' }), /^Sent round 2/)
+})
+
+test('a co-work guest can answer its held original or its follow-up without replaying work', async () => {
+  const { hub, mailbox, timers, call, toHost } = meeting()
+  const { id } = hub.start({ tabId: 'tab-host', title: 'host', folder: null }, { topic: 'fixtures', post: 'Edit the fixture.', changes: null, coWork: true })
+  const a = mailbox.invite(id, 'A', null).seat
+  const b = mailbox.invite(id, 'B', null).seat
+  const c = mailbox.invite(id, 'C', null).seat
+  assert.match(await call(a, 'next', {}, 'mcp'), /Edit the fixture/)
+  assert.match(await call(b, 'next', {}, 'mcp'), /Edit the fixture/)
+  hub.join({ tabId: c.id, title: 'C', folder: null }, id)
+  mailbox.joined(c)
+  timers.advance(10 * 60_000)
+
+  await call(a, 'reply', { text: 'A answered the original.' }, 'mcp')
+  assert.match(await call(a, 'next', { wait: 1 }, 'mcp'), /^Nothing yet/)
+  const retry = await call(b, 'next', {}, 'mcp')
+  assert.match(retry, /follow-up.*[\s\S]*current status/)
+  assert.doesNotMatch(retry, /Edit the fixture/)
+  await call(b, 'reply', { text: 'B answered the follow-up.' }, 'mcp')
+  assert.match(await call(c, 'next', {}, 'mcp'), /Edit the fixture/)
+  assert.match(await call(c, 'next', {}, 'mcp'), /Edit the fixture/, 'the assignment had not been polled at the deadline')
+
+  timers.advance(CO_WORK_GRACE_MS)
+  assert.match(await call(a, 'next', {}, 'mcp'), /B answered the follow-up/)
+  assert.match(await call(b, 'next', {}, 'mcp'), /A answered the original/)
+  await call(a, 'reply', { text: 'A answered discussion.' }, 'mcp')
+  await call(b, 'reply', { text: 'B answered discussion.' }, 'mcp')
+  assert.match(toHost.at(-1)!.text, /No reply in time from: "C"/)
+  assert.match(toHost.at(-1)!.text, /A answered the original\.[\s\S]*B answered the follow-up/)
+  assert.doesNotMatch(toHost.at(-1)!.text, /No discussion reply in time/)
+})
 
 test('a guest joins with its first next, reviews, pages a long patch, votes, and hears that the meeting closed', async () => {
   const { hub, mailbox, call, toHost } = meeting()

@@ -62,6 +62,14 @@ test('attention titles mask credentials and controls before presentation', () =>
   assert.equal(renderToStaticMarkup(<NeedsYou items={[]} compact={false} onExpand={() => {}} onActivate={() => {}} />), '')
   assert.match(renderToStaticMarkup(<NeedsYou items={items} compact onExpand={() => {}} onActivate={() => {}} />), /aria-label="Needs you: 1"/)
 })
+
+test('a co-work blocker is attention for the active host, including a Desktop guest host', () => {
+  const active = { id: 'm', hostTabId: 'guest:0123456789abcdef', hostDesktopTabId: tab.id, stage: 'host', round: 2, coWork: true } as MeetingView
+  assert.deepEqual(workflowAttention([tab], [active]), [])
+  const blocked = workflowAttention([tab], [{ ...active, hostBlock: 'unanswered' }])
+  assert.deepEqual(blocked[0]?.reasons, ['Co-work waiting for the host'])
+  assert.notEqual(blocked[0]?.key, workflowAttention([tab], [{ ...active, hostBlock: 'model' }])[0]?.key)
+})
 test('an unsettled PR-loop post needs the person; an approved loop does not', () => {
   const grant = { id: 'g1', taskId: 't', sessionId: 's1', projectId: 'p', scopeRevision: 1, permissionKey: 'a'.repeat(64), repository: 'o/r', number: 1, reviewers: [], failedChecks: false,
     enabled: true, activatedAt: 0, seen: {}, head: 'a'.repeat(40), headCounts: {}, total: 0, health: 'watching' as const, checks: 'absent' as const, role: 'author' as const }

@@ -6411,6 +6411,44 @@ test('manual host post waits for durable snapshot before cancelling prior digest
   }
 }))
 
+test('discarding a restored co-work host handoff makes manual recovery available', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Host', lastSessionId: SOURCE, active: true }]
+  const sessionFolder = join(directory, 'session-state', SOURCE)
+  await mkdir(sessionFolder, { recursive: true })
+  await writeFile(join(sessionFolder, 'events.jsonl'), JSON.stringify({ type: 'session.start', data: { sessionId: SOURCE } }) + '\n')
+  const meetingId = 'RZFW'
+  const meetingFolder = join(directory, 'meetings', meetingId)
+  await mkdir(meetingFolder, { recursive: true })
+  const digest = {
+    meetingId, round: 1, kind: 'digest' as const, text: 'Round replies',
+    id: '44444444-4444-4444-8444-444444444444',
+  }
+  const usage = { nanoAiu: 0, premiumRequests: 0 }
+  await writeFile(join(meetingFolder, 'meeting.json'), JSON.stringify({
+    version: 1, id: meetingId, coWork: true, topic: 'Fixture work',
+    host: { sessionId: SOURCE, title: 'Host', folder: directory, role: null, counted: usage },
+    participants: [], stage: 'host', round: 1, maxRounds: 6, post: 'Prepare the fixture.',
+    cost: usage, hostBlock: 'delivery', outstanding: [{ sessionId: SOURCE, delivery: digest }],
+  }))
+  const { WorkflowDeliveries } = await import('./workflow-deliveries.js')
+  const { journalMeetingDelivery } = await import('./workflow-meeting-journal.js')
+  const journal = new WorkflowDeliveries(join(directory, 'workflow-deliveries.sqlite'))
+  const handoff = journalMeetingDelivery(journal, SOURCE, digest)!
+  try {
+    journal.begin(handoff.id, () => true)
+    journal.uncertain(handoff.id)
+  } finally { journal.close() }
+
+  await h.restoreSaved()
+  assert.equal((await h.request('desktop:get-state')).meetings?.[0]?.hostBlock, 'delivery')
+  await h.request('desktop:delivery-action', handoff.id, 'discard')
+  const state = await h.request('desktop:get-state')
+  assert.equal(state.workflowDeliveries?.find(item => item.id === handoff.id)?.state, 'cancelled')
+  assert.equal(state.meetings?.[0]?.stage, 'host')
+  assert.equal(state.meetings?.[0]?.hostBlock, 'discarded')
+}))
+
 test('restoring a meeting whose new-round snapshot landed before journal settlement retires only the superseded host digest', async () => fixture(async (h, directory) => {
   const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
   const sessionPath = (id: string) => join(directory, 'session-state', id, 'events.jsonl')
