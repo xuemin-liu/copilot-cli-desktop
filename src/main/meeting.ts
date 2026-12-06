@@ -5,6 +5,7 @@ import {
   MAX_MEETING_POST_CHARS,
   MAX_MEETING_REPLY_CHARS,
   agreedMessage,
+  attendeeReminderMessage,
   cleanRole,
   cleanTopic,
   digestMessage,
@@ -65,6 +66,7 @@ export type MeetingStage = 'waiting' | 'reviewing' | 'host' | 'paused' | 'closed
 export type MeetingOutcome = 'agreed' | 'ended' | 'stopped' | 'host-left'
 export type MeetingRole = 'host' | 'participant'
 export type MeetingDeliveryKind = 'add-dir' | 'post' | 'vote' | 'discussion' | 'digest' | 'agreed' | 'reminder'
+type HostBlock = 'unanswered' | 'model' | 'delivery'
 const STAGES: readonly MeetingStage[] = ['waiting', 'reviewing', 'host', 'paused', 'closed']
 const OUTCOMES: readonly MeetingOutcome[] = ['agreed', 'ended', 'stopped', 'host-left']
 const DELIVERY_KINDS: readonly MeetingDeliveryKind[] = ['post', 'vote', 'discussion', 'digest', 'agreed', 'reminder']
@@ -101,6 +103,7 @@ export interface MeetingView {
   /** Tab ids whose reply the round waits for. */
   waitingFor: string[]
   pauseReason: 'round-limit' | 'host-silent' | null
+  hostBlock?: HostBlock
   outcome: MeetingOutcome | null
   folder: string
   cost: MeetingCost
@@ -135,7 +138,9 @@ export interface MeetingEffects {
   /** A party was taken out for its silence; it is told why. */
   dropped?(tabId: string, message: string): void
   /** This party's message for the meeting has not been typed yet, so it has had nothing to answer. */
-  undelivered?(tabId: string, meetingId: string): boolean
+  undelivered?(tabId: string, meetingId: string, delivery?: MeetingDelivery): boolean
+  /** A native session is still in the turn started by this receipt. */
+  inTurn?(tabId: string, delivery: MeetingDelivery): boolean
   /** The model failed in a turn the desktop started in this session. `retrying`: what it owes goes in again shortly. */
   turnFailed?(meetingId: string, tabId: string, error: string, retrying: boolean): void
 }
@@ -143,9 +148,10 @@ export interface MeetingEffects {
 /** Rounds in a row a party that `dropsWhenSilent` may let time out before it is taken out. */
 export const MAX_SILENT_ROUNDS = 2
 
-/** How many times what a session owes is typed again after its model failed, and how long after. */
+/** Model-error retry count for reviews, also the total automatic reminder budget for a Co-work host. */
 export const MEETING_TURN_RETRIES = 2
 export const MEETING_TURN_RETRY_MS = 15_000
+export const CO_WORK_GRACE_MS = 60_000
 
 export interface MeetingTimers {
   now(): number
@@ -211,6 +217,9 @@ interface Meeting {
   held: HeldPost | null
   pauseReason: 'round-limit' | 'host-silent' | null
   remindedHost: boolean
+  hostRetries: number
+  hostBlock: HostBlock | null
+  graceUntil: number | null
   outcome: MeetingOutcome | null
   closedAt: number | null
   cancelTimer: (() => void) | null
@@ -239,7 +248,7 @@ interface Meeting {
   skipping: Set<string>
 }
 
-interface FailedTurn { round: number; kind: MeetingDeliveryKind; tries: number; error: string; since: number }
+interface FailedTurn { round: number; kind: MeetingDeliveryKind; tries: number; exhausted: boolean; error: string; since: number }
 
 export interface StartMeeting { topic: string; post: string; changes: string | null; coWork?: boolean }
 
@@ -277,6 +286,9 @@ interface SavedMeeting {
   held: HeldPost | null
   pauseReason: 'round-limit' | 'host-silent' | null
   remindedHost: boolean
+  hostRetries?: number
+  hostBlock?: HostBlock
+  graceUntil?: number
   outcome: MeetingOutcome | null
   cost: MeetingUsage
   outstanding: Array<{ sessionId: string; delivery: MeetingDelivery }>
@@ -343,6 +355,7 @@ export class MeetingHub {
       })),
       waitingFor: [...meeting.awaiting],
       pauseReason: meeting.pauseReason,
+      ...(meeting.stage === 'host' && meeting.hostBlock ? { hostBlock: meeting.hostBlock } : {}),
       outcome: meeting.outcome,
       folder: meeting.folder,
       cost: { aiCredits: meeting.cost.nanoAiu / NANO_AIU_PER_AI_CREDIT, premiumRequests: meeting.cost.premiumRequests },
@@ -383,6 +396,9 @@ export class MeetingHub {
       held: null,
       pauseReason: null,
       remindedHost: false,
+      hostRetries: 0,
+      hostBlock: null,
+      graceUntil: null,
       failedTurns: new Map(),
       outcome: null,
       closedAt: null,
@@ -524,7 +540,14 @@ export class MeetingHub {
   /** The person lets a paused meeting go on. */
   resume(id: string): void {
     const meeting = this.meetings.get(id)
-    if (!meeting || meeting.stage !== 'paused') return
+    if (!meeting) return
+    if (meeting.coWork && meeting.stage === 'host' && meeting.hostBlock && meeting.hostBlock !== 'delivery') {
+      meeting.hostRetries = 0
+      meeting.failedTurns.delete(meeting.host.tabId)
+      this.retryCoWorkHost(meeting, 'unanswered', 0)
+      return
+    }
+    if (meeting.stage !== 'paused') return
     const reason = meeting.pauseReason
     meeting.pauseReason = null
     if (reason === 'round-limit') {
@@ -542,6 +565,10 @@ export class MeetingHub {
       meeting.stage = 'host'
       meeting.remindedHost = true
       meeting.failedTurns.delete(meeting.host.tabId)
+      if (meeting.coWork) {
+        this.retryCoWorkHost(meeting, 'unanswered', 0)
+        return
+      }
       this.send(meeting, meeting.host.tabId, 'reminder', reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies, meeting.coWork))
     }
     this.changed(meeting)
@@ -557,7 +584,19 @@ export class MeetingHub {
     const meeting = this.meetings.get(delivery.meetingId)
     if (!meeting || meeting.stage === 'closed') return
     const owed = this.owes(meeting, tabId, delivery)
-    meeting.failedTurns.delete(tabId)
+    const current = meeting.outstanding.get(tabId)
+    if (meeting.coWork && owed && tabId !== meeting.host.tabId && !reply.trim()) {
+      if (meeting.graceUntil !== null && current?.id === delivery.id && current && !current.again) {
+        this.retryCoWorkAttendee(meeting, tabId, current, 0)
+        this.changed(meeting)
+      }
+      return
+    }
+    if (!meeting.coWork || owed) meeting.failedTurns.delete(tabId)
+    // An original answer still satisfies the phase after a follow-up was queued for it.
+    if (meeting.coWork && owed && tabId !== meeting.host.tabId && current?.again && current.id !== delivery.id) {
+      this.cancel(meeting, tabId)
+    }
     this.settleOutstanding(meeting, tabId, delivery)
     if (meeting.host.tabId === tabId) {
       if (owed) this.hostSilent(meeting)
@@ -595,13 +634,25 @@ export class MeetingHub {
       this.changed(meeting)
       return
     }
+    if (meeting.coWork && meeting.outstanding.get(tabId)?.id !== delivery.id) return
     const earlier = meeting.failedTurns.get(tabId)
     const same = earlier?.round === delivery.round && earlier.kind === delivery.kind
     const tries = same ? earlier.tries + 1 : 1
-    meeting.failedTurns.set(tabId, { round: delivery.round, kind: delivery.kind, tries, error, since: same ? earlier.since : this.timers.now() })
-    const retrying = tries <= MEETING_TURN_RETRIES
+    const host = meeting.host.tabId === tabId
+    const retrying = meeting.coWork
+      ? (host ? meeting.hostRetries < MEETING_TURN_RETRIES : !delivery.again)
+      : tries <= MEETING_TURN_RETRIES
+    meeting.failedTurns.set(tabId, { round: delivery.round, kind: delivery.kind, tries, exhausted: !retrying, error, since: same ? earlier.since : this.timers.now() })
     this.effects.turnFailed?.(meeting.id, tabId, error, retrying)
-    if (meeting.host.tabId === tabId && !retrying) {
+    if (meeting.coWork) {
+      if (host) this.retryCoWorkHost(meeting, 'model', MEETING_TURN_RETRY_MS)
+      else {
+        if (retrying) this.retryCoWorkAttendee(meeting, tabId, delivery, MEETING_TURN_RETRY_MS)
+        this.changed(meeting)
+      }
+      return
+    }
+    if (host && !retrying) {
       this.settleOutstanding(meeting, tabId, delivery)
       this.pause(meeting, 'host-silent')
       return
@@ -618,7 +669,13 @@ export class MeetingHub {
   takenOver(tabId: string, delivery: MeetingDelivery): MeetingDelivery | null {
     const meeting = this.meetings.get(delivery.meetingId)
     if (!meeting || !this.owes(meeting, tabId, delivery)) return null
-    const again = this.renew(meeting, tabId, delivery)
+    if (meeting.coWork && tabId === meeting.host.tabId) {
+      // The host may answer in the person's turn. Keep the receipt for reconciliation and let the watchdog check again.
+      this.watchCoWorkHost(meeting)
+      return null
+    }
+    if (meeting.coWork && (delivery.again || meeting.outstanding.get(tabId)?.id !== delivery.id)) return null
+    const again = this.renew(meeting, tabId, meeting.coWork ? { ...delivery, text: this.coWorkAttendeeReminder(meeting) } : delivery)
     this.changed(meeting)
     return again
   }
@@ -633,7 +690,8 @@ export class MeetingHub {
   superseded(tabId: string, delivery: MeetingDelivery): boolean {
     if (!delivery.again && delivery.kind !== 'digest' && delivery.kind !== 'reminder') return false
     const meeting = this.meetings.get(delivery.meetingId)
-    if (meeting && this.owes(meeting, tabId, delivery)) return false
+    if (meeting && this.owes(meeting, tabId, delivery) &&
+      (!meeting.coWork || !delivery.again || meeting.outstanding.get(tabId)?.id === delivery.id)) return false
     if (meeting) this.settleOutstanding(meeting, tabId, delivery)
     return true
   }
@@ -662,13 +720,13 @@ export class MeetingHub {
    * restart drops a settled one, so this must be saved first: a restart in the wait then types the new one. It has never been
    * typed, so it is not `recovered`, whatever the message it repeats was.
    */
-  private renew(meeting: Meeting, tabId: string, { meetingId, round, kind, text }: MeetingDelivery): MeetingDelivery {
-    const again: MeetingDelivery = { meetingId, round, kind, text, id: randomUUID(), again: true }
+  private renew(meeting: Meeting, tabId: string, { round, kind, text }: Pick<MeetingDelivery, 'round' | 'kind' | 'text'>): MeetingDelivery {
+    const again: MeetingDelivery = { meetingId: meeting.id, round, kind, text, id: randomUUID(), again: true }
     meeting.outstanding.set(tabId, again)
     return again
   }
 
-  private sendAgainSoon(meeting: Meeting, tabId: string, again: MeetingDelivery): void {
+  private sendAgainSoon(meeting: Meeting, tabId: string, again: MeetingDelivery, delay = MEETING_TURN_RETRY_MS): void {
     this.timers.set(() => {
       if (this.meetings.get(meeting.id) !== meeting || meeting.outstanding.get(tabId)?.id !== again.id) return
       if (this.owes(meeting, tabId, again)) this.effects.deliver(tabId, again)
@@ -676,7 +734,7 @@ export class MeetingHub {
         meeting.outstanding.delete(tabId)
         this.changed(meeting)
       }
-    }, MEETING_TURN_RETRY_MS)
+    }, delay)
   }
 
   /** Sessions whose model kept failing on what they owe now, after every retry. */
@@ -684,8 +742,10 @@ export class MeetingHub {
     const meeting = this.meetings.get(meetingId)
     if (!meeting || meeting.stage === 'closed') return []
     return [...meeting.failedTurns].flatMap(([tabId, failed]) => {
-      const waiting = meeting.host.tabId === tabId ? meeting.stage === 'paused' && meeting.pauseReason === 'host-silent' : this.owes(meeting, tabId, failed)
-      return failed.tries > MEETING_TURN_RETRIES && failed.round === meeting.round && waiting ? [{ tabId, error: failed.error, since: failed.since }] : []
+      const waiting = meeting.host.tabId === tabId
+        ? (meeting.stage === 'paused' && meeting.pauseReason === 'host-silent') || (meeting.stage === 'host' && meeting.hostBlock === 'model')
+        : this.owes(meeting, tabId, failed)
+      return failed.exhausted && failed.round === meeting.round && waiting ? [{ tabId, error: failed.error, since: failed.since }] : []
     })
   }
 
@@ -701,19 +761,26 @@ export class MeetingHub {
     if (meeting.host.tabId === tabId) {
       if (meeting.stage !== 'host' || (kind !== 'digest' && kind !== 'reminder')) return false
       const currentId = meeting.outstanding.get(tabId)?.id
+      if (meeting.coWork && id !== undefined) return id === currentId
       return id === undefined || currentId === undefined || id === currentId
     }
     const expected: MeetingDeliveryKind = meeting.discussing ? 'discussion' : meeting.vote ? 'vote' : 'post'
     return meeting.stage === 'reviewing' && meeting.awaiting.has(tabId) && kind === expected
   }
 
-  private settleOutstanding(meeting: Meeting, tabId: string, { round, kind }: MeetingDelivery): void {
+  private settleOutstanding(meeting: Meeting, tabId: string, { round, kind, id }: MeetingDelivery): void {
     const outstanding = meeting.outstanding.get(tabId)
-    if (outstanding && outstanding.round === round && outstanding.kind === kind) meeting.outstanding.delete(tabId)
+    if (outstanding && outstanding.round === round && outstanding.kind === kind &&
+      (!meeting.coWork || outstanding.id === id)) meeting.outstanding.delete(tabId)
   }
 
   /** Once the host posts its next round or closes, any prior digest/reminder it held is answered and must not replay. */
   private clearHostDigest(meeting: Meeting): void {
+    if (meeting.coWork) {
+      meeting.cancelTimer?.()
+      meeting.cancelTimer = null
+      meeting.hostBlock = null
+    }
     const outstanding = meeting.outstanding.get(meeting.host.tabId)
     if (outstanding && (outstanding.kind === 'digest' || outstanding.kind === 'reminder')) {
       meeting.outstanding.delete(meeting.host.tabId)
@@ -818,6 +885,9 @@ export class MeetingHub {
       held: state.held,
       pauseReason: state.pauseReason,
       remindedHost: state.remindedHost,
+      hostRetries: state.hostRetries ?? 0,
+      hostBlock: state.hostBlock ?? null,
+      graceUntil: state.graceUntil ?? null,
       failedTurns: new Map(),
       outcome: null,
       closedAt: null,
@@ -856,8 +926,13 @@ export class MeetingHub {
     if (meeting.stage === 'reviewing') {
       if (meeting.participants.size === 0) this.backToWaiting(meeting)
       else if (meeting.awaiting.size === 0) { this.finishRound(meeting); return [host.tabId, ...meeting.participants.keys()] }
-      else meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.settings().roundTimeoutMinutes * 60_000)
+      else {
+        const timeout = meeting.graceUntil === null ? this.roundTimeoutMs()
+          : Math.max(0, Math.min(CO_WORK_GRACE_MS, meeting.graceUntil - this.timers.now()))
+        meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), timeout)
+      }
     }
+    if (meeting.coWork && meeting.stage === 'host' && !meeting.hostBlock) this.watchCoWorkHost(meeting)
     this.changed(meeting)
     return [host.tabId, ...meeting.participants.keys()]
   }
@@ -922,6 +997,9 @@ export class MeetingHub {
       held: meeting.held,
       pauseReason: meeting.pauseReason,
       remindedHost: meeting.remindedHost,
+      ...(meeting.coWork && meeting.stage === 'host' && meeting.hostRetries ? { hostRetries: meeting.hostRetries } : {}),
+      ...(meeting.coWork && meeting.stage === 'host' && meeting.hostBlock ? { hostBlock: meeting.hostBlock } : {}),
+      ...(meeting.coWork && meeting.stage === 'reviewing' && meeting.graceUntil !== null ? { graceUntil: meeting.graceUntil } : {}),
       outcome: meeting.outcome,
       cost: meeting.cost,
       outstanding: [...meeting.outstanding].flatMap(([tabId, delivery]) => {
@@ -992,6 +1070,7 @@ export class MeetingHub {
   private backToWaiting(meeting: Meeting): void {
     meeting.cancelTimer?.()
     meeting.cancelTimer = null
+    meeting.graceUntil = null
     meeting.replies.clear()
     meeting.discussing = false
     meeting.reviewed = null
@@ -1003,6 +1082,7 @@ export class MeetingHub {
 
   private openRound(meeting: Meeting): void {
     meeting.stage = 'reviewing'
+    meeting.graceUntil = null
     meeting.discussing = false
     meeting.reviewed = null
     meeting.replies.clear()
@@ -1011,7 +1091,7 @@ export class MeetingHub {
     meeting.gone = []
     meeting.skipping.clear()
     meeting.cancelTimer?.()
-    meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.settings().roundTimeoutMinutes * 60_000)
+    meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.roundTimeoutMs())
     for (const tabId of meeting.participants.keys()) this.deliverRound(meeting, tabId, false)
   }
 
@@ -1028,17 +1108,21 @@ export class MeetingHub {
   private timeOut(meeting: Meeting): void {
     meeting.cancelTimer = null
     if (meeting.stage !== 'reviewing') return
+    if (meeting.coWork) {
+      this.coWorkTimeOut(meeting)
+      return
+    }
     // A reviewer that was never asked has not missed anything. Ending the round now would drop its message and tell the host
     // nobody answered, so the round waits for the delivery, which the person is told about.
     if ([...meeting.awaiting].some((tabId) => this.effects.undelivered?.(tabId, meeting.id) === true)) {
-      meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.settings().roundTimeoutMinutes * 60_000)
+      meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.roundTimeoutMs())
       return
     }
     for (const tabId of meeting.awaiting) this.cancel(meeting, tabId)
     // Those that may be taken out for silence count the round they let pass; the round ends as usual first.
     const silent = [...meeting.awaiting].flatMap((tabId) => {
       const participant = meeting.participants.get(tabId)
-      if (meeting.coWork || !participant || this.effects.dropsWhenSilent?.(tabId) !== true) return []
+      if (!participant || this.effects.dropsWhenSilent?.(tabId) !== true) return []
       participant.missed++
       return participant.missed >= MAX_SILENT_ROUNDS ? [participant] : []
     })
@@ -1050,10 +1134,49 @@ export class MeetingHub {
     }
   }
 
+  private roundTimeoutMs(): number {
+    return this.settings().roundTimeoutMinutes * 60_000
+  }
+
+  private coWorkTimeOut(meeting: Meeting): void {
+    if (meeting.graceUntil === null) {
+      meeting.graceUntil = this.timers.now() + CO_WORK_GRACE_MS
+      meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), CO_WORK_GRACE_MS)
+      for (const tabId of meeting.awaiting) {
+        const delivery = meeting.outstanding.get(tabId)
+        if (!delivery || delivery.again || !this.owes(meeting, tabId, delivery)) continue
+        if (this.effects.undelivered?.(tabId, meeting.id, delivery) || this.effects.inTurn?.(tabId, delivery)) continue
+        this.retryCoWorkAttendee(meeting, tabId, delivery, 0)
+      }
+      this.changed(meeting)
+      return
+    }
+
+    const phase = meeting.discussing ? 'the discussion' : meeting.vote ? 'the vote' : 'this round'
+    for (const tabId of meeting.awaiting) {
+      const participant = meeting.participants.get(tabId)!
+      this.appendTranscript(meeting, `Round ${meeting.round}: no reply from ${partyLabel(participant)}`, `No reply in time for ${phase}.`)
+      this.cancel(meeting, tabId)
+    }
+    this.finishRound(meeting)
+  }
+
+  private coWorkAttendeeReminder(meeting: Meeting): string {
+    const kind = meeting.discussing ? 'discussion' : meeting.vote ? 'vote' : 'post'
+    return attendeeReminderMessage(meeting.id, meeting.round, kind, meeting.folder)
+  }
+
+  private retryCoWorkAttendee(meeting: Meeting, tabId: string, delivery: MeetingDelivery, delay: number): void {
+    const again = this.renew(meeting, tabId, { ...delivery, text: this.coWorkAttendeeReminder(meeting) })
+    if (delay === 0) this.effects.deliver(tabId, again)
+    else this.sendAgainSoon(meeting, tabId, again, delay)
+  }
+
   /** Everything collected is in (or the round timed out): on to the discussion, the host, or the close. */
   private finishRound(meeting: Meeting): void {
     meeting.cancelTimer?.()
     meeting.cancelTimer = null
+    meeting.graceUntil = null
     const view = (participant: Participant): MeetingReplyView => {
       const reply = meeting.replies.get(participant.tabId)
       return { title: participant.title, folder: participant.folder, role: participant.role ?? null, text: reply?.text ?? null, vote: reply?.vote ?? null }
@@ -1061,7 +1184,8 @@ export class MeetingHub {
     // A vote counts those it was put to: not one who joined since, and also one who left since (who did not vote).
     // Nor does any round count one who is here without having been asked in it: they have no reply to be missing.
     const voters = meeting.voters
-    const asked = [...meeting.participants.values()].filter((participant) => !meeting.skipping.has(participant.tabId))
+    const asked = [...meeting.participants.values()].filter(({ tabId }) => !meeting.skipping.has(tabId) &&
+      (!meeting.coWork || !meeting.discussing || meeting.awaiting.has(tabId) || meeting.replies.has(tabId)))
     const collected = voters === null
       ? asked.map(view)
       : [...asked.filter((participant) => voters.has(participant.tabId)).map(view), ...meeting.gone]
@@ -1089,7 +1213,7 @@ export class MeetingHub {
       meeting.reviewed = collected
       meeting.replies = new Map()
       meeting.awaiting = new Set(responders.map((participant) => participant.tabId))
-      meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.settings().roundTimeoutMinutes * 60_000)
+      meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.roundTimeoutMs())
       this.appendTranscript(meeting, `Round ${meeting.round}: discussion`, `${responders.length} ${meeting.coWork ? 'attendees' : 'reviewers'} answer each other.`)
       for (const participant of responders) {
         const others = responders.filter((other) => other.tabId !== participant.tabId).map((other) => replyOf.get(other.tabId)!)
@@ -1114,7 +1238,10 @@ export class MeetingHub {
   private toHost(meeting: Meeting, replies: MeetingReplyView[], late: MeetingReplyView[], discussion: MeetingReplyView[] | null): void {
     meeting.stage = 'host'
     meeting.remindedHost = false
+    meeting.hostRetries = 0
+    meeting.hostBlock = null
     this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting), coWork: meeting.coWork }))
+    if (meeting.coWork) this.watchCoWorkHost(meeting)
     this.changed(meeting)
   }
 
@@ -1127,6 +1254,10 @@ export class MeetingHub {
   }
 
   private hostSilent(meeting: Meeting): void {
+    if (meeting.coWork) {
+      this.retryCoWorkHost(meeting, 'unanswered', MEETING_TURN_RETRY_MS)
+      return
+    }
     if (!meeting.remindedHost) {
       meeting.remindedHost = true
       this.send(meeting, meeting.host.tabId, 'reminder', reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies, meeting.coWork))
@@ -1134,6 +1265,52 @@ export class MeetingHub {
       return
     }
     this.pause(meeting, 'host-silent')
+  }
+
+  private watchCoWorkHost(meeting: Meeting, backoff = 0): void {
+    meeting.cancelTimer?.()
+    meeting.cancelTimer = this.timers.set(() => {
+      meeting.cancelTimer = null
+      if (meeting.stage !== 'host' || meeting.hostBlock) return
+      const tabId = meeting.host.tabId
+      const outstanding = meeting.outstanding.get(tabId)
+      // A confirmed idle or failed turn will drive the retry itself. An ongoing native turn keeps its receipt.
+      if (outstanding && this.effects.inTurn?.(tabId, outstanding)) return
+      if (outstanding && this.effects.undelivered?.(tabId, meeting.id, outstanding)) {
+        this.blockCoWorkHost(meeting, 'delivery')
+        return
+      }
+      this.retryCoWorkHost(meeting, 'unanswered', 0)
+    }, this.roundTimeoutMs() + backoff)
+  }
+
+  private retryCoWorkHost(meeting: Meeting, reason: Exclude<HostBlock, 'delivery'>, delay: number): void {
+    const tabId = meeting.host.tabId
+    if (meeting.hostRetries >= MEETING_TURN_RETRIES) {
+      this.cancel(meeting, tabId)
+      this.blockCoWorkHost(meeting, reason)
+      return
+    }
+    meeting.hostRetries++
+    meeting.hostBlock = null
+    const text = reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies, true)
+    const again = this.renew(meeting, tabId, { round: meeting.round, kind: 'reminder', text })
+    if (delay === 0) this.effects.deliver(tabId, again)
+    else this.sendAgainSoon(meeting, tabId, again, delay)
+    this.watchCoWorkHost(meeting, delay)
+    this.changed(meeting)
+  }
+
+  private blockCoWorkHost(meeting: Meeting, reason: HostBlock): void {
+    meeting.cancelTimer?.()
+    meeting.cancelTimer = null
+    meeting.hostBlock = reason
+    const text = reason === 'delivery' ? 'The host delivery is still pending or needs reconciliation.'
+      : reason === 'model' ? 'The host model failed after the automatic reminders.'
+      : 'The host has not answered after the automatic reminders.'
+    this.appendTranscript(meeting, `Round ${meeting.round}: waiting for the host`, text)
+    this.effects.notify(meeting.id, `Co-work meeting ${meeting.id}: ${text}`)
+    this.changed(meeting)
   }
 
   private pause(meeting: Meeting, reason: 'round-limit' | 'host-silent'): void {
@@ -1148,6 +1325,7 @@ export class MeetingHub {
   private close(meeting: Meeting, outcome: MeetingOutcome): void {
     meeting.cancelTimer?.()
     meeting.cancelTimer = null
+    meeting.graceUntil = null
     meeting.stage = 'closed'
     meeting.outcome = outcome
     meeting.closedAt = this.timers.now()
@@ -1299,6 +1477,12 @@ function readSavedMeeting(value: unknown): SavedMeeting | null {
     held,
     pauseReason: value.pauseReason === 'round-limit' || value.pauseReason === 'host-silent' ? value.pauseReason : null,
     remindedHost: value.remindedHost === true,
+    ...(value.coWork === true && stage === 'host' && typeof value.hostRetries === 'number' && Number.isInteger(value.hostRetries) &&
+      value.hostRetries >= 0 && value.hostRetries <= MEETING_TURN_RETRIES ? { hostRetries: value.hostRetries } : {}),
+    ...(value.coWork === true && stage === 'host' && (value.hostBlock === 'unanswered' || value.hostBlock === 'model' ||
+      value.hostBlock === 'delivery') ? { hostBlock: value.hostBlock } : {}),
+    ...(value.coWork === true && stage === 'reviewing' && typeof value.graceUntil === 'number' &&
+      Number.isSafeInteger(value.graceUntil) && value.graceUntil > 0 ? { graceUntil: value.graceUntil } : {}),
     outcome: OUTCOMES.find((candidate) => candidate === value.outcome) ?? null,
     cost: usageOf(value.cost),
     outstanding,

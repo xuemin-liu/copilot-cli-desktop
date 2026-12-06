@@ -1,7 +1,7 @@
 import {attentionTitle,type AttentionItem,type AttentionReason} from './workflow-attention.js'
 
 /** App-defined reasons a notification may name. Every AttentionReason is listed (a test checks); nothing a model or person wrote is. */
-export const NOTIFICATION_REASONS:readonly AttentionReason[]=['Session stopped unexpectedly','Needs approval','Review meeting paused','Task needs input','Ready for review','Task blocked or failed','Follow-ups need attention','Handoff needs reconciliation','Task resource unavailable','Task outcome needs review','PR post needs checking','Keep going stopped','Scheduled prompt missed','Scheduled prompt not sent']
+export const NOTIFICATION_REASONS:readonly AttentionReason[]=['Session stopped unexpectedly','Needs approval','Review meeting paused','Co-work waiting for the host','Task needs input','Ready for review','Task blocked or failed','Follow-ups need attention','Handoff needs reconciliation','Task resource unavailable','Task outcome needs review','PR post needs checking','Keep going stopped','Scheduled prompt missed','Scheduled prompt not sent']
 const reasons=new Set<AttentionReason>(NOTIFICATION_REASONS)
 export interface WorkflowNotice {title:string;body:string;items:readonly AttentionItem[]}
 /** Baseline restored facts, then notify new actionable evidence once. No request/report/question enters a notice. */

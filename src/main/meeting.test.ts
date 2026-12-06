@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingSettings, type MeetingTimers } from './meeting.js'
+import { CO_WORK_GRACE_MS, MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingEffects, type MeetingSettings, type MeetingTimers } from './meeting.js'
 import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { deliveryGrantMatches, isDeliverPrRequest, readDeliveryTarget } from './deliver-pr.js'
 import { MeetingTurnReader } from './meeting-turns.js'
@@ -32,7 +32,7 @@ const MEETINGS = 'C:\\meetings'
 const at = (...parts: string[]): string => join(MEETINGS, ...parts)
 
 function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10 }, existingFolders: readonly string[] = [],
-  dropsWhenSilent?: (tabId: string) => boolean): Harness {
+  dropsWhenSilent?: (tabId: string) => boolean, transport: Pick<MeetingEffects, 'inTurn' | 'undelivered'> = {}): Harness {
   let now = 1_000
   let timers: Array<{ at: number; callback: () => void; live: boolean }> = []
   const clock: MeetingTimers = {
@@ -50,6 +50,7 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
   const ids = ['K7QF', 'M2NB', 'P3RT']
   let turnFailed: (error: string, retrying: boolean) => void = () => {}
   const hub = new MeetingHub(() => MEETINGS, {
+    ...transport,
     turnFailed: (_meetingId, _tabId, error, retrying) => turnFailed(error, retrying),
     deliver: (tabId, delivery) => delivered.push({ tabId, ...delivery }),
     cancel: (meetingId, tabId) => cancelled.push({ meetingId, ...(tabId === undefined ? {} : { tabId }) }),
@@ -77,6 +78,9 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
 const host = { tabId: 'tab-host', title: 'fix login race', folder: 'D:\\api' }
 const reviewerB = { tabId: 'tab-b', title: 'review opus', folder: 'D:\\api' }
 const reviewerC = { tabId: 'tab-c', title: 'review gpt', folder: 'D:\\web' }
+const coWorkSettings = { maxRounds: 6, roundTimeoutMinutes: 1 }
+const coWorkRequest = { topic: 'Test changes', post: 'Work on the fixtures.', changes: null, coWork: true }
+const restoreParty = (sessionId: string) => [host, reviewerB, reviewerC].find(party => SESSIONS[party.tabId] === sessionId) ?? null
 
 test('co-work relays peer requests with discussion off and closes without granting PR delivery', () => {
   const h = harness({ maxRounds: 6, roundTimeoutMinutes: 10, discussion: false, minorDeferralRounds: 1 })
@@ -105,28 +109,198 @@ test('co-work relays peer requests with discussion off and closes without granti
 })
 
 test('restored co-work meetings keep attendees through timeouts and retain late handoffs', () => {
-  const settings = { maxRounds: 6, roundTimeoutMinutes: 1 }
-  const h = harness(settings)
-  const { id } = h.hub.start(host, { topic: 'Test changes', post: 'Work on the fixtures.', changes: null, coWork: true })
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
   h.hub.join(reviewerC, id)
   const savedText = h.files.get(at(id, 'meeting.json'))
   assert.ok(savedText)
   const saved = JSON.parse(savedText)
-  const restoreParty = (sessionId: string) => [host, reviewerC].find(party => SESSIONS[party.tabId] === sessionId) ?? null
-
-  const restored = harness(settings, [], () => true)
+  const restored = harness(coWorkSettings, [], () => true)
   assert.equal(restored.hub.restore({ ...saved, coWork: 'true' }, '', restoreParty), null)
   assert.ok(restored.hub.restore(saved, '', restoreParty))
   assert.equal(restored.hub.views()[0]?.coWork, true)
   const originalDelivery = restored.last('tab-c')
   restored.advance(60_000)
+  restored.advance(CO_WORK_GRACE_MS)
   restored.hub.post('tab-host', 'round', 'Keep the host informed if the tests take longer.', null)
   restored.advance(60_000)
+  restored.advance(CO_WORK_GRACE_MS)
   assert.equal(restored.hub.views()[0]?.participants.length, 1)
   restored.hub.turnCompleted('tab-c', originalDelivery, 'Late handoff from fixture work.')
   restored.hub.post('tab-host', 'round', 'Please report the result.', null)
   restored.hub.turnCompleted('tab-c', restored.last('tab-c'), 'Done.')
   assert.match(restored.last('tab-host').text, /Late handoff from fixture work/)
+})
+
+test('co-work host silence and model errors share one budget, and manual recovery keeps the meeting open', () => {
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.hub.turnFailed('tab-host', digest, 'provider unavailable')
+  assert.equal(h.to('tab-host').length, 1)
+  h.advance(MEETING_TURN_RETRY_MS)
+  const first = h.last('tab-host')
+  assert.equal(first.kind, 'reminder')
+  assert.notEqual(first.id, digest.id)
+  h.hub.turnCompleted('tab-host', digest, '')
+  assert.equal(h.hub.awaits('tab-host', first), true, 'a superseded turn does not settle the newer receipt')
+  h.hub.turnCompleted('tab-host', first, '')
+  h.advance(MEETING_TURN_RETRY_MS)
+  const second = h.last('tab-host')
+  assert.notEqual(second.id, first.id)
+  h.hub.turnFailed('tab-host', second, 'provider exhausted')
+  assert.equal(h.hub.views()[0]?.stage, 'host')
+  assert.equal(h.hub.views()[0]?.hostBlock, 'model')
+  assert.equal(h.hub.failedTurns(id)[0]?.error, 'provider exhausted')
+  h.advance(180_000)
+  assert.equal(h.to('tab-host').length, 3)
+  assert.match(h.files.get(at(id, 'transcript.md'))!, /The host model failed after the automatic reminders/)
+  const restored = harness(coWorkSettings)
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  restored.advance(180_000)
+  assert.equal(restored.hub.views()[0]?.hostBlock, 'model')
+  assert.equal(restored.to('tab-host').length, 0, 'restart does not grant more retries')
+  restored.hub.resume(id)
+  assert.equal(restored.last('tab-host').kind, 'reminder')
+  assert.equal(restored.hub.views()[0]?.hostBlock, undefined)
+  restored.hub.post('tab-host', 'round', 'Continue with the fixtures.', null)
+  restored.advance(60_000)
+  assert.equal(restored.to('tab-host').length, 1, 'the old host timer cannot run in the next round')
+})
+
+test('the co-work host deadline leaves an in-flight turn alone, then retries when the turn ends silently', () => {
+  let inFlight = true
+  const h = harness({ ...coWorkSettings, maxRounds: 1 }, [], undefined, { inTurn: tabId => inFlight && tabId === 'tab-host' })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.advance(60_000)
+  h.advance(60_000)
+  assert.equal(h.to('tab-host').length, 1)
+  assert.equal(h.hub.awaits('tab-host', digest), true)
+  inFlight = false
+  h.hub.turnCompleted('tab-host', digest, '')
+  h.advance(MEETING_TURN_RETRY_MS)
+  assert.equal(h.last('tab-host').kind, 'reminder')
+  h.advance(60_000)
+  assert.equal(h.to('tab-host').length, 3, 'elapsed silence can use the remaining reminder')
+  h.hub.post('tab-host', 'round', 'Continue.', null)
+  assert.equal(h.hub.views()[0]?.pauseReason, 'round-limit')
+  h.advance(120_000)
+  assert.equal(h.to('tab-host').length, 3, 'the configured round limit still pauses the meeting')
+})
+
+test('the co-work watchdog holds a blocked host receipt for reconciliation', () => {
+  let blocked = true
+  const h = harness(coWorkSettings, [], undefined, { undelivered: tabId => blocked && tabId === 'tab-host' })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.advance(60_000)
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery')
+  assert.equal(h.hub.outstandingHostDeliveryId(id), digest.id)
+  h.hub.resume(id)
+  assert.equal(h.to('tab-host').length, 1)
+  blocked = false
+  h.hub.turnCompleted('tab-host', digest, '')
+  h.advance(MEETING_TURN_RETRY_MS)
+  assert.equal(h.last('tab-host').kind, 'reminder')
+  assert.equal(h.hub.views()[0]?.hostBlock, undefined)
+  h.hub.turnCompleted('tab-host', h.last('tab-host'), '')
+  h.hub.stop(id)
+  h.advance(90_000)
+  assert.equal(h.to('tab-host').length, 2)
+})
+
+test('co-work follows up only with the awaited attendee and accepts an original reply during grace', () => {
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.join(reviewerC, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Original B reply.')
+  const original = h.last('tab-c')
+  h.advance(60_000)
+  const followUp = h.last('tab-c')
+  assert.deepEqual(h.hub.views()[0]?.waitingFor, ['tab-c'])
+  assert.equal(h.to('tab-b').length, 1)
+  assert.equal(followUp.kind, 'post')
+  assert.equal(followUp.again, true)
+  assert.notEqual(followUp.id, original.id)
+  assert.match(followUp.text, /current status/)
+  assert.doesNotMatch(followUp.text, /Work on the fixtures/)
+  h.hub.turnCompleted('tab-c', original, 'Original C reply.')
+  assert.ok(h.cancelled.some(item => item.tabId === 'tab-c'), 'accepting the original drops any queued follow-up')
+  assert.equal(h.hub.superseded('tab-c', followUp), true)
+  assert.equal(h.last('tab-c').kind, 'discussion')
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Discussion B reply.')
+  h.advance(60_000)
+  assert.equal(h.last('tab-c').kind, 'discussion')
+  assert.equal(h.last('tab-c').again, true)
+  h.advance(CO_WORK_GRACE_MS)
+  assert.match(h.last('tab-host').text, /Original B reply\.[\s\S]*Original C reply\.[\s\S]*Discussion B reply/)
+  assert.match(h.last('tab-host').text, /No discussion reply in time from/)
+  assert.match(h.files.get(at(id, 'transcript.md'))!, /no reply from.*No reply in time for the discussion/s)
+})
+
+test('co-work grace expires across restarts even when an assignment is undelivered', () => {
+  const transport = { undelivered: (tabId: string) => tabId === 'tab-c' }
+  const h = harness(coWorkSettings, [], undefined, transport)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.join(reviewerC, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Keep this reply.')
+  const original = h.last('tab-c')
+  h.advance(60_000)
+  h.advance(CO_WORK_GRACE_MS / 2)
+  assert.equal(h.to('tab-c').length, 1, 'the blocked original has no new receipt')
+  const restored = harness(coWorkSettings, [], undefined, transport)
+  restored.advance(60_000 + CO_WORK_GRACE_MS / 2)
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  assert.equal(restored.last('tab-c').id, original.id)
+  restored.advance(CO_WORK_GRACE_MS / 2)
+  assert.match(restored.last('tab-host').text, /No reply in time from: .*review gpt/)
+  assert.match(restored.last('tab-host').text, /Keep this reply/)
+  assert.equal(restored.hub.views()[0]?.participants.length, 2)
+})
+
+test('a co-work attendee still working when grace starts keeps its receipt until it goes idle', () => {
+  const h = harness(coWorkSettings, [], undefined, { inTurn: tabId => tabId === 'tab-b' })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  const original = h.last('tab-b')
+  h.advance(60_000)
+  assert.equal(h.to('tab-b').length, 1)
+  assert.equal(h.hub.outstandingDelivery('tab-b', id, original.id!)?.id, original.id)
+  h.hub.turnCompleted('tab-b', original, '')
+  assert.equal(h.last('tab-b').again, true)
+  assert.match(h.last('tab-b').text, /current status/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'The task is blocked on the fixture.')
+  assert.match(h.last('tab-host').text, /The task is blocked on the fixture/)
+})
+
+test('co-work vote follow-ups ask for a vote, and model failure cannot replay or replenish a follow-up', () => {
+  const h = harness(coWorkSettings)
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnFailed('tab-b', h.last('tab-b'), 'provider temporarily unavailable')
+  h.advance(MEETING_TURN_RETRY_MS)
+  assert.match(h.last('tab-b').text, /current status/)
+  assert.doesNotMatch(h.last('tab-b').text, /Work on the fixtures/)
+  h.hub.turnFailed('tab-b', h.last('tab-b'), 'provider exhausted')
+  assert.equal(h.hub.failedTurns(id)[0]?.error, 'provider exhausted')
+  h.advance(60_000)
+  assert.equal(h.to('tab-b').length, 2, 'a deadline does not replenish the model retry')
+  h.advance(CO_WORK_GRACE_MS)
+  h.hub.post('tab-host', 'propose-close', 'Closing summary.', null)
+  h.advance(60_000)
+  assert.equal(h.last('tab-b').kind, 'vote')
+  assert.match(h.last('tab-b').text, /AGREE or OBJECT/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE')
+  assert.equal(h.hub.views()[0]?.outcome, 'agreed')
 })
 
 test('a native delivery resumes from the voted plan in its own meeting wake', () => {

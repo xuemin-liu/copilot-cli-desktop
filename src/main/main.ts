@@ -5388,7 +5388,10 @@ const meetingHub = new MeetingHub(meetingRoot, {
   },
   notify: (meetingId, message) => {
     void writeAppLog(message).catch(() => {})
-    if(meetingHub.views().find(meeting=>meeting.id===meetingId)?.stage==='paused'){if(workflowAttentionReady)workflowNotifications.update(attentionItems(),desktopConfig.notifications)}
+    const meeting = meetingHub.views().find((view) => view.id === meetingId)
+    if (meeting?.stage === 'paused' || meeting?.hostBlock) {
+      if (workflowAttentionReady) workflowNotifications.update(attentionItems(), desktopConfig.notifications)
+    }
     else showNotification('Copilot CLI Desktop', 'A review meeting finished. Open Desktop to review its result.')
   },
   sessionIdOf: (tabId) => {
@@ -5406,11 +5409,21 @@ const meetingHub = new MeetingHub(meetingRoot, {
     onMeetingReviewerSeatGone(tabId, 'The meeting took it out after two rounds without a reply.')
   },
   // A message typed and never confirmed has not asked that session anything either, as far as anyone can tell.
-  undelivered: (tabId, meetingId) => meetingOutbox.undelivered(tabId, meetingId) || lostMeetingDeliveries().some((item) => item.tabId === tabId && item.meetingId === meetingId),
+  undelivered: (tabId, meetingId, delivery) => {
+    if (GUEST_ID_PATTERN.test(tabId)) return delivery !== undefined && guestMailbox.given(tabId)?.id !== delivery.id
+    if (meetingOutbox.undelivered(tabId, meetingId) ||
+      lostMeetingDeliveries().some((item) => item.tabId === tabId && item.meetingId === meetingId)) return true
+    // A refused prompt can leave a queued journal row after the outbox dropped it.
+    return delivery?.id !== undefined && deliveryViews().some((item) => item.state === 'queued' &&
+      item.source === `meeting/${meetingId}/${delivery.id}`)
+  },
+  inTurn: (tabId, delivery) => delivery.id !== undefined && meetingOutbox.inTurn(tabId)?.id === delivery.id,
   turnFailed: (meetingId, tabId, error, retrying) => {
     const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
     void writeAppLog(`Meeting ${meetingId}: the model failed in "${title}" (${tabId})${retrying ? '; its message goes in again' : '; no more tries'}: ${error}`).catch(() => {})
-    if (!retrying) showNotification('Copilot CLI Desktop', `Meeting ${meetingId}: the model of "${title}" keeps failing, so it has not answered. ${error}`)
+    if (!retrying && !(meetingHub.isCoWork(meetingId) && meetingHub.meetingOf(tabId)?.role === 'host')) {
+      showNotification('Copilot CLI Desktop', `Meeting ${meetingId}: the model of "${title}" keeps failing, so it has not answered. ${error}`)
+    }
   },
 }, () => ({ maxRounds: desktopConfig.meetingMaxRounds, roundTimeoutMinutes: desktopConfig.meetingRoundTimeoutMinutes, discussion: desktopConfig.meetingDiscussion, minorDeferralRounds: minorDeferralRounds(desktopConfig) }))
 

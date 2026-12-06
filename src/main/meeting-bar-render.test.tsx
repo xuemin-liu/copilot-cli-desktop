@@ -19,6 +19,18 @@ const meeting: MeetingView = {
   cost: { aiCredits: 1.2345, premiumRequests: 0 },
 }
 
+test('co-work can show a blocked host and a manual reminder while it stays active', () => {
+  const tabs = [tab('tab-host', 'host'), tab('tab-b', 'attendee')]
+  const blocked: MeetingView = { ...meeting, coWork: true, stage: 'host', hostBlock: 'model' }
+  const render = (view: MeetingView): string => renderToStaticMarkup(
+    <MeetingBar meetings={[view]} tabs={tabs} activeTabId="tab-host" onError={() => undefined} />,
+  )
+  assert.match(render(blocked), /Waiting for the host.*model retries exhausted/)
+  assert.match(render(blocked), />Remind the host</)
+  assert.match(render(blocked), />Stop</)
+  assert.doesNotMatch(render({ ...blocked, hostBlock: 'delivery' }), />Remind the host</)
+})
+
 test('Add session lists only sessions whose CLI is running and that are in no meeting', () => {
   const tabs = [
     tab('tab-host', 'host'), tab('tab-b', 'reviewer'),
