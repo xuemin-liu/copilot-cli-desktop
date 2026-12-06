@@ -174,6 +174,9 @@ interface Harness {
     postHostRound(seatId: string, text: string): MeetingResponse
     endHost(seatId: string): MeetingResponse
     meetingFolder(meetingId: string): string | null
+    applyTabCwd(tabId: string, cwd: string | null): Promise<void>
+    pendingNativeDelivery(tabId: string): string | null
+    answerNativeDelivery(tabId: string, text: string): void
   }
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
@@ -944,6 +947,24 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             meetingFolder(meetingId) {
               return meetingHub.folderOf(meetingId);
             },
+            async applyTabCwd(tabId, cwd) {
+              const entry = managedTabs.get(tabId);
+              if (!entry) throw new Error('Unknown tab');
+              const generation = (sessionCwdGenerations.get(tabId) ?? 0) + 1;
+              sessionCwdGenerations.set(tabId, generation);
+              await applySessionCwd(tabId, entry.session, cwd, generation);
+            },
+            pendingNativeDelivery(tabId) {
+              const items = meetingOutbox['queues']?.get(tabId)?.items ?? [];
+              return items.filter((item) => item.kind !== 'add-dir').at(-1)?.text ?? null;
+            },
+            answerNativeDelivery(tabId, text) {
+              const items = meetingOutbox['queues']?.get(tabId)?.items ?? [];
+              const item = items.filter((entry) => entry.kind !== 'add-dir').at(-1);
+              if (!item) throw new Error('No pending delivery');
+              meetingOutbox.cancel(item.meetingId, tabId);
+              meetingHub.turnCompleted(tabId, item, text);
+            },
           }),
           captureMeetingStart,
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
@@ -1287,6 +1308,46 @@ test('co-work native join, Add session, and Desktop-tab MCP folder resolution fo
   assert.match(reviewDigest.text, /## "Reviewer MCP \(guest\)"\n/)
   assert.doesNotMatch(reviewDigest.text, new RegExp(worktreeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   guest.endHost(reviewHost.seatId)
+}))
+
+test('co-work omits main profile path for worktree-launched native tabs until sessionCwd arrives and syncs updates via applySessionCwd', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const mainCheckout = join(directory, 'main-checkout')
+  const reportedWorktree = join(directory, 'real-worktree')
+  await mkdir(mainCheckout, { recursive: true })
+  await mkdir(reportedWorktree, { recursive: true })
+  const worktreeProfile: WorkspaceProfile = {
+    ...profile, id: 'wt-profile', name: 'Worktree Repo', path: mainCheckout,
+    launch: { ...profile.launch, worktree: true }, tabs: [],
+  }
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, worktreeProfile], activeProfileId: worktreeProfile.id }, capabilities)
+  await harness.restoreSaved()
+  const created = await harness.request('desktop:create-tab', 'new', worktreeProfile.id)
+  const wtTab = created.tabs.find(t => t.workspaceProfileId === worktreeProfile.id)!
+  assert.equal(wtTab.launchWorktree, true)
+  assert.equal(wtTab.sessionCwd ?? null, null)
+  assert.equal(wtTab.worktree ?? null, null)
+  assert.equal(wtTab.launchWorktreePath ?? null, null)
+
+  const guest = harness.guestMeetingForTest()
+  const host = guest.startHost('Host MCP', mainCheckout, true, 'Worktree isolation', 'Implement in your own workspace.')
+  await harness.request('desktop:meeting-action', host.meetingId, 'join', wtTab.id)
+  const round1Text = guest.pendingNativeDelivery(wtTab.id)
+  assert.ok(round1Text)
+  assert.match(round1Text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  assert.doesNotMatch(round1Text, /Your workspace:/, 'must not point a --worktree tab at the main profile checkout before its worktree cwd is known')
+
+  // Once Copilot reports the real worktree cwd, applySessionCwd syncs it to MeetingHub for subsequent rounds.
+  await guest.applyTabCwd(wtTab.id, reportedWorktree)
+  guest.answerNativeDelivery(wtTab.id, 'Implemented in my worktree.')
+  const digest = guest.nextGuestMessage(host.seatId)
+  assert.ok(digest)
+  assert.match(digest.text, new RegExp(reportedWorktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.equal(guest.postHostRound(host.seatId, 'Round 2 follow-up.').ok, true)
+  const round2Text = guest.pendingNativeDelivery(wtTab.id)
+  assert.ok(round2Text)
+  assert.match(round2Text, new RegExp(`Your workspace: ${reportedWorktree.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  guest.endHost(host.seatId)
 }))
 
 test('meeting authorization stays with each session through tab switching and process replacement', async () => fixture(async (harness, directory) => {

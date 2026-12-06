@@ -2786,6 +2786,7 @@ async function applySessionCwd(id: string, session: PtySession, cwd: string | nu
   if (gitDir) sessionWorktreeGitDirs.set(id, gitDir)
   else sessionWorktreeGitDirs.delete(id)
   tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id ? { ...candidate, sessionCwd: cwd, worktree } : candidate) }
+  meetingHub.setPartyFolder(id, cwd ?? coWorkTabFolder(id))
   linkTaskContext(id)
   syncTabState()
   broadcastState()
@@ -5100,7 +5101,8 @@ function coWorkTabFolder(tabId: string): string | null {
   const tab = tabsState.tabs.find((candidate) => candidate.id === tabId && !candidate.remote && !candidate.sideChat && !candidate.tempReviewer && !candidate.reviewer)
   if (!tab) return null
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId && !candidate.general)
-  return managedTabs.get(tab.id)?.session.sessionCwd ?? tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile?.path ?? null
+  const fallback = runsInWorkspaceFolder(tab) ? profile?.path ?? null : null
+  return managedTabs.get(tab.id)?.session.sessionCwd ?? tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? fallback
 }
 
 function coWorkMeetingParty(tabId: string): { tabId: string; title: string; folder: string | null } {
