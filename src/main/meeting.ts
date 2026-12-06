@@ -66,7 +66,7 @@ export type MeetingStage = 'waiting' | 'reviewing' | 'host' | 'paused' | 'closed
 export type MeetingOutcome = 'agreed' | 'ended' | 'stopped' | 'host-left'
 export type MeetingRole = 'host' | 'participant'
 export type MeetingDeliveryKind = 'add-dir' | 'post' | 'vote' | 'discussion' | 'digest' | 'agreed' | 'reminder'
-type HostBlock = 'unanswered' | 'model' | 'delivery'
+type HostBlock = 'unanswered' | 'model' | 'delivery' | 'discarded'
 const STAGES: readonly MeetingStage[] = ['waiting', 'reviewing', 'host', 'paused', 'closed']
 const OUTCOMES: readonly MeetingOutcome[] = ['agreed', 'ended', 'stopped', 'host-left']
 const DELIVERY_KINDS: readonly MeetingDeliveryKind[] = ['post', 'vote', 'discussion', 'digest', 'agreed', 'reminder']
@@ -141,6 +141,8 @@ export interface MeetingEffects {
   undelivered?(tabId: string, meetingId: string, delivery?: MeetingDelivery): boolean
   /** A native session is still in the turn started by this receipt. */
   inTurn?(tabId: string, delivery: MeetingDelivery): boolean
+  /** This seat's transport can signal the same pending receipt again without duplicating its queue entry. */
+  canNudgePending?(tabId: string): boolean
   /** The model failed in a turn the desktop started in this session. `retrying`: what it owes goes in again shortly. */
   turnFailed?(meetingId: string, tabId: string, error: string, retrying: boolean): void
 }
@@ -542,9 +544,13 @@ export class MeetingHub {
     const meeting = this.meetings.get(id)
     if (!meeting) return
     if (meeting.coWork && meeting.stage === 'host' && meeting.hostBlock && meeting.hostBlock !== 'delivery') {
+      const tabId = meeting.host.tabId
+      const outstanding = meeting.outstanding.get(tabId)
+      const pending = outstanding && this.effects.canNudgePending?.(tabId) &&
+        this.effects.undelivered?.(tabId, meeting.id, outstanding) ? outstanding : undefined
       meeting.hostRetries = 0
-      meeting.failedTurns.delete(meeting.host.tabId)
-      this.retryCoWorkHost(meeting, 'unanswered', 0)
+      meeting.failedTurns.delete(tabId)
+      this.retryCoWorkHost(meeting, 'unanswered', 0, pending)
       return
     }
     if (meeting.stage !== 'paused') return
@@ -713,6 +719,25 @@ export class MeetingHub {
   outstandingHostDeliveryId(meetingId: string): string | null {
     const meeting = this.meetings.get(meetingId)
     return meeting ? meeting.outstanding.get(meeting.host.tabId)?.id ?? null : null
+  }
+
+  /** A prompt that was stuck in delivery has now been observed in its host's conversation. */
+  hostDeliveryConfirmed(tabId: string, delivery: MeetingDelivery): void {
+    const meeting = this.meetings.get(delivery.meetingId)
+    if (!meeting?.coWork || meeting.host.tabId !== tabId || meeting.hostBlock !== 'delivery' ||
+      !this.owes(meeting, tabId, delivery)) return
+    meeting.hostBlock = null
+    this.watchCoWorkHost(meeting)
+    this.changed(meeting)
+  }
+
+  /** The person discarded this exact receipt. Give them the option to send a new reminder. */
+  hostDeliveryDiscarded(tabId: string, meetingId: string, deliveryId: string): void {
+    const meeting = this.meetings.get(meetingId)
+    if (!meeting?.coWork || meeting.stage !== 'host' || meeting.host.tabId !== tabId ||
+      meeting.outstanding.get(tabId)?.id !== deliveryId) return
+    meeting.outstanding.delete(tabId)
+    this.blockCoWorkHost(meeting, 'discarded')
   }
 
   /**
@@ -1274,29 +1299,36 @@ export class MeetingHub {
       if (meeting.stage !== 'host' || meeting.hostBlock) return
       const tabId = meeting.host.tabId
       const outstanding = meeting.outstanding.get(tabId)
-      // A confirmed idle or failed turn will drive the retry itself. An ongoing native turn keeps its receipt.
-      if (outstanding && this.effects.inTurn?.(tabId, outstanding)) return
+      // An ongoing turn keeps its receipt. Still check later for a turn that ends without confirmation.
+      if (outstanding && this.effects.inTurn?.(tabId, outstanding)) {
+        this.watchCoWorkHost(meeting)
+        return
+      }
       if (outstanding && this.effects.undelivered?.(tabId, meeting.id, outstanding)) {
-        this.blockCoWorkHost(meeting, 'delivery')
+        if (this.effects.canNudgePending?.(tabId)) this.retryCoWorkHost(meeting, 'unanswered', 0, outstanding)
+        else this.blockCoWorkHost(meeting, 'delivery')
         return
       }
       this.retryCoWorkHost(meeting, 'unanswered', 0)
     }, this.roundTimeoutMs() + backoff)
   }
 
-  private retryCoWorkHost(meeting: Meeting, reason: Exclude<HostBlock, 'delivery'>, delay: number): void {
+  private retryCoWorkHost(meeting: Meeting, reason: 'unanswered' | 'model', delay: number, pending?: MeetingDelivery): void {
     const tabId = meeting.host.tabId
     if (meeting.hostRetries >= MEETING_TURN_RETRIES) {
-      this.cancel(meeting, tabId)
+      if (!pending) this.cancel(meeting, tabId)
       this.blockCoWorkHost(meeting, reason)
       return
     }
     meeting.hostRetries++
     meeting.hostBlock = null
-    const text = reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies, true)
-    const again = this.renew(meeting, tabId, { round: meeting.round, kind: 'reminder', text })
-    if (delay === 0) this.effects.deliver(tabId, again)
-    else this.sendAgainSoon(meeting, tabId, again, delay)
+    if (pending) this.effects.deliver(tabId, pending)
+    else {
+      const text = reminderMessage(meeting.id, roundPaths(meeting.folder, meeting.round).replies, true)
+      const again = this.renew(meeting, tabId, { round: meeting.round, kind: 'reminder', text })
+      if (delay === 0) this.effects.deliver(tabId, again)
+      else this.sendAgainSoon(meeting, tabId, again, delay)
+    }
     this.watchCoWorkHost(meeting, delay)
     this.changed(meeting)
   }
@@ -1304,12 +1336,15 @@ export class MeetingHub {
   private blockCoWorkHost(meeting: Meeting, reason: HostBlock): void {
     meeting.cancelTimer?.()
     meeting.cancelTimer = null
-    meeting.hostBlock = reason
-    const text = reason === 'delivery' ? 'The host delivery is still pending or needs reconciliation.'
-      : reason === 'model' ? 'The host model failed after the automatic reminders.'
-      : 'The host has not answered after the automatic reminders.'
-    this.appendTranscript(meeting, `Round ${meeting.round}: waiting for the host`, text)
-    this.effects.notify(meeting.id, `Co-work meeting ${meeting.id}: ${text}`)
+    if (meeting.hostBlock !== reason) {
+      meeting.hostBlock = reason
+      const text = reason === 'delivery' ? 'The host delivery is still pending or needs reconciliation.'
+        : reason === 'discarded' ? 'The outstanding host handoff was discarded.'
+        : reason === 'model' ? 'The host model failed after the automatic reminders.'
+        : 'The host has not answered after the automatic reminders.'
+      this.appendTranscript(meeting, `Round ${meeting.round}: waiting for the host`, text)
+      this.effects.notify(meeting.id, `Co-work meeting ${meeting.id}: ${text}`)
+    }
     this.changed(meeting)
   }
 
@@ -1480,7 +1515,7 @@ function readSavedMeeting(value: unknown): SavedMeeting | null {
     ...(value.coWork === true && stage === 'host' && typeof value.hostRetries === 'number' && Number.isInteger(value.hostRetries) &&
       value.hostRetries >= 0 && value.hostRetries <= MEETING_TURN_RETRIES ? { hostRetries: value.hostRetries } : {}),
     ...(value.coWork === true && stage === 'host' && (value.hostBlock === 'unanswered' || value.hostBlock === 'model' ||
-      value.hostBlock === 'delivery') ? { hostBlock: value.hostBlock } : {}),
+      value.hostBlock === 'delivery' || value.hostBlock === 'discarded') ? { hostBlock: value.hostBlock } : {}),
     ...(value.coWork === true && stage === 'reviewing' && typeof value.graceUntil === 'number' &&
       Number.isSafeInteger(value.graceUntil) && value.graceUntil > 0 ? { graceUntil: value.graceUntil } : {}),
     outcome: OUTCOMES.find((candidate) => candidate === value.outcome) ?? null,

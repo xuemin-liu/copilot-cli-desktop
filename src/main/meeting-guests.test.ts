@@ -247,6 +247,7 @@ function meeting(): {
     notify: () => {},
     sessionIdOf: (tabId) => tabId === 'tab-host' ? HOST_SESSION : tabId,
     undelivered: (tabId, _meetingId, item) => tabId !== 'tab-host' && item !== undefined && mailbox.given(tabId)?.id !== item.id,
+    canNudgePending: (tabId) => tabId !== 'tab-host',
   }, () => ({ maxRounds: 6, roundTimeoutMinutes: 10 }), timers, () => 'K7QF')
   mailbox = new GuestMailbox(timers, () => {}, (seat, item) => guestDeliveryText(seat, item, hub.folderOf(item.meetingId), GUESTS), (seatId, item) => !hub.awaits(seatId, item))
   const deps: GuestDeps = {
@@ -274,6 +275,27 @@ function meeting(): {
     },
   }
 }
+
+test('an unpolled co-work guest host keeps one readable receipt and can recover after the nudge budget is spent', async () => {
+  const { hub, mailbox, timers, call } = meeting()
+  const host = mailbox.invite('', 'Host', null, { kind: 'host' }).seat
+  const { id } = hub.start({ tabId: host.id, title: 'Host', folder: null }, { topic: 'fixtures', post: 'Edit the fixture.', changes: null, coWork: true })
+  mailbox.started(host, id)
+  const attendee = mailbox.invite(id, 'Attendee', null).seat
+  await call(attendee, 'next')
+  await call(attendee, 'reply', { text: 'Work is complete.' })
+  const digestId = hub.outstandingHostDeliveryId(id)
+  assert.ok(digestId)
+  for (let attempt = 0; attempt < 3; attempt++) timers.advance(10 * 60_000)
+  assert.equal(hub.views()[0]?.hostBlock, 'unanswered')
+  assert.equal(hub.outstandingHostDeliveryId(id), digestId)
+  hub.resume(id)
+  assert.equal(hub.views()[0]?.hostBlock, undefined)
+  assert.match(await call(host, 'next'), /Work is complete/)
+  assert.equal(mailbox.answer(host.id)?.id, digestId)
+  assert.equal(mailbox.take(host.id), null, 'the automatic and manual nudges reused the original receipt')
+  assert.match(await call(host, 'round', { text: 'Continue with the next fixture.' }), /^Sent round 2/)
+})
 
 test('a co-work guest can answer its held original or its follow-up without replaying work', async () => {
   const { hub, mailbox, timers, call, toHost } = meeting()

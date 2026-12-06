@@ -206,6 +206,10 @@ test('the co-work watchdog holds a blocked host receipt for reconciliation', () 
   h.hub.resume(id)
   assert.equal(h.to('tab-host').length, 1)
   blocked = false
+  h.hub.hostDeliveryConfirmed('tab-host', { ...digest, id: 'stale' })
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery', 'a different receipt cannot clear the block')
+  h.hub.hostDeliveryConfirmed('tab-host', digest)
+  assert.equal(h.hub.views()[0]?.hostBlock, undefined)
   h.hub.turnCompleted('tab-host', digest, '')
   h.advance(MEETING_TURN_RETRY_MS)
   assert.equal(h.last('tab-host').kind, 'reminder')
@@ -214,6 +218,35 @@ test('the co-work watchdog holds a blocked host receipt for reconciliation', () 
   h.hub.stop(id)
   h.advance(90_000)
   assert.equal(h.to('tab-host').length, 2)
+})
+
+test('an in-flight co-work host can reach Handoffs reconciliation and recover after discard', () => {
+  let active = true
+  let uncertain = false
+  const h = harness(coWorkSettings, [], undefined, {
+    inTurn: tabId => active && tabId === 'tab-host',
+    undelivered: tabId => uncertain && tabId === 'tab-host',
+  })
+  const { id } = h.hub.start(host, coWorkRequest)
+  h.hub.join(reviewerB, id)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Ready.')
+  const digest = h.last('tab-host')
+  h.advance(60_000)
+  assert.equal(h.to('tab-host').length, 1)
+  active = false
+  uncertain = true
+  h.advance(60_000)
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery')
+  h.hub.hostDeliveryDiscarded('tab-host', id, 'stale')
+  assert.equal(h.hub.views()[0]?.hostBlock, 'delivery')
+  uncertain = false
+  h.hub.hostDeliveryDiscarded('tab-host', id, digest.id!)
+  assert.equal(h.hub.views()[0]?.hostBlock, 'discarded')
+  h.advance(120_000)
+  assert.equal(h.to('tab-host').length, 1, 'discard leaves the decision to send a new reminder to the person')
+  h.hub.resume(id)
+  assert.equal(h.last('tab-host').kind, 'reminder')
+  assert.notEqual(h.last('tab-host').id, digest.id)
 })
 
 test('co-work follows up only with the awaited attendee and accepts an original reply during grace', () => {

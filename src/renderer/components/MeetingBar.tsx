@@ -77,6 +77,7 @@ export function meetingStageLabel(meeting: MeetingView, titleOf: (tabId: string)
     }
     case 'host': {
       const need = meeting.hostBlock === 'delivery' ? ' · delivery pending'
+        : meeting.hostBlock === 'discarded' ? ' · handoff discarded'
         : meeting.hostBlock === 'model' ? ' · model retries exhausted'
         : meeting.hostBlock === 'unanswered' ? ' · automatic reminders exhausted' : ''
       return `Waiting for the host's answer${need}`

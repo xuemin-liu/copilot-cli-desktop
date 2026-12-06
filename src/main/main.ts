@@ -5292,6 +5292,8 @@ const meetingOutbox = new MeetingOutbox({
     try{
       const item=journalMeetingDelivery(deliveryJournal,sessionId,delivery,broadcastState)
       if(meetingDeliveryNotices.delete(delivery.id??delivery.meetingId))broadcastState()
+      if (item?.state === 'cancelled' && delivery.id) meetingHub.hostDeliveryDiscarded(tabId, delivery.meetingId, delivery.id)
+      else if (item?.state === 'answered') meetingHub.hostDeliveryConfirmed(tabId, delivery)
       return item!==null&&['answered','cancelled'].includes(item.state)
     }catch(error){meetingDeliveryNotice(delivery,error);return false}
   },
@@ -5418,6 +5420,7 @@ const meetingHub = new MeetingHub(meetingRoot, {
       item.source === `meeting/${meetingId}/${delivery.id}`)
   },
   inTurn: (tabId, delivery) => delivery.id !== undefined && meetingOutbox.inTurn(tabId)?.id === delivery.id,
+  canNudgePending: (tabId) => GUEST_ID_PATTERN.test(tabId),
   turnFailed: (meetingId, tabId, error, retrying) => {
     const title = tabsState.tabs.find((tab) => tab.id === tabId)?.title ?? 'A session'
     void writeAppLog(`Meeting ${meetingId}: the model failed in "${title}" (${tabId})${retrying ? '; its message goes in again' : '; no more tries'}: ${error}`).catch(() => {})
@@ -8980,7 +8983,11 @@ function onMeetingRecord(tabId: string, line: string, live: boolean, recordEnd: 
   // Every live prompt starts a turn, the desktop's and a meeting's too: any of them can end in edited files.
   if (prompt) noteTurn((turns) => turns.promptStarted(tabId, prompt.content))
   if (prompt && !prompt.desktop) { deliveryGrants.delete(tabId); followUpConfirmations.clear(tabId); desktopSendTakenOver(tabId) }
-  if (prompt?.desktop) desktopSendRecorded(tabId, prompt.content)
+  if (prompt?.desktop) {
+    desktopSendRecorded(tabId, prompt.content)
+    const delivery = meetingOutbox.inTurn(tabId)
+    if (delivery?.id && reader.confirmedDesktopDeliveryId === delivery.id) meetingHub.hostDeliveryConfirmed(tabId, delivery)
+  }
   if (!prompt || prompt.desktop || prompt.content.startsWith(MEETING_MARKER_PREFIX)) return
   endAutomatic(tabId,false)
   const journalRun=meetingJournalTurns.get(tabId)
@@ -12099,10 +12106,10 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     broadcastState()
     return
   }
+  const ref = target ? meetingDeliverySource(target) : null
+  const tabId = ref && target ? tabOfSession(target.sessionId) : null
   if (action === 'retry') {
     deliveryJournal.retry(id)
-    const ref = target ? meetingDeliverySource(target) : null
-    const tabId = ref && target ? tabOfSession(target.sessionId) : null
     if (ref && tabId && !meetingOutbox.hasDelivery(tabId, ref.deliveryId)) {
       const outstanding = meetingHub.outstandingDelivery(tabId, ref.meetingId, ref.deliveryId)
       if (outstanding) {
@@ -12112,6 +12119,7 @@ ipcMain.handle('desktop:delivery-action', async (event, id: unknown, action: unk
     }
   } else {
     deliveryJournal.discard(id)
+    if (ref && tabId) meetingHub.hostDeliveryDiscarded(tabId, ref.meetingId, ref.deliveryId)
   }
   scheduleMeetingPump(0)
   broadcastState()

@@ -635,8 +635,10 @@ export class GuestMailbox {
     const seat = this.seats.get(seatId)
     if (!seat || seat.closed !== null) return
     const queue = this.queue(seatId)
-    queue.items.push(delivery)
-    // A new message is worth one more wake-up, where one can still be sent: a Codex thread takes any number, while an agent
+    const alreadyQueued = delivery.id !== undefined &&
+      (queue.given?.id === delivery.id || queue.items.some(item => item.id === delivery.id))
+    if (!alreadyQueued) queue.items.push(delivery)
+    // A message or reminder is worth one more wake-up, where one can still be sent: a Codex thread takes any number, while an agent
     // woken through its background command has none left until it starts it again.
     if (seat.codexThread !== null) this.woken.delete(seatId)
     this.wake(seatId)
