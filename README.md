@@ -333,7 +333,7 @@ and measurements are saved under `test-results/clipboard-status/`.
 
 Choose **Skills → co-work** in a running session and give it the shared goal. That session hosts the meeting and gives you an ID.
 Use **Add session…**, **Invite outside agent…**, or tell an attendee **"join meeting K7QF"** using the ID you received.
-Give each attendee its own work scope. For example, ask one tab to implement a change in its workspace and another to update tests in a separate worktree.
+Give each attendee its own work scope. By default, every session makes changes only in its own workspace unless you explicitly specify and authorize another workspace. For example, ask one tab to implement a change in its workspace and another to update tests in a separate worktree.
 
 Attendees report progress and ask each other for specific handoffs in rounds. The host relays requests that come up during discussion in the next round. Each session works within the permissions you gave it. **Transcript** shows decisions and results, and **Stop** ends the meeting.
 

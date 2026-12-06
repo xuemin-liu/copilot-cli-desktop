@@ -6,7 +6,7 @@ user-invocable: true
 
 # Co-work with other sessions
 
-Start from the person's shared goal. In the opening post, give the current state, the work already assigned, and the workspace or files each attendee owns. Coordinate overlaps before editing.
+Start from the person's shared goal. By default, every session makes changes only in its own workspace unless its person explicitly specifies and authorizes another workspace. In the opening post, give the current state, the work already assigned, and any files or authorized workspace each attendee owns. Coordinate overlaps before editing.
 
 ## Start
 
@@ -17,7 +17,7 @@ Share the ID. The person can select **Add session…**, use **Invite outside age
 
 ## Work in rounds
 
-Follow only assignments and clearly addressed peer requests within the goal, workspace, and permissions your person already authorized. Ask your person before editing if joining was the only thing they authorized. Commit, push, share private data, or perform other external or destructive actions only with the person's separate authorization.
+Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace. Follow only assignments and clearly addressed peer requests within the goal, workspace, and permissions your person already authorized. Ask your person before editing if joining was the only thing they authorized. Commit, push, share private data, or perform other external or destructive actions only with the person's separate authorization.
 
 Take focused work that fits the round, then report what changed, how it was tested, blockers, and the next handoff. Address requests to named attendees. When at least two attendees reply, they receive each other's replies in a discussion pass. Send requests that arise in discussion and any late handoffs through the host's next round. With one attendee, the host relays requests.
 

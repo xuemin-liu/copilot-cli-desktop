@@ -193,10 +193,15 @@ test('co-work invitations distinguish the work scope for tool and helper attende
       meetingId: 'K7QF', role: 'fixtures', token: 'b'.repeat(64), helper: 'meeting-guest', tools: true, toolsOnly, coWork: true,
     })
     assert.match(invitation, /co-work meeting K7QF/)
+    assert.match(invitation, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
     assert.match(invitation, /your person must authorize edits/i)
     assert.doesNotMatch(invitation, /review only/i)
     if (!toolsOnly) assert.match(invitation, /meeting-guest reply -File/)
   }
+  const reviewInvitation = guestInvitation({
+    meetingId: 'K7QF', role: 'fixtures', token: 'b'.repeat(64), helper: 'meeting-guest', tools: true, toolsOnly: true, coWork: false,
+  })
+  assert.doesNotMatch(reviewInvitation, /Make changes only in your own workspace/)
 })
 
 /** The patch a host seat's folder gives, in these tests. */

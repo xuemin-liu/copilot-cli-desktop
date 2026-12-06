@@ -480,8 +480,11 @@ export class GuestMailbox {
   }
 
   /** The desktop tab behind the seat, from the address its MCP session came in on. */
-  setDesktopTag(seat: GuestSeat, tag: string): void {
-    if (seat.desktopTag !== tag) { seat.desktopTag = tag; this.changed() }
+  setDesktopTag(seat: GuestSeat, tag: string): boolean {
+    if (seat.desktopTag === tag) return false
+    seat.desktopTag = tag
+    this.changed()
+    return true
   }
 
   /** Keep a start wake command working after it takes over as the opened meeting's watch. */
@@ -868,6 +871,8 @@ export interface GuestDeps {
   isCoWork?(meetingId: string): boolean
   /** Joins the seat to its meeting; an error message when it cannot. */
   join(seat: GuestSeat): string | null
+  /** Called when a seat's Desktop tab tag changes (such as on invitation bind or restart recovery). */
+  onDesktopTag?(seat: GuestSeat): void
   /**
    * The host asked for hidden reviewer sessions with its start: the desktop starts one per configured reviewer CLI.
    * Answers what the host is told. It holds the first round before it waits for anything.

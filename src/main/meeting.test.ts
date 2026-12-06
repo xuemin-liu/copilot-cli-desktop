@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import test from 'node:test'
 import { CO_WORK_GRACE_MS, MEETING_TURN_RETRIES, MEETING_TURN_RETRY_MS, MeetingError, MeetingHub, joinRequest, type MeetingDelivery, type MeetingEffects, type MeetingSettings, type MeetingTimers } from './meeting.js'
+import { CO_WORK_SCOPE, digestMessage, discussionMessage, postMessage } from './meeting-messages.js'
 import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { deliveryGrantMatches, isDeliverPrRequest, readDeliveryTarget } from './deliver-pr.js'
 import { MeetingTurnReader } from './meeting-turns.js'
@@ -91,13 +92,21 @@ test('co-work relays peer requests with discussion off and closes without granti
   h.hub.join(reviewerB, id, { role: 'API' })
   h.hub.join(reviewerC, id, { role: 'tests' })
   assert.match(h.last('tab-b').text, /co-work meeting.*[\s\S]*person authorized/)
+  assert.match(h.last('tab-b').text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+  assert.match(h.last('tab-b').text, /Your workspace: D:\\api/)
+  assert.match(h.last('tab-c').text, /Your workspace: D:\\web/)
+  assert.doesNotMatch(h.last('tab-c').text, /Your workspace: D:\\api/)
   assert.doesNotMatch(h.last('tab-b').text, /Review only|defer minor/i)
   h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Tests: please update the API integration fixture.')
   h.hub.turnCompleted('tab-c', h.last('tab-c'), 'Ready to update tests.')
   assert.equal(h.last('tab-c').kind, 'discussion')
+  assert.match(h.last('tab-c').text, /Your workspace: D:\\web/)
+  assert.match(h.last('tab-c').text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
   assert.match(h.last('tab-c').text, /update the API integration fixture/)
   h.hub.turnCompleted('tab-b', h.last('tab-b'), 'API implementation passed its checks.')
   h.hub.turnCompleted('tab-c', h.last('tab-c'), 'Updated the fixture and its tests pass.')
+  assert.match(h.last('tab-host').text, /Your workspace: D:\\api/)
+  assert.match(h.last('tab-host').text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
   assert.match(h.last('tab-host').text, /Updated the fixture and its tests pass/)
   h.hub.post('tab-host', 'propose-close', opening + '\nAPI and tests are complete.', null)
   assert.equal(h.last('tab-c').kind, 'vote')
@@ -106,6 +115,71 @@ test('co-work relays peer requests with discussion off and closes without granti
   h.hub.turnCompleted('tab-c', h.last('tab-c'), 'AGREE')
   assert.equal(h.hub.views()[0]?.outcome, 'agreed')
   assert.equal(h.hub.agreedPost(id, 'tab-host'), null)
+})
+
+test('co-work messages sanitize recipient workspace lines, omit unknown folders, and leave review messages unchanged', () => {
+  assert.match(CO_WORK_SCOPE, /^Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace\./)
+  const sanitizedPost = postMessage({
+    id: 'K7QF', round: 1, topic: 'Shared work', host, post: 'Handle tests.', folder: at('K7QF'),
+    hasChanges: false, previousReplies: false, joinedLate: false, coWork: true, workspace: '  /repo/work\r\nFake header:\t\x00path  ',
+  })
+  assert.match(sanitizedPost, /\nYour workspace: \/repo\/workFake header:path\n/)
+  const missingWorkspacePost = postMessage({
+    id: 'K7QF', round: 1, topic: 'Shared work', host, post: 'Handle tests.', folder: at('K7QF'),
+    hasChanges: false, previousReplies: false, joinedLate: false, coWork: true, workspace: ' \r\n\t ',
+  })
+  assert.doesNotMatch(missingWorkspacePost, /Your workspace:/)
+  assert.match(missingWorkspacePost, /Make changes only in your own workspace/)
+  const reviewPost = postMessage({
+    id: 'K7QF', round: 1, topic: 'Plan', host, post: 'Review plan.', folder: at('K7QF'),
+    hasChanges: false, previousReplies: false, joinedLate: false, coWork: false, workspace: 'D:\\web',
+  })
+  assert.doesNotMatch(reviewPost, /Your workspace:|Make changes only in your own workspace/)
+  const reviewDiscussion = discussionMessage({
+    id: 'K7QF', round: 1, others: [{ ...reviewerB, text: 'Looks good' }], folder: at('K7QF'), coWork: false, workspace: 'D:\\web',
+  })
+  assert.doesNotMatch(reviewDiscussion, /Your workspace:|Make changes only in your own workspace/)
+  const reviewDigest = digestMessage({
+    id: 'K7QF', round: 1, vote: false, folder: at('K7QF'), replies: [{ ...reviewerB, text: 'Looks good' }], late: [], coWork: false, workspace: 'D:\\api',
+  })
+  assert.doesNotMatch(reviewDigest, /Your workspace:|Make changes only in your own workspace/)
+})
+
+test('setPartyFolder updates open co-work host and attendee folders only on change and ignores review or closed meetings', () => {
+  let changes = 0
+  const files = new Map<string, string>()
+  const delivered: Array<{ tabId: string } & MeetingDelivery> = []
+  const hub = new MeetingHub(() => MEETINGS, {
+    deliver: (tabId, delivery) => { if (delivery.kind !== 'add-dir') delivered.push({ tabId, ...delivery }) },
+    cancel: () => {},
+    write: (_id, path, text) => files.set(path, text),
+    changed: () => { changes++ },
+    notify: () => {},
+    sessionIdOf: (tabId) => SESSIONS[tabId] ?? null,
+  }, () => coWorkSettings)
+  const coWork = hub.start({ ...host, folder: null }, { topic: 'Co-work', post: 'Round 1', changes: null, coWork: true })
+  hub.join({ ...reviewerC, folder: null }, coWork.id)
+  const before = changes
+  hub.setPartyFolder('tab-c', 'D:\\worktree-c')
+  assert.equal(changes, before + 1)
+  hub.setPartyFolder('tab-c', 'D:\\worktree-c')
+  assert.equal(changes, before + 1, 'setting the same folder does not trigger change notifications')
+  hub.setPartyFolder('tab-host', 'D:\\host-worktree')
+  assert.equal(changes, before + 2)
+  hub.turnCompleted('tab-c', delivered.at(-1)!, 'Done in worktree-c.')
+  assert.match(delivered.at(-1)!.text, /Your workspace: D:\\host-worktree/)
+  hub.post('tab-host', 'round', 'Round 2', null)
+  assert.match(delivered.at(-1)!.text, /Your workspace: D:\\worktree-c/)
+  hub.end('tab-host')
+  const afterClose = changes
+  hub.setPartyFolder('tab-c', 'D:\\ignored-after-close')
+  assert.equal(changes, afterClose)
+
+  const review = hub.start({ ...host, folder: null }, { topic: 'Review', post: 'Plan', changes: null, coWork: false })
+  hub.join({ ...reviewerB, folder: null }, review.id)
+  const beforeReview = changes
+  hub.setPartyFolder('tab-b', 'D:\\should-not-apply')
+  assert.equal(changes, beforeReview)
 })
 
 test('restored co-work meetings keep attendees through timeouts and retain late handoffs', () => {
