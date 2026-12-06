@@ -333,6 +333,26 @@ export class MeetingHub {
     return this.meetings.get(id)?.coWork === true
   }
 
+  /** Updates a co-work host's or attendee's recorded workspace folder when its Desktop tab binds or changes. */
+  setPartyFolder(tabId: string, folder: string | null): void {
+    for (const meeting of this.meetings.values()) {
+      if (meeting.stage === 'closed' || !meeting.coWork) continue
+      if (meeting.host.tabId === tabId) {
+        if (meeting.host.folder === folder) return
+        meeting.host.folder = folder
+        this.changed(meeting)
+        return
+      }
+      const participant = meeting.participants.get(tabId)
+      if (participant) {
+        if (participant.folder === folder) return
+        participant.folder = folder
+        this.changed(meeting)
+        return
+      }
+    }
+  }
+
   /** The exact proposal that received a positive vote in this host's meeting. */
   agreedPost(id: string, hostTabId: string): string | null {
     const meeting = this.meetings.get(id)
@@ -1122,11 +1142,12 @@ export class MeetingHub {
 
   private deliverRound(meeting: Meeting, tabId: string, joinedLate: boolean): void {
     const host = meeting.host
-    const role = meeting.participants.get(tabId)?.role ?? null
+    const participant = meeting.participants.get(tabId)
+    const role = participant?.role ?? null
     const deferral = this.deferralActive(meeting)
     const text = meeting.vote
       ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role, deferral, coWork: meeting.coWork })
-      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork })
+      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork, workspace: participant?.folder ?? null })
     this.send(meeting, tabId, meeting.vote ? 'vote' : 'post', text)
   }
 
@@ -1242,7 +1263,7 @@ export class MeetingHub {
       this.appendTranscript(meeting, `Round ${meeting.round}: discussion`, `${responders.length} ${meeting.coWork ? 'attendees' : 'reviewers'} answer each other.`)
       for (const participant of responders) {
         const others = responders.filter((other) => other.tabId !== participant.tabId).map((other) => replyOf.get(other.tabId)!)
-        this.send(meeting, participant.tabId, 'discussion', discussionMessage({ id: meeting.id, round: meeting.round, others, folder: meeting.folder, role: participant.role ?? null, coWork: meeting.coWork }))
+        this.send(meeting, participant.tabId, 'discussion', discussionMessage({ id: meeting.id, round: meeting.round, others, folder: meeting.folder, role: participant.role ?? null, coWork: meeting.coWork, workspace: participant.folder }))
       }
       this.changed(meeting)
       return
@@ -1265,7 +1286,7 @@ export class MeetingHub {
     meeting.remindedHost = false
     meeting.hostRetries = 0
     meeting.hostBlock = null
-    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting), coWork: meeting.coWork }))
+    this.send(meeting, meeting.host.tabId, 'digest', digestMessage({ id: meeting.id, round: meeting.round, vote: meeting.vote, folder: meeting.folder, replies, late, discussion, deferral: this.deferralActive(meeting), coWork: meeting.coWork, workspace: meeting.host.folder }))
     if (meeting.coWork) this.watchCoWorkHost(meeting)
     this.changed(meeting)
   }

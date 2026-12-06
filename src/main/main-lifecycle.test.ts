@@ -164,6 +164,17 @@ interface Harness {
   followupReadyFor(tabId:string):boolean
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
     options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+  guestMeetingForTest(): {
+    tagTab(tabId: string, tag: string): void
+    startHost(name: string, folder: string | null, coWork: boolean, topic: string, post: string): { seatId: string; meetingId: string }
+    joinGuest(meetingId: string, name: string, tag: string | null): { seatId: string; failure: string | null }
+    rebindTag(seatId: string, tag: string): void
+    nextGuestMessage(seatId: string): { id?: string; round: number; kind: string; text: string } | null
+    postGuestReply(seatId: string, delivery: { id?: string; round: number; kind: string; text: string }, text: string): void
+    postHostRound(seatId: string, text: string): MeetingResponse
+    endHost(seatId: string): MeetingResponse
+    meetingFolder(meetingId: string): string | null
+  }
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
@@ -885,6 +896,55 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             return handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null, ...details,
               ...(sessionId === undefined ? {} : { sessionId }) }, signal, startReceipt);
           },
+          guestMeetingForTest: () => ({
+            tagTab(tabId, tag) { meetingTabTags.set(tag, tabId); },
+            startHost(name, folder, coWork, topic, post) {
+              guestsReady = true;
+              const { seat } = guestMailbox.invite('', name, null, { kind: 'host', folder });
+              const started = guestDeps.start(seat, topic, post, null, coWork);
+              if ('error' in started) throw new Error(started.error);
+              guestMailbox.started(seat, started.meetingId);
+              return { seatId: seat.id, meetingId: started.meetingId };
+            },
+            joinGuest(meetingId, name, tag) {
+              guestsReady = true;
+              const { seat } = guestMailbox.invite(meetingId, name, null);
+              if (tag !== null) guestMailbox.setDesktopTag(seat, tag);
+              const failure = guestDeps.join(seat);
+              if (!failure) guestMailbox.joined(seat);
+              return { seatId: seat.id, failure };
+            },
+            rebindTag(seatId, tag) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              if (guestMailbox.setDesktopTag(seat, tag)) guestDeps.onDesktopTag?.(seat);
+            },
+            nextGuestMessage(seatId) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) return null;
+              const item = guestMailbox.take(seat.id);
+              return item ? { ...item, text: guestDeliveryText(seat, item, meetingHub.folderOf(item.meetingId), guestRoot()) } : null;
+            },
+            postGuestReply(seatId, delivery, text) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              guestMailbox.answer(seat.id);
+              guestDeps.turnCompleted(seat, delivery, text);
+            },
+            postHostRound(seatId, text) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              return guestDeps.post(seat, 'round', text, null);
+            },
+            endHost(seatId) {
+              const seat = guestMailbox.seat(seatId);
+              if (!seat) throw new Error('Unknown seat');
+              return guestDeps.end(seat);
+            },
+            meetingFolder(meetingId) {
+              return meetingHub.folderOf(meetingId);
+            },
+          }),
           captureMeetingStart,
           configureBinding: (tabId, rootPid, pids, envOverride) => { managedTabs.get(tabId).session.bindingReader = new BindingReaderForTest(
             copilotSessionRoot(envOverride ?? process.env), rootPid, async () => new Set(pids), () => true); },
@@ -1118,6 +1178,115 @@ test('native co-work start requires the person’s request and uses manual invit
   assert.match(started.message, /^Co-work meeting/)
   assert.match(started.message, /each session that should work on it/)
   assert.match((await harness.meetingCommand(tabId, 'status')).message, /Co-work meeting/)
+}))
+
+test('co-work native join, Add session, and Desktop-tab MCP folder resolution follow own-workspace rules without changing review meetings', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const secondDir = join(directory, 'second-workspace')
+  const worktreeDir = join(directory, 'worktree-workspace')
+  const explicitHostDir = join(directory, 'explicit-host-workspace')
+  await mkdir(secondDir, { recursive: true })
+  await mkdir(worktreeDir, { recursive: true })
+  await mkdir(explicitHostDir, { recursive: true })
+  const secondProfile: WorkspaceProfile = { ...profile, id: 'second-profile', name: 'Second', path: secondDir, tabs: [{ title: 'Native Attendee', lastSessionId: FORK }] }
+  const generalProfile: WorkspaceProfile = { ...profile, id: 'general-profile', name: 'General', path: directory, general: true, tabs: [] }
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  for (const id of [SOURCE, FORK]) {
+    await mkdir(join(directory, 'session-state', id), { recursive: true })
+    await writeFile(join(directory, 'session-state', id, 'events.jsonl'), line('session.start', {}))
+  }
+  profile.tabs = [
+    { title: 'Claude Attendee', cli: 'claude', lastSessionId: null, launchWorktreePath: worktreeDir },
+    { title: 'Host', lastSessionId: SOURCE },
+  ]
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, secondProfile, generalProfile], activeProfileId: profile.id }, capabilities)
+  harness.mockOtherCliSideChat()
+  await harness.restoreSaved()
+
+  const state = await harness.request('desktop:get-state')
+  const hostTab = state.tabs.find(t => t.title === 'Host')!
+  const claudeTab = state.tabs.find(t => t.title === 'Claude Attendee')!
+  const nativeAttendeeTab = state.tabs.find(t => t.title === 'Native Attendee')!
+  const addedNativeTab = (await harness.request('desktop:create-tab', 'new', secondProfile.id)).tabs.find(t => t.workspaceProfileId === secondProfile.id && t.id !== nativeAttendeeTab.id)!
+  const generalClaudeTab = (await harness.request('desktop:create-tab', 'new', generalProfile.id, undefined, { cli: 'claude' })).tabs.find(t => t.workspaceProfileId === generalProfile.id)!
+  assert.equal(claudeTab.sessionCwd ?? null, null, 'other-CLI Desktop tab has null sessionCwd')
+  if (hostTab.status !== 'running') {
+    await harness.request('desktop:activate-tab', hostTab.id)
+    await harness.request('desktop:restart-tab', hostTab.id)
+  }
+
+  const hostEvents = join(directory, 'session-state', SOURCE, 'events.jsonl')
+  await appendFile(hostEvents, line('user.message', { content: '/co-work Coordinate workspaces', interactionId: 'cw' })
+    + line('assistant.turn_start', { turnId: 'cw' }) + line('assistant.message', { interactionId: 'cw', content: '', toolRequests: [{ id: 'helper' }] }))
+  const started = await harness.meetingCommand(hostTab.id, 'start', undefined, 'Implement changes in your own workspace.', { coWork: true })
+  assert.equal(started.ok, true, started.message)
+  const meetingId = /^Co-work meeting ([0-9A-Z]{4}) is open/.exec(started.message)![1]!
+
+  // Native co-work join confirmation includes the own-workspace default rule.
+  await harness.request('desktop:activate-tab', nativeAttendeeTab.id)
+  await harness.request('desktop:restart-tab', nativeAttendeeTab.id)
+  const nativeJoinEvents = join(directory, 'session-state', FORK, 'events.jsonl')
+  await appendFile(nativeJoinEvents, line('user.message', { content: `join meeting ${meetingId}`, interactionId: 'join-cw' })
+    + line('assistant.turn_start', { turnId: 'join-cw' }) + line('assistant.message', { interactionId: 'join-cw', content: '', toolRequests: [{ id: 'helper' }] }))
+  const joined = await harness.meetingCommand(nativeAttendeeTab.id, 'join')
+  assert.equal(joined.ok, true, joined.message)
+  assert.match(joined.message, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+
+  // Desktop-hosted other-CLI tab with sessionCwd === null gets its launchWorktreePath in Your workspace:.
+  const guest = harness.guestMeetingForTest()
+  const claudeTag = '1'.repeat(32)
+  const secondTag = '2'.repeat(32)
+  const generalTag = '3'.repeat(32)
+  guest.tagTab(claudeTab.id, claudeTag)
+  guest.tagTab(addedNativeTab.id, secondTag)
+  guest.tagTab(generalClaudeTab.id, generalTag)
+
+  const claudeJoin = guest.joinGuest(meetingId, 'Claude Code', claudeTag)
+  assert.equal(claudeJoin.failure, null)
+  const round1 = guest.nextGuestMessage(claudeJoin.seatId)
+  assert.ok(round1)
+  assert.match(round1.text, new RegExp(`Your workspace: ${worktreeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  assert.match(round1.text, /Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
+
+  // "Add session…" fallback on a co-work meeting records the tab's profile path when sessionCwd is null.
+  assert.equal(addedNativeTab.sessionCwd ?? null, null)
+  await harness.request('desktop:meeting-action', meetingId, 'join', addedNativeTab.id)
+  await harness.flushMeetingWrites(meetingId)
+  const meetingFolder = guest.meetingFolder(meetingId)
+  assert.ok(meetingFolder)
+  const transcriptAfterAdd = await readFile(join(meetingFolder, 'transcript.md'), 'utf8')
+  assert.ok(transcriptAfterAdd.includes(secondDir), 'Add session records the profile workspace fallback in co-work')
+
+  await harness.meetingCommand(hostTab.id, 'end')
+
+  // MCP co-work host with explicit seat.folder is NOT overwritten by onDesktopTag (even from a general tab),
+  // while an attendee rebound to a different tab updates its workspace folder on the next round.
+  const mcpHost = guest.startHost('Host MCP', explicitHostDir, true, 'Explicit host folder', 'Round 1')
+  guest.rebindTag(mcpHost.seatId, generalTag)
+  const attendee = guest.joinGuest(mcpHost.meetingId, 'Attendee MCP', claudeTag)
+  assert.equal(attendee.failure, null)
+  const r1 = guest.nextGuestMessage(attendee.seatId)!
+  assert.match(r1.text, new RegExp(`Your workspace: ${worktreeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+  guest.postGuestReply(attendee.seatId, r1, 'Done round 1.')
+  const hostDigest = guest.nextGuestMessage(mcpHost.seatId)!
+  assert.match(hostDigest.text, new RegExp(`Your workspace: ${explicitHostDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), 'explicit host folder must not be overwritten by general tab tag')
+  guest.rebindTag(attendee.seatId, secondTag)
+  assert.equal(guest.postHostRound(mcpHost.seatId, 'Round 2').ok, true)
+  const r2 = guest.nextGuestMessage(attendee.seatId)!
+  assert.match(r2.text, new RegExp(`Your workspace: ${secondDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), 'attendee rebind updates workspace for subsequent rounds')
+  guest.endHost(mcpHost.seatId)
+
+  // Review (non-co-work) meeting guest join from a tagged Desktop tab keeps folder === null in partyLabel.
+  const reviewHost = guest.startHost('Review Host', explicitHostDir, false, 'Plan review', 'Check the plan.')
+  const reviewGuest = guest.joinGuest(reviewHost.meetingId, 'Reviewer MCP', claudeTag)
+  assert.equal(reviewGuest.failure, null)
+  const reviewR1 = guest.nextGuestMessage(reviewGuest.seatId)!
+  assert.doesNotMatch(reviewR1.text, /Your workspace:/)
+  guest.postGuestReply(reviewGuest.seatId, reviewR1, 'Looks solid.')
+  const reviewDigest = guest.nextGuestMessage(reviewHost.seatId)!
+  assert.match(reviewDigest.text, /## "Reviewer MCP \(guest\)"\n/)
+  assert.doesNotMatch(reviewDigest.text, new RegExp(worktreeDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  guest.endHost(reviewHost.seatId)
 }))
 
 test('meeting authorization stays with each session through tab switching and process replacement', async () => fixture(async (harness, directory) => {

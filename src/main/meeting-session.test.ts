@@ -38,6 +38,7 @@ test('only supported local shell-capable sessions receive task reporting instruc
       const dir = join(root,String(index))
       const env = await prepareMeetingSessionEnvironment(dir,control,process.env,capability)
       const instructions = await readFile(join(dir,'.github','instructions','meeting.instructions.md'),'utf8')
+      assert.match(instructions,/make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace/)
       assert.equal(instructions.includes('Reporting is optional'),supportsTaskReporting(capability))
       if (!supportsTaskReporting(capability)) continue
       assert.match(instructions,/ONE shell invocation/)

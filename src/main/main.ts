@@ -5096,6 +5096,18 @@ function meetingParty(tabId: string): { tabId: string; title: string; folder: st
   return { tabId, title: tab?.title ?? 'A session', folder: session ? session.sessionCwd : tab?.sessionCwd ?? null }
 }
 
+function coWorkTabFolder(tabId: string): string | null {
+  const tab = tabsState.tabs.find((candidate) => candidate.id === tabId && !candidate.remote && !candidate.sideChat && !candidate.tempReviewer && !candidate.reviewer)
+  if (!tab) return null
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === tab.workspaceProfileId && !candidate.general)
+  return managedTabs.get(tab.id)?.session.sessionCwd ?? tab.sessionCwd ?? tab.worktree?.path ?? tab.launchWorktreePath ?? profile?.path ?? null
+}
+
+function coWorkMeetingParty(tabId: string): { tabId: string; title: string; folder: string | null } {
+  const party = meetingParty(tabId)
+  return party.folder !== null ? party : { ...party, folder: coWorkTabFolder(tabId) }
+}
+
 /**
  * A resumed session reads as idle from its history before its CLI is ready ("Resuming session…", then a "Loading" spinner);
  * keys typed then are lost. A meeting types only once the CLI has turned on bracketed paste (its prompt takes input) and its
@@ -5502,10 +5514,19 @@ const guestDeps: GuestDeps = {
     }
     // A hidden reviewer that takes the place of an earlier launch of its seat starts with the next round.
     const replacement = meetingReviewers.seatByGuest(seat.id)?.seat.replacement === true
-    try { meetingHub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder: null }, seat.meetingId, { role: seat.role, ...(replacement ? { nextRound: true } : {}) }) }
+    const taggedTabId = seat.desktopTag ? meetingTabTags.get(seat.desktopTag) : undefined
+    const folder = meetingHub.isCoWork(seat.meetingId) && taggedTabId ? coWorkTabFolder(taggedTabId) : null
+    try { meetingHub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder }, seat.meetingId, { role: seat.role, ...(replacement ? { nextRound: true } : {}) }) }
     catch (error) { if (error instanceof MeetingError) return error.message; throw error }
     onMeetingReviewerJoined(seat.id)
     return null
+  },
+  onDesktopTag: (seat) => {
+    if (!seat.meetingId || !meetingHub.isCoWork(seat.meetingId)) return
+    const taggedTabId = seat.desktopTag ? meetingTabTags.get(seat.desktopTag) : undefined
+    if (!taggedTabId) return
+    if (seat.kind === 'host' && seat.folder !== null) return
+    meetingHub.setPartyFolder(seat.id, coWorkTabFolder(taggedTabId))
   },
   leave: (seat) => { meetingHub.leave(seat.id); onMeetingReviewerSeatGone(seat.id, 'It left the meeting.') },
   turnCompleted: (seat, delivery, reply) => meetingHub.turnCompleted(seat.id, delivery, reply),
@@ -8597,7 +8618,7 @@ type NativeDelivery = Awaited<ReturnType<typeof prepareNativeDelivery>>
 async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, request: MeetingRequest, fromPerson: boolean, delivery?: NativeDelivery): Promise<MeetingResponse> {
   const tabId = tab.id
   session.commitSessionBinding()
-  const meeting = meetingHub.start(meetingParty(tabId), {
+  const meeting = meetingHub.start(request.coWork === true ? coWorkMeetingParty(tabId) : meetingParty(tabId), {
     topic: request.topic, post: request.text, changes: request.changes, coWork: request.coWork === true,
   }, meetingReader(tabId).usage)
   if (delivery) deliveryGrants.set(tabId, { ...delivery, meetingId: meeting.id, expiresAt: Date.now() + DELIVERY_GRANT_MS })
@@ -8833,7 +8854,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
         joinMeetingFromPrompt(tabId, join, reader.usage)
         const pause = meetingRecipientPause(session)
         const joined = target.coWork
-          ? `Joined co-work meeting ${join.id} as an attendee. Work within the scope your person authorized.`
+          ? `Joined co-work meeting ${join.id} as an attendee. Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace. Work within the scope your person authorized.`
           : `Joined meeting ${join.id} as a reviewer.`
         return { ok: true, message: `${joined}${pause ? ` Tell the person this, then end your turn: "${meetingPauseForPerson(pause)}"` : ''}` }
       }
@@ -8961,7 +8982,8 @@ function meetingStatus(partyId: string): string {
 }
 
 function joinMeetingFromPrompt(tabId: string, request: NonNullable<ReturnType<typeof joinRequest>>, usage: MeetingTurnReader['usage']): void {
-  meetingHub.join(meetingParty(tabId), request.id, { role: request.role, usage })
+  const party = meetingHub.isCoWork(request.id) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
+  meetingHub.join(party, request.id, { role: request.role, usage })
   linkTaskContext(tabId, { meetingId: request.id })
 }
 
@@ -12402,7 +12424,8 @@ ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, actio
     if (meetingReviewerPlacesUsed(meetingId) >= MAX_MEETING_PARTICIPANTS && !meeting?.participants.some((participant) => participant.tabId === tabId)) {
       throw new Error(`Meeting ${meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
     }
-    try { meetingHub.join(meetingParty(tabId), meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
+    const party = meetingHub.isCoWork(meetingId) ? coWorkMeetingParty(tabId) : meetingParty(tabId)
+    try { meetingHub.join(party, meetingId, { role: role || null, usage: meetingReaders.get(tabId)?.usage ?? null }) }
     catch (error) { throw error instanceof MeetingError ? new Error(error.message) : error }
   } else if (action === 'use-answer') {
     if (!isSessionTabId(tabId)) throw new Error('Invalid session')
