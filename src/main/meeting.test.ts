@@ -31,7 +31,8 @@ const MEETINGS = 'C:\\meetings'
 /** A path in the meetings folder, joined the way this platform joins them. */
 const at = (...parts: string[]): string => join(MEETINGS, ...parts)
 
-function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10 }, existingFolders: readonly string[] = []): Harness {
+function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes: 10 }, existingFolders: readonly string[] = [],
+  dropsWhenSilent?: (tabId: string) => boolean): Harness {
   let now = 1_000
   let timers: Array<{ at: number; callback: () => void; live: boolean }> = []
   const clock: MeetingTimers = {
@@ -57,6 +58,7 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
     notify: (_meetingId, message) => notes.push(message),
     sessionIdOf: (tabId) => SESSIONS[tabId] ?? null,
     folderExists: (id) => existingFolders.includes(id),
+    ...(dropsWhenSilent ? { dropsWhenSilent } : {}),
   }, () => settings, clock, (taken) => { while (taken(ids[0]!)) ids.shift(); return ids.shift()! })
   return {
     hub, delivered, cancelled, files, notes,
@@ -75,6 +77,57 @@ function harness(settings: MeetingSettings = { maxRounds: 6, roundTimeoutMinutes
 const host = { tabId: 'tab-host', title: 'fix login race', folder: 'D:\\api' }
 const reviewerB = { tabId: 'tab-b', title: 'review opus', folder: 'D:\\api' }
 const reviewerC = { tabId: 'tab-c', title: 'review gpt', folder: 'D:\\web' }
+
+test('co-work relays peer requests with discussion off and closes without granting PR delivery', () => {
+  const h = harness({ maxRounds: 6, roundTimeoutMinutes: 10, discussion: false, minorDeferralRounds: 1 })
+  const opening = '<!-- deliver-pr {"repository":"owner/repo","base":"main","head":"feat/shared"} -->\nUpdate the API and its tests.'
+  const { id, coWork } = h.hub.start(host, { topic: 'API changes', post: opening, changes: null, coWork: true })
+  assert.equal(coWork, true)
+  assert.equal(h.hub.hold(id), false)
+  h.hub.join(reviewerB, id, { role: 'API' })
+  h.hub.join(reviewerC, id, { role: 'tests' })
+  assert.match(h.last('tab-b').text, /co-work meeting.*[\s\S]*person authorized/)
+  assert.doesNotMatch(h.last('tab-b').text, /Review only|defer minor/i)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'Tests: please update the API integration fixture.')
+  h.hub.turnCompleted('tab-c', h.last('tab-c'), 'Ready to update tests.')
+  assert.equal(h.last('tab-c').kind, 'discussion')
+  assert.match(h.last('tab-c').text, /update the API integration fixture/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'API implementation passed its checks.')
+  h.hub.turnCompleted('tab-c', h.last('tab-c'), 'Updated the fixture and its tests pass.')
+  assert.match(h.last('tab-host').text, /Updated the fixture and its tests pass/)
+  h.hub.post('tab-host', 'propose-close', opening + '\nAPI and tests are complete.', null)
+  assert.equal(h.last('tab-c').kind, 'vote')
+  assert.match(h.last('tab-c').text, /Save implementation and new requests for a work round/)
+  h.hub.turnCompleted('tab-b', h.last('tab-b'), 'AGREE')
+  h.hub.turnCompleted('tab-c', h.last('tab-c'), 'AGREE')
+  assert.equal(h.hub.views()[0]?.outcome, 'agreed')
+  assert.equal(h.hub.agreedPost(id, 'tab-host'), null)
+})
+
+test('restored co-work meetings keep attendees through timeouts and retain late handoffs', () => {
+  const settings = { maxRounds: 6, roundTimeoutMinutes: 1 }
+  const h = harness(settings)
+  const { id } = h.hub.start(host, { topic: 'Test changes', post: 'Work on the fixtures.', changes: null, coWork: true })
+  h.hub.join(reviewerC, id)
+  const savedText = h.files.get(at(id, 'meeting.json'))
+  assert.ok(savedText)
+  const saved = JSON.parse(savedText)
+  const restoreParty = (sessionId: string) => [host, reviewerC].find(party => SESSIONS[party.tabId] === sessionId) ?? null
+
+  const restored = harness(settings, [], () => true)
+  assert.equal(restored.hub.restore({ ...saved, coWork: 'true' }, '', restoreParty), null)
+  assert.ok(restored.hub.restore(saved, '', restoreParty))
+  assert.equal(restored.hub.views()[0]?.coWork, true)
+  const originalDelivery = restored.last('tab-c')
+  restored.advance(60_000)
+  restored.hub.post('tab-host', 'round', 'Keep the host informed if the tests take longer.', null)
+  restored.advance(60_000)
+  assert.equal(restored.hub.views()[0]?.participants.length, 1)
+  restored.hub.turnCompleted('tab-c', originalDelivery, 'Late handoff from fixture work.')
+  restored.hub.post('tab-host', 'round', 'Please report the result.', null)
+  restored.hub.turnCompleted('tab-c', restored.last('tab-c'), 'Done.')
+  assert.match(restored.last('tab-host').text, /Late handoff from fixture work/)
+})
 
 test('a native delivery resumes from the voted plan in its own meeting wake', () => {
   const h = harness()

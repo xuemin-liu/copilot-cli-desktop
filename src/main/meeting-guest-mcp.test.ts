@@ -43,6 +43,7 @@ function meeting(ids: string[] = []): {
   const deps: GuestDeps = {
     ready: () => true,
     isOpen: (id) => hub.isOpen(id),
+    isCoWork: (id) => hub.isCoWork(id),
     join: (seat) => { try { hub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder: null }, seat.meetingId, { role: seat.role }); return null } catch (error) { return (error as Error).message } },
     leave: (seat) => hub.leave(seat.id),
     turnCompleted: (seat, item, reply) => hub.turnCompleted(seat.id, item, reply),
@@ -50,8 +51,8 @@ function meeting(ids: string[] = []): {
       const paths = roundPaths(hub.folderOf(id)!, round)
       return files.get(name === 'transcript' ? paths.transcript : paths[name]) ?? null
     },
-    start: (seat, topic, post, changes) => {
-      try { return { meetingId: hub.start({ tabId: seat.id, title: `${seat.name} (guest)`, folder: seat.folder }, { topic, post, changes }).id } }
+    start: (seat, topic, post, changes, coWork) => {
+      try { return { meetingId: hub.start({ tabId: seat.id, title: `${seat.name} (guest)`, folder: seat.folder }, { topic, post, changes, coWork: coWork === true }).id } }
       catch (error) { return { error: (error as Error).message } }
     },
     post: (seat, kind, text, changes) => {
@@ -80,6 +81,39 @@ function meeting(ids: string[] = []): {
   }
   return { hub, mailbox, deps, sessions, files, toHost, rpc, tool }
 }
+
+test('MCP co-work hosts and attendees exchange work requests on the same meeting', async (t) => {
+  const { hub, mailbox, rpc, tool } = meeting(['K7QF', 'M2NB'])
+  t.after(() => hub.dispose())
+  const host = (await rpc(undefined, 'initialize')).sessionId!
+  const api = (await rpc(undefined, 'initialize')).sessionId!
+  const tests = (await rpc(undefined, 'initialize')).sessionId!
+  const request = { topic: 'API fixtures', post: 'API and tests each own their own workspace.', coWork: true }
+  assert.equal((await tool(host, 'meeting_start', { ...request, reviewers: true })).isError, true)
+  const previousHostInvitation = mailbox.invite('', 'Outside host', null, { kind: 'host' })
+  assert.equal((await tool(host, 'meeting_start', { ...request, invitation: previousHostInvitation.token })).isError, true)
+  assert.deepEqual(hub.views(), [])
+  assert.match((await tool(host, 'meeting_start', request)).text, /^Co-work meeting K7QF is open/)
+  assert.match((await tool(host, 'meeting_start', { ...request, coWork: false })).text, /different meeting mode/)
+
+  const { token } = mailbox.invite('K7QF', 'Tests', 'test fixtures')
+  assert.match((await tool(api, 'meeting_join', { meeting: 'K7QF', name: 'API' })).text, /Joined co-work meeting K7QF/)
+  assert.match((await tool(tests, 'meeting_join', { invitation: token })).text, /scope your person authorized/)
+  assert.doesNotMatch((await tool(api, 'meeting_next')).text, /Review only/i)
+  assert.match((await tool(tests, 'meeting_next')).text, /API and tests each own their own workspace/)
+  await tool(api, 'meeting_reply', { text: 'Tests: please update the payload in the API fixture.' })
+  await tool(tests, 'meeting_reply', { text: 'Ready to update the fixture.' })
+  assert.match((await tool(tests, 'meeting_next')).text, /please update the payload/)
+  assert.match((await tool(api, 'meeting_next')).text, /valid requests addressed to you/)
+  await tool(tests, 'meeting_reply', { text: 'Updated and verified the fixture.' })
+  await tool(api, 'meeting_reply', { text: 'API checks complete.' })
+  const hostReply = await tool(host, 'meeting_next')
+  assert.match(hostReply.text, /Updated and verified the fixture/)
+  assert.match(hostReply.text, /meeting_round/)
+  assert.doesNotMatch(hostReply.text, /end your turn/)
+  assert.equal((await tool(host, 'meeting_end')).isError, false)
+  assert.match((await tool(host, 'meeting_start', { ...request, coWork: false })).text, /^Meeting M2NB is open/)
+})
 
 test('initialize opens a session and agrees a protocol version; everything else needs that session', async () => {
   const { rpc } = meeting()

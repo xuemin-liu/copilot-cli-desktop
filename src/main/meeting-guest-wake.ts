@@ -24,7 +24,7 @@ export const isCodexClient = (client: string | null): boolean => client === 'cod
 export function guestWakeText(seat: GuestSeat, holding: boolean): string {
   const meeting = `[Copilot CLI Desktop] Meeting ${seat.meetingId}`
   if (seat.closed !== null) return `${meeting} is closed and has a last message for you. Call meeting_next once to read it.`
-  if (seat.kind === 'host' && holding) return `${meeting} is waiting for your answer to the reviewers' replies. Answer with meeting_round, meeting_propose_close or meeting_end, then call meeting_next.`
+  if (seat.kind === 'host' && holding) return `${meeting} is waiting for your answer to the replies. Answer with meeting_round, meeting_propose_close or meeting_end, then call meeting_next.`
   return `${meeting} has a message for you. Call meeting_next and answer what it gives you, unless the person told you to stop.`
 }
 

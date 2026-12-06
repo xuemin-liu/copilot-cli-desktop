@@ -268,6 +268,30 @@ class AgyStub {
     const dumps = async () => Promise.all((await readdir(dumpDir)).map(async (name) => JSON.parse(await readFile(join(dumpDir, name), 'utf8'))))
     const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
 
+    const coWorkHost = await client('claude-code')
+    const coWork = await until('a co-work start', async () => {
+      const answer = await coWorkHost('meeting_start', { topic: 'Shared API goal', post: 'Implement the API and update its fixtures.', folder: repo, coWork: true })
+      return /The desktop is starting/.test(answer.text) ? null : answer
+    }, 60_000)
+    assert.equal(coWork.isError, false, coWork.text)
+    const sharedMeeting = /^Co-work meeting ([0-9A-Z]{4}) is open/.exec(coWork.text)?.[1]
+    assert.ok(sharedMeeting)
+    assert.equal(await groupOf(sharedMeeting), null, 'co-work starts with manual attendees')
+    const api = await client('codex-cli')
+    const tests = await client('claude-code')
+    assert.match((await api('meeting_join', { meeting: sharedMeeting, name: 'API' })).text, /Joined co-work meeting/)
+    assert.match((await tests('meeting_join', { meeting: sharedMeeting, name: 'Tests' })).text, /Joined co-work meeting/)
+    assert.match(await nextMessage(api), /Implement the API and update its fixtures/)
+    assert.doesNotMatch(await nextMessage(tests), /Review only/)
+    await api('meeting_reply', { text: 'Tests: update the response fixture.' })
+    await tests('meeting_reply', { text: 'I own the fixtures workspace.' })
+    assert.match(await nextMessage(tests), /Tests: update the response fixture/)
+    await nextMessage(api)
+    await tests('meeting_reply', { text: 'Updated the fixture and ran the test.' })
+    await api('meeting_reply', { text: 'API changes pass their checks.' })
+    assert.match(await nextMessage(coWorkHost), /Updated the fixture and ran the test/)
+    assert.equal((await coWorkHost('meeting_end')).isError, false)
+
     // 1. Start with reviewers. The first round waits for the hidden seat, also for someone who joined by id meanwhile.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review', holdMs: 2500, reply: 'Stub review: the plan holds.' }))
     const host = await client('claude-code')

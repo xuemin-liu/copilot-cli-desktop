@@ -3,7 +3,7 @@ import type { SessionCli } from './session-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 
 /** The pull request and review meeting skills the desktop installs for every CLI. The picker and the installer share it. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'deliver-pr'] as const
+export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr'] as const
 export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
 
 export function isPrWorkflowSkillName(value: unknown): value is PrWorkflowSkillName {
@@ -38,6 +38,10 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
   'host-meeting': {
     summary: 'Start a meeting and share its ID so attendees can join from their own sessions.',
     argument: { hint: 'the topic or material to discuss', example: 'discuss my plan for the settings migration' },
+  },
+  'co-work': {
+    summary: 'Start a meeting where manually invited attendees can implement work and share handoffs.',
+    argument: { hint: 'the shared goal and who should work on each part', example: 'coordinate the settings migration across the app and tests' },
   },
   'deliver-pr': {
     summary: 'Take one task from a reviewed plan to a merged pull request: plan meeting, implementation, PR review and merge.',
