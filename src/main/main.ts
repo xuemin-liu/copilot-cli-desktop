@@ -2086,7 +2086,8 @@ function broadcastState(): void {
   projectToolService?.refreshConnections()
   const windowData = sessionWindowData()
   const shared=snapshot(undefined, windowData)
-  if(workflowAttentionReady)workflowNotifications.update(attentionItems(shared),desktopConfig.notifications)
+  // Desktop notifications include background seats hosted in any window.
+  if (workflowAttentionReady) workflowNotifications.update(attentionItems({ ...shared, tabs: windowData.tabs }), desktopConfig.notifications)
   const window = mainWindow
   if (window && !window.isDestroyed() && isLauncherShellUrl(window.webContents.getURL(), shellUrl())) {
     window.webContents.send('desktop:state-changed', shared)
