@@ -22,6 +22,13 @@ export interface GitReviewItem {
   value: string
 }
 
+export interface GitWorktreeGroup {
+  /** Stable opaque identifier derived from the main repository's canonical root. */
+  id: string
+  /** Folder name of the main repository. */
+  name: string
+}
+
 export interface GitRepoSummary {
   /** Opaque, monotonic, never reused: `repo-<n>`. */
   id: string
@@ -37,7 +44,13 @@ export interface GitRepoSummary {
   kind: GitRepoKind
   /** For a worktree: the id of the repository it belongs to, when that repository is listed. */
   worktreeOf: string | null
+  /** True when the checkout is a linked worktree (discovered inside the workspace or reported by a session). */
+  linkedWorktree?: boolean
+  /** Repository identity for a linked worktree when its main checkout is known (even if unlisted). */
+  worktreeGroup?: GitWorktreeGroup | null
   state: GitRepoState
+  /** True once a status snapshot has been loaded for this repository; false while loading or unavailable. */
+  statusLoaded?: boolean
   branch: string | null
   detached: boolean
   upstream: string | null
@@ -45,6 +58,16 @@ export interface GitRepoSummary {
   behind: number | null
   /** Changed, staged, untracked and conflicted files (ignored files excluded). */
   changeCount: number
+  /** Staged file count from the parsed status list (an MM entry counts in both staged and unstaged). */
+  stagedCount?: number
+  /** Unstaged working-tree change count from the parsed status list. */
+  unstagedCount?: number
+  /** Untracked entry count from the parsed status list. */
+  untrackedCount?: number
+  /** Unmerged / conflicted entry count from the parsed status list. */
+  conflictCount?: number
+  /** True when the repository's status entry list exceeded the per-repo display cap. */
+  statusTruncated?: boolean
   /** Changes whenever the file list changes, so a view that shows the list knows to reload it. */
   generation: number
   /** Changes when a file with unstaged changes is edited again, which the list does not show: an open diff reloads. */
@@ -119,6 +142,8 @@ export interface GitProjectView {
   /** Discovery stopped at a limit; offer Rescan. */
   truncated: boolean
   notes: string[]
+  /** True when a refresh failed while retaining an earlier repository snapshot. */
+  stale?: boolean
 }
 
 /** Why a write did not happen. Expected failures come back as a result; programming errors and stale ids are thrown. */

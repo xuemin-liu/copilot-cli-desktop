@@ -164,6 +164,27 @@ export interface GroupedStatus {
   conflicted: GitStatusEntry[]
 }
 
+export interface StatusCounts {
+  staged: number
+  unstaged: number
+  untracked: number
+  conflicted: number
+}
+
+/** Category counts matching `groupStatusEntries` without allocating intermediate arrays. One file can count in both `staged` and `unstaged`. */
+export function countStatusEntries(entries: readonly GitStatusEntry[]): StatusCounts {
+  const counts: StatusCounts = { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }
+  for (const entry of entries) {
+    if (entry.kind === 'unmerged') counts.conflicted++
+    else if (entry.kind === 'untracked') counts.untracked++
+    else if (entry.kind === 'changed' || entry.kind === 'renamed') {
+      if (entry.index !== '.') counts.staged++
+      if (entry.worktree !== '.') counts.unstaged++
+    }
+  }
+  return counts
+}
+
 /** One file can appear in both `staged` and `unstaged`. Ignored files are left out. */
 export function groupStatusEntries(entries: readonly GitStatusEntry[]): GroupedStatus {
   const grouped: GroupedStatus = { staged: [], unstaged: [], untracked: [], conflicted: [] }

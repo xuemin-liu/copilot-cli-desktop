@@ -28,6 +28,7 @@ import type { DiffCommentBuckets } from '../diff-comments.js'
 import { GIT_HANDOFF_LIMITS } from '../../main/tool-tabs.js'
 import type { GitHandoff, GitHandoffBucket } from '../../main/tool-tabs.js'
 import { GitReviewCard } from './GitReviewCard.js'
+import { GitRepoOverview } from './GitRepoOverview.js'
 import { Splitter } from './Splitter.js'
 import { TRASH_LABEL, isMac, isShortcutModifier } from '../platform.js'
 import { markedEntries, nextMarks } from '../git-marks.js'
@@ -783,6 +784,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     previousSelectionKey.current = selectionKey
   }, [selectionKey])
   const [tab, setTab] = useState<Tab>('changes')
+  const [overviewOpen, setOverviewOpen] = useState(false)
   const [picked, setSelection] = useState<Selection | null>(null)
   const [filter, setFilter] = useState<{ repoId: string; value: string } | null>(null)
   const [marks, setMarks] = useState<Marks | null>(null)
@@ -858,6 +860,15 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const amending = repoId !== null && amendRepoId === repoId
   const visibleOperation = operation?.repoId === repoId ? operation : null
   const feedback = repoId ? feedbackByRepo.get(repoId) : undefined
+  const canShowOverview = Boolean(view && view.repos.length > 1)
+  const showOverview = canShowOverview && overviewOpen && operation === null
+
+  useEffect(() => {
+    if (!canShowOverview) setOverviewOpen(false)
+  }, [canShowOverview])
+  useEffect(() => {
+    setOverviewOpen(false)
+  }, [profileId, selectionKey])
 
   const switchRepo = useCallback((next: GitRepoSummary, persist: boolean): boolean => {
     if (operationRepo.current !== null) return false
@@ -945,8 +956,8 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setDiffFailure({ key: diffKey, message: errorMessage(cause) }) })
     return () => { stale = true }
   }, [profileId, diffKey, reload, requests]) // eslint-disable-line react-hooks/exhaustive-deps
-  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, promptTarget?.id])
-  const activeCursor = cursor?.scope === cursorScope && diff?.key === diffKey && !diffError && tab === 'changes'
+  const cursorScope = JSON.stringify([repo?.id, repo?.branch, repo?.headOid, selection, wholeFile, tab, showOverview, promptTarget?.id])
+  const activeCursor = !showOverview && cursor?.scope === cursorScope && diff?.key === diffKey && !diffError && tab === 'changes'
     && cursor.diffText === diff.value.text ? cursor.anchor : null
   useLayoutEffect(() => { setCursor(null) }, [cursorScope])
   useLayoutEffect(() => {
@@ -954,7 +965,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   }, [diff?.value.text])
   // Answer synchronously at submission time. Unmounting/closing the panel removes the provider.
   useLayoutEffect(() => {
-    if (detached || !active || !activeCursor || !repo || !selection || !diff || !promptTarget || !ready || currentStatusError) return
+    if (detached || !active || showOverview || !activeCursor || !repo || !selection || !diff || !promptTarget || !ready || currentStatusError) return
     const text = composeGitCursorContext({ folder: repo.folder, path: selection.path, staged: selection.staged,
       diffText: diff.value.text, ...activeCursor })
     const id = cursor!.id
@@ -1421,8 +1432,22 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
       <header className="git-panel-header">
         <h2>Git</h2>
         {repo && view && view.repos.length > 1
-          ? <RepoSwitcher active={active} repos={view.repos} repo={repo} locked={operation !== null} onSelect={item => switchRepo(item, true)} />
+          ? <RepoSwitcher active={active} repos={view.repos} repo={repo} locked={operation !== null} onSelect={item => { if (switchRepo(item, true)) setOverviewOpen(false) }} />
           : <span className="git-panel-sub">{repo?.name ?? (view ? '0 repositories' : 'Loading…')}</span>}
+        {canShowOverview && (
+          <button
+            type="button"
+            className={`git-overview-toggle${showOverview ? ' git-overview-toggle-active' : ''}`}
+            aria-pressed={showOverview}
+            disabled={operation !== null}
+            title={operation !== null
+              ? 'Wait for the running Git operation to finish, or cancel it, before opening the repositories overview'
+              : showOverview ? 'Return to the selected repository' : 'Show read-only overview of all repositories and worktrees'}
+            onClick={() => setOverviewOpen(current => !current)}
+          >
+            Overview
+          </button>
+        )}
         <button type="button" className="icon-button" aria-label="Rescan repositories" title="Rescan this folder for repositories and refresh" disabled={busy || reconnecting}
           onClick={() => { setBranchReload(count => count + 1); rescan() }}>↻</button>
         {!embedded && <button type="button" className="icon-button" aria-label={takeover ? 'Close Git panel and return to the session' : 'Close Git panel'}
@@ -1440,7 +1465,23 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
       )}
       {view && view.notes.length > 0 && view.repos.length > 0 && <p className="git-note" role="status">{view.notes.join(' ')}</p>}
 
-      {repo && (
+      {showOverview && view && (
+        <GitRepoOverview
+          repos={view.repos}
+          selectedRepoId={repoId}
+          stale={Boolean(view.stale || error || reconnecting)}
+          refreshing={busy}
+          onSelect={item => {
+            const switching = item.id !== repoId
+            if (switchRepo(item, true)) {
+              if (switching) setTab('changes')
+              setOverviewOpen(false)
+            }
+          }}
+        />
+      )}
+
+      {!showOverview && repo && (
         <div className="git-repo-view" key={generation}>
           {ready && (
             <div className="git-branch" role="status">
