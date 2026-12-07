@@ -219,7 +219,8 @@ class AgyStub {
     await writeFile(join(repo, 'service.ts'), 'export const version = 2 // not committed\n')
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo, { manualSessionStart: chatPhase })
+    const project = createWorkspaceProfile(repo)
+    if (chatPhase) project.manualSessionStart = true
     project.defaultResumeMode = 'new'
     project.otherCli = { antigravity: { model: 'workspace-model' } }
     const configPath = join(userData, 'desktop.json')
@@ -321,7 +322,11 @@ class AgyStub {
       await ui(`window.copilotDesktop.popOutTab(${JSON.stringify(chatHost.id)})`)
       const detached = await until('the detached chat host', () => BrowserWindow.getAllWindows().find(window => window !== main && window.getTitle().startsWith('Chat host')))
       const detachedUi = (code) => detached.webContents.executeJavaScript(code)
-      assert.equal((await getState()).sessionChats.length, 0, 'the main window no longer receives the detached transcript')
+      const dockedState = await getState()
+      assert.equal(dockedState.sessionChats.length, 0, 'the main window no longer receives the detached transcript')
+      assert.equal(dockedState.tempReviewerGroups.some(group => group.meetingId === chat.id), false, 'the main window has no detached chat controls')
+      assert.equal(dockedState.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id), false, 'the main window cannot peek at detached chat sessions')
+      assert.equal(await detachedUi(`window.copilotDesktop.getState().then(state => state.tempReviewerGroups.some(group => group.meetingId === ${JSON.stringify(chat.id)}))`), true)
       assert.match(await ui(`window.copilotDesktop.sessionChatAction(${JSON.stringify(chatHost.id)}, { type: 'stop', chatId: ${JSON.stringify(chat.id)} })
         .then(() => 'stopped', error => String(error))`), /Select the host session/)
       await openChat(detachedUi)
@@ -329,7 +334,10 @@ class AgyStub {
       await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
       await detachedUi(`[...document.querySelectorAll('.session-chat-dialog button')].find(button => button.textContent === 'Stop chat').click()`)
-      await until('the chat seats and checkouts to close', async () => !(await getState()).tabs.some(tab => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
+      await until('the chat seats and checkouts to close', async () => {
+        const state = await detachedUi('window.copilotDesktop.getState()')
+        return !state.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id) && worktrees() === 1 && await leftovers() === 0
+      }, 60_000)
       assert.match(await readFile(join(userData, 'meetings', chat.id, 'transcript.md'), 'utf8'), /A follow-up from the detached window/)
       await assert.rejects(stat(join(userData, 'meetings', chat.id, 'meeting.json')), { code: 'ENOENT' })
       await ui(`window.copilotDesktop.dockTab(${JSON.stringify(chatHost.id)})`)

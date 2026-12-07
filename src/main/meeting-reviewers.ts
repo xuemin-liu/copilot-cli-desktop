@@ -116,17 +116,16 @@ export class MeetingReviewerRegistry {
   /** The seat's agent took its seat in the meeting. False for a seat that is no longer the one being started. */
   seatJoined(guestSeatId: string): boolean {
     const found = this.seatByGuest(guestSeatId)
-    if (!found || found.group.stage === 'ended' || found.seat.lifecycle !== 'starting') return false
-    found.seat.lifecycle = 'joined'
-    found.seat.error = null
-    return true
+    return found !== null && this.markJoined(found.seat, found.seat.generation)
   }
 
   /** The desktop joined this seat's own tab to the meeting (a Copilot session, which is a party by its tab). */
   markJoined(seat: MeetingReviewerSeat, generation: string): boolean {
-    if (seat.generation !== generation || seat.lifecycle !== 'starting') return false
+    const group = this.groups.get(seat.groupId)
+    if (!group || group.stage === 'ended' || seat.generation !== generation || seat.lifecycle !== 'starting') return false
     seat.lifecycle = 'joined'
     seat.error = null
+    if (group.chat) group.notice = null
     return true
   }
 
