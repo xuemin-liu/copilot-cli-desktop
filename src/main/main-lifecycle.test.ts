@@ -178,6 +178,17 @@ interface Harness {
     pendingNativeDelivery(tabId: string): string | null
     answerNativeDelivery(tabId: string, text: string): void
   }
+  concurrentReviewerHelpersForTest(): {
+    resolveMcp(desktopTag: string | null, folder?: string): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string }>
+    slotsInUse(): number
+    setMeetingGroupHostTab(groupId: string, hostTabId: string | null): void
+    makeTempSeatTablessFailed(groupId: string, seatId: string): void
+    fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
+    advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    queueBlockedConsentAndAsk(stillWanted: () => boolean): Promise<{ approved: boolean; dialogsShown: number }>
+    holdConsentDialog(): () => void
+    startUrlOnlyPrOnHost(hostTabId: string, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+  }
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
   /** Like configureBinding, but listing the session store fails, as a transient file-system error would. */
@@ -964,6 +975,99 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               if (!item) throw new Error('No pending delivery');
               meetingOutbox.cancel(item.meetingId, tabId);
               meetingHub.turnCompleted(tabId, item, text);
+            },
+          }),
+          concurrentReviewerHelpersForTest: () => ({
+            async resolveMcp(desktopTag, folder) {
+              const result = await resolveMcpWorkspaceAndTab(desktopTag, folder);
+              return result.ok
+                ? { ok: true, hostTabId: result.hostTab?.id ?? null, checkoutFolder: result.checkoutFolder }
+                : { ok: false, hostTabId: null };
+            },
+            slotsInUse() {
+              return hiddenReviewerSlotsInUse();
+            },
+            setMeetingGroupHostTab(groupId, hostTabId) {
+              const group = meetingReviewers.group(groupId);
+              if (group) group.hostTabId = hostTabId;
+            },
+            makeTempSeatTablessFailed(groupId, seatId) {
+              const group = tempReviewers.group(groupId);
+              const seat = group?.requiredSeats.get(seatId);
+              if (!group || !seat) throw new Error('Unknown seat');
+              if (seat.tabId && tabsState.tabs.some((t) => t.id === seat.tabId)) {
+                tabsState = closeTab(tabsState, seat.tabId);
+              }
+              seat.tabId = null;
+              tempReviewers.revokeSeat(seat, 'failed', 'failed before launch');
+              group.stage = 'active';
+              group.consentGranted = true;
+            },
+            fillHiddenSlots(profileId, projectPath, count) {
+              const ids = [];
+              for (let i = 0; i < count; i += 1) {
+                const meetingId = 'Z' + String(200 + i);
+                const group = meetingReviewers.create({
+                  meetingId,
+                  hostTabId: null,
+                  profileId,
+                  projectPath,
+                  reviewers: [{ id: 'claude', name: 'Claude Code', label: 'Claude Code', cli: 'claude', config: {} }],
+                  allowAll: false,
+                  ask: false,
+                });
+                ids.push(group.id);
+              }
+              return ids;
+            },
+            advanceTempRound(groupId, head, base) {
+              const group = tempReviewers.group(groupId);
+              if (!group) throw new Error('Unknown group');
+              return advanceGroupTempReviewers(group, group.projectPath, head, base, '🤖 Round 2');
+            },
+            async queueBlockedConsentAndAsk(stillWanted) {
+              const prevDialog = dialog.showMessageBox;
+              let dialogsShown = 0;
+              dialog.showMessageBox = async () => { dialogsShown += 1; return { response: 1 }; };
+              let releaseGate;
+              const gate = new Promise((r) => { releaseGate = r; });
+              const prevChain = tempReviewerConsentChain;
+              tempReviewerConsentChain = prevChain.catch(() => {}).then(() => gate);
+              const pending = askTempReviewerConsent(
+                'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, [], false, stillWanted,
+              );
+              releaseGate();
+              try {
+                const approved = await pending;
+                return { approved, dialogsShown };
+              } finally {
+                dialog.showMessageBox = prevDialog;
+              }
+            },
+            holdConsentDialog() {
+              const prevDialog = dialog.showMessageBox;
+              let release;
+              const held = new Promise((resolve) => { release = resolve; });
+              dialog.showMessageBox = async () => { await held; return { response: 0 }; };
+              return () => {
+                dialog.showMessageBox = prevDialog;
+                release();
+              };
+            },
+            startUrlOnlyPrOnHost(hostTabId, profileId, projectPath, prUrl, head, base) {
+              const profile = desktopConfig.profiles.find((p) => p.id === profileId);
+              if (!profile) throw new Error('Unknown profile');
+              return startTempReviewersFlow({
+                hostTabId,
+                hostSessionId: null,
+                profile,
+                checkoutFolder: projectPath,
+                prInput: prUrl,
+                prUrl,
+                headInput: head,
+                baseInput: base,
+                requireConsent: false,
+              });
             },
           }),
           captureMeetingStart,
@@ -7957,6 +8061,127 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(tempStopDone, true)
   assert.equal(existsSync(delayedTempRun.checkoutPath), false, 'temp checkout removed after in-flight tab close finishes')
   assert.equal(h.reservationList().length, 0, 'all reviewer reservations released cleanly')
+}))
+
+test('concurrent hidden reviewer runs in one workspace work across meetings and PRs with slot, untagged-tab, and consent guards', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'repo')
+  const linkedWorktree = join(directory, 'linked-wt')
+  const upstream = join(directory, 'upstream.git')
+  await mkdir(repo, { recursive: true })
+  execFileSync('git', ['init', '--bare', upstream], { stdio: 'ignore' })
+  execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' })
+  await writeFile(join(repo, 'README.md'), 'hello\n')
+  execFileSync('git', ['add', 'README.md'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['remote', 'add', 'origin', upstream], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['push', '-u', 'origin', 'HEAD:main'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['fetch', 'origin'], { cwd: repo, stdio: 'ignore' })
+  execFileSync('git', ['worktree', 'add', '-q', '--detach', linkedWorktree, 'HEAD'], { cwd: repo, stdio: 'ignore' })
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim()
+
+  const { profile, capabilities } = configure(h, directory)
+  profile.path = repo
+  profile.tabs = [{ title: 'Agy Main', cli: 'antigravity', lastSessionId: null }]
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.mockOtherCliSideChat()
+  h.createTestWindow()
+  await h.restoreSaved()
+
+  const helpers = h.concurrentReviewerHelpersForTest()
+  const agyTab = (await h.request('desktop:get-state')).tabs.find((t) => t.title === 'Agy Main')!
+
+  // 1. Untagged Antigravity attribution matches idle tab in same checkout, NOT a different worktree or busy tab.
+  const matchedMain = await helpers.resolveMcp(null, repo)
+  assert.equal(matchedMain.ok, true)
+  assert.equal(matchedMain.hostTabId, agyTab.id, 'idle Antigravity tab in main checkout matches main folder')
+  const mismatchedWt = await helpers.resolveMcp(null, linkedWorktree)
+  assert.equal(mismatchedWt.ok, true)
+  assert.equal(mismatchedWt.hostTabId, null, 'linked worktree call must not bind to Antigravity tab in main checkout')
+
+  // 2. Concurrent meeting+meeting AND meeting+PR runs in the SAME workspace profile succeed.
+  const m1 = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head })
+  const m2 = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head })
+  const pr1 = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: repo, commit: head })
+  assert.equal(helpers.slotsInUse(), 3)
+
+  // Binding m1 to agyTab makes agyTab busy, so another untagged call in main checkout gets hostTabId === null.
+  helpers.setMeetingGroupHostTab(m1.groupId, agyTab.id)
+  const busyMain = await helpers.resolveMcp(null, repo)
+  assert.equal(busyMain.ok, true)
+  assert.equal(busyMain.hostTabId, null, 'busy Antigravity tab must not absorb another untagged run')
+
+  // 3. Temp-PR retry reserves its slot synchronously across delayed tab teardown (no slot drop mid-retry).
+  let releaseStop!: () => void
+  let stopEntered = false
+  const holdStop = new Promise<void>((r) => { releaseStop = r })
+  h.blockSessionStop(pr1.tabId, holdStop, () => { stopEntered = true })
+  const retryPromise = h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId)
+  void retryPromise.catch(() => {})
+  await waitFor(async () => stopEntered, Boolean, 'temp Retry entered session.stop')
+  assert.ok(helpers.slotsInUse() >= 3, 'retry keeps its slot reserved while awaiting tab teardown')
+  releaseStop()
+  await Promise.allSettled([retryPromise])
+
+  // 4. Stale consent dialog guard: queued askTempReviewerConsent skips modal when stillWanted() becomes false.
+  let wanted = true
+  const consentRun = helpers.queueBlockedConsentAndAsk(() => wanted)
+  wanted = false
+  const consentResult = await consentRun
+  assert.equal(consentResult.approved, false)
+  assert.equal(consentResult.dialogsShown, 0, 'cancelled queued consent must not pop a stale dialog')
+
+  // 5. advanceGroupTempReviewers checks global slot capacity before relaunching tabless failed seats.
+  helpers.makeTempSeatTablessFailed(pr1.groupId, pr1.seatId)
+  const fillerGroups = helpers.fillHiddenSlots(profile.id, repo, 8 - helpers.slotsInUse())
+  assert.equal(helpers.slotsInUse(), 8)
+  const blockedAdvance = await helpers.advanceTempRound(pr1.groupId, head, head)
+  assert.equal(blockedAdvance.ok, false)
+  assert.match(blockedAdvance.message, /hidden reviewer slots are already in use/)
+
+  // Clean up all groups.
+  for (const fillerId of fillerGroups) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
+  await h.request('desktop:temp-reviewer-action', pr1.groupId, 'stop')
+
+  // 6. Retrying a seat on an ended temp-PR group is a clean no-op: does not mutate seat verdict/error or check slots.
+  const endedFillers = helpers.fillHiddenSlots(profile.id, repo, 8 - helpers.slotsInUse())
+  assert.equal(helpers.slotsInUse(), 8)
+  const endedBefore = (await h.request('desktop:get-state')).tempReviewerGroups?.find((g) => g.id === pr1.groupId)
+  assert.equal(endedBefore?.stage, 'ended')
+  const seatBefore = endedBefore?.seats.find((s) => s.id === pr1.seatId)
+  assert.equal(seatBefore?.verdict, 'failed')
+  assert.equal(seatBefore?.error, 'failed before launch')
+  const afterEndedRetry = await h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId)
+  const seatAfter = afterEndedRetry.tempReviewerGroups?.find((g) => g.id === pr1.groupId)?.seats.find((s) => s.id === pr1.seatId)
+  assert.equal(seatAfter?.verdict, 'failed', 'retry on ended group must not overwrite seat verdict to starting')
+  assert.equal(seatAfter?.error, 'failed before launch', 'retry on ended group must preserve original seat error')
+  for (const fillerId of endedFillers) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
+
+  // 7. Same-host idempotency for URL-only PRs (prNumber === null) matches by normalized URL, not null === null.
+  await h.request('desktop:temp-reviewer-action', m2.groupId, 'stop')
+  await h.request('desktop:temp-reviewer-action', m1.groupId, 'stop')
+  await h.request('desktop:meeting-action', m2.meetingId, 'stop')
+  await h.request('desktop:meeting-action', m1.meetingId, 'stop')
+  const releaseConsent = helpers.holdConsentDialog()
+  try {
+    const urlPrA = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha', head, head)
+    assert.equal(urlPrA.ok, true, urlPrA.message)
+    const urlPrAGroupId = (JSON.parse(urlPrA.message) as { group: { id: string } }).group.id
+    const urlPrASame = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha/', head, head)
+    assert.equal(urlPrASame.ok, true, 'same normalized URL-only PR on same host returns idempotent status')
+    assert.equal(
+      (JSON.parse(urlPrASame.message) as { group: { id: string } }).group.id,
+      urlPrAGroupId,
+      'same normalized URL-only PR on same host returns the existing active group',
+    )
+    const urlPrBDiff = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/beta', head, head)
+    assert.equal(urlPrBDiff.ok, false, 'different URL-only PR on same busy host must not match null === null')
+    assert.match(urlPrBDiff.message, /already running temporary reviewers/)
+    await h.request('desktop:temp-reviewer-action', urlPrAGroupId, 'stop')
+  } finally {
+    releaseConsent()
+  }
 }))
 
 test('restarting another CLI tab preserves a resize that arrives while quota setup is pending', async () => fixture(async (h, directory) => {
