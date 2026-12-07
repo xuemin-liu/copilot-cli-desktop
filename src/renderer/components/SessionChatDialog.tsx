@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type FormEvent, type JSX } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX } from 'react'
 import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
@@ -24,6 +24,7 @@ export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose
   const composer = useRef<HTMLTextAreaElement>(null)
   const history = useRef<HTMLDivElement>(null)
   const followLatest = useRef(true)
+  const lastFollowedScrollTop = useRef<number | null>(null)
   const sending = useRef(false)
   const [busy, setBusy] = useState(false)
   const [stopping, setStopping] = useState(false)
@@ -34,17 +35,27 @@ export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose
   const canSend = open ? chat.stage === 'ready' : canStart
   const lastMessageId = chat?.messages.at(-1)?.id
 
-  useLayoutEffect(() => {
-    const element = dialog.current
-    element?.showModal()
-    composer.current?.focus()
-    return () => element?.close()
+  const scrollToLatest = useCallback(() => {
+    const viewport = history.current
+    if (!viewport || !followLatest.current) return
+    viewport.scrollTop = viewport.scrollHeight
+    lastFollowedScrollTop.current = viewport.scrollTop
   }, [])
 
   useLayoutEffect(() => {
+    const element = dialog.current
     const viewport = history.current
-    if (viewport && followLatest.current) viewport.scrollTop = viewport.scrollHeight
-  }, [chat?.id, lastMessageId])
+    const observer = new ResizeObserver(scrollToLatest)
+    element?.showModal()
+    composer.current?.focus()
+    if (viewport) observer.observe(viewport)
+    return () => {
+      observer.disconnect()
+      element?.close()
+    }
+  }, [scrollToLatest])
+
+  useLayoutEffect(scrollToLatest, [chat?.id, lastMessageId, scrollToLatest])
 
   const act = (action: SessionChatAction): Promise<void> => window.copilotDesktop.sessionChatAction(tabId, action)
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
@@ -93,6 +104,9 @@ export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose
       <div className="session-chat-history" ref={history} role="log" aria-label="Chat messages" tabIndex={0}
         onScroll={event => {
           const viewport = event.currentTarget
+          // A scroll we queued may arrive after a resize has moved the bottom again.
+          if (viewport.scrollTop === lastFollowedScrollTop.current) return
+          lastFollowedScrollTop.current = null
           followLatest.current = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 80
         }}>
         {!chat && <p className="session-chat-empty">Ask a question to start. Background sessions use this project's reviewer settings and committed files.</p>}

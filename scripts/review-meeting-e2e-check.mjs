@@ -280,13 +280,50 @@ class AgyStub {
         const probe = await guest('meeting_join', { meeting: '9999' })
         return /There is no open meeting/.test(probe.text)
       }, 60_000)
-      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub chat answer.' }))
+      const reply = Array.from({ length: 22 }, (_, index) => `Stub chat answer, paragraph ${index + 1}.\n`).join('\n')
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply }))
       await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Chat host', { cli: 'antigravity' })`)
       const chatHost = await until('the chat host to start', async () => (await getState()).tabs.find(tab => tab.title === 'Chat host' && tab.status === 'running'))
       const openChat = async (evaluate) => {
         await until('the Chat button', () => evaluate(`Boolean(document.querySelector('[aria-label="Open session chat"]'))`))
         await evaluate(`document.querySelector('[aria-label="Open session chat"]').click()`)
         await until('the chat popup', () => evaluate(`Boolean(document.querySelector('.session-chat-dialog[open]'))`))
+      }
+      const chatLayout = (evaluate) => evaluate(`(() => {
+        const popup = document.querySelector('.session-chat-dialog')
+        const history = popup.querySelector('.session-chat-history')
+        const message = popup.querySelector('textarea')
+        const box = element => element.getBoundingClientRect().toJSON()
+        return {
+          popup: box(popup), history: box(history), message: box(message),
+          width: popup.style.width, height: popup.style.height, messageHeight: message.style.height,
+          viewport: { width: innerWidth, height: innerHeight },
+          historyScroll: history.scrollTop, historyEnd: history.scrollHeight - history.clientHeight,
+          popupScroll: popup.scrollTop,
+          buttons: [...popup.querySelectorAll('header button, .input-dialog-actions button')].map(box),
+        }
+      })()`)
+      const dragCorner = async (window, rect, dx, dy, steps = [0.2, 0.4, 0.6, 0.8, 1]) => {
+        window.focus()
+        const contents = window.webContents
+        const zoom = contents.getZoomFactor()
+        const point = (step) => ({
+          x: Math.round((rect.right - 6 + dx * step) * zoom),
+          y: Math.round((rect.bottom - 6 + dy * step) * zoom),
+        })
+        contents.sendInputEvent({ type: 'mouseMove', ...point(0) })
+        contents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point(0) })
+        for (const step of steps) {
+          contents.sendInputEvent({ type: 'mouseMove', button: 'left', modifiers: ['leftButtonDown'], ...point(step) })
+          await delay(20)
+        }
+        contents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point(1) })
+      }
+      const closeSize = (actual, expected, what) => assert.ok(Math.abs(actual - expected) <= 2, `${what}: ${actual} vs ${expected}`)
+      const roomFor = (outer, inner) => inner.left >= outer.left && inner.top >= outer.top &&
+        inner.right <= outer.right && inner.bottom <= outer.bottom
+      const checkPopupBounds = ({ popup, viewport }) => {
+        assert.ok(roomFor({ left: 0, top: 0, right: viewport.width, bottom: viewport.height }, popup), 'popup fits the viewport')
       }
       const sendChat = async (evaluate, text) => {
         await evaluate(`(() => {
@@ -298,7 +335,21 @@ class AgyStub {
         await until('the chat Send button to become enabled', () => evaluate(`!${send}.disabled`))
         await evaluate(`${send}.click()`)
       }
+      main.setContentSize(1000, 760)
       await openChat(ui)
+      const initial = await chatLayout(ui)
+      await dragCorner(main, initial.popup, 96, 64)
+      const larger = await until('window grip to enlarge the popup', async () => {
+        const layout = await chatLayout(ui)
+        return layout.width && layout.height && layout.popup.width > initial.popup.width && layout.popup.height > initial.popup.height ? layout : null
+      }, 3000)
+      closeSize(larger.popup.width - initial.popup.width, 96, 'popup width gained')
+      closeSize(larger.popup.height - initial.popup.height, 64, 'popup height gained')
+      closeSize(larger.history.height - initial.history.height, 64, 'conversation uses the added space')
+      await dragCorner(main, larger.popup, -40, -36)
+      const smaller = await chatLayout(ui)
+      closeSize(larger.popup.width - smaller.popup.width, 40, 'popup width given back')
+      closeSize(larger.popup.height - smaller.popup.height, 36, 'popup height given back')
       await sendChat(ui, 'What should we discuss?')
       const chat = await until('both background answers and their discussion', async () => {
         const current = (await getState()).sessionChats.find(view => view.ownerTabId === chatHost.id)
@@ -317,6 +368,35 @@ class AgyStub {
       assert.match((await guest('meeting_join', { meeting: chat.id })).text, /Desktop participants only/)
       assert.match(consents.at(-1).detail, /committed files/)
       await until('the chat replies to render', () => ui(`document.querySelectorAll('.session-chat-message-answer').length === 2`))
+      const beforeComposer = await until('the overflowing conversation to follow the latest reply', async () => {
+        const layout = await chatLayout(ui)
+        return layout.historyEnd > 80 && layout.historyEnd - layout.historyScroll <= 2 ? layout : null
+      }, 3000)
+      await dragCorner(main, beforeComposer.message, 0, 136, [0.1, 1])
+      const tallerComposer = await until('message box to grow and conversation to follow the latest reply', async () => {
+        const layout = await chatLayout(ui)
+        return layout.messageHeight && layout.message.height > beforeComposer.message.height && layout.historyEnd - layout.historyScroll <= 2 ? layout : null
+      }, 3000)
+      assert.ok(tallerComposer.message.height - beforeComposer.message.height > 100, 'fast drag crosses the follow threshold')
+      closeSize(tallerComposer.popup.width, beforeComposer.popup.width, 'popup width after growing message box')
+      closeSize(tallerComposer.popup.height, beforeComposer.popup.height, 'popup height after growing message box')
+      closeSize(beforeComposer.history.height - tallerComposer.history.height, tallerComposer.message.height - beforeComposer.message.height, 'message box takes space from the conversation')
+      await ui(`document.querySelector('.session-chat-history').scrollTop = 0`)
+      await delay(40)
+      const readingEarlier = await chatLayout(ui)
+      assert.equal(readingEarlier.historyScroll, 0)
+      assert.equal(readingEarlier.popupScroll, tallerComposer.popupScroll, 'conversation scroll is independent')
+      await dragCorner(main, tallerComposer.message, 0, -30)
+      const shorterComposer = await chatLayout(ui)
+      closeSize(tallerComposer.message.height - shorterComposer.message.height, 30, 'message box shrank')
+      closeSize(shorterComposer.history.height - tallerComposer.history.height, 30, 'conversation got the space back')
+      closeSize(shorterComposer.popup.height, tallerComposer.popup.height, 'popup height after shrinking message box')
+      assert.equal(shorterComposer.historyScroll, 0, 'resizing preserves the reader’s place')
+      await dragCorner(main, shorterComposer.popup, 0, 320 - shorterComposer.popup.height)
+      const compact = await chatLayout(ui)
+      closeSize(compact.popup.height, 320, 'minimum popup height')
+      assert.ok(compact.message.height < shorterComposer.message.height, 'shrinking the popup caps an expanded composer')
+      assert.ok(compact.buttons.every(button => roomFor(compact.popup, button)), 'the compact popup keeps its controls visible')
       await ui(`document.querySelector('[aria-label="Close chat window"]').click()`)
       assert.equal((await getState()).sessionChats[0].stage, 'ready', 'closing the popup keeps the chat open')
       await ui(`window.copilotDesktop.popOutTab(${JSON.stringify(chatHost.id)})`)
@@ -329,7 +409,66 @@ class AgyStub {
       assert.equal(await detachedUi(`window.copilotDesktop.getState().then(state => state.tempReviewerGroups.some(group => group.meetingId === ${JSON.stringify(chat.id)}))`), true)
       assert.match(await ui(`window.copilotDesktop.sessionChatAction(${JSON.stringify(chatHost.id)}, { type: 'stop', chatId: ${JSON.stringify(chat.id)} })
         .then(() => 'stopped', error => String(error))`), /Select the host session/)
+      detached.setContentSize(1000, 760)
       await openChat(detachedUi)
+      const detachedInitial = await chatLayout(detachedUi)
+      await dragCorner(detached, detachedInitial.popup, 96, 64)
+      const detachedLarger = await chatLayout(detachedUi)
+      assert.ok(detachedLarger.popup.width > detachedInitial.popup.width && detachedLarger.popup.height > detachedInitial.popup.height, 'detached popup resizes')
+      await dragCorner(detached, detachedLarger.message, 0, 80)
+      const detachedTall = await chatLayout(detachedUi)
+      assert.ok(detachedTall.message.height > detachedLarger.message.height, 'detached message box grows')
+      detached.setSize(500, 360)
+      const detachedSmall = await until('small detached viewport', async () => {
+        const layout = await chatLayout(detachedUi)
+        return layout.viewport.height < 380 && layout.viewport.width < 520 ? layout : null
+      })
+      checkPopupBounds(detachedSmall)
+      assert.ok(detachedSmall.message.height < detachedTall.message.height, 'window shrink constrains the message box')
+      assert.ok(detachedSmall.buttons.every(button => roomFor(detachedSmall.popup, button)), 'minimum detached window keeps chat controls visible')
+      detached.webContents.setZoomFactor(1.5)
+      const zoomed = await until('zoomed chat viewport', async () => {
+        const layout = await chatLayout(detachedUi)
+        return layout.viewport.width < detachedSmall.viewport.width ? layout : null
+      })
+      checkPopupBounds(zoomed)
+      await detachedUi(`document.querySelector('.session-chat-composer button[type="submit"]').scrollIntoView({ block: 'nearest' })`)
+      const zoomedControls = await chatLayout(detachedUi)
+      assert.ok(roomFor(zoomedControls.popup, zoomedControls.buttons.at(-1)), 'the Send button remains reachable under zoom')
+      // Add the conditional banners together to exercise the crowded layout without changing the live chat.
+      const crowded = await detachedUi(`(() => {
+        const popup = document.querySelector('.session-chat-dialog')
+        const status = popup.querySelector('.session-chat-status')
+        const seats = document.createElement('ul')
+        const row = document.createElement('li')
+        const retry = document.createElement('button')
+        const error = document.createElement('p')
+        seats.className = 'session-chat-seats'
+        error.className = 'input-dialog-error'
+        row.append('Background session failed to join.', retry)
+        retry.textContent = 'Retry'
+        error.textContent = 'A background session needs attention.'
+        seats.append(row)
+        status.before(seats)
+        popup.querySelector('form').before(error)
+        try {
+          retry.scrollIntoView({ block: 'nearest' })
+          return {
+            heights: [seats, status, error].map(banner => banner.clientHeight),
+            statusFits: status.scrollHeight <= status.clientHeight,
+            popup: popup.getBoundingClientRect().toJSON(),
+            retry: retry.getBoundingClientRect().toJSON(),
+          }
+        } finally {
+          seats.remove()
+          error.remove()
+        }
+      })()`)
+      assert.ok(crowded.heights.every(height => height > 0), 'crowded zoomed banners remain visible')
+      assert.ok(crowded.statusFits, 'the status line remains readable at the zoomed height')
+      assert.ok(roomFor(crowded.popup, crowded.retry), 'recovery controls remain reachable by scrolling')
+      detached.webContents.setZoomFactor(1)
+      detached.setContentSize(1000, 760)
       await sendChat(detachedUi, 'A follow-up from the detached window.')
       await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
         state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
