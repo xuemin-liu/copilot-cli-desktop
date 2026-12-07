@@ -14,7 +14,8 @@ import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const artifacts = resolve('test-results/review-meeting-e2e')
+const chatOnly = process.argv.includes('--session-chat')
+const artifacts = resolve(chatOnly ? 'test-results/session-chat-e2e' : 'test-results/review-meeting-e2e')
 const delay = (ms) => new Promise((accept) => setTimeout(accept, ms))
 
 function mcpPost(urlStr, body, sessionId) {
@@ -149,22 +150,22 @@ class AgyStub {
       E2E_STUB_BEHAVIOR_FILE: join(directory, 'stub-behavior.json'),
       COPILOT_DESKTOP_MEETING_MCP_PORT: '0',
       // A seat that has not joined after this long has failed: short, so the cases that wait for it stay quick.
-      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: '7000',
+      COPILOT_DESKTOP_MEETING_SEAT_JOIN_MS: chatOnly ? '20000' : '7000',
       ANTIGRAVITY_GEMINI_DIR: join(directory, 'gemini-home'),
       [pathKey]: [bin, process.env[pathKey]].filter(Boolean).join(delimiter),
     }
     delete env.ELECTRON_RUN_AS_NODE
     delete env.SHELL
     // The second phase is a new Desktop process on the same profile: what the first saved must come back after a restart.
-    for (const phase of ['main', 'restart']) {
+    for (const phase of chatOnly ? ['chat'] : ['main', 'restart']) {
       const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env: { ...env, E2E_PHASE: phase }, stdio: 'inherit', windowsHide: true })
       clearTimeout(timer)
       timer = setTimeout(() => child.kill(), 300_000)
       const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
       assert.equal(code, 0, `review meeting Electron check failed (${phase} phase)`)
-      assert.equal(JSON.parse(await readFile(join(artifacts, phase === 'main' ? 'result.json' : 'result-restart.json'), 'utf8')).passed, true)
+      assert.equal(JSON.parse(await readFile(join(artifacts, phase === 'restart' ? 'result-restart.json' : 'result.json'), 'utf8')).passed, true)
     }
-    console.log('Hidden meeting reviewers verified end to end: consent, held first round, seat failures, vote roster, Retry, teardown, workspace reviewer override across a restart.')
+    console.log(chatOnly ? 'Session chat verified end to end.' : 'Hidden meeting reviewers verified end to end.')
   } finally {
     clearTimeout(timer)
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
@@ -188,6 +189,7 @@ class AgyStub {
   }
 
   const restartPhase = process.env.E2E_PHASE === 'restart'
+  const chatPhase = process.env.E2E_PHASE === 'chat'
   void (restartPhase ? runAfterRestart() : run()).catch(async (error) => {
     console.error(error)
     await writeFile(join(out, restartPhase ? 'result-restart.json' : 'result.json'), JSON.stringify({ passed: false, error: String(error?.stack ?? error) })).catch(() => {})
@@ -218,11 +220,14 @@ class AgyStub {
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const project = createWorkspaceProfile(repo)
+    if (chatPhase) project.manualSessionStart = true
     project.defaultResumeMode = 'new'
     project.otherCli = { antigravity: { model: 'workspace-model' } }
     const configPath = join(userData, 'desktop.json')
     await writeDesktopConfig(configPath, {
-      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, reviewerEntries: [{ id: 'antigravity', cli: 'antigravity' }], reviewerAllowAll: true, reviewerStartPrompt: true,
+      ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
+      reviewerEntries: chatPhase ? [{ id: 'antigravity', cli: 'antigravity' }, { id: 'antigravity-chat-two', cli: 'antigravity' }] : [{ id: 'antigravity', cli: 'antigravity' }],
+      reviewerAllowAll: true, reviewerStartPrompt: true,
       meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,
     })
 
@@ -267,6 +272,80 @@ class AgyStub {
     const worktrees = () => git('worktree', 'list', '--porcelain').split('\n').filter((line) => line.startsWith('worktree ')).length
     const dumps = async () => Promise.all((await readdir(dumpDir)).map(async (name) => JSON.parse(await readFile(join(dumpDir, name), 'utf8'))))
     const nextMessage = async (call, ms = 20_000) => until('a meeting message', async () => { const got = await call('meeting_next', { wait_seconds: 1 }); return /^Nothing yet/.test(got.text) ? null : got.text }, ms)
+
+    if (chatPhase) {
+      // A real session owns a person-driven popup chat with two configured hidden sessions.
+      const guest = await client('codex-cli')
+      await until('Desktop meeting startup to finish', async () => {
+        const probe = await guest('meeting_join', { meeting: '9999' })
+        return /There is no open meeting/.test(probe.text)
+      }, 60_000)
+      await writeFile(behaviorFile, JSON.stringify({ mode: 'review', reply: 'Stub chat answer.' }))
+      await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Chat host', { cli: 'antigravity' })`)
+      const chatHost = await until('the chat host to start', async () => (await getState()).tabs.find(tab => tab.title === 'Chat host' && tab.status === 'running'))
+      const openChat = async (evaluate) => {
+        await until('the Chat button', () => evaluate(`Boolean(document.querySelector('[aria-label="Open session chat"]'))`))
+        await evaluate(`document.querySelector('[aria-label="Open session chat"]').click()`)
+        await until('the chat popup', () => evaluate(`Boolean(document.querySelector('.session-chat-dialog[open]'))`))
+      }
+      const sendChat = async (evaluate, text) => {
+        await evaluate(`(() => {
+          const box = document.querySelector('#session-chat-message')
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(box, ${JSON.stringify(text)})
+          box.dispatchEvent(new Event('input', { bubbles: true }))
+        })()`)
+        const send = `document.querySelector('.session-chat-composer button[type="submit"]')`
+        await until('the chat Send button to become enabled', () => evaluate(`!${send}.disabled`))
+        await evaluate(`${send}.click()`)
+      }
+      await openChat(ui)
+      await sendChat(ui, 'What should we discuss?')
+      const chat = await until('both background answers and their discussion', async () => {
+        const current = (await getState()).sessionChats.find(view => view.ownerTabId === chatHost.id)
+        return current?.stage === 'ready' ? current : null
+      }, 45_000).catch(async error => {
+        const state = await getState()
+        const group = state.tempReviewerGroups.find(candidate => candidate.sessionChat)
+        const seats = group?.seats.map(({ label, verdict, error }) => ({ label, verdict, error }))
+        const tabs = state.tabs.map(({ id, title, status }) => ({ id, title, status }))
+        throw new Error(`${error.message}. Chat state: ${JSON.stringify(state.sessionChats)}. Active tab: ${state.activeTabId}. Tabs: ${JSON.stringify(tabs)}. Seats: ${JSON.stringify(seats)}`)
+      })
+      assert.equal(chat.messages.filter(message => message.kind === 'answer').length, 2)
+      assert.equal(chat.messages.filter(message => message.kind === 'discussion').length, 2)
+      assert.equal(new Set(chat.messages.filter(message => message.kind === 'answer').map(message => message.author)).size, 2)
+      assert.equal((await getState()).meetings.some(meeting => meeting.id === chat.id), false, 'ordinary review surfaces exclude chat')
+      assert.match((await guest('meeting_join', { meeting: chat.id })).text, /Desktop participants only/)
+      assert.match(consents.at(-1).detail, /committed files/)
+      await until('the chat replies to render', () => ui(`document.querySelectorAll('.session-chat-message-answer').length === 2`))
+      await ui(`document.querySelector('[aria-label="Close chat window"]').click()`)
+      assert.equal((await getState()).sessionChats[0].stage, 'ready', 'closing the popup keeps the chat open')
+      await ui(`window.copilotDesktop.popOutTab(${JSON.stringify(chatHost.id)})`)
+      const detached = await until('the detached chat host', () => BrowserWindow.getAllWindows().find(window => window !== main && window.getTitle().startsWith('Chat host')))
+      const detachedUi = (code) => detached.webContents.executeJavaScript(code)
+      const dockedState = await getState()
+      assert.equal(dockedState.sessionChats.length, 0, 'the main window no longer receives the detached transcript')
+      assert.equal(dockedState.tempReviewerGroups.some(group => group.meetingId === chat.id), false, 'the main window has no detached chat controls')
+      assert.equal(dockedState.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id), false, 'the main window cannot peek at detached chat sessions')
+      assert.equal(await detachedUi(`window.copilotDesktop.getState().then(state => state.tempReviewerGroups.some(group => group.meetingId === ${JSON.stringify(chat.id)}))`), true)
+      assert.match(await ui(`window.copilotDesktop.sessionChatAction(${JSON.stringify(chatHost.id)}, { type: 'stop', chatId: ${JSON.stringify(chat.id)} })
+        .then(() => 'stopped', error => String(error))`), /Select the host session/)
+      await openChat(detachedUi)
+      await sendChat(detachedUi, 'A follow-up from the detached window.')
+      await until('the detached follow-up and replies', () => detachedUi(`window.copilotDesktop.getState().then(state =>
+        state.sessionChats[0]?.stage === 'ready' && state.sessionChats[0]?.round === 2)`), 30_000)
+      await detachedUi(`[...document.querySelectorAll('.session-chat-dialog button')].find(button => button.textContent === 'Stop chat').click()`)
+      await until('the chat seats and checkouts to close', async () => {
+        const state = await detachedUi('window.copilotDesktop.getState()')
+        return !state.tabs.some(tab => tab.tempReviewer?.meetingId === chat.id) && worktrees() === 1 && await leftovers() === 0
+      }, 60_000)
+      assert.match(await readFile(join(userData, 'meetings', chat.id, 'transcript.md'), 'utf8'), /A follow-up from the detached window/)
+      await assert.rejects(stat(join(userData, 'meetings', chat.id, 'meeting.json')), { code: 'ENOENT' })
+      await ui(`window.copilotDesktop.dockTab(${JSON.stringify(chatHost.id)})`)
+      await ui(`window.copilotDesktop.closeTab(${JSON.stringify(chatHost.id)})`)
+      await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, chat: chat.id }))
+      app.exit(0)
+      return
+    }
 
     const coWorkHost = await client('claude-code')
     const coWork = await until('a co-work start', async () => {

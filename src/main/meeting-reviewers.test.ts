@@ -101,6 +101,21 @@ test('events of an earlier launch of a seat do not touch the launch that replace
   assert.equal(next.lifecycle, 'failed')
 })
 
+test('a retried chat seat clears the empty roster message when it joins', () => {
+  const registry = new MeetingReviewerRegistry()
+  const group = registry.create({
+    meetingId: 'K7QF', hostTabId: 'tab-1', profileId: 'p1', projectPath: 'D:\\api',
+    reviewers: resolvedReviewers(['copilot']), allowAll: false, chat: true,
+  })
+  group.stage = 'active'
+  const initial = group.seats.get('copilot')!
+  registry.failSeat(initial, initial.generation, 'Did not join.')
+  group.notice = 'No background session joined the chat.'
+  const { next } = registry.replace(group.id, 'copilot')
+  assert.equal(registry.markJoined(next, next.generation), true)
+  assert.equal(group.notice, null)
+})
+
 test('nothing can be started again before the person has answered, and a closed tab ends its seat', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)

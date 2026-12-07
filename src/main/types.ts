@@ -5,6 +5,7 @@ import type { SessionLaunchConfig } from './session-launch.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
 import type { MeetingView } from './meeting.js'
+import type { SessionChatView } from './session-chat-types.js'
 import type { ReviewerEntry } from './reviewer-settings.js'
 import type { TieredReviewSettings } from './tiered-review-settings.js'
 import type { TieredReviewView } from './tiered-review.js'
@@ -230,6 +231,8 @@ export interface TempReviewerGroupView {
   notice: string | null
   /** Set for the hidden reviewers of a review meeting: the bar words itself for a meeting, not a pull request. */
   meetingId?: string
+  sessionChat?: true
+  awaitingConsent?: boolean
 }
 
 /** A session Copilot stored, as the History list shows it. Everything but the last two fields is data the CLI wrote. */
@@ -344,6 +347,7 @@ export interface DesktopState {
   newSessionPrivateOverrides?: boolean
   /** Review meetings between sessions, open ones and recently closed ones. Runtime-only. */
   meetings?: MeetingView[]
+  sessionChats?: SessionChatView[]
   /** Temporary PR reviewer groups attached to host fix-pr sessions. Runtime-only. */
   tempReviewerGroups?: TempReviewerGroupView[]
   tieredReviews?: TieredReviewView[]

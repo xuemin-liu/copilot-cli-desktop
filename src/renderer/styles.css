@@ -918,6 +918,129 @@ button:disabled {
   color: #ff858d;
 }
 
+.input-dialog.session-chat-dialog {
+  width: min(660px, calc(100vw - 32px));
+  max-height: min(760px, calc(100vh - 36px));
+  color: #f2f5fa;
+  overflow: auto;
+}
+
+.session-chat-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.session-chat-dialog::backdrop {
+  background: rgb(4 6 10 / 72%);
+}
+
+.session-chat-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.session-chat-header > div {
+  min-width: 0;
+}
+
+.session-chat-header h2 {
+  margin: 0 0 3px;
+}
+
+.session-chat-session {
+  display: block;
+  overflow: hidden;
+  color: #9faabe;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-chat-history {
+  min-height: 80px;
+  max-height: 48vh;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid #353d4b;
+  border-radius: 8px;
+  background: #10141c;
+}
+
+.session-chat-empty, .session-chat-status {
+  margin: 0;
+  color: #b8c0cc;
+}
+
+.session-chat-message {
+  margin: 6px 0 12px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  border-left: 2px solid #597088;
+  background: #1a222e;
+  overflow-wrap: anywhere;
+}
+
+.session-chat-message-question {
+  margin-inline-start: clamp(12px, 9%, 56px);
+  border-left-color: #648aff;
+  background: #222e49;
+}
+
+.session-chat-message-discussion {
+  border-left-color: #53b3a8;
+}
+
+.session-chat-message-status {
+  color: #c4cbd7;
+  background: transparent;
+}
+
+.session-chat-message header span {
+  margin-inline-start: 9px;
+  color: #9cc8c4;
+  font-size: 0.85em;
+}
+
+.session-chat-message p {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+}
+
+.session-chat-seats {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.session-chat-seats li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.session-chat-composer textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 58px;
+  max-height: 28vh;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid #414957;
+  border-radius: 7px;
+  background: #0d1118;
+  color: inherit;
+  font: inherit;
+}
+
+.session-chat-composer .session-chat-stop {
+  color: #ffadb3;
+}
+
 .input-dialog .input-dialog-check {
   display: flex;
   align-items: center;

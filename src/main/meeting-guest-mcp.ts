@@ -469,7 +469,7 @@ export function agentName(asked: unknown, client: string | null): string {
 
 function joinedText(seat: GuestSeat, deps: GuestDeps): string {
   const coWork = deps.isCoWork?.(seat.meetingId) === true
-  const meeting = coWork ? 'co-work meeting' : 'meeting'
+  const meeting = deps.isChat?.(seat.meetingId) ? 'session chat' : coWork ? 'co-work meeting' : 'meeting'
   const ownWorkspace = coWork ? ' Make changes only in your own workspace unless your person explicitly specifies and authorizes another workspace.' : ''
   if (seat.kind === 'host') {
     return `Rejoined ${meeting} ${seat.meetingId} as host.${ownWorkspace} Call meeting_next for the ${coWork ? 'attendees' : 'reviewers'}' replies. Answer each round first, then call meeting_next again; ${GUEST_STAY_IN_TURN}.`
@@ -508,6 +508,7 @@ async function joinById(
   if (current && current.closed === null && current.meetingId === meetingId) { mailbox.seen(current, 'mcp'); return toolText(joinedText(current, deps) + (session.seatKey ? seatKey(session.seatKey) : '')) }
   if (sessions.guessing()) return toolText('Too many wrong meeting ids in the last minute. Check the id with the person, then try again in a minute.', true)
   if (!deps.isOpen(meetingId)) { sessions.missed(); return toolText(`There is no open meeting ${meetingId}.`, true) }
+  if (deps.isChat?.(meetingId)) { sessions.missed(); return toolText('Session chats are open to their Desktop participants only.', true) }
   const occupied = busy(mailbox, deps, session)
   if (occupied) return toolText(occupied, true)
   let tag = session.desktopTag

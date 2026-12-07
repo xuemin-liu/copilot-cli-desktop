@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { JSX } from 'react'
+import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
@@ -11,7 +11,7 @@ import { keepGoingAvailable } from '../keep-going-format.js'
 import type { KeepGoingView } from '../../main/keep-going.js'
 import type { ScheduleView } from '../../main/workflow-schedules.js'
 
-export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null }: {
+export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onChooseFolder, onDismissError, desktopControl, keepGoing, desktopSendAvailability, schedules = [], scheduleError = null, chatControl }: {
   tab: DesktopSessionTab
   scheduleError?: string | null
   keepGoing?: KeepGoingView | undefined
@@ -19,6 +19,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
   schedules?: readonly ScheduleView[]
   desktopControl?: { allowed: boolean; ready: boolean; view: DesktopControlTabView | undefined }
   error: string | null
+  chatControl?: ReactNode
   onReturn: () => void
   onRestart: () => void
   onShowLog: () => void
@@ -37,6 +38,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setBrowserError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} />}
+      {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
         aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}

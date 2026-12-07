@@ -223,6 +223,7 @@ import { sessionTaskBlocker, sessionTaskDecision, taskPasteSequence, type Sessio
 import type { ToolPromptInsert, ToolPromptResult } from '../renderer/tool-window-state.js'
 import { TrustScreenTracker, isPrWorkflowSkillName, skillInsertDecision, type PrWorkflowSkillName, type SkillInsertDecision, type SkillInsertOptions } from './bundled-skills.js'
 import { MeetingError, MeetingHub, joinRequest, MAX_MEETING_PARTICIPANTS, MEETING_ID_PATTERN, MEETING_STATE_FILE, realMeetingTimers, type MeetingDelivery, type MeetingView } from './meeting.js'
+import { MAX_SESSION_CHAT_POST_CHARS } from './session-chat-types.js'
 import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, matchesDeliveryPull, readDeliveryTarget, type DeliveryGrant, type DeliveryTarget } from './deliver-pr.js'
 import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
@@ -295,7 +296,7 @@ import {
   type TabsState,
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
-import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, WorkspaceProfile } from './types.js'
+import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, TempReviewerGroupView, WorkspaceProfile } from './types.js'
 import { DesktopUpdateController, type DesktopUpdateState, type UpdateAdapter } from './update-controller.js'
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
@@ -2011,7 +2012,11 @@ function navigableSessionIds(): ReadonlySet<string> {
   return new Set(tabsState.tabs.filter(tab => !sessionWindows.has(tab.id) && !tab.tempReviewer).map(tab => tab.id))
 }
 
-function snapshot(windowSessionId?: string): DesktopState {
+function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
+  return { tabs: state.tabs.map(tab => ({ ...tab })), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
+}
+
+function snapshot(windowSessionId?: string, windowData = sessionWindowData()): DesktopState {
   const navigable = navigableSessionIds()
   const tasks = workflowViews()
   const schedules = scheduleViewsNow()
@@ -2025,11 +2030,10 @@ function snapshot(windowSessionId?: string): DesktopState {
     poppedOutTabIds: [...sessionWindows.keys()],
     ...(windowSessionId ? { windowSessionId } : {}),
     profiles: state.profiles.map((profile) => ({ ...profile, tabs: profile.tabs.map((tab) => ({ ...tab })) })),
-    tabs: state.tabs.map((tab) => ({ ...tab })),
+    ...sessionWindowChatState(windowSessionId ?? mainChatOwnerTabId(), windowData),
     recentLogs: [...state.recentLogs],
     newSessionPrivateOverrides: desktopConfig.browserOverrides === 'private',
     meetings: meetingViews(),
-    tempReviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()],
     tieredReviews: tieredReviews.views(),
     tieredReviewDefault: desktopConfig.tieredReview,
     workflowTasks: tasks,
@@ -2080,8 +2084,10 @@ function broadcastState(): void {
   const { main } = visibleSessionTabs(tabsState)
   if (main && !main.tempReviewer && !main.reviewer && !sessionWindows.has(main.id)) lastDockedToolSession.set(main.workspaceProfileId, main.id)
   projectToolService?.refreshConnections()
-  const shared=snapshot()
-  if(workflowAttentionReady)workflowNotifications.update(attentionItems(shared),desktopConfig.notifications)
+  const windowData = sessionWindowData()
+  const shared=snapshot(undefined, windowData)
+  // Desktop notifications include background seats hosted in any window.
+  if (workflowAttentionReady) workflowNotifications.update(attentionItems({ ...shared, tabs: windowData.tabs }), desktopConfig.notifications)
   const window = mainWindow
   if (window && !window.isDestroyed() && isLauncherShellUrl(window.webContents.getURL(), shellUrl())) {
     window.webContents.send('desktop:state-changed', shared)
@@ -2089,7 +2095,7 @@ function broadcastState(): void {
   for (const [tabId, popout] of sessionWindows) {
     if (!popout.isDestroyed() && isLauncherShellUrl(popout.webContents.getURL(), shellUrl())) {
       popout.setTitle(`${state.tabs.find(tab => tab.id === tabId)?.title ?? 'Session'} — Copilot CLI Desktop`)
-      popout.webContents.send('desktop:state-changed', {...shared,windowSessionId:tabId})
+      popout.webContents.send('desktop:state-changed', { ...shared, windowSessionId: tabId, ...sessionWindowChatState(tabId, windowData) })
     }
   }
   notifyToolWindows()
@@ -2103,6 +2109,22 @@ function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefin
 // state update. Ignore stale input/resize messages from the previous terminal.
 function ownsSessionTerminal(event: IpcMainInvokeEvent, tabId: string): boolean {
   return (sessionWindows.get(tabId) ?? mainWindow)?.webContents === event.sender
+}
+
+function mainChatOwnerTabId(): string | undefined {
+  const { main } = visibleSessionTabs(tabsState, null, desktopConfig.activeProfileId)
+  return main && !sessionWindows.has(main.id) ? main.id : undefined
+}
+
+function sessionWindowChatState(ownerTabId: string | undefined, { tabs, reviewerGroups }: ReturnType<typeof sessionWindowData>) {
+  const otherChatGroups = new Set(reviewerGroups
+    .filter(group => group.sessionChat && group.hostTabId !== ownerTabId)
+    .map(group => group.id))
+  return {
+    tabs: tabs.filter(tab => !tab.tempReviewer || !otherChatGroups.has(tab.tempReviewer.groupId)),
+    tempReviewerGroups: reviewerGroups.filter(group => !otherChatGroups.has(group.id)),
+    sessionChats: ownerTabId === undefined ? [] : meetingHub.chatViews(ownerTabId),
+  }
 }
 
 /** The shell's own pop-out windows load only its page and grant nothing. */
@@ -3026,6 +3048,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
       endDesktopSends(id, 'changed')
       endAutomatic(id,false);endMeetingJournal(id,false)
       sessionLastOutputAt.delete(id)
+      meetingHub.closeChatsForOwner(id)
       meetingHub.leave(id)
       meetingOutbox.forget(id)
       onMeetingCopilotSeatSwitched(id)
@@ -5323,16 +5346,17 @@ const meetingOutbox = new MeetingOutbox({
     const session=managedTabs.get(tabId)?.session,sessionId=tab.lastSessionId
     if(!session)return {result:'busy',message:'The session is unavailable.'}
     const journal=deliveryJournal
+    const chatDeliveryCurrent = (): boolean => !meetingHub.isChat(delivery.meetingId) || !meetingHub.superseded(tabId, delivery)
     try{
       const item=journalMeetingDelivery(journal,sessionId,delivery,broadcastState)
       if(!item||item.state!=='queued')return {result:'busy',message:'Inspect the meeting handoff in Handoffs.'}
       return sendSessionTask(tabId,delivery.text,false,{
         maximumChars:MAX_MEETING_POST_CHARS+MAX_MEETING_REPLY_CHARS*MAX_MEETING_PARTICIPANTS,
         beforePaste:()=>{
-          if(!meetingPromptShown(tabId)||!journal.begin(item.id,()=>!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingPromptShown(tabId)))return false
+          if(!meetingPromptShown(tabId)||!journal.begin(item.id,()=>!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingPromptShown(tabId)&&chatDeliveryCurrent()))return false
           meetingJournalTurns.set(tabId,{id:item.id,session,sessionId,meetingId:delivery.meetingId,deliveryId:delivery.id,stopping:false});return true
         },
-        beforeEnter:()=>session.sessionBindingReady&&!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingJournalTurns.get(tabId)?.stopping===false&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===sessionId,
+        beforeEnter:()=>session.sessionBindingReady&&!shuttingDown()&&!workflowsPaused(tab.workspaceProfileId)&&meetingJournalTurns.get(tabId)?.stopping===false&&tabsState.tabs.find(t=>t.id===tabId)?.lastSessionId===sessionId&&chatDeliveryCurrent(),
         aborted:()=>{
           if(meetingJournalTurns.get(tabId)?.id!==item.id)return
           clearTimeout(meetingPromptChecks.get(tabId)); meetingPromptChecks.delete(tabId)
@@ -5511,15 +5535,19 @@ const guestDeps: GuestDeps = {
   ready: () => guestsReady,
   isOpen: (id) => meetingHub.isOpen(id),
   isCoWork: (id) => meetingHub.isCoWork(id),
+  isChat: (id) => meetingHub.isChat(id),
   join: (seat) => {
     if (meetingReviewerPlacesUsed(seat.meetingId) > MAX_MEETING_PARTICIPANTS) {
       return `Meeting ${seat.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`
     }
     // A hidden reviewer that takes the place of an earlier launch of its seat starts with the next round.
-    const replacement = meetingReviewers.seatByGuest(seat.id)?.seat.replacement === true
+    const managed = meetingReviewers.seatByGuest(seat.id)
+    const replacement = managed?.seat.replacement === true
     const taggedTabId = seat.desktopTag ? meetingTabTags.get(seat.desktopTag) : undefined
     const folder = meetingHub.isCoWork(seat.meetingId) && taggedTabId ? coWorkTabFolder(taggedTabId) : null
-    try { meetingHub.join({ tabId: seat.id, title: `${seat.name} (guest)`, folder }, seat.meetingId, { role: seat.role, ...(replacement ? { nextRound: true } : {}) }) }
+    const chatSeat = managed?.group.meetingId === seat.meetingId && managed.group.chat === true
+    const title = chatSeat ? managed.seat.label : `${seat.name} (guest)`
+    try { meetingHub.join({ tabId: seat.id, title, folder }, seat.meetingId, { role: seat.role, ...(replacement ? { nextRound: true } : {}), ...(chatSeat ? { chatSeat: true } : {}) }) }
     catch (error) { if (error instanceof MeetingError) return error.message; throw error }
     onMeetingReviewerJoined(seat.id)
     return null
@@ -7090,7 +7118,9 @@ function settleMeetingReviewerGate(group: MeetingReviewerGroup): void {
   if (group.stage !== 'starting' || !meetingReviewers.settled(group)) return
   group.stage = 'active'
   if (meetingReviewers.joinedCount(group) === 0) {
-    group.notice = `No hidden reviewer joined meeting ${group.meetingId}. Retry a seat here, or have an agent join with "join meeting ${group.meetingId}".`
+    group.notice = group.chat
+      ? 'No background session joined the chat. Retry a session or stop the chat.'
+      : `No hidden reviewer joined meeting ${group.meetingId}. Retry a seat here, or have an agent join with "join meeting ${group.meetingId}".`
   }
   meetingHub.release(group.meetingId)
   broadcastState()
@@ -7311,10 +7341,10 @@ function onMeetingReviewerExit(tabId: string, status: 'completed' | 'crashed'): 
   })
 }
 
-async function askMeetingReviewerConsent(meetingId: string, ask: boolean, detail: string, stillWanted: () => boolean): Promise<boolean> {
+async function askMeetingReviewerConsent(group: MeetingReviewerGroup, detail: string, stillWanted: () => boolean): Promise<boolean> {
   // Turned off in Settings when the run was made: reviewers of the person's own project start without the question,
   // and without waiting behind another question still open.
-  if (!ask) return stillWanted()
+  if (!group.ask) return stillWanted()
   const previous = tempReviewerConsentChain
   let release!: () => void
   tempReviewerConsentChain = new Promise<void>((resolveGate) => { release = resolveGate })
@@ -7322,17 +7352,17 @@ async function askMeetingReviewerConsent(meetingId: string, ask: boolean, detail
   try {
     // It may have waited behind another question: a run whose meeting closed meanwhile asks nothing.
     if (!stillWanted()) return false
-    const owner = mainWindow
+    const owner = (group.chat && group.hostTabId ? sessionWindows.get(group.hostTabId) : undefined) ?? mainWindow
     if (!owner || owner.isDestroyed()) return false
     if (!owner.isVisible()) owner.show()
     owner.focus()
     if (!owner.isFocused()) owner.flashFrame(true)
     const { response } = await dialog.showMessageBox(owner, {
       type: 'question',
-      title: 'Hidden meeting reviewers',
-      message: `Start hidden reviewer sessions for meeting ${meetingId}?`,
+      title: group.chat ? 'Session chat' : 'Hidden meeting reviewers',
+      message: group.chat ? 'Start background sessions for this chat?' : `Start hidden reviewer sessions for meeting ${group.meetingId}?`,
       detail,
-      buttons: ['Cancel', 'Start reviewers'],
+      buttons: ['Cancel', group.chat ? 'Start chat' : 'Start reviewers'],
       // It can appear while the person is pressing Enter somewhere else.
       defaultId: 0,
       cancelId: 0,
@@ -7387,9 +7417,17 @@ function meetingReviewerPlacesUsed(meetingId: string): number {
  */
 async function startMeetingReviewers(options: { meetingId: string; desktopTag: string | null; folder: string | null; hasChanges: boolean; hostTabId?: string }): Promise<string> {
   const { meetingId } = options
+  const chat = meetingHub.isChat(meetingId)
   if (meetingHub.isCoWork(meetingId)) return 'Invite co-work attendees manually.'
   if (!meetingHub.hold(meetingId)) return 'Hidden reviewers were not started: the meeting already has reviewers.'
-  const refuse = (reason: string): string => { meetingHub.release(meetingId); return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".` }
+  const refuse = (reason: string): string => {
+    if (chat) {
+      meetingHub.closeChat(meetingId, reason)
+      return reason
+    }
+    meetingHub.release(meetingId)
+    return `Hidden reviewers were not started: ${reason} Add reviewers by telling an agent "join meeting ${meetingId}".`
+  }
   const resolved = options.hostTabId !== undefined
     ? resolveMeetingHostTab(options.hostTabId)
     : await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder ?? undefined).catch((error) => ({ ok: false as const, message: String(error) }))
@@ -7412,7 +7450,7 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
   if (meetingReviewerPlacesUsed(meetingId) + reviewers.length > MAX_MEETING_PARTICIPANTS) return refuse(`a meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
   let group: MeetingReviewerGroup
   try {
-    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: resolved.checkoutFolder, reviewers, allowAll, ask: desktopConfig.reviewerStartPrompt })
+    group = meetingReviewers.create({ meetingId, hostTabId: resolved.hostTab?.id ?? null, profileId: profile.id, projectPath: resolved.checkoutFolder, reviewers, allowAll, ask: desktopConfig.reviewerStartPrompt, chat })
   } catch (error) {
     if (error instanceof MeetingReviewerError) return refuse(error.message)
     meetingHub.release(meetingId)
@@ -7420,7 +7458,9 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
   }
   broadcastState()
   void runMeetingReviewers(group, profile, options.hasChanges).catch((error) => {
-    const seats = meetingReviewers.end(group.id, 'stopped', `Hidden reviewers could not be started: ${error instanceof Error ? error.message : String(error)}`)
+    const reason = error instanceof Error ? error.message : String(error)
+    if (chat) { meetingHub.closeChat(meetingId, `Background sessions could not start. ${reason}`); return }
+    const seats = meetingReviewers.end(group.id, 'stopped', `Hidden reviewers could not be started: ${reason}`)
     revokeMeetingReviewerSeats(seats, 'This reviewer was not started.')
     meetingHub.release(meetingId)
     void teardownMeetingReviewerSeats(seats, 'This reviewer was not started.')
@@ -7435,9 +7475,10 @@ async function runMeetingReviewers(group: MeetingReviewerGroup, profile: Workspa
   group.projectPath = pinned.project
   group.commit = pinned.commit
   const reviewers = [...group.seats.values()]
-  const approved = await askMeetingReviewerConsent(group.meetingId, group.ask, meetingReviewerConsentDetail({ reviewers, allowAll: group.allowAll, allowAllFlags: MEETING_ALLOW_ALL_FLAGS, commit: group.commit, projectPath: group.projectPath, hasChanges }), () => !over())
+  const approved = await askMeetingReviewerConsent(group, meetingReviewerConsentDetail({ reviewers, allowAll: group.allowAll, allowAllFlags: MEETING_ALLOW_ALL_FLAGS, commit: group.commit, projectPath: group.projectPath, hasChanges, chat: group.chat === true }), () => !over())
   if (over()) return
   if (!approved) {
+    if (group.chat) { meetingHub.closeChat(group.meetingId, 'You declined to start the background sessions.'); return }
     meetingReviewers.end(group.id, 'stopped', `You declined hidden reviewers for meeting ${group.meetingId}. Reviewers can still join with "join meeting ${group.meetingId}".`)
     meetingHub.release(group.meetingId)
     broadcastState()
@@ -7532,8 +7573,8 @@ async function launchMeetingReviewerSeatNow(
     seat.guestSeatId = guest.id
     await mkdir(guestSeatFolder(guestRoot(), guest.id), { recursive: true })
     const briefPath = join(area.helper, MEETING_REVIEWER_BRIEF_FILE)
-    await writeFile(briefPath, meetingReviewerBrief({ name: guest.name, meetingId: group.meetingId, token, checkout: area.checkout, commit: group.commit, serverName: GUEST_MCP_SERVER_NAME }), { encoding: 'utf8', mode: 0o600 })
-    const prompt = meetingReviewerPromptLine(group.meetingId, briefPath)
+    await writeFile(briefPath, meetingReviewerBrief({ name: guest.name, meetingId: group.meetingId, token, checkout: area.checkout, commit: group.commit, serverName: GUEST_MCP_SERVER_NAME, chat: group.chat === true }), { encoding: 'utf8', mode: 0o600 })
+    const prompt = meetingReviewerPromptLine(group.meetingId, briefPath, group.chat === true)
 
     // The mode the person allowed for this run, not the setting as it is now.
     const allowAll = group.allowAll
@@ -7785,7 +7826,7 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
         throw new Error('Its tab changed to another conversation before it joined. Retry starts a new session, or Dismiss.')
       }
       if (tab.lastSessionId && sameSessionRecipient(tabId, session, tab.lastSessionId) && meetingPromptSettled(tabId)) {
-        const text = meetingCopilotPrimer({ meetingId: group.meetingId, checkout: area.checkout, commit: group.commit })
+        const text = meetingCopilotPrimer({ meetingId: group.meetingId, checkout: area.checkout, commit: group.commit, chat: group.chat === true })
         const promptsBefore = reader.desktopPromptCount
         const sessionId = tab.lastSessionId
         // The ids the tab and the terminal hold are cached: a conversation chosen in the CLI a moment ago may not have
@@ -7821,7 +7862,7 @@ async function joinMeetingCopilotSeat(group: MeetingReviewerGroup, seat: Meeting
     await new Promise((resolveWait) => setTimeout(resolveWait, 250))
   }
   try {
-    meetingHub.join(meetingParty(tabId), group.meetingId, { role: null, ...(seat.replacement ? { nextRound: true } : {}) })
+    meetingHub.join({ ...meetingParty(tabId), ...(group.chat ? { title: seat.label } : {}) }, group.meetingId, { role: null, ...(seat.replacement ? { nextRound: true } : {}), ...(group.chat ? { chatSeat: true } : {}) })
   } catch (error) {
     if (error instanceof MeetingError) throw new Error(`It could not join: ${error.message}`)
     throw error
@@ -7842,30 +7883,35 @@ async function discardMeetingReviewerArea(area: ReviewerArea, launchId: string):
 }
 
 /** The ReviewerBar's buttons, for a meeting's run. */
-async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknown, payload: unknown): Promise<DesktopState> {
+async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknown, payload: unknown, windowSessionId?: string): Promise<DesktopState> {
   if (action === 'dismiss-ended') {
     meetingReviewers.forgetEnded(group.id)
     broadcastState()
-    return snapshot()
+    return snapshot(windowSessionId)
   }
   if (action === 'stop') {
+    if (group.chat) {
+      meetingHub.closeChat(group.meetingId, 'You stopped the chat.')
+      return snapshot(windowSessionId)
+    }
     const seats = meetingReviewers.end(group.id, 'stopped', 'Stopped by you. The meeting goes on without hidden reviewers.')
     // All of them leave the meeting before the held round is released for whoever else is there.
     revokeMeetingReviewerSeats(seats, 'The person stopped the hidden reviewers.')
     meetingHub.release(group.meetingId)
     await teardownMeetingReviewerSeats(seats, 'The person stopped the hidden reviewers.')
-    return snapshot()
+    return snapshot(windowSessionId)
   }
   if (typeof payload !== 'string') throw new Error('Invalid reviewer seat')
   if (action === 'dismiss') {
     const removed = meetingReviewers.dismiss(group.id, payload)
     if (group.stage === 'ended') {
-      meetingHub.release(group.meetingId)
+      if (group.chat) meetingHub.closeChat(group.meetingId, 'You dismissed all background sessions.')
+      else meetingHub.release(group.meetingId)
     }
     await releaseMeetingReviewerSeat(removed, 'The person removed this reviewer.')
     settleMeetingReviewerGate(group)
     broadcastState()
-    return snapshot()
+    return snapshot(windowSessionId)
   }
   if (action === 'retry') {
     const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
@@ -7882,7 +7928,7 @@ async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknow
     broadcastState()
     await releaseMeetingReviewerSeat(previous, 'This reviewer was started again.')
     // The run may have ended meanwhile (the meeting closed): then there is nothing to start.
-    if (group.stage === 'ended' || group.seats.get(payload) !== next || next.lifecycle !== 'starting') { broadcastState(); return snapshot() }
+    if (group.stage === 'ended' || group.seats.get(payload) !== next || next.lifecycle !== 'starting') { broadcastState(); return snapshot(windowSessionId) }
     try {
       await launchMeetingReviewerSeat(group, next, profile)
     } catch (error) {
@@ -7893,7 +7939,7 @@ async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknow
       broadcastState()
       throw error
     }
-    return snapshot()
+    return snapshot(windowSessionId)
   }
   throw new Error('Invalid temporary reviewer action')
 }
@@ -8399,7 +8445,7 @@ function meetingViews(): MeetingView[] {
     return tabId && tabsState.tabs.some((tab) => tab.id === tabId) ? tabId : null
   }
   const blocked = stalledMeetingDeliveries()
-  return meetingHub.views().map((meeting) => {
+  return meetingHub.views().filter(meeting => !meetingHub.isChat(meeting.id)).map((meeting) => {
     const hostGuest = contactOf(meeting.hostTabId)
     const hostDesktopTabId = tabOfSeat(meeting.hostTabId)
     const failed = meetingHub.failedTurns(meeting.id).map(({ tabId, error, since }) => ({ tabId, meetingId: meeting.id, since, reason: `It got the message, but its model failed each time: ${error} Try /model, then ask it yourself.` }))
@@ -9086,6 +9132,7 @@ function onMeetingIdle(tabId: string): void {
 }
 
 function forgetMeetingSession(tabId: string): void {
+  meetingHub.closeChatsForOwner(tabId)
   endDesktopSends(tabId, 'closed')
   deliveryGrants.delete(tabId)
   followUpConfirmations.clear(tabId)
@@ -9461,6 +9508,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       if (!sideCli) configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
       const inlineCodex = await supportsCodexInline(resolution)
       stopRequested = true
+      meetingHub.closeChatsForOwner(tabId)
       cancelHeldInput(tabId)
       if (managed) await managed.session.stop()
       retireAndCleanupQuotaSpawn(tabId, true)
@@ -9667,6 +9715,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
     await desktopControl?.unregister(tabId, 'Turned off: the session restarted.')
 
     stopRequested=true
+    meetingHub.closeChatsForOwner(tabId)
     cancelHeldInput(tabId)
     if (managed) await managed.session.stop()
     // Read the freshest known session id directly off the old session
@@ -11401,6 +11450,7 @@ function scheduleAutomaticUpdateCheck(delayMs = 15_000): void {
 }
 
 async function stopAllSessions(): Promise<void> {
+  meetingHub.closeChatsForShutdown()
   // Route every stop through the same per-tab queue restart/close use, so
   // this can't snapshot managedTabs out from under an in-flight restart —
   // stopping the old process it's about to replace while missing the
@@ -12224,7 +12274,10 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
   assertTrustedIpcSender(event)
   if (typeof groupId !== 'string' || !isValidSessionId(groupId)) throw new Error('Unknown temporary review group')
   const meetingGroup = meetingReviewers.group(groupId)
-  if (meetingGroup) return meetingReviewerAction(meetingGroup, action, payload)
+  if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
+    throw new Error('Chat controls belong to the host session window.')
+  }
+  if (meetingGroup) return meetingReviewerAction(meetingGroup, action, payload, meetingGroup.chat ? sessionWindowId(event.sender) : undefined)
   const group = tempReviewers.group(groupId)
   if (!group) throw new Error('This temporary review group is no longer listed')
   if (action === 'dismiss-ended') {
@@ -12434,10 +12487,53 @@ ipcMain.handle('desktop:automation-pause',async(event,paused:unknown,projectId:u
   if(request!==automaticPauseRequest)throw new Error('Pause changed while resuming; try again')
   await controller.setPaused(paused,project);broadcastState()
 })
+function canControlSessionChat(event: IpcMainInvokeEvent, tabId: string): boolean {
+  return ownsSessionTerminal(event, tabId) && (event.sender !== mainWindow?.webContents || mainChatOwnerTabId() === tabId)
+}
+
+ipcMain.handle('desktop:session-chat-action', async (event, tabId: unknown, request: unknown): Promise<void> => {
+  assertTrustedIpcSender(event)
+  if (!isSessionTabId(tabId) || !canControlSessionChat(event, tabId)) {
+    throw new Error('Select the host session to control this chat.')
+  }
+  if (!request || typeof request !== 'object') throw new Error('Invalid chat action.')
+  const action = request as Record<string, unknown>
+  if (action.type === 'start' || action.type === 'send') {
+    if (typeof action.text !== 'string' || action.text.length > MAX_SESSION_CHAT_POST_CHARS) throw new Error('Invalid chat message.')
+    if (action.type === 'start') {
+      const host = resolveMeetingHostTab(tabId)
+      if (shuttingDown() || !host.ok || !host.hostTab || !managedTabs.has(tabId) ||
+        (host.hostTab.status !== 'running' && host.hostTab.status !== 'approval-needed')) {
+        throw new Error('Start a local project session before opening a chat.')
+      }
+      const id = meetingHub.startChat(meetingParty(tabId), action.text)
+      void startMeetingReviewers({ meetingId: id, desktopTag: null, folder: null, hasChanges: false, hostTabId: tabId })
+        .catch((error: unknown) => meetingHub.closeChat(id, error instanceof Error ? error.message : String(error)))
+      return
+    }
+  }
+  const { chatId } = action
+  if (typeof chatId !== 'string' || !MEETING_ID_PATTERN.test(chatId)) throw new Error('Invalid chat.')
+  if (action.type === 'send' && typeof action.text === 'string' && typeof action.round === 'number' && Number.isSafeInteger(action.round)) {
+    meetingHub.sendChat(tabId, chatId, action.round, action.text)
+  } else if (action.type === 'stop') {
+    meetingHub.stopChat(tabId, chatId)
+  } else if (action.type === 'transcript' && meetingHub.chatViews(tabId).some(chat => chat.id === chatId)) {
+    const folder = meetingHub.folderOf(chatId)
+    if (!folder) throw new Error('The chat transcript is unavailable.')
+    await meetingWrites.get(chatId)
+    const error = await shell.openPath(join(folder, 'transcript.md'))
+    if (error) throw new Error(error)
+  } else {
+    throw new Error('Invalid chat action.')
+  }
+})
+
 /** The person's controls for a meeting: stop it, let a paused one go on, add a session, open its transcript. */
 ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, action: unknown, tabId: unknown, role: unknown): Promise<void> => {
   assertTrustedIpcSender(event)
   if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
+  if (meetingHub.isChat(meetingId)) throw new Error('Use the Chat dialog to control this session chat.')
   if (action === 'stop') meetingHub.stop(meetingId)
   else if (action === 'resume') meetingHub.resume(meetingId)
   else if (action === 'remove') {
@@ -12489,6 +12585,7 @@ ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, actio
 ipcMain.handle('desktop:meeting-invite', async (event, meetingId: unknown, name: unknown, role: unknown, short: unknown): Promise<string> => {
   assertTrustedIpcSender(event)
   if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
+  if (meetingHub.isChat(meetingId)) throw new Error('Session chats are open to their Desktop participants only.')
   if (typeof name !== 'string' || name.length > 200) throw new Error('Invalid name')
   if (role !== undefined && role !== null && (typeof role !== 'string' || role.length > 200)) throw new Error('Invalid role')
   if (short !== undefined && typeof short !== 'boolean') throw new Error('Invalid invitation kind')
