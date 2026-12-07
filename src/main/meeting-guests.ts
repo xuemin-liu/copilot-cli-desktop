@@ -869,6 +869,7 @@ export interface GuestDeps {
   ready(): boolean
   isOpen(meetingId: string): boolean
   isCoWork?(meetingId: string): boolean
+  isChat?(meetingId: string): boolean
   /** Joins the seat to its meeting; an error message when it cannot. */
   join(seat: GuestSeat): string | null
   /** Called when a seat's Desktop tab tag changes (such as on invitation bind or restart recovery). */
@@ -1011,7 +1012,8 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       if (!name) return { ok: false, message: `The name takes one of: ${GUEST_MATERIAL.join(', ')}.` }
       const round = Number(fields.round ?? 1)
       const offset = Number(fields.offset ?? 0)
-      if (!Number.isInteger(round) || round < 1 || round > 1000 || !Number.isInteger(offset) || offset < 0) return { ok: false, message: 'The round and offset take whole numbers.' }
+      const roundLimit = deps.isChat?.(seat.meetingId) ? Number.MAX_SAFE_INTEGER : 1000
+      if (!Number.isSafeInteger(round) || round < 1 || round > roundLimit || !Number.isInteger(offset) || offset < 0) return { ok: false, message: 'The round and offset take whole numbers.' }
       // The changes are someone's uncommitted work. A seat taken with only the meeting's id reads them once the person
       // has said so; the post, the replies and the transcript are what the meeting is for. Looking at them answers within a
       // client's limit: what is not ready by then is asked for again.

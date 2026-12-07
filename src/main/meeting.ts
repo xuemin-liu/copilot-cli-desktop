@@ -27,6 +27,7 @@ import type { GuestContact } from './meeting-contact.js'
 import { MAX_MEETING_MAX_ROUNDS } from './meeting-settings.js'
 import { minorDeferralActive } from './review-deferral.js'
 import type { MeetingUsage } from './meeting-turns.js'
+import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatMessage, type SessionChatView } from './session-chat-types.js'
 
 /**
  * Review meetings between sessions (docs/session-meeting-plan.md). One host session owns the material; participants review
@@ -54,6 +55,8 @@ export const MEETING_STATE_FILE = 'meeting.json'
 const MAX_TRANSCRIPT_CHARS = 4 * 1024 * 1024
 /** A closed meeting stays listed (for its transcript) this long. */
 const CLOSED_MEETING_LINGER_MS = 30 * 60_000
+const MAX_CHAT_HISTORY_CHARS = 256 * 1024
+const MAX_CHAT_HISTORY_MESSAGES = 100
 
 /**
  * - `waiting`: open, nobody has joined (or everyone left); the opening post waits for the first participant.
@@ -188,6 +191,7 @@ type HeldPost = { kind: 'round' | 'propose-close'; text: string; changes: string
 interface Meeting {
   id: string
   coWork: boolean
+  chat: ChatState | null
   folder: string
   topic: string
   host: Party
@@ -250,6 +254,14 @@ interface Meeting {
   skipping: Set<string>
 }
 
+interface ChatState {
+  ownerTabId: string
+  messages: SessionChatMessage[]
+  nextMessageId: number
+  historyChars: number
+  closeReason: string | null
+}
+
 interface FailedTurn { round: number; kind: MeetingDeliveryKind; tries: number; exhausted: boolean; error: string; since: number }
 
 export interface StartMeeting { topic: string; post: string; changes: string | null; coWork?: boolean }
@@ -259,6 +271,8 @@ export interface JoinOptions {
   usage?: MeetingUsage | null
   /** It takes no part in a round that is under way: its first message is the next round. For a seat that replaces another. */
   nextRound?: boolean
+  /** Only the Desktop-managed seats are admitted to a session chat. */
+  chatSeat?: true
 }
 
 /** A session as `restore` needs it: the tab now holding a saved Copilot session. A null folder keeps the saved one. */
@@ -333,6 +347,94 @@ export class MeetingHub {
     return this.meetings.get(id)?.coWork === true
   }
 
+  isChat(id: string): boolean {
+    return this.meetings.get(id)?.chat != null
+  }
+
+  chatViews(ownerTabId?: string): SessionChatView[] {
+    this.forgetOldMeetings()
+    return [...this.meetings.values()].flatMap(meeting => {
+      const { chat } = meeting
+      if (!chat || (ownerTabId !== undefined && chat.ownerTabId !== ownerTabId)) return []
+      let stage: SessionChatView['stage'] = 'waiting'
+      if (meeting.stage === 'closed') stage = 'closed'
+      else if (meeting.gathering) stage = 'starting'
+      else if (meeting.stage === 'reviewing') stage = meeting.discussing ? 'discussing' : 'answering'
+      else if (meeting.stage === 'host' && meeting.participants.size > 0) stage = 'ready'
+      return [{
+        id: meeting.id,
+        ownerTabId: chat.ownerTabId,
+        round: meeting.round,
+        stage,
+        messages: [...chat.messages],
+        earlierMessages: chat.messages[0]?.id !== 1,
+        closeReason: chat.closeReason,
+      }]
+    })
+  }
+
+  startChat(owner: MeetingParty & { tabId: string }, text: string): string {
+    const post = this.chatPost(text)
+    const host = { ...owner, tabId: `chat:${owner.tabId}` }
+    if (this.meetingOf(host.tabId)) throw new MeetingError('A chat is already open for this session.')
+    for (const meeting of this.meetings.values()) {
+      if (meeting.chat?.ownerTabId === owner.tabId && meeting.stage === 'closed') this.meetings.delete(meeting.id)
+    }
+    const chat: ChatState = { ownerTabId: owner.tabId, messages: [], nextMessageId: 1, historyChars: 0, closeReason: null }
+    return this.startMeeting(host, { topic: 'Session chat', post, changes: null }, null, chat).id
+  }
+
+  sendChat(ownerTabId: string, id: string, round: number, text: string): void {
+    const meeting = this.ownedChat(ownerTabId, id)
+    if (meeting.stage !== 'host' || meeting.round !== round || meeting.participants.size === 0) {
+      throw new MeetingError('Wait for the current chat question to finish and for a session to be available.')
+    }
+    this.nextRound(meeting, 'round', this.chatPost(text), null)
+  }
+
+  stopChat(ownerTabId: string, id: string): void {
+    this.close(this.ownedChat(ownerTabId, id), 'stopped')
+  }
+
+  closeChat(id: string, reason: string): void {
+    const meeting = this.meetings.get(id)
+    if (!meeting?.chat || meeting.stage === 'closed') return
+    meeting.chat.closeReason = reason
+    this.close(meeting, 'stopped')
+  }
+
+  closeChatsForOwner(tabId: string): void {
+    for (const meeting of this.meetings.values()) {
+      if (meeting.chat?.ownerTabId === tabId && meeting.stage !== 'closed') this.close(meeting, 'host-left')
+    }
+  }
+
+  closeChatsForShutdown(): void {
+    for (const meeting of this.meetings.values()) {
+      if (meeting.chat && meeting.stage !== 'closed') this.closeChat(meeting.id, 'Desktop closed the chat.')
+    }
+  }
+
+  private ownedChat(ownerTabId: string, id: string): Meeting {
+    const meeting = this.meetings.get(id)
+    if (meeting?.chat?.ownerTabId !== ownerTabId || meeting.stage === 'closed') throw new MeetingError('This chat is no longer open for this session.')
+    return meeting
+  }
+
+  private chatPost(text: string): string {
+    const post = text.trim()
+    if (!post || post.length > MAX_SESSION_CHAT_POST_CHARS) throw new MeetingError(`Enter a chat message of 1 to ${MAX_SESSION_CHAT_POST_CHARS} characters.`)
+    return post
+  }
+
+  private addChatMessage(chat: ChatState, kind: SessionChatMessage['kind'], author: string, text: string): void {
+    chat.messages.push({ id: chat.nextMessageId++, kind, author, text })
+    chat.historyChars += text.length
+    while (chat.historyChars > MAX_CHAT_HISTORY_CHARS || chat.messages.length > MAX_CHAT_HISTORY_MESSAGES) {
+      chat.historyChars -= chat.messages.shift()!.text.length
+    }
+  }
+
   /** Updates a co-work host's or attendee's recorded workspace folder when its Desktop tab binds or changes. */
   setPartyFolder(tabId: string, folder: string | null): void {
     for (const meeting of this.meetings.values()) {
@@ -356,7 +458,7 @@ export class MeetingHub {
   /** The exact proposal that received a positive vote in this host's meeting. */
   agreedPost(id: string, hostTabId: string): string | null {
     const meeting = this.meetings.get(id)
-    return meeting?.host.tabId === hostTabId && !meeting.coWork && meeting.outcome === 'agreed' ? meeting.post : null
+    return meeting?.host.tabId === hostTabId && !meeting.coWork && !meeting.chat && meeting.outcome === 'agreed' ? meeting.post : null
   }
 
   views(): MeetingView[] {
@@ -393,11 +495,16 @@ export class MeetingHub {
   }
 
   start(host: MeetingParty & { tabId: string }, request: StartMeeting, usage: MeetingUsage | null = null): MeetingView {
+    return this.startMeeting(host, request, usage, null)
+  }
+
+  private startMeeting(host: MeetingParty & { tabId: string }, request: StartMeeting, usage: MeetingUsage | null, chat: ChatState | null): MeetingView {
     const post = this.validateStart(host.tabId, request.post)
     const id = this.newId((candidate) => this.meetings.has(candidate) || this.effects.folderExists?.(candidate) === true)
     const meeting: Meeting = {
       id,
       coWork: request.coWork === true,
+      chat,
       folder: join(this.root(), id),
       topic: cleanTopic(request.topic),
       host: { tabId: host.tabId, title: host.title, folder: host.folder, role: null, counted: usage ?? NO_USAGE },
@@ -425,17 +532,17 @@ export class MeetingHub {
       outcome: null,
       closedAt: null,
       cancelTimer: null,
-      transcript: `# ${request.coWork ? 'Co-work meeting' : 'Meeting'} ${id}\n\nHost: session ${partyLabel(host)}\nTopic: ${cleanTopic(request.topic) || 'not given'}\n`,
+      transcript: `# ${chat ? 'Session chat' : request.coWork ? 'Co-work meeting' : 'Meeting'} ${id}\n\nHost: session ${partyLabel(host)}\nTopic: ${cleanTopic(request.topic) || 'not given'}\n`,
       outstanding: new Map(),
       cost: { ...NO_USAGE },
-      gathering: false,
+      gathering: chat !== null,
       voters: null,
       gone: [],
       skipping: new Set(),
     }
     this.meetings.set(id, meeting)
     this.writePost(meeting, 'Opening post', request.changes)
-    this.send(meeting, host.tabId, 'add-dir', meeting.folder)
+    if (!chat) this.send(meeting, host.tabId, 'add-dir', meeting.folder)
     this.changed(meeting)
     return this.view(meeting)
   }
@@ -443,6 +550,7 @@ export class MeetingHub {
   join(participant: MeetingParty & { tabId: string }, id: string, options: JoinOptions = {}): MeetingView {
     const meeting = this.meetings.get(id)
     if (!meeting || meeting.stage === 'closed') throw new MeetingError(`There is no open meeting ${id}.`)
+    if (meeting.chat && !options.chatSeat) throw new MeetingError('Session chats are open to their Desktop participants only.')
     if (meeting.host.tabId === participant.tabId) throw new MeetingError(`This session hosts meeting ${id}.`)
     if (meeting.participants.has(participant.tabId)) return this.view(meeting)
     const current = this.meetingOf(participant.tabId)
@@ -457,7 +565,7 @@ export class MeetingHub {
     if (meeting.stage === 'waiting') {
       // While reviewers are being gathered the round waits for `release`, so a fast one cannot finish it alone.
       if (!meeting.gathering) this.openRound(meeting)
-    } else if (options.nextRound === true || (meeting.stage === 'reviewing' && meeting.voters !== null) || (meeting.stage === 'paused' && meeting.vote)) {
+    } else if (meeting.chat || options.nextRound === true || (meeting.stage === 'reviewing' && meeting.voters !== null) || (meeting.stage === 'paused' && meeting.vote)) {
       // A vote is answered by those it was put to, and a seat that replaces another starts with the next round, whatever
       // the meeting is doing now: it is in the meeting, and gets nothing until the host posts again. Nor is one who joins
       // a meeting paused after a vote asked to vote on it: that vote is over or being replaced, and the round the person
@@ -502,6 +610,7 @@ export class MeetingHub {
   /** The host's next round, or its proposal to close (a vote). */
   post(hostTabId: string, kind: 'round' | 'propose-close', text: string, changes: string | null): string {
     const meeting = this.hostedBy(hostTabId)
+    if (meeting.chat) throw new MeetingError('Use the Chat dialog to send messages.')
     const post = bound(text, MAX_MEETING_POST_CHARS)
     if (!post.trim()) throw new MeetingError('Pass -File with what to post.')
     if (meeting.stage === 'reviewing') throw new MeetingError('The reviewers have not all answered yet. End your turn; their replies arrive as your next message.')
@@ -611,6 +720,7 @@ export class MeetingHub {
     if (!meeting || meeting.stage === 'closed') return
     const owed = this.owes(meeting, tabId, delivery)
     const current = meeting.outstanding.get(tabId)
+    if (meeting.chat && (!owed || current?.id !== delivery.id)) return
     if (meeting.coWork && owed && tabId !== meeting.host.tabId && !reply.trim()) {
       if (meeting.graceUntil !== null && current?.id === delivery.id && current && !current.again) {
         this.retryCoWorkAttendee(meeting, tabId, current, 0)
@@ -631,7 +741,7 @@ export class MeetingHub {
     }
     const participant = meeting.participants.get(tabId)
     if (!participant || (kind !== 'post' && kind !== 'vote' && kind !== 'discussion')) return
-    const text = bound(reply.trim(), MAX_MEETING_REPLY_CHARS) || '(an empty reply)'
+    const text = bound(reply.trim(), MAX_MEETING_REPLY_CHARS) || (meeting.chat ? '' : '(an empty reply)')
     const heading = `Round ${delivery.round}${kind === 'discussion' ? ' discussion' : ''}: ${partyLabel(participant)}`
     this.appendTranscript(meeting, `${heading}${owed ? '' : ` (late, read in round ${meeting.round})`}`, text)
     // Any reply, late too, shows it is there: only rounds of true silence count toward being taken out.
@@ -642,7 +752,8 @@ export class MeetingHub {
       return
     }
     meeting.awaiting.delete(tabId)
-    meeting.replies.set(tabId, { text, vote: meeting.vote ? parseVote(text) : null })
+    meeting.replies.set(tabId, { text: text || null, vote: meeting.vote ? parseVote(text) : null })
+    if (meeting.chat && text) this.addChatMessage(meeting.chat, kind === 'discussion' ? 'discussion' : 'answer', participant.title, text)
     if (meeting.awaiting.size === 0) this.finishRound(meeting)
     else this.changed(meeting)
   }
@@ -714,8 +825,9 @@ export class MeetingHub {
 
   /** A queued message that is no longer owed, so it must not be typed: a stale digest would draw a round nobody needs. */
   superseded(tabId: string, delivery: MeetingDelivery): boolean {
-    if (!delivery.again && delivery.kind !== 'digest' && delivery.kind !== 'reminder') return false
     const meeting = this.meetings.get(delivery.meetingId)
+    if (!meeting?.chat && !delivery.again && delivery.kind !== 'digest' && delivery.kind !== 'reminder') return false
+    if (delivery.kind === 'add-dir') return meeting?.stage === 'closed'
     if (meeting && this.owes(meeting, tabId, delivery) &&
       (!meeting.coWork || !delivery.again || meeting.outstanding.get(tabId)?.id === delivery.id)) return false
     if (meeting) this.settleOutstanding(meeting, tabId, delivery)
@@ -803,6 +915,7 @@ export class MeetingHub {
   /** What this message asked of the session is still wanted now: the host's answer to its round, or a reviewer's reply to it. */
   private owes(meeting: Meeting, tabId: string, { round, kind, id }: { round: number; kind: MeetingDeliveryKind; id?: string | undefined }): boolean {
     if (round !== meeting.round) return false
+    if (meeting.chat && id !== undefined && meeting.outstanding.get(tabId)?.id !== id) return false
     if (meeting.host.tabId === tabId) {
       if (meeting.stage !== 'host' || (kind !== 'digest' && kind !== 'reminder')) return false
       const currentId = meeting.outstanding.get(tabId)?.id
@@ -816,7 +929,7 @@ export class MeetingHub {
   private settleOutstanding(meeting: Meeting, tabId: string, { round, kind, id }: MeetingDelivery): void {
     const outstanding = meeting.outstanding.get(tabId)
     if (outstanding && outstanding.round === round && outstanding.kind === kind &&
-      (!meeting.coWork || outstanding.id === id)) meeting.outstanding.delete(tabId)
+      (!(meeting.coWork || meeting.chat) || outstanding.id === id)) meeting.outstanding.delete(tabId)
   }
 
   /** Once the host posts its next round or closes, any prior digest/reminder it held is answered and must not replay. */
@@ -910,6 +1023,7 @@ export class MeetingHub {
     const meeting: Meeting = {
       id: state.id,
       coWork: state.coWork === true,
+      chat: null,
       folder,
       topic: state.topic,
       host: { tabId: host.tabId, title: host.title, folder: host.folder ?? state.host.folder, role: null, counted: state.host.counted },
@@ -1012,7 +1126,8 @@ export class MeetingHub {
 
   /** The renderer is told, and the meeting is saved, after every change. */
   private changed(meeting: Meeting): void {
-    this.effects.write(meeting.id, join(meeting.folder, MEETING_STATE_FILE), JSON.stringify(this.snapshot(meeting)))
+    // Session chats have no restorable host or seats. Their transcript and round material are still written.
+    if (!meeting.chat) this.effects.write(meeting.id, join(meeting.folder, MEETING_STATE_FILE), JSON.stringify(this.snapshot(meeting)))
     this.effects.changed()
   }
 
@@ -1147,7 +1262,7 @@ export class MeetingHub {
     const deferral = this.deferralActive(meeting)
     const text = meeting.vote
       ? voteMessage({ id: meeting.id, round: meeting.round, host, summary: meeting.post, folder: meeting.folder, joinedLate, role, deferral, coWork: meeting.coWork })
-      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork, workspace: participant?.folder ?? null })
+      : postMessage({ id: meeting.id, round: meeting.round, topic: meeting.topic, host, post: meeting.post, folder: meeting.folder, hasChanges: meeting.hasChanges, previousReplies: meeting.round > 1, joinedLate, role, deferral, coWork: meeting.coWork, chat: Boolean(meeting.chat), workspace: participant?.folder ?? null })
     this.send(meeting, tabId, meeting.vote ? 'vote' : 'post', text)
   }
 
@@ -1160,7 +1275,7 @@ export class MeetingHub {
     }
     // A reviewer that was never asked has not missed anything. Ending the round now would drop its message and tell the host
     // nobody answered, so the round waits for the delivery, which the person is told about.
-    if ([...meeting.awaiting].some((tabId) => this.effects.undelivered?.(tabId, meeting.id) === true)) {
+    if (!meeting.chat && [...meeting.awaiting].some((tabId) => this.effects.undelivered?.(tabId, meeting.id) === true)) {
       meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), this.roundTimeoutMs())
       return
     }
@@ -1231,7 +1346,7 @@ export class MeetingHub {
     // Nor does any round count one who is here without having been asked in it: they have no reply to be missing.
     const voters = meeting.voters
     const asked = [...meeting.participants.values()].filter(({ tabId }) => !meeting.skipping.has(tabId) &&
-      (!meeting.coWork || !meeting.discussing || meeting.awaiting.has(tabId) || meeting.replies.has(tabId)))
+      (!(meeting.coWork || meeting.chat) || !meeting.discussing || meeting.awaiting.has(tabId) || meeting.replies.has(tabId)))
     const collected = voters === null
       ? asked.map(view)
       : [...asked.filter((participant) => voters.has(participant.tabId)).map(view), ...meeting.gone]
@@ -1252,7 +1367,7 @@ export class MeetingHub {
     }
     // Co-work attendees always have a pass to answer peer requests. Reviews use the discussion setting.
     const responders = [...meeting.participants.values()].filter((participant) => meeting.replies.get(participant.tabId)?.text)
-    if (!meeting.vote && (meeting.coWork || this.settings().discussion === true) && responders.length >= 2) {
+    if (!meeting.vote && (meeting.chat || meeting.coWork || this.settings().discussion === true) && responders.length >= 2) {
       this.effects.write(meeting.id, paths.replies, repliesDocument(meeting.id, meeting.round, collected, [], null, meeting.coWork))
       const replyOf = new Map(responders.map((participant) => [participant.tabId, view(participant)]))
       meeting.discussing = true
@@ -1263,7 +1378,7 @@ export class MeetingHub {
       this.appendTranscript(meeting, `Round ${meeting.round}: discussion`, `${responders.length} ${meeting.coWork ? 'attendees' : 'reviewers'} answer each other.`)
       for (const participant of responders) {
         const others = responders.filter((other) => other.tabId !== participant.tabId).map((other) => replyOf.get(other.tabId)!)
-        this.send(meeting, participant.tabId, 'discussion', discussionMessage({ id: meeting.id, round: meeting.round, others, folder: meeting.folder, role: participant.role ?? null, coWork: meeting.coWork, workspace: participant.folder }))
+        this.send(meeting, participant.tabId, 'discussion', discussionMessage({ id: meeting.id, round: meeting.round, others, folder: meeting.folder, role: participant.role ?? null, coWork: meeting.coWork, chat: Boolean(meeting.chat), workspace: participant.folder }))
       }
       this.changed(meeting)
       return
@@ -1283,6 +1398,16 @@ export class MeetingHub {
 
   private toHost(meeting: Meeting, replies: MeetingReplyView[], late: MeetingReplyView[], discussion: MeetingReplyView[] | null): void {
     meeting.stage = 'host'
+    if (meeting.chat) {
+      for (const reply of replies) {
+        if (!reply.text) this.addChatMessage(meeting.chat, 'status', reply.title, 'No answer received.')
+      }
+      for (const reply of discussion ?? []) {
+        if (!reply.text) this.addChatMessage(meeting.chat, 'status', reply.title, 'No discussion reply received.')
+      }
+      this.changed(meeting)
+      return
+    }
     meeting.remindedHost = false
     meeting.hostRetries = 0
     meeting.hostBlock = null
@@ -1296,7 +1421,7 @@ export class MeetingHub {
    * the count includes it; for a vote it is the review rounds before it. Read live, as the setting can change.
    */
   private deferralActive(meeting: Meeting): boolean {
-    return !meeting.coWork && minorDeferralActive(this.settings().minorDeferralRounds, meeting.reviewRounds)
+    return !meeting.coWork && !meeting.chat && minorDeferralActive(this.settings().minorDeferralRounds, meeting.reviewRounds)
   }
 
   private hostSilent(meeting: Meeting): void {
@@ -1393,7 +1518,7 @@ export class MeetingHub {
     meeting.held = null
     // The agreed notice to the host was queued just before; everything else not yet typed is dropped.
     for (const tabId of meeting.participants.keys()) this.cancel(meeting, tabId)
-    if (outcome !== 'agreed') this.cancel(meeting, meeting.host.tabId)
+    if (outcome !== 'agreed' && !meeting.chat) this.cancel(meeting, meeting.host.tabId)
     meeting.outstanding.clear()
     const how: Record<MeetingOutcome, string> = {
       agreed: 'Everyone agreed; the meeting is closed.',
@@ -1401,8 +1526,13 @@ export class MeetingHub {
       stopped: 'The person stopped the meeting.',
       'host-left': 'The host session closed.',
     }
-    this.appendTranscript(meeting, 'Closed', how[outcome])
-    this.effects.notify(meeting.id, `Meeting ${meeting.id}: ${how[outcome]}`)
+    if (meeting.chat) {
+      meeting.chat.closeReason ??= outcome === 'host-left' ? 'The host session closed.' : 'You stopped the chat.'
+      this.appendTranscript(meeting, 'Closed', meeting.chat.closeReason)
+    } else {
+      this.appendTranscript(meeting, 'Closed', how[outcome])
+      this.effects.notify(meeting.id, `Meeting ${meeting.id}: ${how[outcome]}`)
+    }
     this.changed(meeting)
   }
 
@@ -1410,6 +1540,7 @@ export class MeetingHub {
     const paths = roundPaths(meeting.folder, meeting.round)
     meeting.hasChanges = changes !== null && changes.trim().length > 0
     this.effects.write(meeting.id, paths.post, meeting.post)
+    if (meeting.chat) this.addChatMessage(meeting.chat, 'question', 'You', meeting.post)
     if (meeting.hasChanges) this.effects.write(meeting.id, paths.changes, sharedChanges(changes!))
     this.appendTranscript(meeting, heading, meeting.post + (meeting.hasChanges ? `\n\n(Changes: ${paths.changes})` : ''))
   }

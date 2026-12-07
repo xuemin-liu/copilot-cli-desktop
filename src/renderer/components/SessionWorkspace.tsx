@@ -34,6 +34,7 @@ interface SessionWorkspaceProps {
   onCreate: () => void
   /** Project tools live in the existing session toolbar; also available with no sessions. */
   toolsControl?: ReactNode
+  chatControl?: ReactNode
   poppedOutTabIds?: string[]
   onPopOut?: (tabId: string) => void
   /** Browser controls select a session in the shared tools dock. */
@@ -66,7 +67,7 @@ function savedSplit(): number {
   } catch { return 55 }
 }
 
-export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
   const focusedTabId = effectiveFocusedPeekId ?? activeTabId
@@ -152,6 +153,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                 {tab.worktree && <span className="session-worktree-chip" title={`Worktree ${tab.worktree.path}`}>⎇ {tab.worktree.branch ?? tab.worktree.name}</span>}
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
+              {tab.id === main?.id && chatControl}
               {bundledSkillsPickerShown(tab) && !poppedOutTabIds.includes(tab.id) && <BundledSkillsMenu tab={tab} />}
               {onToggleGit && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}

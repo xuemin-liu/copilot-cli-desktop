@@ -3,6 +3,7 @@ import type { ReviewerArea } from './pr-review-launch.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import type { TempReviewerGroupView, TempReviewerSeatVerdict, TempReviewerSeatView } from './types.js'
+import { CHAT_SCOPE } from './meeting-messages.js'
 
 /**
  * Reviewers the desktop starts for a review meeting (docs/review-meeting-plan.md): one hidden session per configured
@@ -35,6 +36,7 @@ export type MeetingReviewerSeat = ResolvedReviewer & {
 export interface MeetingReviewerGroup {
   id: string
   meetingId: string
+  chat?: true
   /** The tab the host runs in, when the desktop knows it: the bar shows on that tab. */
   hostTabId: string | null
   profileId: string
@@ -97,12 +99,13 @@ export class MeetingReviewerRegistry {
    * Record a run before the person is asked and before anything is made, so a second start for the same meeting is
    * refused and its slots count against the global hidden-reviewer cap from that moment on.
    */
-  create(input: { meetingId: string; hostTabId: string | null; profileId: string; projectPath: string; reviewers: readonly ResolvedReviewer[]; allowAll: boolean; ask?: boolean }): MeetingReviewerGroup {
+  create(input: { meetingId: string; hostTabId: string | null; profileId: string; projectPath: string; reviewers: readonly ResolvedReviewer[]; allowAll: boolean; ask?: boolean; chat?: boolean }): MeetingReviewerGroup {
     if (input.reviewers.length === 0) throw new MeetingReviewerError('Choose at least one reviewer in Settings.')
     if (this.forMeeting(input.meetingId)) throw new MeetingReviewerError(`Meeting ${input.meetingId} already has hidden reviewers.`)
     const id = randomUUID()
     const group: MeetingReviewerGroup = {
       id, meetingId: input.meetingId, hostTabId: input.hostTabId, profileId: input.profileId, projectPath: input.projectPath,
+      ...(input.chat ? { chat: true as const } : {}),
       commit: null, allowAll: input.allowAll, stage: 'consent', outcome: null, seats: new Map(), notice: null, ask: input.ask ?? true,
     }
     for (const reviewer of input.reviewers) group.seats.set(reviewer.id, newSeat(id, reviewer, false))
@@ -153,7 +156,7 @@ export class MeetingReviewerRegistry {
     if (group.seats.size === 0 && group.stage !== 'ended') {
       group.stage = 'ended'
       group.outcome = 'stopped'
-      group.notice = 'All hidden reviewers were dismissed; the meeting continues without them.'
+      group.notice = group.chat ? 'All background sessions were dismissed.' : 'All hidden reviewers were dismissed; the meeting continues without them.'
     }
     return seat
   }
@@ -229,7 +232,7 @@ export class MeetingReviewerRegistry {
       hostTabId: group.hostTabId,
       profileId: group.profileId,
       repository: group.projectPath,
-      prLabel: `Meeting ${group.meetingId}`,
+      prLabel: `${group.chat ? 'Chat' : 'Meeting'} ${group.meetingId}`,
       prNumber: null,
       prUrl: null,
       round: 0,
@@ -240,6 +243,7 @@ export class MeetingReviewerRegistry {
       seats,
       notice: group.notice,
       meetingId: group.meetingId,
+      ...(group.chat ? { sessionChat: true as const, awaitingConsent: group.stage === 'consent' && group.ask } : {}),
     }
   }
 
@@ -250,6 +254,12 @@ export class MeetingReviewerRegistry {
     const group = this.list().filter((candidate) => candidate.meetingId === meetingId).at(-1)
     if (!group) return ''
     const seats = [...group.seats.values()].map((seat) => `${seat.label}: ${SEAT_STATUS[seat.lifecycle]}${seat.error ? ` (${seat.error})` : ''}`)
+    if (group.chat) {
+      const head = group.stage === 'ended' ? 'Background sessions (closed):'
+        : group.stage === 'consent' && group.ask ? 'Background sessions are waiting for the person to allow them.'
+        : group.stage === 'active' ? 'Background sessions:' : 'Background sessions are starting.'
+      return [head, ...seats.map(line => `- ${line}`), ...(group.notice ? [group.notice] : [])].join('\n')
+    }
     const head = group.stage === 'consent' ? (group.ask ? 'Hidden reviewers: waiting for the person to allow them.' : 'Hidden reviewers: preparing to start.')
       : group.stage === 'starting' ? 'Hidden reviewers are starting; round 1 opens when each has joined or failed.'
       : group.stage === 'active' ? 'Hidden reviewers:'
@@ -286,7 +296,25 @@ export function meetingReviewerBrief(input: {
   /** The commit the checkout is pinned to; null when there is no checkout (plan-only). */
   commit: string | null
   serverName: string
+  chat?: boolean
 }): string {
+  if (input.chat) {
+    const context = input.commit
+      ? `Your working folder (${input.checkout}) contains the project's committed files at ${input.commit}.`
+      : `Your working folder (${input.checkout}) is empty. Use the conversation for context.`
+    return `# Session chat ${input.meetingId}
+
+You are ${input.name}, a participant in Copilot CLI Desktop session chat ${input.meetingId}.
+
+1. Call the \`meeting_join\` tool of the \`${input.serverName}\` MCP server with exactly this argument: invitation: "${input.token}". Keep the invitation private.
+2. Call \`meeting_next\` to receive the person's question or a discussion prompt. Use \`meeting_show\` for material it names and answer with \`meeting_reply\`.
+3. Keep calling \`meeting_next\` and answering each prompt until the chat closes. Stay in this turn between questions.
+
+${context}
+
+${CHAT_SCOPE}
+`
+  }
   const where = input.commit
     ? `Your working folder (${input.checkout}) is a detached checkout of the host's project at commit ${input.commit}. The host's uncommitted changes are not in it: when the meeting shares them, read them with meeting_show(name: "changes"). Files the host has not added to Git are in neither.`
     : `There is no checkout of a project for this meeting: your working folder (${input.checkout}) is empty. Review what the meeting gives you (meeting_show).`
@@ -309,7 +337,8 @@ Review only: do not edit, create or delete files, and do not commit, push or cha
  * types a meeting's messages only into a session it can prove is this one, so the seat is given this before it joins.
  * It asks for nothing but an acknowledgement: the review starts with the meeting's first message.
  */
-export function meetingCopilotPrimer(input: { meetingId: string; checkout: string; commit: string | null }): string {
+export function meetingCopilotPrimer(input: { meetingId: string; checkout: string; commit: string | null; chat?: boolean }): string {
+  if (input.chat) return `Desktop is joining you to session chat ${input.meetingId}. The person's questions and discussion prompts will arrive here. ${CHAT_SCOPE} Reply now with the single word READY.`
   const where = input.commit
     ? `Your working folder is a detached checkout of the host's project at commit ${input.commit}; the host's uncommitted changes are not in it and reach you only when a meeting message shares them.`
     : 'There is no checkout of a project for this meeting: your working folder is empty, and you review what the meeting messages give you.'
@@ -327,8 +356,8 @@ export function meetingSeatStallReason(input: { waiting: boolean; lost: boolean;
 }
 
 /** The one line a hidden reviewer is started with: the rest is in the file it names. */
-export function meetingReviewerPromptLine(meetingId: string, briefPath: string): string {
-  return `Join review meeting ${meetingId} as a reviewer by reading and following the instructions in "${briefPath}".`
+export function meetingReviewerPromptLine(meetingId: string, briefPath: string, chat = false): string {
+  return `Join ${chat ? 'session chat' : 'review meeting'} ${meetingId} ${chat ? 'as a participant' : 'as a reviewer'} by reading and following the instructions in "${briefPath}".`
 }
 
 /**
@@ -343,21 +372,22 @@ export function meetingReviewerConsentDetail(input: {
   commit: string | null
   projectPath: string
   hasChanges: boolean
+  chat?: boolean
 }): string {
   const names = input.reviewers.map((reviewer) => reviewer.label).join(', ')
   const clis = [...new Set(input.reviewers.map((reviewer) => reviewer.cli))]
   const outside = clis.filter((cli) => cli !== 'copilot')
   const lines = [
-    `Reviewers: ${names}.`,
-    'Each runs in a hidden background tab and joins this meeting with a seat of its own. They are closed when the meeting closes.',
+    `${input.chat ? 'Chat participants' : 'Reviewers'}: ${names}.`,
+    input.chat ? 'Each runs in a hidden background tab and closes when the chat ends.' : 'Each runs in a hidden background tab and joins this meeting with a seat of its own. They are closed when the meeting closes.',
     input.commit
-      ? `Each gets a detached checkout of ${input.projectPath} at commit ${input.commit.slice(0, 12)}. Uncommitted changes are not in the checkout; they reach reviewers only when the host attaches them to a round.`
-      : `There is no Git commit to check out in ${input.projectPath}, so reviewers start in an empty folder and see only what the meeting shares.`,
-    `Reviewers read the host's post${input.hasChanges ? ', the attached changes' : ''} and every later round, including changes the host attaches later in this meeting. You are not asked again for those.`,
+      ? `Each gets a detached checkout of ${input.projectPath} at commit ${input.commit.slice(0, 12)}. ${input.chat ? 'The checkout contains committed files.' : 'Uncommitted changes are not in the checkout; they reach reviewers only when the host attaches them to a round.'}`
+      : `There is no Git commit to check out in ${input.projectPath}, so ${input.chat ? 'participants start in an empty folder and use the chat messages for context.' : 'reviewers start in an empty folder and see only what the meeting shares.'}`,
+    input.chat ? 'Participants read the messages you post and the other participants’ answers.' : `Reviewers read the host's post${input.hasChanges ? ', the attached changes' : ''} and every later round, including changes the host attaches later in this meeting. You are not asked again for those.`,
     ...(outside.length ? [`${outside.map((cli) => sessionCliLabel(cli)).join(', ')} send what they read to their own providers, under your accounts with them.`] : []),
     ...(clis.includes('copilot') ? [`${sessionCliLabel('copilot')} sends what it reads to the model provider this workspace's Copilot sessions use, including a custom provider if one is set.`] : []),
     input.allowAll
-      ? `"Allow all permissions in hidden reviewer sessions" is on: ${clis.map((cli) => `${sessionCliLabel(cli)} ${input.allowAllFlags[cli] ? `(${input.allowAllFlags[cli]})` : ''}`.trim()).join(', ')} run without permission prompts. They are told to review only, but nothing prevents them from reading or changing files anywhere your account can, including your project folder: the checkout is a convenience, not a sandbox.`
+      ? `"Allow all permissions in hidden reviewer sessions" is on: ${clis.map((cli) => `${sessionCliLabel(cli)} ${input.allowAllFlags[cli] ? `(${input.allowAllFlags[cli]})` : ''}`.trim()).join(', ')} run without permission prompts. ${input.chat ? 'Their instructions are read-only. Their processes can access files with the same permissions as your account.' : 'They are told to review only, but nothing prevents them from reading or changing files anywhere your account can, including your project folder: the checkout is a convenience, not a sandbox.'}`
       : '"Allow all permissions in hidden reviewer sessions" is off: each reviewer uses its workspace permission settings. A reviewer that stops at a permission prompt waits there; look at it with Peek.',
   ]
   return lines.join('\n\n')

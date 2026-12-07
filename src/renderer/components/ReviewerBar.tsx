@@ -78,7 +78,9 @@ export function ReviewerBar({ groups, activeTabId, activeProfileId = null, peekT
         const busy = busyGroupIds.has(group.id)
         const meeting = group.meetingId !== undefined
         const verdictLabel = meeting ? MEETING_VERDICT_LABEL : VERDICT_LABEL
-        const stageSummary = ended
+        const stageSummary = group.sessionChat
+          ? (ended ? 'Chat closed' : group.awaitingConsent ? 'Waiting for approval' : group.stage === 'starting' ? 'Starting background sessions…' : 'Background sessions')
+          : ended
           ? (group.outcome ? (meeting ? MEETING_OUTCOME_LABEL : OUTCOME_LABEL)[group.outcome] : 'Ended')
           : group.stage === 'starting'
             ? (meeting ? 'Starting reviewers; round 1 waits for them…' : 'Starting reviewers…')
@@ -125,7 +127,7 @@ export function ReviewerBar({ groups, activeTabId, activeProfileId = null, peekT
                   >
                     <span className="reviewer-seat-name">{seat.label}</span>
                     <span className="reviewer-seat-verdict">
-                      {seat.needsAttention && seat.verdict === 'reviewing' ? 'needs approval' : verdictLabel[seat.verdict]}
+                      {group.sessionChat && seat.verdict === 'reviewing' ? 'joined' : seat.needsAttention && seat.verdict === 'reviewing' ? 'needs approval' : verdictLabel[seat.verdict]}
                     </span>
                     {canPeek && (
                       <button
@@ -170,7 +172,7 @@ export function ReviewerBar({ groups, activeTabId, activeProfileId = null, peekT
                   disabled={busy}
                   onClick={() => runAction(group.id, 'stop')}
                 >
-                  Stop reviewers
+                  {group.sessionChat ? 'Stop chat' : 'Stop reviewers'}
                 </button>
               ) : (
                 <button

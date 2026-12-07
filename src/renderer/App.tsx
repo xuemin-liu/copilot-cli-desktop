@@ -1,7 +1,7 @@
 import { insertIntoPrompt } from './prompt-insert.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, JSX } from 'react'
-import type { DesktopState, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo } from '../main/types.js'
+import type { DesktopSessionTab, DesktopState, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo } from '../main/types.js'
 import { DiagnosticsView } from './components/DiagnosticsView.js'
 import { Sidebar } from './components/Sidebar.js'
 import { SessionArrowIcon } from './components/Icons.js'
@@ -9,13 +9,14 @@ import { SessionWorkspace } from './components/SessionWorkspace.js'
 import { SessionWindow } from './components/SessionWindow.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
+import { SessionChatDialog } from './components/SessionChatDialog.js'
 import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
 import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
 import { readToolDockPreferences } from './tool-dock-state.js'
 import { OperationError } from './components/OperationError.js'
 import { MeetingBar } from './components/MeetingBar.js'
 import { ReviewerBar } from './components/ReviewerBar.js'
-import { regularTabCount, resolvePeekHostAndTab } from '../main/session-tab-machine.js'
+import { regularTabCount, resolvePeekHostAndTab, visibleSessionTabs } from '../main/session-tab-machine.js'
 import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActivatedTab, resolveCloseShortcutAction } from './peek-state.js'
 import { errorMessage } from './errors.js'
 import { canOpenSessionTab, desktopViewMode } from './desktop-view-state.js'
@@ -102,8 +103,31 @@ export function App(): JSX.Element {
   const closeConfirmRef = useRef<CloseConfirmDialogState | null>(null)
   closeConfirmRef.current = closeConfirm
   const nextCloseRequestId = useRef(1)
+  const [chatDialogTabId, setChatDialogTabId] = useState<string | null>(null)
+  const chatOwner = state.windowSessionId
+    ? state.tabs.find(tab => tab.id === state.windowSessionId)
+    : visibleSessionTabs(state, null, state.activeProfileId).main
+  const chatOwnerAvailable = chatOwner && (state.windowSessionId || !state.poppedOutTabIds?.includes(chatOwner.id))
+  const chatDialogOpen = Boolean(chatOwnerAvailable && chatOwner && chatOwner.id === chatDialogTabId)
+  const canStartChat = (tab: DesktopSessionTab): boolean =>
+    !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer &&
+    (tab.status === 'running' || tab.status === 'approval-needed') &&
+    state.profiles.some(profile => profile.id === tab.workspaceProfileId && !profile.general)
+  const chatControl = chatOwnerAvailable && chatOwner && canStartChat(chatOwner) ? (
+    <button type="button" aria-haspopup="dialog" aria-label="Open session chat" className="session-chat-toggle"
+      onClick={() => setChatDialogTabId(chatOwner.id)}>Chat</button>
+  ) : null
+  const chat = state.sessionChats?.find(view => view.ownerTabId === chatOwner?.id)
+  const chatDialog = chatDialogOpen && chatOwner ? (
+    <SessionChatDialog key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
+      group={state.tempReviewerGroups?.find(group => group.sessionChat && group.meetingId === chat?.id)}
+      canStart={canStartChat(chatOwner)} onClose={() => setChatDialogTabId(null)} />
+  ) : null
+  useEffect(() => {
+    if (chatDialogTabId && !chatDialogOpen) setChatDialogTabId(null)
+  }, [chatDialogOpen, chatDialogTabId])
   const anyModalOpenRef = useRef(false)
-  anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null
+  anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null || chatDialogOpen
   const [tools, setTools] = useState<ToolsState>({ projects: [], connections: [] })
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
   const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject) }
@@ -545,7 +569,7 @@ export function App(): JSX.Element {
 
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
-    return tab ? <SessionWindow tab={tab} error={operationError}
+    return tab ? <><SessionWindow tab={tab} error={operationError} chatControl={chatControl}
       keepGoing={state.keepGoing?.find(view => view.tabId === tab.id)} desktopSendAvailability={state.desktopSendAvailability?.[tab.id]}
       schedules={state.schedules ?? []} scheduleError={state.scheduleError ?? null}
       desktopControl={{ allowed: state.desktopControlAllowed === true, ready: (state.desktopControlReadyTabIds ?? []).includes(tab.id), view: state.desktopControl?.[tab.id] }}
@@ -553,7 +577,7 @@ export function App(): JSX.Element {
       onReturn={() => handleOperation(window.copilotDesktop.dockTab(tab.id))}
       onRestart={() => handleOperation(window.copilotDesktop.restartTab(tab.id))}
       onChooseFolder={() => handleOperation(window.copilotDesktop.chooseTabFolder(tab.id))}
-      onShowLog={() => showLog(tab.id)} /> : <div className="loading-screen">Returning session…</div>
+      onShowLog={() => showLog(tab.id)} />{chatDialog}</> : <div className="loading-screen">Returning session…</div>
   }
 
   const activeProfile = state.profiles.find((profile) => profile.id === state.activeProfileId) ?? null
@@ -698,12 +722,13 @@ export function App(): JSX.Element {
             onError={setOperationError}
           />
           <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError}
-            obscured={inputDialog !== null || history !== null || closeConfirm !== null || sidebarProjectsOpen || fanOutNotice !== null}>
+            obscured={inputDialog !== null || history !== null || closeConfirm !== null || chatDialogOpen || sidebarProjectsOpen || fanOutNotice !== null}>
           <SessionWorkspace tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
             peekTabId={activePeekTabId}
             focusedPeekTabId={effectiveFocusedPeekTabId}
             onFocusPeek={setFocusedPeekTabId}
             onClearPeek={() => updatePeekReviewer(null)}
+            chatControl={chatControl}
             toolsControl={<button type="button" className="session-tools-toggle" aria-label={panelButtonLabel(projectPanel)} aria-expanded={dockOpen}
               onClick={() => {
                 if (!state.activeProfileId) return
@@ -732,6 +757,7 @@ export function App(): JSX.Element {
           </>
         )}
       </main>
+      {chatDialog}
       {fanOutNotice && (
         <div className="fan-out-notice" role="status">
           <span>{fanOutNotice}</span>
