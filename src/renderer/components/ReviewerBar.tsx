@@ -43,7 +43,7 @@ const MEETING_OUTCOME_LABEL: Record<NonNullable<TempReviewerGroupView['outcome']
 }
 
 export function ReviewerBar({ groups, activeTabId, activeProfileId = null, peekTabId, onPeek, onError }: ReviewerBarProps): JSX.Element | null {
-  const [busyGroupId, setBusyGroupId] = useState<string | null>(null)
+  const [busyGroupIds, setBusyGroupIds] = useState<ReadonlySet<string>>(() => new Set())
   if (!activeTabId && !activeProfileId) return null
   const shown = groups.filter((group) => (
     (activeTabId !== null && (group.hostTabId === activeTabId || group.seats.some((seat) => seat.tabId === activeTabId)))
@@ -56,17 +56,26 @@ export function ReviewerBar({ groups, activeTabId, activeProfileId = null, peekT
     action: 'stop' | 'retry' | 'dismiss' | 'dismiss-ended',
     payload?: string,
   ): void => {
-    setBusyGroupId(groupId)
+    setBusyGroupIds((current) => {
+      const next = new Set(current)
+      next.add(groupId)
+      return next
+    })
     void window.copilotDesktop.tempReviewerAction(groupId, action, payload)
       .catch((error: unknown) => onError(error instanceof Error ? error.message : String(error)))
-      .finally(() => setBusyGroupId((current) => (current === groupId ? null : current)))
+      .finally(() => setBusyGroupIds((current) => {
+        if (!current.has(groupId)) return current
+        const next = new Set(current)
+        next.delete(groupId)
+        return next
+      }))
   }
 
   return (
     <div className="meeting-bars reviewer-bars">
       {shown.map((group) => {
         const ended = group.stage === 'ended'
-        const busy = busyGroupId === group.id
+        const busy = busyGroupIds.has(group.id)
         const meeting = group.meetingId !== undefined
         const verdictLabel = meeting ? MEETING_VERDICT_LABEL : VERDICT_LABEL
         const stageSummary = ended

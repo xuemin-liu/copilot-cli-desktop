@@ -457,21 +457,42 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   // Cannot finish while seats are still starting:
   assert.throws(() => registry.finishByHost(group.id, 'approved'), /still starting/)
 
-  // Concurrent group in the same workspace profile is rejected while active:
-  assert.throws(() => registry.createGroup({
+  // Concurrent group in the same workspace profile for a DIFFERENT PR (different host) is allowed:
+  const concurrent = registry.createGroup({
     hostTabId: null,
     hostSessionId: null,
     profileId: 'prof-1',
-    projectPath: '/tmp/daq-service',
+    projectPath: '/tmp/daq-service-wt2',
     repository: 'omaha:3001/daq/daq-service',
     prLabel: 'PR #13',
     prNumber: 13,
     prUrl: 'http://omaha:3001/daq/daq-service/pulls/13',
     head: HEAD,
     base: BASE,
-    reviewers: resolvedReviewers(['copilot']),    allowAll: true,
+    reviewers: resolvedReviewers(['copilot']),
+    allowAll: true,
     origin: 'http://omaha:3001/daq/daq-service.git',
-  }), /already running temporary reviewers/)
+  })
+  assert.equal(registry.activeCount(), 2)
+  // Duplicate group for the SAME PR is still rejected:
+  assert.throws(() => registry.createGroup({
+    hostTabId: null,
+    hostSessionId: null,
+    profileId: 'prof-1',
+    projectPath: '/tmp/daq-service-wt3',
+    repository: 'omaha:3001/daq/daq-service',
+    prLabel: 'PR #12',
+    prNumber: 12,
+    prUrl: 'http://omaha:3001/daq/daq-service/pulls/12',
+    head: HEAD,
+    base: BASE,
+    reviewers: resolvedReviewers(['copilot']),
+    allowAll: true,
+    origin: 'http://omaha:3001/daq/daq-service.git',
+  }), /already has temporary reviewers running/)
+  // Clean up the second concurrent group so the rest of this test checks group #12 alone:
+  registry.endGroup(concurrent.group.id, 'stopped')
+  registry.forgetEnded(concurrent.group.id)
 
   group.stage = 'active'
   const copilotSeat = group.requiredSeats.get('copilot')!
@@ -981,4 +1002,60 @@ test('a seat receipt that fails its check, or whose check throws, is released fo
   assert.equal(ran, true)
   assert.equal(retried.ok, true)
   assert.deepEqual(seat.submittedReceipt, receipt)
+})
+
+test('ended-group eviction stays scoped to the same hostTabId and URL-only PRs deduplicate across normalized URLs', () => {
+  const registry = new TempReviewerRegistry()
+  const baseInit = {
+    profileId: 'prof-1',
+    projectPath: '/tmp/repo',
+    repository: 'host/org/repo',
+    head: HEAD,
+    base: BASE,
+    reviewers: resolvedReviewers(['claude']),
+    allowAll: true,
+    origin: 'https://host/org/repo.git',
+  }
+
+  // Tab A finishes PR #10; Tab B starts PR #11 in the same workspace -> Tab A's ended group stays intact.
+  const tabA = registry.createGroup({
+    ...baseInit, hostTabId: 'tab-a', hostSessionId: 's-a', prLabel: 'PR #10', prNumber: 10, prUrl: 'https://host/org/repo/pull/10',
+  })
+  registry.endGroup(tabA.group.id, 'approved')
+  const tabB = registry.createGroup({
+    ...baseInit, hostTabId: 'tab-b', hostSessionId: 's-b', prLabel: 'PR #11', prNumber: 11, prUrl: 'https://host/org/repo/pull/11',
+  })
+  assert.equal(registry.latestForHost('tab-a')?.id, tabA.group.id, 'Tab B must not evict Tab A ended group')
+  assert.equal(registry.authorizeHostKey(tabA.hostKey)?.id, tabA.group.id, 'Tab A hostKey still resolves ended group')
+  assert.equal(registry.activeForHost('tab-b')?.id, tabB.group.id)
+
+  // Starting a new group on Tab A evicts Tab A's own ended group (not Tab B's).
+  const tabA2 = registry.createGroup({
+    ...baseInit, hostTabId: 'tab-a', hostSessionId: 's-a', prLabel: 'PR #12', prNumber: 12, prUrl: 'https://host/org/repo/pull/12',
+  })
+  assert.equal(registry.group(tabA.group.id), null)
+  assert.equal(registry.activeForHost('tab-a')?.id, tabA2.group.id)
+  assert.equal(registry.activeForHost('tab-b')?.id, tabB.group.id)
+
+  // URL-only PR (prNumber === null) deduplicates against normalized URLs (sub-pages, query, trailing slash, case).
+  const urlOnly = registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR URL', prNumber: null, prUrl: 'https://Host/org/repo/pull/99/files?w=1#diff',
+  })
+  assert.throws(() => registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR URL dup', prNumber: null, prUrl: 'https://host/org/repo/pull/99/',
+  }), /already has temporary reviewers running/)
+
+  // Ended untagged groups are retained until the same PR restarts (or cap of 8 is reached).
+  registry.endGroup(urlOnly.group.id, 'stopped')
+  const otherUntagged = registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR #100', prNumber: 100, prUrl: 'https://host/org/repo/pull/100',
+  })
+  assert.equal(registry.authorizeHostKey(urlOnly.hostKey)?.id, urlOnly.group.id, 'unrelated untagged run does not evict ended untagged group')
+  assert.equal(registry.activeForPull('host/org/repo', 100)?.id, otherUntagged.group.id)
+  // Restarting the same URL-only PR evicts its earlier ended group.
+  const restarted = registry.createGroup({
+    ...baseInit, hostTabId: null, hostSessionId: null, prLabel: 'PR URL 2', prNumber: null, prUrl: 'https://host/org/repo/pull/99',
+  })
+  assert.equal(registry.group(urlOnly.group.id), null)
+  assert.equal(registry.activeForPull('host/org/repo', null, 'https://host/org/repo/pull/99/commits')?.id, restarted.group.id)
 })

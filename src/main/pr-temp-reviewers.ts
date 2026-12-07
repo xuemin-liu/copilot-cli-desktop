@@ -730,6 +730,16 @@ interface Waiter {
   cleanup: () => void
 }
 
+/** Normalized PR/MR URL for deduplication across sub-pages, query params, fragments, and trailing slashes. */
+export function normalizePullUrlKey(url: string): string {
+  return url
+    .trim()
+    .toLowerCase()
+    .replace(/[?#].*$/, '')
+    .replace(/\/+$/, '')
+    .replace(/(\/(?:pull|pulls|merge_requests|pull-requests)\/\d+)\/(?:files|commits|checks|diffs|diff|changes|overview|pipelines)(\/.*)?$/, '$1')
+}
+
 export class TempReviewerRegistry {
   private readonly groups = new Map<string, TempReviewerGroup>()
   private readonly waiters = new Set<Waiter>()
@@ -766,10 +776,6 @@ export class TempReviewerRegistry {
     return all.find((g) => g.stage !== 'ended') ?? all.at(-1) ?? null
   }
 
-  activeForProfile(profileId: string): TempReviewerGroup | null {
-    return [...this.groups.values()].find((g) => g.profileId === profileId && g.stage !== 'ended') ?? null
-  }
-
   authorizeHostKey(hostKey: string): TempReviewerGroup | null {
     if (!/^[a-f0-9]{64}$/.test(hostKey)) return null
     const candidateHash = hashHostKey(hostKey)
@@ -782,13 +788,15 @@ export class TempReviewerRegistry {
     return matched
   }
 
-  activeForPull(repository: string, prNumber: number): TempReviewerGroup | null {
+  activeForPull(repository: string, prNumber: number | null, prUrl?: string | null): TempReviewerGroup | null {
     const repo = repository.toLowerCase()
+    const urlKey = prUrl ? normalizePullUrlKey(prUrl) : null
     return [...this.groups.values()].find((g) => (
       g.stage !== 'ended'
-      && g.prNumber !== null
-      && g.repository.toLowerCase() === repo
-      && g.prNumber === prNumber
+      && (
+        (prNumber !== null && g.prNumber !== null && g.repository.toLowerCase() === repo && g.prNumber === prNumber)
+        || (urlKey !== null && g.prUrl !== null && normalizePullUrlKey(g.prUrl) === urlKey)
+      )
     )) ?? null
   }
 
@@ -834,16 +842,34 @@ export class TempReviewerRegistry {
         throw new Error(`This session is already running temporary reviewers for ${existingHost.prLabel}. Stop them first.`)
       }
     }
-    const existingProfile = this.activeForProfile(init.profileId)
-    if (existingProfile) {
-      throw new Error(`This workspace is already running temporary reviewers for ${existingProfile.prLabel}. Stop them first.`)
-    }
-    if (init.prNumber !== null && this.activeForPull(init.repository, init.prNumber)) {
+    if (this.activeForPull(init.repository, init.prNumber, init.prUrl)) {
       throw new Error(`${init.repository} ${init.prLabel} already has temporary reviewers running.`)
     }
-    for (const [oldId, oldGroup] of this.groups) {
-      if (oldGroup.stage === 'ended' && ((init.hostTabId && oldGroup.hostTabId === init.hostTabId) || oldGroup.profileId === init.profileId)) {
-        this.groups.delete(oldId)
+    const repo = init.repository.toLowerCase()
+    const urlKey = init.prUrl ? normalizePullUrlKey(init.prUrl) : null
+    if (init.hostTabId !== null) {
+      for (const [oldId, oldGroup] of this.groups) {
+        if (oldGroup.stage === 'ended' && oldGroup.hostTabId === init.hostTabId) {
+          this.groups.delete(oldId)
+        }
+      }
+    } else {
+      const endedUntaggedForProfile: string[] = []
+      for (const [oldId, oldGroup] of this.groups) {
+        if (oldGroup.stage !== 'ended' || oldGroup.hostTabId !== null) continue
+        const samePull = (
+          (init.prNumber !== null && oldGroup.prNumber !== null && oldGroup.repository.toLowerCase() === repo && oldGroup.prNumber === init.prNumber)
+          || (urlKey !== null && oldGroup.prUrl !== null && normalizePullUrlKey(oldGroup.prUrl) === urlKey)
+        )
+        if (samePull) {
+          this.groups.delete(oldId)
+        } else if (oldGroup.profileId === init.profileId) {
+          endedUntaggedForProfile.push(oldId)
+        }
+      }
+      const maxRetainedEndedUntagged = 8
+      while (endedUntaggedForProfile.length >= maxRetainedEndedUntagged) {
+        this.groups.delete(endedUntaggedForProfile.shift()!)
       }
     }
 

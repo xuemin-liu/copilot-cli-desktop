@@ -73,11 +73,6 @@ export class MeetingReviewerRegistry {
     return this.list().find((group) => group.meetingId === meetingId && group.stage !== 'ended') ?? null
   }
 
-  /** A workspace has one hidden reviewer run at a time, from the moment the person is asked. */
-  activeForProfile(profileId: string): MeetingReviewerGroup | null {
-    return this.list().find((group) => group.profileId === profileId && group.stage !== 'ended') ?? null
-  }
-
   /** Seats that hold, or are about to hold, a hidden tab. */
   activeSeatCount(): number {
     return this.list().reduce((sum, group) => sum + (group.stage === 'ended' ? 0 : [...group.seats.values()].filter((seat) => seat.lifecycle === 'starting' || seat.lifecycle === 'joined').length), 0)
@@ -99,14 +94,12 @@ export class MeetingReviewerRegistry {
   }
 
   /**
-   * Record a run before the person is asked and before anything is made, so a second start in the same workspace is
-   * refused from that moment on.
+   * Record a run before the person is asked and before anything is made, so a second start for the same meeting is
+   * refused and its slots count against the global hidden-reviewer cap from that moment on.
    */
   create(input: { meetingId: string; hostTabId: string | null; profileId: string; projectPath: string; reviewers: readonly ResolvedReviewer[]; allowAll: boolean; ask?: boolean }): MeetingReviewerGroup {
     if (input.reviewers.length === 0) throw new MeetingReviewerError('Choose at least one reviewer in Settings.')
     if (this.forMeeting(input.meetingId)) throw new MeetingReviewerError(`Meeting ${input.meetingId} already has hidden reviewers.`)
-    const busy = this.activeForProfile(input.profileId)
-    if (busy) throw new MeetingReviewerError(`This workspace is already running hidden reviewers for meeting ${busy.meetingId}. Stop them first.`)
     const id = randomUUID()
     const group: MeetingReviewerGroup = {
       id, meetingId: input.meetingId, hostTabId: input.hostTabId, profileId: input.profileId, projectPath: input.projectPath,

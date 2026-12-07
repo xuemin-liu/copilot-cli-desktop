@@ -19,23 +19,26 @@ const resolvedReviewers = (clis: readonly ReviewerCli[]): ResolvedReviewer[] => 
 const run = (registry: MeetingReviewerRegistry, meetingId = 'K7QF', profileId = 'p1', clis: readonly ('claude' | 'codex' | 'antigravity' | 'copilot')[] = ['claude', 'codex']) =>
   registry.create({ meetingId, hostTabId: 'tab-1', profileId, projectPath: 'D:\\api', reviewers: resolvedReviewers(clis), allowAll: false })
 
-test('a run is recorded before anything starts, one per workspace and one per meeting', () => {
+test('a run is recorded before anything starts, one per meeting, and multiple meetings can run in the same workspace', () => {
   const registry = new MeetingReviewerRegistry()
   const group = run(registry)
   assert.equal(group.stage, 'consent', 'recorded while the person is still being asked')
   assert.equal(group.allowAll, false, 'the permission mode is recorded before consent')
   assert.deepEqual([...group.seats.keys()], ['claude', 'codex'])
-  assert.equal(registry.activeForProfile('p1'), group)
   assert.equal(registry.forMeeting('K7QF'), group)
   assert.throws(() => run(registry, 'K7QF', 'p2'), /already has hidden reviewers/)
-  assert.throws(() => run(registry, 'M2MM', 'p1'), /already running hidden reviewers for meeting K7QF/)
   assert.throws(() => run(registry, 'M2MM', 'p2', []), MeetingReviewerError)
+  // Another meeting in the same workspace runs concurrently and both count toward active seats.
+  const sameWorkspace = run(registry, 'M2MM', 'p1')
+  assert.equal(sameWorkspace.meetingId, 'M2MM')
+  assert.equal(registry.forMeeting('M2MM'), sameWorkspace)
+  assert.equal(registry.activeSeatCount(), 4)
   // Another workspace, another meeting: fine.
-  assert.equal(run(registry, 'M2MM', 'p2').meetingId, 'M2MM')
-  // Once a run is over its workspace is free again.
+  assert.equal(run(registry, 'N3NN', 'p2').meetingId, 'N3NN')
   registry.end(group.id, 'closed')
-  assert.equal(registry.activeForProfile('p1'), null)
-  assert.equal(run(registry, 'N3NN', 'p1').meetingId, 'N3NN')
+  assert.equal(registry.forMeeting('K7QF'), null)
+  assert.equal(registry.forMeeting('M2MM'), sameWorkspace)
+  assert.equal(run(registry, 'P4PP', 'p1').meetingId, 'P4PP')
 })
 
 test('a run made with the question turned off never says the person is being asked', () => {
@@ -146,7 +149,7 @@ test('dismissing a seat takes it out of the run; ending a run stops what is left
   assert.equal(registry.group(group.id), null)
 })
 
-test('dismissing the last remaining seat ends the meeting reviewer group immediately and frees the workspace', () => {
+test('dismissing the last remaining seat ends the meeting reviewer group immediately and frees its slots', () => {
   const registry = new MeetingReviewerRegistry()
   const single = run(registry, 'K7QF', 'p1', ['claude'])
   assert.equal(single.stage, 'consent')
@@ -155,7 +158,7 @@ test('dismissing the last remaining seat ends the meeting reviewer group immedia
   assert.equal(single.stage, 'ended')
   assert.equal(single.outcome, 'stopped')
   assert.match(single.notice ?? '', /All hidden reviewers were dismissed/)
-  assert.equal(registry.activeForProfile('p1'), null, 'workspace is no longer blocked by a 0-seat group')
+  assert.equal(registry.activeSeatCount(), 0, '0-seat ended group holds no slots')
   assert.equal(registry.forMeeting('K7QF'), null, 'meeting has no active hidden-reviewer group')
   assert.equal(registry.view(single).stage, 'ended')
 })

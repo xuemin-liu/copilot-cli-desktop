@@ -421,7 +421,7 @@ class AgyStub {
     await hostE('meeting_end')
     await until('run E to end and leave nothing', async () => (await groupOf(meetingE))?.stage === 'ended' && !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
 
-    // 8. One run per workspace: a second meeting's reviewers are refused while a run is live, and the meeting still opens.
+    // 8. Concurrent hidden-reviewer runs in the same workspace: both meetings launch their own hidden reviewers and clean up independently.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
     const hostF = await client('claude-code')
     const meetingF = meetingIdOf((await hostF('meeting_start', { topic: 'first', post: 'Plan F.', folder: repo, reviewers: true })).text)
@@ -429,8 +429,9 @@ class AgyStub {
     const hostG = await client('claude-code')
     const second = await hostG('meeting_start', { topic: 'second', post: 'Plan G.', folder: repo, reviewers: true })
     assert.equal(second.isError, false)
-    assert.match(second.text, /Hidden reviewers were not started: This workspace is already running hidden reviewers for meeting/)
-    assert.match(second.text, /Meeting [0-9A-Z]{4} is open/)
+    assert.match(second.text, /Hidden reviewer sessions for meeting/)
+    const meetingG = meetingIdOf(second.text)
+    await until('both runs F and G to have reviewing seats', async () => (await groupOf(meetingF))?.seats[0]?.verdict === 'reviewing' && (await groupOf(meetingG))?.seats[0]?.verdict === 'reviewing', 30_000)
     await hostG('meeting_end')
     await hostF('meeting_end')
     await until('everything to be closed', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)

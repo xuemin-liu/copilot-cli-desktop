@@ -11,7 +11,7 @@ import { WorkflowFollowups, type FollowupGrant } from './workflow-followups.js'
 import { PrLoopPosts, PrPostRejected } from './pr-loop-posts.js'
 import { prLoopRequest, prQueueRequest } from './pr-loop-request.js'
 import { PrReviewQueue, QUEUE_FILE, startupReopens } from './pr-review-queue.js'
-import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
+import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
 import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull } from './workflow-github.js'
@@ -6417,15 +6417,17 @@ async function askTempReviewerConsent(
   warnings: readonly string[] = [],
   // Settings turned the question off and nothing about this pull request needs it: see startTempReviewersFlow.
   skipQuestion = false,
+  stillWanted: () => boolean = () => true,
 ): Promise<boolean> {
   const nonCopilotReviewers = [...new Set(reviewers.map((reviewer) => reviewer.cli).filter((cli) => cli !== 'copilot'))]
-  if (!requireExplicitConsent && nonCopilotReviewers.length === 0 && warnings.length === 0) return true
-  if (skipQuestion) return true
+  if (!requireExplicitConsent && nonCopilotReviewers.length === 0 && warnings.length === 0) return stillWanted()
+  if (skipQuestion) return stillWanted()
   const previous = tempReviewerConsentChain
   let release!: () => void
   tempReviewerConsentChain = new Promise<void>((resolveGate) => { release = resolveGate })
   await previous.catch(() => {})
   try {
+    if (!stillWanted()) return false
     const owner = mainWindow
     if (!owner || owner.isDestroyed()) return false
     if (!owner.isVisible()) owner.show()
@@ -6582,10 +6584,6 @@ async function startTempReviewersFlow(options: {
     return { ok: false, message: `${repository} ${prLabel} already has an active standalone review loop.` }
   }
 
-  const busyMeeting = meetingReviewers.activeForProfile(options.profile.id)
-  if (busyMeeting) {
-    return { ok: false, message: `${options.profile.name} is already running hidden reviewers for meeting ${busyMeeting.meetingId}. Stop them first.` }
-  }
   // Checked again with the list it guards: Settings can have changed while the revisions above were looked up.
   const emptyOverrideNow = emptyReviewerOverrideError(options.profile)
   if (emptyOverrideNow) return { ok: false, message: emptyOverrideNow }
@@ -6757,10 +6755,8 @@ async function startTempReviewersFlow(options: {
       `Warning: this repository contains repo-local CLI/MCP configuration (${configInspection.presentAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
-  // Checked again here, with nothing awaited before the group is recorded: a meeting may have taken this workspace, or
-  // the last free slots, while the pull request was being read.
-  const meetingNow = meetingReviewers.activeForProfile(options.profile.id)
-  if (meetingNow) return { ok: false, message: `${options.profile.name} is already running hidden reviewers for meeting ${meetingNow.meetingId}. Stop them first.` }
+  // Checked again here, with nothing awaited before the group is recorded: another run may have taken the last free slots
+  // while the pull request was being read.
   const seatsNow = hiddenReviewerSlotsInUse()
   if (seatsNow + clis.length > MAX_TEMP_REVIEWER_TABS) {
     return { ok: false, message: `Cannot start ${clis.length} temporary reviewer session(s): ${seatsNow}/${MAX_TEMP_REVIEWER_TABS} temporary reviewer slots are already in use. Stop existing reviewers or reduce the reviewer list.` }
@@ -6803,7 +6799,7 @@ async function startTempReviewersFlow(options: {
       // the repository, which no path check can clear.
       const skipQuestion = !desktopConfig.reviewerStartPrompt && verifiedOwnPull && configInspection.complete
         && configInspection.modifiedAgentConfigs.length === 0 && configInspection.presentAgentConfigs.length === 0
-      const approved = await askTempReviewerConsent(repository, prLabel, reviewers, options.requireConsent, allowAll, consentWarnings, skipQuestion)
+      const approved = await askTempReviewerConsent(repository, prLabel, reviewers, options.requireConsent, allowAll, consentWarnings, skipQuestion, () => !isOver())
       if (!approved) {
         if (!isOver()) {
           const seats = tempReviewers.endGroup(group.id, 'stopped', 'Temporary PR reviewers were cancelled by the user.')
@@ -6984,35 +6980,34 @@ async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?
   } catch {
     return { ok: false, message: `${folderInput} does not exist.` }
   }
-  const resolveUntaggedAntigravityTab = (profileId: string): DesktopSessionTab | null => {
-    const activeAg = tabsState.tabs.find((t) => (
-      t.id === tabsState.activeTabId
-      && t.workspaceProfileId === profileId
-      && t.cli === 'antigravity'
-      && !t.remote
-      && !t.sideChat
-      && !t.tempReviewer
-      && !t.reviewer
-    ))
-    if (activeAg) return activeAg
-    const agTabs = tabsState.tabs.filter((t) => (
+  const resolveUntaggedAntigravityTab = async (profileId: string, targetCheckout: string): Promise<DesktopSessionTab | null> => {
+    const candidates = tabsState.tabs.filter((t) => (
       t.workspaceProfileId === profileId
       && t.cli === 'antigravity'
       && !t.remote
       && !t.sideChat
       && !t.tempReviewer
       && !t.reviewer
+      && tempReviewers.activeForHost(t.id) === null
+      && !meetingReviewers.list().some((g) => g.stage !== 'ended' && g.hostTabId === t.id)
     ))
-    return agTabs.length === 1 ? agTabs[0]! : null
+    const matching: DesktopSessionTab[] = []
+    for (const tab of candidates) {
+      const folder = coWorkTabFolder(tab.id)
+      if (folder !== null && await isSameFolder(folder, targetCheckout)) matching.push(tab)
+    }
+    const activeAg = matching.find((t) => t.id === tabsState.activeTabId)
+    if (activeAg) return activeAg
+    return matching.length === 1 ? matching[0]! : null
   }
   for (const profile of desktopConfig.profiles) {
     if (profile.general) continue
     if (await isSameFolder(canonical, profile.path)) {
-      return { ok: true, profile, hostTab: resolveUntaggedAntigravityTab(profile.id), checkoutFolder: canonical }
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical }
     }
     const linked = await resolveProjectWorktree(profile.path, canonical).catch(() => null)
     if (linked) {
-      return { ok: true, profile, hostTab: resolveUntaggedAntigravityTab(profile.id), checkoutFolder: linked.root }
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, linked.root), checkoutFolder: linked.root }
     }
   }
   return { ok: false, message: `Open ${canonical} as a workspace in Copilot CLI Desktop first, then call pr_reviewers_start.` }
@@ -7407,8 +7402,6 @@ async function startMeetingReviewers(options: { meetingId: string; desktopTag: s
     return refuse(error instanceof Error ? error.message : String(error))
   }
   if (!meetingHub.isOpen(meetingId)) { meetingHub.release(meetingId); return 'The meeting closed before its reviewers could start.' }
-  const busyPull = tempReviewers.activeForProfile(profile.id)
-  if (busyPull) return refuse(`${profile.name} is already running hidden reviewers for ${busyPull.prLabel}. Stop them first.`)
   const inUseSeats = hiddenReviewerSlotsInUse()
   if (inUseSeats + reviewers.length > MAX_TEMP_REVIEWER_TABS) return refuse(`${inUseSeats} of ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use, and ${reviewers.length} more are needed.`)
   if (meetingReviewerPlacesUsed(meetingId) + reviewers.length > MAX_MEETING_PARTICIPANTS) return refuse(`a meeting takes at most ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
@@ -8010,6 +8003,21 @@ async function advanceGroupTempReviewers(
     // configuration no approved question has shown in this version (new, or changed through a moved base) asks again.
     const unaskedConfigs = undisclosedAgentConfigs(group, configInspection.presentAgentConfigObjects)
     const requiresConsent = unverifiedHead || unaskedConfigs.length > 0 || !configInspection.complete || configInspection.modifiedAgentConfigs.length > 0
+    const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
+      const canReuseInteractiveCopilot = !requiresConsent
+        && !group.allowAll
+        && seat.cli === 'copilot'
+        && seat.lifecycle === 'running'
+        && Boolean(seat.tabId && seat.area)
+      return !canReuseInteractiveCopilot && seat.tabId === null && seat.lifecycle !== 'starting'
+    }).length
+    const slotsInUse = hiddenReviewerSlotsInUse()
+    if (additionalSlotsNeeded > 0 && slotsInUse + additionalSlotsNeeded > MAX_TEMP_REVIEWER_TABS) {
+      return {
+        ok: false,
+        message: `Cannot relaunch ${additionalSlotsNeeded} reviewer seat(s) for round ${group.round + 1}: ${slotsInUse}/${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are already in use. Stop existing reviewers and try again.`,
+      }
+    }
     tempReviewers.advanceRound(group.id, revisions.head, revisions.base, summary, options)
     const targetRound = group.round
     // Each seat's generation as this round found it: a same-round Retry that moves one on owns that seat from then.
@@ -8070,6 +8078,8 @@ async function advanceGroupTempReviewers(
               ...(configInspection.complete ? [] : [`Could not read which files round ${targetRound} changes, so it is not known whether it adds or modifies repo-local CLI/MCP configuration that unsandboxed reviewer CLIs may load.`]),
               ...(configInspection.modifiedAgentConfigs.length > 0 ? [`Warning: round ${targetRound} adds or modifies repo-local CLI/MCP configuration (${configInspection.modifiedAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
             ],
+            false,
+            () => !isStaleOrEnded(),
           )
           // A newer round replaced this one while the question was open: its answer applies to nothing now.
           if (isStaleOrEnded()) return
@@ -9356,7 +9366,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
       log(`Kept the worktree of a closed session; it changed while it was being checked: ${folder}`)
       return
     }
-    const { branchDeleted } = await removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) })
+    const { branchDeleted } = await withLocalGitWorktreeLock(runner, current.mainPath, () => removeDesktopWorktree(current, runGit, { trash: (path) => shell.trashItem(path) }))
     log(`Removed the worktree of a closed session${branchDeleted ? ' and its branch' : ''}: ${current.path}`)
   }).catch((error: unknown) => {
     log(`Could not remove the worktree of a closed session (${folder}): ${String(error)}`)
@@ -12243,33 +12253,49 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
     if (!profile) throw new Error('Workspace profile is no longer available')
     // The slot limit is shared with meetings: a seat that still has its tab keeps that slot through the retry, and one
     // without a tab needs a free one, or it would take the slot another run has already been admitted for.
-    if (previous.tabId === null && previous.lifecycle !== 'starting' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
+    if (previous.lifecycle === 'starting') {
+      throw new Error('That reviewer seat is already starting.')
+    }
+    if (previous.tabId === null && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
       throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
     }
+    // Reserve the slot synchronously before awaiting tab/area cleanup so a concurrent start cannot claim it mid-retry.
+    previous.lifecycle = 'starting'
+    previous.needsAttention = false
+    previous.error = null
     // In the seat's queue, like a round's handover: an earlier launch is cancelled and settled, and a refresh in
     // progress finishes, before the area goes and the generation moves on.
     // A round that began while this Retry waited owns the seat now: it relaunches it at its own revision.
-    const overtaken = (): boolean => group.stage === 'ended' || group.stage === 'starting' || !group.consentGranted || group.round !== retryRound
-    if (overtaken()) {
-      broadcastState()
-      return snapshot()
+    const overtaken = (): boolean => group.stage === 'ended' || group.stage === 'starting' || !group.consentGranted || group.round !== retryRound || group.requiredSeats.get(payload) !== previous
+    let reset: TempReviewerSeat | null
+    try {
+      if (overtaken()) {
+        broadcastState()
+        return snapshot()
+      }
+      const pendingLaunch = cancelTempSeatLaunch(previous)
+      await stopAndCloseTempReviewerTabOnly(previous)
+      if (pendingLaunch) await pendingLaunch
+      if (overtaken()) {
+        broadcastState()
+        return snapshot()
+      }
+      await stopAndCloseTempReviewerTabOnly(previous)
+      reset = await withTempSeatArea(previous, async () => {
+        if (overtaken()) return null
+        await settleTempSeatLaunch(previous)
+        if (overtaken()) return null
+        await cleanupTempReviewerAreaOnly(previous)
+        if (overtaken()) return null
+        return tempReviewers.resetSeatGeneration(groupId, payload, { clearForceSkip: true })
+      })
+    } catch (error) {
+      if (!overtaken() && group.requiredSeats.get(payload) === previous) {
+        tempReviewers.revokeSeat(previous, 'failed', error instanceof Error ? error.message : 'Retry failed during cleanup')
+        broadcastState()
+      }
+      throw error
     }
-    const pendingLaunch = cancelTempSeatLaunch(previous)
-    await stopAndCloseTempReviewerTabOnly(previous)
-    if (pendingLaunch) await pendingLaunch
-    if (overtaken()) {
-      broadcastState()
-      return snapshot()
-    }
-    await stopAndCloseTempReviewerTabOnly(previous)
-    const reset = await withTempSeatArea(previous, async () => {
-      if (overtaken()) return null
-      await settleTempSeatLaunch(previous)
-      if (overtaken()) return null
-      await cleanupTempReviewerAreaOnly(previous)
-      if (overtaken()) return null
-      return tempReviewers.resetSeatGeneration(groupId, payload, { clearForceSkip: true })
-    })
     if (!reset) {
       broadcastState()
       return snapshot()
