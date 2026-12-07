@@ -303,7 +303,7 @@ class AgyStub {
           buttons: [...popup.querySelectorAll('header button, .input-dialog-actions button')].map(box),
         }
       })()`)
-      const dragCorner = async (window, rect, dx, dy) => {
+      const dragCorner = async (window, rect, dx, dy, steps = [0.2, 0.4, 0.6, 0.8, 1]) => {
         window.focus()
         const contents = window.webContents
         const zoom = contents.getZoomFactor()
@@ -313,8 +313,8 @@ class AgyStub {
         })
         contents.sendInputEvent({ type: 'mouseMove', ...point(0) })
         contents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point(0) })
-        for (let step = 1; step <= 5; step++) {
-          contents.sendInputEvent({ type: 'mouseMove', button: 'left', modifiers: ['leftButtonDown'], ...point(step / 5) })
+        for (const step of steps) {
+          contents.sendInputEvent({ type: 'mouseMove', button: 'left', modifiers: ['leftButtonDown'], ...point(step) })
           await delay(20)
         }
         contents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point(1) })
@@ -372,11 +372,12 @@ class AgyStub {
         const layout = await chatLayout(ui)
         return layout.historyEnd > 80 && layout.historyEnd - layout.historyScroll <= 2 ? layout : null
       }, 3000)
-      await dragCorner(main, beforeComposer.message, 0, 96)
+      await dragCorner(main, beforeComposer.message, 0, 136, [0.1, 1])
       const tallerComposer = await until('message box to grow and conversation to follow the latest reply', async () => {
         const layout = await chatLayout(ui)
         return layout.messageHeight && layout.message.height > beforeComposer.message.height && layout.historyEnd - layout.historyScroll <= 2 ? layout : null
       }, 3000)
+      assert.ok(tallerComposer.message.height - beforeComposer.message.height > 100, 'fast drag crosses the follow threshold')
       closeSize(tallerComposer.popup.width, beforeComposer.popup.width, 'popup width after growing message box')
       closeSize(tallerComposer.popup.height, beforeComposer.popup.height, 'popup height after growing message box')
       closeSize(beforeComposer.history.height - tallerComposer.history.height, tallerComposer.message.height - beforeComposer.message.height, 'message box takes space from the conversation')
@@ -434,6 +435,38 @@ class AgyStub {
       await detachedUi(`document.querySelector('.session-chat-composer button[type="submit"]').scrollIntoView({ block: 'nearest' })`)
       const zoomedControls = await chatLayout(detachedUi)
       assert.ok(roomFor(zoomedControls.popup, zoomedControls.buttons.at(-1)), 'the Send button remains reachable under zoom')
+      // Add the conditional banners together to exercise the crowded layout without changing the live chat.
+      const crowded = await detachedUi(`(() => {
+        const popup = document.querySelector('.session-chat-dialog')
+        const status = popup.querySelector('.session-chat-status')
+        const seats = document.createElement('ul')
+        const row = document.createElement('li')
+        const retry = document.createElement('button')
+        const error = document.createElement('p')
+        seats.className = 'session-chat-seats'
+        error.className = 'input-dialog-error'
+        row.append('Background session failed to join.', retry)
+        retry.textContent = 'Retry'
+        error.textContent = 'A background session needs attention.'
+        seats.append(row)
+        status.before(seats)
+        popup.querySelector('form').before(error)
+        try {
+          retry.scrollIntoView({ block: 'nearest' })
+          return {
+            heights: [seats, status, error].map(banner => banner.clientHeight),
+            statusFits: status.scrollHeight <= status.clientHeight,
+            popup: popup.getBoundingClientRect().toJSON(),
+            retry: retry.getBoundingClientRect().toJSON(),
+          }
+        } finally {
+          seats.remove()
+          error.remove()
+        }
+      })()`)
+      assert.ok(crowded.heights.every(height => height > 0), 'crowded zoomed banners remain visible')
+      assert.ok(crowded.statusFits, 'the status line remains readable at the zoomed height')
+      assert.ok(roomFor(crowded.popup, crowded.retry), 'recovery controls remain reachable by scrolling')
       detached.webContents.setZoomFactor(1)
       detached.setContentSize(1000, 760)
       await sendChat(detachedUi, 'A follow-up from the detached window.')

@@ -1029,6 +1029,7 @@ button:disabled {
 }
 
 .session-chat-seats, .session-chat-status, .session-chat-dialog .input-dialog-error {
+  flex: none;
   max-height: min(100px, 20cqh);
   overflow: auto;
   overflow-wrap: anywhere;
