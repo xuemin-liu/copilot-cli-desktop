@@ -920,7 +920,14 @@ button:disabled {
 
 .input-dialog.session-chat-dialog {
   width: min(660px, calc(100vw - 32px));
-  max-height: min(760px, calc(100vh - 36px));
+  height: min(520px, calc(100vh - 36px));
+  min-width: min(330px, calc(100vw - 32px));
+  min-height: min(320px, calc(100vh - 36px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 36px);
+  padding: 12px;
+  container-type: size;
+  resize: both;
   color: #f2f5fa;
   overflow: auto;
 }
@@ -928,7 +935,7 @@ button:disabled {
 .session-chat-dialog[open] {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
 }
 
 .session-chat-dialog::backdrop {
@@ -937,6 +944,7 @@ button:disabled {
 
 .session-chat-header {
   display: flex;
+  flex: none;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
@@ -944,6 +952,10 @@ button:disabled {
 
 .session-chat-header > div {
   min-width: 0;
+}
+
+.session-chat-header > button {
+  flex: none;
 }
 
 .session-chat-header h2 {
@@ -959,8 +971,8 @@ button:disabled {
 }
 
 .session-chat-history {
-  min-height: 80px;
-  max-height: 48vh;
+  flex: 1 1 0;
+  min-height: min(56px, 14cqh);
   overflow: auto;
   padding: 10px 12px;
   border: 1px solid #353d4b;
@@ -1016,6 +1028,16 @@ button:disabled {
   list-style: none;
 }
 
+.session-chat-seats, .session-chat-status, .session-chat-dialog .input-dialog-error {
+  max-height: min(100px, 20cqh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.session-chat-dialog .input-dialog-error {
+  margin: 0;
+}
+
 .session-chat-seats li {
   display: flex;
   flex-wrap: wrap;
@@ -1023,11 +1045,21 @@ button:disabled {
   gap: 6px;
 }
 
+.session-chat-composer {
+  flex: none;
+}
+
+.session-chat-composer label {
+  margin-bottom: 4px;
+}
+
 .session-chat-composer textarea {
+  display: block;
   box-sizing: border-box;
   width: 100%;
   min-height: 58px;
-  max-height: 28vh;
+  /* Reserve space for the header, conversation and composer controls in a small dialog. */
+  max-height: max(58px, min(40cqh, 100cqh - 190px));
   resize: vertical;
   padding: 8px 10px;
   border: 1px solid #414957;
@@ -1035,6 +1067,11 @@ button:disabled {
   background: #0d1118;
   color: inherit;
   font: inherit;
+}
+
+.session-chat-composer .input-dialog-actions {
+  flex-wrap: wrap;
+  margin-top: 8px;
 }
 
 .session-chat-composer .session-chat-stop {

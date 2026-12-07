@@ -36,9 +36,17 @@ export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose
 
   useLayoutEffect(() => {
     const element = dialog.current
+    const viewport = history.current
+    const observer = new ResizeObserver(() => {
+      if (viewport && followLatest.current) viewport.scrollTop = viewport.scrollHeight
+    })
     element?.showModal()
     composer.current?.focus()
-    return () => element?.close()
+    if (viewport) observer.observe(viewport)
+    return () => {
+      observer.disconnect()
+      element?.close()
+    }
   }, [])
 
   useLayoutEffect(() => {
