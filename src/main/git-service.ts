@@ -11,7 +11,7 @@ import { inspectCommitHooks, inspectHooks, PUSH_HOOKS } from './git-hooks.js'
 import type { HooksInventory } from './git-hooks.js'
 import { discoverRepos, inspectGitEntry, inspectSessionWorktree, sameFolder } from './git-discovery.js'
 import type { DiscoveredRepo } from './git-discovery.js'
-import { boundText, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees } from './git-parse.js'
+import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees } from './git-parse.js'
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
 import { gitSucceeded } from './git-runner.js'
 import type { GitExecutable, GitRunOptions, GitRunResult, GitRunner } from './git-runner.js'
@@ -137,6 +137,7 @@ interface ProjectRuntime {
   notes: string[]
   truncated: boolean
   discovered: boolean
+  stale: boolean
   view: GitProjectView | null
   viewJson: string
   abort: AbortController
@@ -258,7 +259,7 @@ export class GitService {
     let project = this.projects.get(key)
     if (!project) {
       project = {
-        key, path: canonical, repos: new Map(), discoveredRepos: [], notes: [], truncated: false, discovered: false, view: null, viewJson: '',
+        key, path: canonical, repos: new Map(), discoveredRepos: [], notes: [], truncated: false, discovered: false, stale: false, view: null, viewJson: '',
         abort: new AbortController(), refreshing: null, again: false, rescanNext: false,
         debounce: undefined, fallback: undefined, lastDuration: 0, lastFinished: 0,
       }
@@ -449,9 +450,9 @@ export class GitService {
     }
     try {
       if (!project.discovered || project.rescanNext) {
-        project.rescanNext = false
         const found = await (this.options.discover ?? discoverRepos)(project.path)
         if (signal.aborted) return
+        project.rescanNext = false
         project.discoveredRepos = found.repos
         project.notes = found.notes
         project.truncated = found.truncated
@@ -463,8 +464,11 @@ export class GitService {
       if (signal.aborted) return
       this.reconcile(project, [...project.discoveredRepos, ...worktrees])
       await mapLimit([...project.repos.values()], this.options.concurrency ?? 3, repo => this.refreshRepo(project, repo, runtime, signal))
+      if (signal.aborted) return
+      project.stale = false
     } catch (error) {
       if (signal.aborted) return
+      project.stale = true
       project.notes = [`Could not inspect this folder: ${redactDiagnosticText(error instanceof Error ? error.message : String(error))}`]
     }
     if (signal.aborted) return
@@ -631,6 +635,12 @@ export class GitService {
   private summarize(repo: RepoRuntime): GitRepoSummary {
     const branch = repo.status?.branch
     const relative = repo.discovered.relativePath
+    const counts = repo.status ? countStatusEntries(repo.status.entries) : null
+    const mainRoot = repo.discovered.worktreeOf ?? null
+    const worktreeGroup = mainRoot ? {
+      id: createHash('sha256').update(repoTrustKey(mainRoot)).digest('hex').slice(0, 16),
+      name: mainRoot.split(/[\\/]/).filter(Boolean).at(-1) ?? mainRoot,
+    } : null
     return {
       id: repo.id,
       name: repo.discovered.root.split(/[\\/]/).filter(Boolean).at(-1) ?? repo.discovered.root,
@@ -640,7 +650,10 @@ export class GitService {
       resolver: this.options.resolverFor?.(repo.discovered.root) ?? null,
       kind: repo.discovered.kind,
       worktreeOf: repo.worktreeOfId,
+      linkedWorktree: repo.discovered.kind === 'worktree' || mainRoot !== null,
+      worktreeGroup,
       state: repo.state,
+      statusLoaded: repo.status !== null,
       branch: branch?.head ?? null,
       detached: branch?.detached ?? false,
       upstream: branch?.upstream ?? null,
@@ -650,6 +663,11 @@ export class GitService {
       contentStamp: repo.contentStamp,
       headOid: branch?.oid ?? null,
       changeCount: repo.status ? repo.status.entries.filter(entry => entry.kind !== 'ignored').length + Math.max(0, repo.status.totalEntries - repo.status.entries.length) : 0,
+      stagedCount: counts?.staged ?? 0,
+      unstagedCount: counts?.unstaged ?? 0,
+      untrackedCount: counts?.untracked ?? 0,
+      conflictCount: counts?.conflicted ?? 0,
+      statusTruncated: repo.status?.truncated ?? false,
       error: repo.error,
       reviewItems: repo.state === 'needs-review' ? repo.scan?.items ?? [] : [],
       configHash: repo.state === 'needs-review' ? repo.scan?.hash ?? null : null,
@@ -666,13 +684,13 @@ export class GitService {
       git: runtime
         ? { available: true, version: runtime.executable.version.text, supported: runtime.executable.supported, error: runtime.executable.supported ? null : `${runtime.executable.version.text} is older than the supported minimum (2.30)` }
         : { available: false, version: null, supported: false, error: UNAVAILABLE_MESSAGE },
-      repos: [], truncated: false, notes: [],
+      repos: [], truncated: false, notes: [], stale: false,
     }
   }
 
   private buildView(project: ProjectRuntime, runtime: GitRuntime): GitProjectView {
     const base = this.emptyView(runtime)
-    return { ...base, repos: [...project.repos.values()].map(repo => this.summarize(repo)), truncated: project.truncated, notes: project.notes }
+    return { ...base, repos: [...project.repos.values()].map(repo => this.summarize(repo)), truncated: project.truncated, notes: project.notes, stale: project.stale }
   }
 
   private publish(project: ProjectRuntime): void {

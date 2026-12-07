@@ -284,6 +284,14 @@ export async function discoverRepos(projectPath: string, options: DiscoveryOptio
     }
   }
   if (truncated) notes.push(`Showing the first ${repos.length} repositories; rescan to look again`)
+  // Identify nested linked worktrees after the bounded walk (at most `maxRepos`), using only filesystem pointers.
+  for (const repo of repos) {
+    if (repo.kind !== 'nested') continue
+    const linked = await inspectSessionWorktree(repo.root, () => true)
+    if (!linked) continue
+    repo.worktreeOf = linked.mainRoot
+    repo.issue = repo.issue ?? linked.issue
+  }
   repos.sort((a, b) => (a.kind === 'nested' ? 1 : 0) - (b.kind === 'nested' ? 1 : 0) || a.relativePath.localeCompare(b.relativePath))
   return { project, repos, truncated, notes }
 }

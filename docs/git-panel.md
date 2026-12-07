@@ -12,6 +12,7 @@ Each Git view retains its repository selection, commit draft, and diff selection
 
 - **Repositories.** The project folder itself, or every repository found inside it (up to three folders deep, at most 25).
   Choose the repository name in the Git header to switch. The picker shows each worktree’s path, and the branch and change count stay visible when the picker closes.
+  When more than one repository or worktree is discovered, **Overview** in the Git header opens a read-only **Repositories overview** that groups linked worktrees by repository where identity is known and shows each checkout's relative path, branch, and local change, conflict, loading, stale, needs-review, or unavailable status separately from clean. Selecting any checkout opens its detailed Git view while preserving per-repository drafts and selection behavior. The overview performs no Git writes and is unavailable while a Git write is running.
   Folders reached through links or junctions are not followed. If the project sits inside a larger repository, that
   repository is listed as "(parent)", unless it is your home folder or a drive root, which are ignored.
 - **Changes.** Staged, changed, untracked and conflicted files for the selected repository, and the branch with its

@@ -32,7 +32,7 @@ if (!process.versions.electron) {
     window.__inserted = [];
     window.__cursorContext = tabId => readGitCursorContext(tabId);
     window.__cursorRequest = tabId => requestGitCursorContext(tabId);
-    window.addEventListener('copilot-desktop:insert-prompt', event => window.__inserted.push(event.detail));
+    window.addEventListener('copilot-desktop:insert-prompt', event => { event.preventDefault(); window.__inserted.push(event.detail); });
     function Harness() {
       const [open, setOpen] = useState(true);
       const [target, setTarget] = useState('tab-1');
@@ -971,6 +971,7 @@ ${point.missing}`)
     assert.match(await text('.git-commit-button'), /Committing/)
     // While a write runs, no other repository can be selected, so Cancel and the output can only mean the repository running it.
     assert.equal(await ui('[...document.querySelectorAll(".git-repo")].find(element => element.innerText.includes("beta")).disabled'), true, 'other repositories are locked during a write')
+    assert.equal(await ui('document.querySelector(".git-overview-toggle")?.disabled'), true, 'overview toggle is disabled while a write runs')
     await chooseRepo('beta')
     await delay(150)
     assert.match(await text('.git-repo-selected'), /alpha/, 'a click on a locked repository does nothing')
@@ -1265,6 +1266,79 @@ ${point.missing}`)
     await until('document.querySelectorAll(".git-log li").length === 100', 'deepened second page')
     assert.deepEqual(await hashes(), deepHashes.slice(0, 100))
     results.shallowHistory = true
+
+    // Repositories overview: two repos + nested linked worktree + identical filename + unavailable repo + drafts/diffs + 320px header fit.
+    const alphaWt = join(workspace, 'alpha-wt')
+    const brokenRepo = join(workspace, 'broken-repo')
+    git(alpha, 'worktree', 'add', '-q', alphaWt, '-b', 'overview-wt')
+    await mkdir(brokenRepo, { recursive: true })
+    await writeFile(join(brokenRepo, '.git'), 'invalid pointer\n')
+    await writeFile(join(alpha, 'shared.txt'), 'from-alpha\n')
+    git(alpha, 'add', 'shared.txt')
+    await writeFile(join(alphaWt, 'shared.txt'), 'from-alpha-wt\n')
+    await writeFile(join(beta, 'shared.txt'), 'from-beta\n')
+    git(beta, 'add', 'shared.txt')
+    await click('button[aria-label="Rescan repositories"]')
+    await until('[...document.querySelectorAll(".git-repo-name")].some(row => row.textContent === "alpha-wt") && [...document.querySelectorAll(".git-repo-name")].some(row => row.textContent === "broken-repo")', 'overview fixture repos discovered')
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview") && !document.querySelector(".git-repo-view")', 'repositories overview opened')
+    assert.equal(await ui('document.querySelectorAll(".git-commit, .git-sync, .git-entry-action, .git-group-action").length'), 0, 'overview has no Git write controls')
+    assert.equal(await ui('!!document.querySelector(\'.git-overview-worktrees[aria-label="Linked worktrees of alpha"] .git-overview-row\')'), true, 'linked worktree grouped under alpha')
+    assert.match(await ui('[...document.querySelectorAll(".git-overview-row")].find(el => el.innerText.includes("broken-repo"))?.innerText || ""'), /Unavailable/)
+    assert.doesNotMatch(await ui('[...document.querySelectorAll(".git-overview-row")].find(el => el.innerText.includes("broken-repo"))?.innerText || ""'), /Clean|No commits yet/)
+    // Clicking alpha from overview opens alpha's own shared.txt diff and keeps its commit draft.
+    await clickByText('.git-overview-row', 'alpha\n')
+    await until('!document.querySelector(".git-overview") && /alpha/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'alpha opened from overview')
+    await until('[...document.querySelectorAll(".git-entry-name")].some(el => el.innerText === "shared.txt")', 'alpha shared.txt listed')
+    await clickByText('.git-entry', 'shared.txt')
+    await until('/\\+from-alpha\\b/.test(document.querySelector(".git-diff-lines")?.innerText || "")', 'alpha diff for shared.txt')
+    await ui('(() => { const ta = document.querySelector(".git-commit textarea"); ta.focus(); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ta, "draft: alpha overview"); ta.dispatchEvent(new Event("input", { bubbles: true })) })()')
+    // Clicking alpha-wt opens its own shared.txt diff without inheriting alpha's diff or draft.
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview")', 'overview reopened')
+    await clickByText('.git-overview-row', 'alpha-wt')
+    await until('!document.querySelector(".git-overview") && /alpha-wt/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'alpha-wt opened from overview')
+    await until('[...document.querySelectorAll(".git-entry-name")].some(el => el.innerText === "shared.txt")', 'alpha-wt shared.txt listed')
+    await clickByText('.git-entry', 'shared.txt')
+    await until('/\\+from-alpha-wt\\b/.test(document.querySelector(".git-diff-lines")?.innerText || "")', 'alpha-wt diff for shared.txt')
+    // Clicking beta opens beta's own shared.txt diff and keeps an independent draft.
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview")', 'overview reopened for beta')
+    await clickByText('.git-overview-row', 'beta')
+    await until('!document.querySelector(".git-overview") && /beta/.test(document.querySelector(".git-repo-selected")?.innerText || "")', 'beta opened from overview')
+    await until('[...document.querySelectorAll(".git-entry-name")].some(el => el.innerText === "shared.txt")', 'beta shared.txt listed')
+    await clickByText('.git-entry', 'shared.txt')
+    await until('/\\+from-beta\\b/.test(document.querySelector(".git-diff-lines")?.innerText || "")', 'beta diff for shared.txt')
+    await ui('(() => { const ta = document.querySelector(".git-commit textarea"); ta.focus(); Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ta, "draft: beta overview"); ta.dispatchEvent(new Event("input", { bubbles: true })) })()')
+    // Returning to alpha preserves alpha's commit draft.
+    await click('.git-overview-toggle')
+    await until('!!document.querySelector(".git-overview")', 'overview reopened to return to alpha')
+    // Live local refresh updates overview counts without leaving overview.
+    await writeFile(join(beta, 'live-overview.txt'), 'live\n')
+    service.requestRefresh(PROFILE)
+    await until('/2 changes/.test([...document.querySelectorAll(".git-overview-row")].find(el => el.innerText.includes("beta"))?.innerText || "")', 'overview updates on local status refresh')
+    // Verify 320px minimum-width header layout has no horizontal overflow.
+    window.setContentSize(320, 900)
+    await delay(100)
+    const headerFit = await ui(`(() => {
+      const header = document.querySelector('.git-panel-header').getBoundingClientRect()
+      const items = [...document.querySelectorAll('.git-panel-header > *')].map(el => el.getBoundingClientRect())
+      return { width: header.width, right: header.right, maxRight: Math.max(...items.map(r => r.right)), minLeft: Math.min(...items.map(r => r.left)) }
+    })()`)
+    assert.ok(headerFit.maxRight <= headerFit.right + 1 && headerFit.minLeft >= 0, `header fits at 320px: ${JSON.stringify(headerFit)}`)
+    window.setContentSize(460, 900)
+    await delay(100)
+    await clickByText('.git-overview-row', 'alpha\n')
+    await until('!document.querySelector(".git-overview") && document.querySelector(".git-commit textarea")?.value === "draft: alpha overview"', 'alpha draft preserved across overview navigation')
+    // Restore clean beta and remove temporary overview fixtures before subscription recovery check.
+    git(beta, 'reset', '-q', 'HEAD', '--', 'shared.txt')
+    await rm(join(beta, 'shared.txt'), { force: true })
+    await rm(join(beta, 'live-overview.txt'), { force: true })
+    git(alpha, 'worktree', 'remove', '--force', alphaWt)
+    await rm(brokenRepo, { recursive: true, force: true })
+    await click('button[aria-label="Rescan repositories"]')
+    await until('![...document.querySelectorAll(".git-repo-name")].some(row => row.textContent === "broken-repo")', 'temporary overview fixtures cleaned up')
+    results.overview = true
 
     await checkSubscriptionRecovery()
 

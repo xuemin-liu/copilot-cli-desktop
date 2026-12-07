@@ -3115,3 +3115,117 @@ shardedTest('rescan and trust wait for an in-flight refresh to finish instead of
   const trustedView = await pendingTrust
   assert.equal(trustedView.repos.find(repo => repo.id === betaRepo.id)?.state, 'ready', 'trust runs a fresh refresh after persisting trust')
 })
+
+shardedTest('multi-repo summaries expose category counts, linked worktree identity, unavailable isolation, and stale flag on failed refresh', { skip }, async (t) => {
+  const h = await harness(t, (f, project) => {
+    const alpha = join(project, 'alpha')
+    const beta = join(project, 'beta')
+    const broken = join(project, 'broken')
+    mkdirSync(alpha, { recursive: true })
+    mkdirSync(beta, { recursive: true })
+    mkdirSync(broken, { recursive: true })
+    committed(f, alpha, { 'shared.txt': 'alpha base\n' })
+    committed(f, beta, { 'shared.txt': 'beta base\n' })
+    // Broken repo: `.git` file does not name a git directory -> unavailable, must not suppress alpha or beta.
+    writeFileSync(join(broken, '.git'), 'not a gitdir pointer\n')
+    // Linked worktree of alpha inside the workspace.
+    const alphaWt = join(project, 'alpha-wt')
+    f.plain(alpha, 'worktree', 'add', '-q', alphaWt, '-b', 'wt-branch')
+    // Make alpha have staged + unstaged (MM) + untracked changes.
+    writeFileSync(join(alpha, 'shared.txt'), 'alpha staged\n')
+    f.plain(alpha, 'add', 'shared.txt')
+    writeFileSync(join(alpha, 'shared.txt'), 'alpha staged + unstaged\n')
+    writeFileSync(join(alpha, 'untracked.txt'), 'new\n')
+    // Make alpha-wt have a real merge conflict on shared.txt.
+    f.plain(alphaWt, 'branch', 'wt-other')
+    writeFileSync(join(alphaWt, 'shared.txt'), 'ours\n')
+    f.plain(alphaWt, 'commit', '-qam', 'ours')
+    f.plain(alphaWt, 'switch', '-q', 'wt-other')
+    writeFileSync(join(alphaWt, 'shared.txt'), 'theirs\n')
+    f.plain(alphaWt, 'commit', '-qam', 'theirs')
+    f.plain(alphaWt, 'switch', '-q', 'wt-branch')
+    assert.throws(() => f.plain(alphaWt, 'merge', 'wt-other'))
+    // Two linked worktrees of an unlisted external repo share an opaque worktreeGroup.
+    const outside = join(f.root, 'external-mono')
+    mkdirSync(outside, { recursive: true })
+    committed(f, outside, { 'ext.txt': 'ext\n' })
+    f.plain(outside, 'worktree', 'add', '-q', join(project, 'ext-wt-1'), '-b', 'ext-1')
+    f.plain(outside, 'worktree', 'add', '-q', join(project, 'ext-wt-2'), '-b', 'ext-2')
+  })
+
+  let failDiscovery = false
+  const published: GitProjectView[] = []
+  const service = new GitService({
+    getRuntime: async () => ({ runner: h.fixture.runner, executable: h.fixture.git }),
+    trustStore: h.trustStore,
+    resolveProject: profileId => profileId === PROFILE ? h.project : null,
+    discover: async root => {
+      if (failDiscovery) throw new Error('disk temporarily unavailable')
+      return discoverRepos(root)
+    },
+    onChanged: (_sub, _prof, next) => { published.push(next) },
+    debounceMs: 20,
+    fallbackMs: 60_000,
+  })
+  t.after(() => service.dispose())
+
+  const view = await service.subscribe(SUBSCRIBER, PROFILE)
+  assert.equal(view.stale, false)
+  const alpha = repoAt(view, 'alpha')!
+  const alphaWt = repoAt(view, 'alpha-wt')!
+  const beta = repoAt(view, 'beta')!
+  const broken = repoAt(view, 'broken')!
+  const ext1 = repoAt(view, 'ext-wt-1')!
+  const ext2 = repoAt(view, 'ext-wt-2')!
+
+  assert.equal(alpha.state, 'ready')
+  assert.equal(alpha.statusLoaded, true)
+  assert.equal(alpha.stagedCount, 1)
+  assert.equal(alpha.unstagedCount, 1)
+  assert.equal(alpha.untrackedCount, 1)
+  assert.equal(alpha.conflictCount, 0)
+  assert.equal(alpha.changeCount, 2)
+  assert.equal(alpha.linkedWorktree, false)
+
+  assert.equal(alphaWt.state, 'ready')
+  assert.equal(alphaWt.statusLoaded, true)
+  assert.equal(alphaWt.worktreeOf, alpha.id)
+  assert.equal(alphaWt.linkedWorktree, true)
+  assert.equal(alphaWt.conflictCount, 1)
+  assert.equal(alphaWt.merging, true)
+
+  assert.equal(beta.state, 'ready')
+  assert.equal(beta.statusLoaded, true)
+  assert.equal(beta.changeCount, 0)
+  assert.equal(beta.conflictCount, 0)
+
+  assert.equal(broken.state, 'error')
+  assert.equal(broken.statusLoaded, false)
+  assert.ok(broken.error)
+
+  assert.equal(ext1.worktreeOf, null)
+  assert.equal(ext2.worktreeOf, null)
+  assert.equal(ext1.linkedWorktree, true)
+  assert.equal(ext2.linkedWorktree, true)
+  assert.ok(ext1.worktreeGroup && ext2.worktreeGroup)
+  assert.equal(ext1.worktreeGroup.id, ext2.worktreeGroup.id)
+  assert.equal(ext1.worktreeGroup.name, 'external-mono')
+
+  // A failed rescan preserves the last snapshot but marks the project view as stale.
+  failDiscovery = true
+  const staleView = await service.rescan(SUBSCRIBER, PROFILE)
+  assert.equal(staleView.stale, true)
+  assert.equal(staleView.repos.length, view.repos.length)
+  assert.match(staleView.notes.join(' '), /disk temporarily unavailable/)
+
+  // A subsequent non-rescan refresh while discovery is still failing keeps `stale: true` and the error note.
+  await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
+  assert.equal(published.at(-1)?.stale, true, 'non-rescan refresh keeps stale while discovery is still failing')
+  assert.match(published.at(-1)?.notes.join(' ') ?? '', /disk temporarily unavailable/)
+
+  // Once discovery recovers, a non-rescan refresh retries discovery and clears both `stale` and the error note.
+  failDiscovery = false
+  await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
+  assert.equal(published.at(-1)?.stale, false, 'non-rescan refresh clears stale once discovery succeeds')
+  assert.equal(published.at(-1)?.notes.length, 0, 'recovery clears the earlier discovery error note')
+})

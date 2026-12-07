@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  boundText, groupStatusEntries, isSupportedGitVersion, parseGitVersion, parseLog, parseNumstat, parseStagedRaw, parseStatusV2, splitNul,
+  boundText, countStatusEntries, groupStatusEntries, isSupportedGitVersion, parseGitVersion, parseLog, parseNumstat, parseStagedRaw, parseStatusV2, splitNul,
   parseWorktrees,
 } from './git-parse.js'
 
@@ -188,4 +188,26 @@ test('worktree list blocks are parsed with their flags, paths spelled the platfo
   assert.equal(parseWorktrees('worktree C:/a\r\nHEAD ' + 'd'.repeat(40) + '\r\n').length, 1, 'a final block without a blank line, with CRLF, still counts')
   assert.equal(parseWorktrees(Array.from({ length: 10 }, (_item, index) => `worktree C:/w${index}\n\n`).join(''), 3).length, 3)
   assert.deepEqual(parseWorktrees(''), [])
+})
+
+test('countStatusEntries matches groupStatusEntries semantics including MM and conflicts', () => {
+  const output = [
+    '# branch.oid ' + 'a'.repeat(40),
+    '# branch.head main',
+    '1 MM N... 100644 100644 100644 ' + 'b'.repeat(40) + ' ' + 'c'.repeat(40) + ' both.ts',
+    '1 A. N... 000000 100644 100644 ' + '0'.repeat(40) + ' ' + 'd'.repeat(40) + ' added.ts',
+    '1 .M N... 100644 100644 100644 ' + 'e'.repeat(40) + ' ' + 'e'.repeat(40) + ' dirty.ts',
+    'u UU N... 100644 100644 100644 100644 ' + '1'.repeat(40) + ' ' + '2'.repeat(40) + ' ' + '3'.repeat(40) + ' clash.ts',
+    '? fresh.ts',
+    '! ignored.log',
+  ].join('\0') + '\0'
+  const parsed = parseStatusV2(output)
+  const grouped = groupStatusEntries(parsed.entries)
+  assert.deepEqual(countStatusEntries(parsed.entries), {
+    staged: grouped.staged.length,
+    unstaged: grouped.unstaged.length,
+    untracked: grouped.untracked.length,
+    conflicted: grouped.conflicted.length,
+  })
+  assert.deepEqual(countStatusEntries(parsed.entries), { staged: 2, unstaged: 2, untracked: 1, conflicted: 1 })
 })
