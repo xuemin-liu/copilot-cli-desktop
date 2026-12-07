@@ -186,6 +186,8 @@ interface Harness {
     fillHiddenSlots(profileId: string, projectPath: string, count: number): string[]
     advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
     queueBlockedConsentAndAsk(stillWanted: () => boolean): Promise<{ approved: boolean; dialogsShown: number }>
+    holdConsentDialog(): () => void
+    startUrlOnlyPrOnHost(hostTabId: string, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
   }
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
@@ -1041,6 +1043,31 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               } finally {
                 dialog.showMessageBox = prevDialog;
               }
+            },
+            holdConsentDialog() {
+              const prevDialog = dialog.showMessageBox;
+              let release;
+              const held = new Promise((resolve) => { release = resolve; });
+              dialog.showMessageBox = async () => { await held; return { response: 0 }; };
+              return () => {
+                dialog.showMessageBox = prevDialog;
+                release();
+              };
+            },
+            startUrlOnlyPrOnHost(hostTabId, profileId, projectPath, prUrl, head, base) {
+              const profile = desktopConfig.profiles.find((p) => p.id === profileId);
+              if (!profile) throw new Error('Unknown profile');
+              return startTempReviewersFlow({
+                hostTabId,
+                hostSessionId: null,
+                profile,
+                checkoutFolder: projectPath,
+                prInput: prUrl,
+                prUrl,
+                headInput: head,
+                baseInput: base,
+                requireConsent: false,
+              });
             },
           }),
           captureMeetingStart,
@@ -8116,10 +8143,45 @@ test('concurrent hidden reviewer runs in one workspace work across meetings and 
   // Clean up all groups.
   for (const fillerId of fillerGroups) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
   await h.request('desktop:temp-reviewer-action', pr1.groupId, 'stop')
+
+  // 6. Retrying a seat on an ended temp-PR group is a clean no-op: does not mutate seat verdict/error or check slots.
+  const endedFillers = helpers.fillHiddenSlots(profile.id, repo, 8 - helpers.slotsInUse())
+  assert.equal(helpers.slotsInUse(), 8)
+  const endedBefore = (await h.request('desktop:get-state')).tempReviewerGroups?.find((g) => g.id === pr1.groupId)
+  assert.equal(endedBefore?.stage, 'ended')
+  const seatBefore = endedBefore?.seats.find((s) => s.id === pr1.seatId)
+  assert.equal(seatBefore?.verdict, 'failed')
+  assert.equal(seatBefore?.error, 'failed before launch')
+  const afterEndedRetry = await h.request('desktop:temp-reviewer-action', pr1.groupId, 'retry', pr1.seatId)
+  const seatAfter = afterEndedRetry.tempReviewerGroups?.find((g) => g.id === pr1.groupId)?.seats.find((s) => s.id === pr1.seatId)
+  assert.equal(seatAfter?.verdict, 'failed', 'retry on ended group must not overwrite seat verdict to starting')
+  assert.equal(seatAfter?.error, 'failed before launch', 'retry on ended group must preserve original seat error')
+  for (const fillerId of endedFillers) await h.request('desktop:temp-reviewer-action', fillerId, 'stop').catch(() => {})
+
+  // 7. Same-host idempotency for URL-only PRs (prNumber === null) matches by normalized URL, not null === null.
   await h.request('desktop:temp-reviewer-action', m2.groupId, 'stop')
   await h.request('desktop:temp-reviewer-action', m1.groupId, 'stop')
   await h.request('desktop:meeting-action', m2.meetingId, 'stop')
   await h.request('desktop:meeting-action', m1.meetingId, 'stop')
+  const releaseConsent = helpers.holdConsentDialog()
+  try {
+    const urlPrA = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha', head, head)
+    assert.equal(urlPrA.ok, true, urlPrA.message)
+    const urlPrAGroupId = (JSON.parse(urlPrA.message) as { group: { id: string } }).group.id
+    const urlPrASame = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/alpha/', head, head)
+    assert.equal(urlPrASame.ok, true, 'same normalized URL-only PR on same host returns idempotent status')
+    assert.equal(
+      (JSON.parse(urlPrASame.message) as { group: { id: string } }).group.id,
+      urlPrAGroupId,
+      'same normalized URL-only PR on same host returns the existing active group',
+    )
+    const urlPrBDiff = await helpers.startUrlOnlyPrOnHost(agyTab.id, profile.id, repo, 'https://custom.forge.local/reviews/beta', head, head)
+    assert.equal(urlPrBDiff.ok, false, 'different URL-only PR on same busy host must not match null === null')
+    assert.match(urlPrBDiff.message, /already running temporary reviewers/)
+    await h.request('desktop:temp-reviewer-action', urlPrAGroupId, 'stop')
+  } finally {
+    releaseConsent()
+  }
 }))
 
 test('restarting another CLI tab preserves a resize that arrives while quota setup is pending', async () => fixture(async (h, directory) => {

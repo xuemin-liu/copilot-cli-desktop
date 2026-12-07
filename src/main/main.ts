@@ -188,6 +188,7 @@ import {
   buildReviewerBrief,
   CLAUDE_REVIEWER_SETTINGS_FILE,
   cleanupReviewerSeatCredentials,
+  normalizePullUrlKey,
   parseAnyPullRequestInput,
   prReviewAndFixRequest,
   reconcileSeatWithEvidenceLoader,
@@ -6575,7 +6576,11 @@ async function startTempReviewersFlow(options: {
 
   if (options.hostTabId) {
     const existingForHost = tempReviewers.activeForHost(options.hostTabId)
-    if (existingForHost && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber) {
+    const samePull = existingForHost !== null && (
+      (prNumber !== null && existingForHost.prNumber !== null && existingForHost.repository.toLowerCase() === repository.toLowerCase() && existingForHost.prNumber === prNumber)
+      || (prUrl !== null && existingForHost.prUrl !== null && normalizePullUrlKey(existingForHost.prUrl) === normalizePullUrlKey(prUrl))
+    )
+    if (existingForHost && samePull) {
       if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
       return { ok: true, message: tempGroupStatusPayload(existingForHost) }
     }
@@ -12246,6 +12251,10 @@ ipcMain.handle('desktop:temp-reviewer-action', async (event, groupId: unknown, a
     const previous = group.requiredSeats.get(payload)
     const retryRound = group.round
     if (!previous) throw new Error('That reviewer seat is not in this group')
+    if (group.stage === 'ended') {
+      broadcastState()
+      return snapshot()
+    }
     // A round still starting its seats (its confirmation perhaps still open) launches them itself: a Retry now would
     // start a reviewer on a revision nobody has confirmed yet.
     if (group.stage === 'starting' || !group.consentGranted) throw new Error('This run is still starting its reviewers. Retry once it has.')
