@@ -450,9 +450,9 @@ export class GitService {
     }
     try {
       if (!project.discovered || project.rescanNext) {
-        project.rescanNext = false
         const found = await (this.options.discover ?? discoverRepos)(project.path)
         if (signal.aborted) return
+        project.rescanNext = false
         project.discoveredRepos = found.repos
         project.notes = found.notes
         project.truncated = found.truncated

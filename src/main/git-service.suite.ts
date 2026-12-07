@@ -3154,6 +3154,7 @@ shardedTest('multi-repo summaries expose category counts, linked worktree identi
   })
 
   let failDiscovery = false
+  const published: GitProjectView[] = []
   const service = new GitService({
     getRuntime: async () => ({ runner: h.fixture.runner, executable: h.fixture.git }),
     trustStore: h.trustStore,
@@ -3162,7 +3163,7 @@ shardedTest('multi-repo summaries expose category counts, linked worktree identi
       if (failDiscovery) throw new Error('disk temporarily unavailable')
       return discoverRepos(root)
     },
-    onChanged: () => {},
+    onChanged: (_sub, _prof, next) => { published.push(next) },
     debounceMs: 20,
     fallbackMs: 60_000,
   })
@@ -3217,8 +3218,14 @@ shardedTest('multi-repo summaries expose category counts, linked worktree identi
   assert.equal(staleView.repos.length, view.repos.length)
   assert.match(staleView.notes.join(' '), /disk temporarily unavailable/)
 
-  // A subsequent successful rescan clears stale.
+  // A subsequent non-rescan refresh while discovery is still failing keeps `stale: true` and the error note.
+  await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
+  assert.equal(published.at(-1)?.stale, true, 'non-rescan refresh keeps stale while discovery is still failing')
+  assert.match(published.at(-1)?.notes.join(' ') ?? '', /disk temporarily unavailable/)
+
+  // Once discovery recovers, a non-rescan refresh retries discovery and clears both `stale` and the error note.
   failDiscovery = false
-  const freshView = await service.rescan(SUBSCRIBER, PROFILE)
-  assert.equal(freshView.stale, false)
+  await service.getStatus(SUBSCRIBER, PROFILE, alpha.id)
+  assert.equal(published.at(-1)?.stale, false, 'non-rescan refresh clears stale once discovery succeeds')
+  assert.equal(published.at(-1)?.notes.length, 0, 'recovery clears the earlier discovery error note')
 })
