@@ -225,10 +225,12 @@ export function App(): JSX.Element {
     const owner = pendingDockShow.current
     pendingDockShow.current = null
     if (owner !== chatOwnerId || !state.activeProfileId) return
-    if (dockToggleSendsTools({ chatSelected, toolsSkewed: false, panelVisible: Boolean(toolsProject?.visible), hasDockedTools: Boolean(hasDockedTools), visible: true })) {
-      actOnTools(state.activeProfileId, { type: 'visible', visible: true })
+    // Decided as the click on Chat it was, even if Chat has closed since: a dock with no docked tool stays closed.
+    if (dockToggleSendsTools({ chatSelected: true, toolsSkewed: false, panelVisible: Boolean(toolsProject?.visible), hasDockedTools: Boolean(hasDockedTools), visible: true })) {
+      void window.copilotDesktop.toolsAction(state.activeProfileId, { type: 'visible', visible: true, expectedOwnerId: toolsProject?.ownerId ?? null })
+        .then(setTools).catch(error => setOperationError(errorMessage(error)))
     }
-  }, [actOnTools, chatOwnerId, chatSelected, hasDockedTools, state.activeProfileId, toolsMatchChatOwner, toolsProject?.visible])
+  }, [chatOwnerId, hasDockedTools, state.activeProfileId, toolsMatchChatOwner, toolsProject?.visible])
   useEffect(() => {
     if (chatSelected || !projectPanel?.visible || !chatOwnerId || !toolsMatchChatOwner) return
     setChatTabs(current => setChatTabVisible(current, chatOwnerId, true))

@@ -97,6 +97,8 @@ test("a Show/Hide tabs click while Chat is shown from another session's tools re
   // while a workspace whose only tool is in its own window keeps the dock closed.
   assert.equal(click({ panelVisible: false, visible: true, hasDockedTools: true }), true)
   assert.equal(click({ panelVisible: false, visible: true, hasDockedTools: false }), false)
+  // The waiting Show is replayed as the click on Chat it was (chatSelected: true), even when Chat closed meanwhile, so
+  // these two decisions hold after Chat closes too: shared docked tool shown, detached-only dock kept closed.
   let tabs: ChatTabs = openChatTab({}, 'A', 3)
   tabs = setChatTabVisible(tabs, 'A', false)
   assert.equal(tabs.A?.visible, false)
