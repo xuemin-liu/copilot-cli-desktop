@@ -176,6 +176,7 @@ export function App(): JSX.Element {
   useEffect(() => {
     setChatFocus(current => current && current.ownerId !== chatOwnerId ? null : current)
     focusAfterChatClose.current = false
+    if (pendingDockShow.current !== chatOwnerId) pendingDockShow.current = null
   }, [chatOwnerId])
   useEffect(() => {
     if (chatOwnerId && toolsMatchChatOwner) setChatTabs(current => bindChatTabSelection(current, chatOwnerId, toolSelection))
@@ -204,9 +205,12 @@ export function App(): JSX.Element {
     if (!state.activeProfileId || state.windowSessionId) return
     void window.copilotDesktop.toolsState(readToolDockPreferences(localStorage).width).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [state.activeProfileId, state.windowSessionId])
+  // A Show tabs click made on Chat while this session's own tools were not here yet: decided once they are.
+  const pendingDockShow = useRef<string | null>(null)
   const actOnTools = useCallback((profileId: string, action: ToolsAction): void => {
     if (action.type === 'visible' && profileId === state.activeProfileId) {
       if (chatOwnerId) setChatTabs(current => setChatTabVisible(current, chatOwnerId, action.visible))
+      pendingDockShow.current = action.visible && chatSelected && chatToolsSkewed ? chatOwnerId : null
       if (!dockToggleSendsTools({ chatSelected, toolsSkewed: chatToolsSkewed, panelVisible: Boolean(toolsProject?.visible),
         hasDockedTools: Boolean(hasDockedTools), visible: action.visible })) return
     }
@@ -216,6 +220,15 @@ export function App(): JSX.Element {
       ? chatOwner.browserProfileId ?? chatOwner.id : toolsProject?.ownerId ?? null
     void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId }).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [chatOwner, chatOwnerId, chatSelected, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
+  useEffect(() => {
+    if (pendingDockShow.current === null || !toolsMatchChatOwner) return
+    const owner = pendingDockShow.current
+    pendingDockShow.current = null
+    if (owner !== chatOwnerId || !state.activeProfileId) return
+    if (dockToggleSendsTools({ chatSelected, toolsSkewed: false, panelVisible: Boolean(toolsProject?.visible), hasDockedTools: Boolean(hasDockedTools), visible: true })) {
+      actOnTools(state.activeProfileId, { type: 'visible', visible: true })
+    }
+  }, [actOnTools, chatOwnerId, chatSelected, hasDockedTools, state.activeProfileId, toolsMatchChatOwner, toolsProject?.visible])
   useEffect(() => {
     if (chatSelected || !projectPanel?.visible || !chatOwnerId || !toolsMatchChatOwner) return
     setChatTabs(current => setChatTabVisible(current, chatOwnerId, true))

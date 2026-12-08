@@ -90,10 +90,13 @@ test("a Show/Hide tabs click while Chat is shown from another session's tools re
   // Back on A, its tools not here yet: Chat is shown from A's cached selection, and A's panel and tools are not known.
   // Hide tabs goes to main as well, which hides A's panel if it was open.
   assert.equal(click({ toolsSkewed: true, panelVisible: false }), true)
-  // Show tabs goes to main even when A had no docked tool when last seen: a tool shared into the workspace while A was
-  // away is shown when Chat closes. Main leaves the panel hidden when A still has none.
-  assert.equal(click({ toolsSkewed: true, panelVisible: false, visible: true }), true)
-  assert.equal(click({ toolsSkewed: true, panelVisible: false, visible: true, hasDockedTools: false }), true)
+  // Show tabs waits for A's own tools, whatever A had when last seen...
+  assert.equal(click({ toolsSkewed: true, panelVisible: false, visible: true }), false)
+  assert.equal(click({ toolsSkewed: true, panelVisible: false, visible: true, hasDockedTools: false }), false)
+  // ...and is decided again with them: a tool shared into the workspace while A was away is shown when Chat closes,
+  // while a workspace whose only tool is in its own window keeps the dock closed.
+  assert.equal(click({ panelVisible: false, visible: true, hasDockedTools: true }), true)
+  assert.equal(click({ panelVisible: false, visible: true, hasDockedTools: false }), false)
   let tabs: ChatTabs = openChatTab({}, 'A', 3)
   tabs = setChatTabVisible(tabs, 'A', false)
   assert.equal(tabs.A?.visible, false)

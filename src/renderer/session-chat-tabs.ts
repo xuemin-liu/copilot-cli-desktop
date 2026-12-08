@@ -50,15 +50,15 @@ export function chatTabSelected(entry: ChatTabState | undefined, tools: ChatTool
   return !tools || !tools.hasDockedTools || entry.selectedAfter === null || entry.selectedAfter === tools.selection
 }
 
-/** Whether a Show/Hide tabs click also goes to main's tools panel. The Chat in front always takes the click. While the
- * tools shown are another session's (main sends a switch's tools and state apart), this session's panel and its tools
- * are not known here: the click goes to main, which applies it to the session it has in front with its current tools
- * (a Show with no docked tool leaves the panel hidden). */
+/** Whether a Show/Hide tabs click also goes to main's tools panel now. The Chat in front always takes the click. While
+ * the tools shown are another session's (main sends a switch's tools and state apart), this session's panel and tools
+ * are not known here: a Hide goes to main, which hides the panel of the session it has in front; a Show waits for the
+ * session's own tools, and is decided again with them (`toolsSkewed: false`). */
 export function dockToggleSendsTools({ chatSelected, toolsSkewed, panelVisible, hasDockedTools, visible }: {
   chatSelected: boolean; toolsSkewed: boolean; panelVisible: boolean; hasDockedTools: boolean; visible: boolean
 }): boolean {
   if (!chatSelected) return true
-  if (toolsSkewed) return true
+  if (toolsSkewed) return !visible
   // Hiding a dock that only Chat holds open, or showing Chat with no tool to show beside it, is Chat's alone.
   return panelVisible || (visible && hasDockedTools)
 }
