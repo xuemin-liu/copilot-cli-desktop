@@ -195,7 +195,7 @@ handle, only input/output/resize events.
 - Packaging via `electron-builder` (Windows NSIS installer, macOS dmg and zip,
   Linux AppImage and deb), post-package runtime auditing, and tag-triggered
   Windows releases built as drafts that a person publishes, signed when the
-  signing secrets are set.
+  `WINDOWS_CSC_LINK` certificate secret is set.
 
 ## Other CLIs in session tabs
 
@@ -779,11 +779,14 @@ pnpm pack:win   # unpacked application
 pnpm dist:win   # NSIS installer
 ```
 
-Artifacts are written to `release/`. Local builds may be unsigned. A tagged
-release is signed when the GitHub Actions secrets `WINDOWS_CSC_LINK` and
-`WINDOWS_CSC_KEY_PASSWORD` are set; without them the release workflow notes it,
-builds an unsigned installer and puts it in a draft release named "(unsigned)",
-which nobody sees until a person publishes it. Packaging audits the archive, native
+Artifacts are written to `release/`. Local builds may be unsigned. Whether a
+tagged release is signed depends only on the GitHub Actions secret
+`WINDOWS_CSC_LINK`, the certificate. When it is set, the workflow signs with it
+and `WINDOWS_CSC_KEY_PASSWORD`. If the certificate cannot be used, for example
+because its password is missing or wrong, the build fails and no draft release is
+created. When `WINDOWS_CSC_LINK` is not set, the release workflow notes it, builds
+an unsigned installer and puts it in a draft release named "(unsigned)", which
+nobody sees until a person publishes it. Packaging audits the archive, native
 `node-pty` addon, required executables, Electron fuses, and production-only files.
 
 ## macOS and Linux packaging
@@ -799,7 +802,7 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 
 Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which builds the NSIS
 installer and puts it plus `latest.yml` (required by the in-app updater) in a draft GitHub
-release that a person publishes. Without the Windows signing secrets the installer is unsigned and
+release that a person publishes. Without the `WINDOWS_CSC_LINK` certificate the installer is unsigned and
 the draft's name ends in "(unsigned)". Then it dispatches
 `.github/workflows/release-unix.yml` (which also runs when a person publishes a release), which builds the macOS and Linux
 packages from the tag and adds them,

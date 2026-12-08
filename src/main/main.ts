@@ -3114,10 +3114,10 @@ function settleEndedTempSeat(tempSeat: { group: TempReviewerGroup; seat: TempRev
   if (lastSessionId) seat.lastSessionId = lastSessionId
   void (async () => {
     if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
-    if (seat.generation === expectedGeneration) {
-      await cleanupReviewerSeatCredentials(eventArea).catch(() => {})
-      if (eventLaunchId) await reviewReservations()?.setCodexAuthSync(eventLaunchId, null).catch(() => {})
-    }
+    // In the seat's area queue: a round or Retry that takes the seat over (a new generation, perhaps in the same area)
+    // runs either before, and this leaves its files alone, or after this has finished.
+    await shutdownActiveReviewerSeats([{ seat, generation: expectedGeneration, area: eventArea, launchId: eventLaunchId }],
+      reviewReservations(), undefined, withTempSeatArea)
     await reconcileTempReviewerSeatEvidence(group, seat, status, {
       expectedRound,
       expectedGeneration,

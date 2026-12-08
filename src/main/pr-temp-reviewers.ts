@@ -614,6 +614,7 @@ export function snapshotReviewerSeats(groups: Iterable<Pick<TempReviewerGroup, '
  * Cleans each seat's credentials as they stood when the shutdown began. An install the app outlives can be followed by a
  * Retry, which gives the seat a new generation (perhaps in the same area, with `keepArea`): this cleanup then leaves the
  * seat alone. It runs in the seat's area queue (`serialize`), so it never overlaps a Retry or a round working on the area.
+ * A seat whose session ended on its own is cleaned the same way, from the generation it ended in.
  */
 export async function shutdownActiveReviewerSeats(
   snapshots: Iterable<ReviewerSeatShutdownSnapshot>,
