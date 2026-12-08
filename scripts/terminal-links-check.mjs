@@ -67,7 +67,9 @@ if (!process.versions.electron) {
     const hyperlink = (label, target) => `\u001b]8;id=copilot;${target}\u001b\\${label}\u001b]8;;\u001b\\`
     ipcMain.handle('desktop:get-tab-snapshot', () => ({ sequence: 0, data: '\u001b[?1003h\u001b[?1006h' + [
       'https://example.com/', 'src/missing.txt', '`./folder with spaces/example.txt`', '`node dist/src/cli/cli.js`', 'src/app.ts:42:7 - error', String.raw`"C:\My Repo\lib\file.ts:9:3" failed`,
+      'docs/my notes.md:12:4', '`docs/my guide.md`',
       hyperlink('Read the guide', 'README.md'), hyperlink('View application', 'src/app.ts#L42-L44'),
+      hyperlink('Open spaced URI', 'file:///D:/repo/my%20file.md#L10'),
       hyperlink('Open website', 'https://example.com/docs'), hyperlink('Unrecognized target', 'javascript:alert(1)'),
       hyperlink('src/fallback.ts', 'file://server/share'),
     ].join('\r\n') }))
@@ -206,6 +208,10 @@ if (!process.versions.electron) {
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42, column: 7 } })
       await clickLink('My Repo')
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: String.raw`C:\My Repo\lib\file.ts`, location: { line: 9, column: 3 } })
+      await clickLink('docs/my notes.md:12:4')
+      assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'docs/my notes.md', location: { line: 12, column: 4 } })
+      await clickLink('docs/my guide.md')
+      assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'docs/my guide.md' })
       await clickLink('src/app.ts', ['control'])
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42, column: 7, reveal: true } })
       written.length = 0
@@ -228,6 +234,14 @@ if (!process.versions.electron) {
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42 } })
       await clickLink('View application', ['control'])
       assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'src/app.ts', location: { line: 42, reveal: true } })
+      {
+        const point = await locate('Open spaced URI')
+        assert.equal(await until(preview, 'hover preview for local file:// URI with spaces'), 'D:/repo/my file.md:10')
+        window.webContents.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
+        window.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+        await delay(100)
+        assert.deepEqual(calls.pop(), { type: 'path', tabId: 'tab-1', text: 'D:/repo/my file.md', location: { line: 10 } })
+      }
       // Hovering a web link whose label hides the URL discloses the destination without resizing the terminal.
       {
         const point = await locate('Open website')
