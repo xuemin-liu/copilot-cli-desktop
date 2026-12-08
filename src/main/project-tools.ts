@@ -13,7 +13,7 @@ import { prepareProjectDevtoolsSettings, completeProjectDevtoolsSharing } from '
 import { parseBrowserAddress } from './browser-url.js'
 import { restorableUrl } from './browser-privacy.js'
 import { constantTimeTokenEqual } from '../cli/runtime-core.js'
-import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
+import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, swapSelectionRevision, WORKSPACE_LAYOUT_KEY, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
 import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
@@ -45,6 +45,8 @@ export interface ToolWindowHost {
 }
 interface PanelProject extends ProjectTools {
   layouts: Record<string, PanelLayout>
+  /** Each owner's selection stamp while another owner has the panel. In memory only: not saved or sent to renderers. */
+  revisions: Record<string, number>
 }
 interface Group { browser: BrowserDebug; generation: string }
 const liveSession = (status: string | undefined): boolean => status === 'running' || status === 'approval-needed'
@@ -108,6 +110,8 @@ export class ProjectToolService {
   private boundsSave: ReturnType<typeof setTimeout> | null = null
   private readonly file: string
   private stopping = false
+  /** Source of dock selection stamps: unique across projects and owners. */
+  private selectionStamp = 0
   private shownProject: string | null = null
   private shownSessionLive = false
   private readonly initializedPartitions = new Set<string>()
@@ -168,7 +172,7 @@ export class ProjectToolService {
           const layout = value as PanelLayout
           layouts[key] = { activeId: typeof layout.activeId === 'string' ? layout.activeId : null, visible: layout.visible === true }
         }
-        this.projects.set(candidate.profileId, { profileId: candidate.profileId, browserProfileId, tabs, layouts,
+        this.projects.set(candidate.profileId, { profileId: candidate.profileId, browserProfileId, tabs, layouts, revisions: Object.create(null),
           overrides: candidate.overrides === 'private' ? 'private' : 'shared',
           activeId: tabs.some(tab => !tab.ownerId && tab.id === candidate.activeId) ? candidate.activeId : tabs.find(tab => !tab.ownerId)?.id ?? null,
           visible: candidate.visible === true && tabs.some(tab => !tab.ownerId), width: this.width(candidate.width) })
@@ -199,7 +203,8 @@ export class ProjectToolService {
     const owner = this.foreground(project.profileId)
     if (project.ownerId === owner || this.releasing.has(owner ?? '')) return false
     const previous = { activeId: project.activeId, visible: project.visible }
-    project.layouts[project.ownerId ?? 'workspace'] = previous
+    project.layouts[project.ownerId ?? WORKSPACE_LAYOUT_KEY] = previous
+    project.selectionRevision = swapSelectionRevision(project.revisions, project.selectionRevision, project.ownerId ?? WORKSPACE_LAYOUT_KEY, owner ?? WORKSPACE_LAYOUT_KEY)
     project.ownerId = owner
     const shared = project.layouts.workspace
     const saved = project.layouts[owner ?? 'workspace'] ?? shared
@@ -338,7 +343,7 @@ export class ProjectToolService {
   private showDockedTab(project: PanelProject, tab: ToolTab): void {
     project.activeId = tab.id
     project.visible = true
-    project.selectionRevision = (project.selectionRevision ?? 0) + 1
+    project.selectionRevision = ++this.selectionStamp
   }
   /** The tab's window went away by itself (closed by its frame, crashed, or failed to load): dock the tab without
    * changing which session or project is in front. A failed load also selects it, so it is not lost from view. */
@@ -435,7 +440,7 @@ export class ProjectToolService {
     let project = this.projects.get(id)
     if (!project) {
       project = { profileId: id, browserProfileId: randomUUID(), overrides: this.options.defaults().overrides,
-        tabs: [], layouts: Object.create(null), activeId: null, visible: false, width: this.width(width) }
+        tabs: [], layouts: Object.create(null), revisions: Object.create(null), activeId: null, visible: false, width: this.width(width) }
       this.projects.set(id, project)
     }
     this.switchPanel(project)
@@ -445,7 +450,7 @@ export class ProjectToolService {
     this.syncConnections()
     const connections: BrowserConnection[] = [...this.bridges].filter(([, bridge]) => bridge.connected)
       .map(([sessionId, bridge]) => ({ sessionId, profileId: bridge.profileId, pageId: bridge.pageId }))
-    return structuredClone({ projects: [...this.projects.values()].map(({ layouts: _layouts, ...view }) => view), connections, recent: this.options.browserOptions().history?.list() ?? [] })
+    return structuredClone({ projects: [...this.projects.values()].map(({ layouts: _layouts, revisions: _revisions, ...view }) => view), connections, recent: this.options.browserOptions().history?.list() ?? [] })
   }
   private save(notify = true): void {
     if (this.stopping) return
@@ -651,7 +656,11 @@ export class ProjectToolService {
       if (action.replaceId && project.tabs.find(entry => entry.id === action.replaceId)?.kind === 'new') removeToolTab(project, action.replaceId)
       if (windowed) { /* Shown in its own window. */ }
       else if (foreground) this.showDockedTab(project, tab)
-      else if (owner) project.layouts[owner] = { activeId: tab.id, visible: true }
+      else if (owner) {
+        // Shown when its session comes back, ahead of a Chat tab that session had selected.
+        project.layouts[owner] = { activeId: tab.id, visible: true }
+        project.revisions[owner] = ++this.selectionStamp
+      }
       if (isTerminalKind(tab.kind)) { this.save(); await this.startTerminal(profileId, tab.id) }
     } else if (action.type === 'visible') {
       if (!action.visible) project.broadcast = false
@@ -1159,9 +1168,11 @@ export class ProjectToolService {
       }
       if (!unload) {
         delete project.layouts[owner]
+        delete project.revisions[owner]
         this.focusPages.delete(owner)
         if (project.ownerId === owner) {
           delete project.ownerId
+          project.selectionRevision = project.revisions[WORKSPACE_LAYOUT_KEY] ?? 0
           const shared = project.layouts.workspace
           project.activeId = project.tabs.find(tab => !tab.ownerId && tab.id === shared?.activeId)?.id ?? dockedNeighbor(panelTabs(project), 0)
           project.visible = Boolean(project.activeId && shared?.visible)

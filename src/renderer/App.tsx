@@ -26,6 +26,7 @@ import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-type
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
+import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 
 interface CloseConfirmDialogState {
@@ -107,15 +108,30 @@ export function App(): JSX.Element {
   const toolsProject = tools.projects.find(project => project.profileId === state.activeProfileId)
   const projectPanel = toolsProject && { ...toolsProject, tabs: panelTabs(toolsProject) }
   const toolSelection = toolsProject?.selectionRevision ?? 0
-  const [chatTab, setChatTab] = useState<{ ownerId: string; selectedAfter: number; visible: boolean; focusRequest: number } | null>(null)
+  // Each main session keeps its own Chat tab while another session is in front.
+  const [chatTabs, setChatTabs] = useState<ChatTabs>({})
+  // A request to focus the composer, for the session in front only: coming back to a session does not take focus.
+  const [chatFocus, setChatFocus] = useState<{ ownerId: string; count: number } | null>(null)
   const chatOwner = state.windowSessionId
     ? state.tabs.find(tab => tab.id === state.windowSessionId)
     : visibleSessionTabs(state, null, state.activeProfileId).main
   const chatOwnerId = chatOwner && (state.windowSessionId || !state.poppedOutTabIds?.includes(chatOwner.id)) ? chatOwner.id : null
-  const currentChatTab = chatTab?.ownerId === chatOwnerId ? chatTab : null
+  const currentChatTab = chatOwnerId ? chatTabs[chatOwnerId] ?? null : null
   const hasDockedTools = projectPanel?.tabs.some(tab => !tab.detached)
+  // Main sends a session switch's tools before its state: another session's tools say nothing about this session's Chat.
+  const toolsMatchChatOwner = Boolean(toolsProject && chatOwner && toolsProject.ownerId === (chatOwner.browserProfileId ?? chatOwner.id))
+  const chatToolsSkewed = Boolean(toolsProject && currentChatTab) && !toolsMatchChatOwner
+  // Each session's last own tools info, used while the tools shown belong to another session (or are still loading).
+  const lastChatTools = useRef<Record<string, ChatToolsInfo>>({})
+  let chatTools: ChatToolsInfo | null = null
+  if (chatOwnerId) {
+    if (toolsMatchChatOwner) {
+      chatTools = { selection: toolSelection, hasDockedTools: Boolean(hasDockedTools) }
+      lastChatTools.current[chatOwnerId] = chatTools
+    } else chatTools = lastChatTools.current[chatOwnerId] ?? null
+  }
   // Even reselecting the same tool takes over. Chat takes over again when it is the last docked tab.
-  const chatSelected = currentChatTab !== null && (currentChatTab.selectedAfter === toolSelection || !hasDockedTools)
+  const chatSelected = chatTabSelected(currentChatTab ?? undefined, chatTools)
   const chatVisible = chatSelected && currentChatTab?.visible === true
   const dockOpen = chatSelected ? chatVisible : Boolean(projectPanel?.visible)
   const gitOpen = dockOpen && !chatSelected && projectPanel?.tabs.find(tab => tab.id === projectPanel.activeId)?.kind === 'git'
@@ -126,23 +142,27 @@ export function App(): JSX.Element {
     state.profiles.some(profile => profile.id === tab.workspaceProfileId && !profile.general)
   const showChat = (focusComposer = false): void => {
     if (!chatOwnerId) return
-    setChatTab(current => ({ ownerId: chatOwnerId, selectedAfter: toolSelection, visible: true,
-      focusRequest: (current?.focusRequest ?? 0) + (focusComposer ? 1 : 0) }))
+    // Until this session's own tools arrive, Chat stays selected and takes the stamp they bring.
+    const ownerId = chatOwnerId, selectedAfter = toolsMatchChatOwner ? toolSelection : null
+    setChatTabs(current => openChatTab(current, ownerId, selectedAfter))
+    if (focusComposer) setChatFocus(current => ({ ownerId, count: (current?.ownerId === ownerId ? current.count : 0) + 1 }))
   }
   const focusAfterChatClose = useRef(false)
   const closeChat = useCallback((): void => {
+    if (!chatOwnerId || !currentChatTab) return
+    const ownerId = chatOwnerId
     focusAfterChatClose.current = true
-    setChatTab(null)
-  }, [])
+    setChatTabs(current => closeChatTab(current, ownerId))
+  }, [chatOwnerId, currentChatTab])
   useLayoutEffect(() => {
-    if (chatTab || !focusAfterChatClose.current) return
+    if (currentChatTab || !focusAfterChatClose.current) return
     focusAfterChatClose.current = false
     const visible = (selector: string): HTMLElement | undefined =>
       [...document.querySelectorAll<HTMLElement>(selector)].find(element => element.getClientRects().length > 0)
     const target = visible('.workspace-tools [role="tab"][aria-selected="true"]')
       ?? visible(':is(.session-pane-focused, .session-window) .xterm-helper-textarea') ?? visible('.session-chat-toggle')
     target?.focus()
-  }, [chatTab])
+  }, [currentChatTab])
   const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
     <button type="button" aria-expanded={chatVisible} aria-label="Open session chat" className="session-chat-toggle"
       aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>Chat</button>
@@ -151,11 +171,22 @@ export function App(): JSX.Element {
   const chatPanel = currentChatTab && chatOwner ? (
     <SessionChatPanel key={chatOwner.id} tabId={chatOwner.id} title={chatOwner.title} chat={chat}
       group={state.tempReviewerGroups?.find(group => group.sessionChat && group.meetingId === chat?.id)}
-      canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={currentChatTab.focusRequest} />
+      canStart={canStartChat(chatOwner)} active={chatVisible} focusRequest={chatFocus?.ownerId === chatOwnerId ? chatFocus.count : 0} />
   ) : null
   useEffect(() => {
-    setChatTab(current => current?.ownerId === chatOwnerId ? current : null)
+    setChatFocus(current => current && current.ownerId !== chatOwnerId ? null : current)
+    focusAfterChatClose.current = false
+    if (pendingDockShow.current !== chatOwnerId) pendingDockShow.current = null
   }, [chatOwnerId])
+  useEffect(() => {
+    if (chatOwnerId && toolsMatchChatOwner) setChatTabs(current => bindChatTabSelection(current, chatOwnerId, toolSelection))
+  }, [chatOwnerId, toolsMatchChatOwner, toolSelection])
+  // A closed session's Chat tab goes; so does a popped-out one's here, as its own window keeps its own Chat tab.
+  useEffect(() => {
+    const live = new Set(state.tabs.filter(tab => state.windowSessionId || !state.poppedOutTabIds?.includes(tab.id)).map(tab => tab.id))
+    setChatTabs(current => pruneChatTabs(current, live))
+    for (const id of Object.keys(lastChatTools.current)) if (!live.has(id)) delete lastChatTools.current[id]
+  }, [state.tabs, state.poppedOutTabIds, state.windowSessionId])
   const anyModalOpenRef = useRef(false)
   anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
@@ -174,17 +205,35 @@ export function App(): JSX.Element {
     if (!state.activeProfileId || state.windowSessionId) return
     void window.copilotDesktop.toolsState(readToolDockPreferences(localStorage).width).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [state.activeProfileId, state.windowSessionId])
+  // A Show tabs click made on Chat while this session's own tools were not here yet: decided once they are.
+  const pendingDockShow = useRef<string | null>(null)
   const actOnTools = useCallback((profileId: string, action: ToolsAction): void => {
     if (action.type === 'visible' && profileId === state.activeProfileId) {
-      setChatTab(current => current?.ownerId === chatOwnerId ? { ...current, visible: action.visible } : current)
-      if (chatSelected && !toolsProject?.visible && (!action.visible || !hasDockedTools)) return
+      if (chatOwnerId) setChatTabs(current => setChatTabVisible(current, chatOwnerId, action.visible))
+      pendingDockShow.current = action.visible && chatSelected && chatToolsSkewed ? chatOwnerId : null
+      if (!dockToggleSendsTools({ chatSelected, toolsSkewed: chatToolsSkewed, panelVisible: Boolean(toolsProject?.visible),
+        hasDockedTools: Boolean(hasDockedTools), visible: action.visible })) return
     }
-    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId: toolsProject?.ownerId ?? null }).then(setTools).catch(error => setOperationError(errorMessage(error)))
-  }, [chatOwnerId, chatSelected, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
+    // The tools shown may still be another session's: the click is for the session in front, and main refuses it if
+    // that session is no longer in front there.
+    const expectedOwnerId = action.type === 'visible' && profileId === state.activeProfileId && chatToolsSkewed && chatOwner
+      ? chatOwner.browserProfileId ?? chatOwner.id : toolsProject?.ownerId ?? null
+    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId }).then(setTools).catch(error => setOperationError(errorMessage(error)))
+  }, [chatOwner, chatOwnerId, chatSelected, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
   useEffect(() => {
-    if (chatSelected || !projectPanel?.visible) return
-    setChatTab(current => current?.ownerId === chatOwnerId && !current.visible ? { ...current, visible: true } : current)
-  }, [chatOwnerId, chatSelected, projectPanel?.visible, toolSelection])
+    if (pendingDockShow.current === null || !toolsMatchChatOwner) return
+    const open = replayPendingDockShow(pendingDockShow.current, chatOwnerId,
+      { matchesOwner: toolsMatchChatOwner, panelVisible: Boolean(toolsProject?.visible), hasDockedTools: Boolean(hasDockedTools) })
+    pendingDockShow.current = null
+    if (open && state.activeProfileId) {
+      void window.copilotDesktop.toolsAction(state.activeProfileId, { type: 'visible', visible: true, expectedOwnerId: toolsProject?.ownerId ?? null })
+        .then(setTools).catch(error => setOperationError(errorMessage(error)))
+    }
+  }, [chatOwnerId, hasDockedTools, state.activeProfileId, toolsMatchChatOwner, toolsProject?.visible])
+  useEffect(() => {
+    if (chatSelected || !projectPanel?.visible || !chatOwnerId || !toolsMatchChatOwner) return
+    setChatTabs(current => setChatTabVisible(current, chatOwnerId, true))
+  }, [chatOwnerId, chatSelected, projectPanel?.visible, toolSelection, toolsMatchChatOwner])
   // True only while the workspace is on screen, so the shortcut cannot flip the saved state where no panel can show.
   const gitPanelAvailable = useRef(false)
   const [operationError, setOperationError] = useState<string | null>(null)

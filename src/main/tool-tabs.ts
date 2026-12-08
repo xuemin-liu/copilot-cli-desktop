@@ -130,8 +130,17 @@ export interface ToolTab {
   file?: ToolFile
 }
 export interface PanelLayout { activeId: string | null; visible: boolean }
+/** Key of the shared workspace layout, used when no session owns the panel. */
+export const WORKSPACE_LAYOUT_KEY = 'workspace'
+/** Save the outgoing panel owner's selection stamp and return the incoming owner's (0 when it has none), so a dock
+ * selection made in one session does not change the selection another session sees when it comes back. */
+export function swapSelectionRevision(revisions: Record<string, number>, current: number | undefined, from: string, to: string): number {
+  revisions[from] = current ?? 0
+  return revisions[to] ?? 0
+}
 export interface ProjectTools extends PanelLayout {
-  /** In-memory revision of explicit dock selections, including reselecting the current tab. */
+  /** In-memory stamp of the panel owner's last explicit dock selection, including reselecting the current tab. Stamps are
+   * unique across owners and are kept per owner, so selecting a tool in one session leaves the others' stamps alone. */
   selectionRevision?: number
   ownerId?: string | undefined
   profileId: string
