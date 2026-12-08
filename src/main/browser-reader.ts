@@ -5,6 +5,7 @@ import type { BaseWindow, WebContents } from 'electron'
 import { browserReadScript } from './browser-read-script.js'
 import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
 import { SENSITIVE_ELEMENT_SOURCE } from './browser-record-privacy.js'
+import { RuntimeHolds } from './browser-recorder.js'
 import { maskAndCrop, sameScreenshotLayout, type Rectangle } from './browser-screenshot-mask.js'
 import type { ScreenshotMaskGeometry, ScreenshotLayout } from './browser-screenshot-mask.js'
 import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, redactBrowserValue } from './browser-read-privacy.js'
@@ -64,6 +65,9 @@ interface PageReader {
   contents: WebContents; sessions: Map<string, string>; contexts: Map<string, number>; ready: Promise<void> | null
   capture: 'starting' | 'ready' | 'unavailable'
   requests: Map<string, { requestId: string; sessionId?: string; resourceType: string; response: ResponseRecord }>
+  /** How many recorders use Runtime on each debugger session ('' is the page's own). The reader owns enabling it, so a
+   * recorder still tearing down can never disable Runtime under a newer one. */
+  runtimeUsers: RuntimeHolds
 }
 /** How a workflow recording follows the reader's debugger connections. */
 export interface ReaderRecorderHooks {
@@ -354,12 +358,12 @@ export class BrowserReader {
   }
 
   add(contents: WebContents): void {
-    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), requests: new Map(), ready: null, capture: 'starting' }
+    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
     this.readers.set(contents.id, page)
     contents.debugger.on('detach', () => {
       this.recorder?.detached(contents.id)
       page.testNetwork?.detached()
-      page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear()
+      page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.runtimeUsers.clear()
       for (const pending of page.requests.values()) { pending.response.state = 'unavailable'; pending.response.reason = 'Debugger disconnected before the body was captured.' }
       page.requests.clear()
     })
@@ -401,7 +405,7 @@ export class BrowserReader {
   get recordingActive(): boolean { return this.recorder !== null }
 
   /** The recorder's way to a page's debugger: the reader's own connection and its frame sessions. */
-  recorderTransport(): { attach(pageId: number): Promise<void>; sessions(pageId: number): string[]; send(pageId: number, method: string, params?: Params, sessionId?: string): Promise<Params> } {
+  recorderTransport(): { attach(pageId: number): Promise<void>; sessions(pageId: number): string[]; send(pageId: number, method: string, params?: Params, sessionId?: string): Promise<Params>; runtime(pageId: number, use: boolean, sessionId?: string): Promise<void> } {
     const page = (id: number): PageReader => {
       const page = this.readers.get(id)
       if (!page || page.contents.isDestroyed()) throw new Error('This browser page has closed.')
@@ -411,6 +415,8 @@ export class BrowserReader {
       attach: async id => this.attach(page(id)),
       sessions: id => [...(this.readers.get(id)?.sessions.values() ?? [])],
       send: async (id, method, params = {}, sessionId) => this.command(page(id), method, params, sessionId),
+      // Runtime is enabled for the first user of a session and disabled after the last one.
+      runtime: async (id, use, sessionId) => { const holds = page(id).runtimeUsers; await (use ? holds.take(sessionId) : holds.release(sessionId)) },
     }
   }
 
@@ -489,6 +495,7 @@ export class BrowserReader {
     }
     if (method === 'Target.detachedFromTarget') {
       for (const [frameId, session] of page.sessions) if (session === params.sessionId) { page.sessions.delete(frameId); page.contexts.delete(frameId) }
+      page.runtimeUsers.forget(String(params.sessionId))
       this.recorder?.sessionDetached(page.contents.id, String(params.sessionId))
       return
     }

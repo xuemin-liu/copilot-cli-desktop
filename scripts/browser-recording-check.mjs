@@ -272,6 +272,33 @@ if (!process.versions.electron) {
       for (const label of ['Refresh list', 'Open in MPR', 'Search', 'Report']) assert.ok(!stripped.includes(label), `stripped of ${label}`)
       assert.ok(!timelineLines(log.export(Date.now(), { labels: false }), false).join('\n').includes('Refresh list'))
 
+      // A discarded recording tears down asynchronously: a replacement started meanwhile keeps capturing after the old
+      // teardown releases Runtime and the page navigates.
+      const reader = browser.reader
+      const transport = reader.recorderTransport.bind(reader)
+      let release; const held = new Promise(resolve => { release = resolve })
+      let slow = true
+      reader.recorderTransport = () => {
+        const base = transport()
+        if (!slow) return base
+        slow = false
+        return { ...base, runtime: async (id, use, session) => { if (!use) await held; return base.runtime(id, use, session) } }
+      }
+      const old = await browser.startRecording({ owner: 's1', eligible: () => true, includeText: false, labels: true })
+      await delay(300)
+      const discarding = browser.discardRecording('s1')
+      await until(() => browser.activeRecording === null, 'old recording detached')
+      const replacement = await browser.startRecording({ owner: 's2', eligible: () => true, includeText: false, labels: true })
+      await delay(300)
+      release(); await discarding
+      assert.equal(old.status, 'stopped')
+      reader.recorderTransport = transport
+      contents.reload(); await loaded(contents)
+      await delay(500)
+      await click(contents, await center(contents, '#refresh'))
+      await until(() => replacement.actions().some(action => action.type === 'click' && action.target?.label === 'Refresh list'), 'the replacement records after the old teardown and a navigation')
+      await browser.stopRecording('s2')
+
       // The recorder runs in its own isolated world: the page's scripts never saw its binding.
       assert.equal(await contents.executeJavaScript("Object.keys(globalThis).some(name => name.startsWith('__cdr'))"), false, 'nothing in the page world')
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, actions: actions.length }))
