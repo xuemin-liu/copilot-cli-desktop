@@ -49,3 +49,15 @@ export function chatTabSelected(entry: ChatTabState | undefined, tools: ChatTool
   if (!entry) return false
   return !tools || !tools.hasDockedTools || entry.selectedAfter === null || entry.selectedAfter === tools.selection
 }
+
+/** Whether a Show/Hide tabs click also goes to main's tools panel. The Chat in front always takes the click. While Chat
+ * is the selected tab and the tools shown are another session's (main sends a switch's tools and state apart), main's
+ * panel for this session is not known here, so the click stays with Chat. */
+export function dockToggleSendsTools({ chatSelected, toolsSkewed, panelVisible, hasDockedTools, visible }: {
+  chatSelected: boolean; toolsSkewed: boolean; panelVisible: boolean; hasDockedTools: boolean; visible: boolean
+}): boolean {
+  if (!chatSelected) return true
+  if (toolsSkewed) return false
+  // Hiding a dock that only Chat holds open, or showing Chat with no tool to show beside it, is Chat's alone.
+  return panelVisible || (visible && hasDockedTools)
+}

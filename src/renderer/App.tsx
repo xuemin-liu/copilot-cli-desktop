@@ -26,7 +26,7 @@ import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-type
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, chatTabSelected, closeChatTab, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 
 interface CloseConfirmDialogState {
@@ -120,7 +120,7 @@ export function App(): JSX.Element {
   const hasDockedTools = projectPanel?.tabs.some(tab => !tab.detached)
   // Main sends a session switch's tools before its state: another session's tools say nothing about this session's Chat.
   const toolsMatchChatOwner = Boolean(toolsProject && chatOwner && toolsProject.ownerId === (chatOwner.browserProfileId ?? chatOwner.id))
-  const chatToolsSkewed = Boolean(toolsProject) && !toolsMatchChatOwner
+  const chatToolsSkewed = Boolean(toolsProject && currentChatTab) && !toolsMatchChatOwner
   // Each session's last own tools info, used while the tools shown belong to another session (or are still loading).
   const lastChatTools = useRef<Record<string, ChatToolsInfo>>({})
   let chatTools: ChatToolsInfo | null = null
@@ -206,8 +206,9 @@ export function App(): JSX.Element {
   }, [state.activeProfileId, state.windowSessionId])
   const actOnTools = useCallback((profileId: string, action: ToolsAction): void => {
     if (action.type === 'visible' && profileId === state.activeProfileId) {
-      if (chatOwnerId && !chatToolsSkewed) setChatTabs(current => setChatTabVisible(current, chatOwnerId, action.visible))
-      if (chatSelected && !toolsProject?.visible && (!action.visible || !hasDockedTools)) return
+      if (chatOwnerId) setChatTabs(current => setChatTabVisible(current, chatOwnerId, action.visible))
+      if (!dockToggleSendsTools({ chatSelected, toolsSkewed: chatToolsSkewed, panelVisible: Boolean(toolsProject?.visible),
+        hasDockedTools: Boolean(hasDockedTools), visible: action.visible })) return
     }
     void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId: toolsProject?.ownerId ?? null }).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [chatOwnerId, chatSelected, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindChatTabSelection, chatTabSelected, closeChatTab, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
+import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
 test('a Chat tab opened in one session is still there after switching to another session and back', () => {
@@ -82,4 +82,25 @@ test('a dock selection in one session leaves the stamp another session comes bac
   revisions.A = ++stamp
   current = swapSelectionRevision(revisions, current, 'B', 'A')
   assert.equal(chatTabSelected(chatOnA, { selection: current, hasDockedTools: true }), false)
+})
+
+test("a Show/Hide tabs click while Chat is shown from another session's tools stays with Chat", () => {
+  const click = (extra: Partial<Parameters<typeof dockToggleSendsTools>[0]>): boolean =>
+    dockToggleSendsTools({ chatSelected: true, toolsSkewed: false, panelVisible: true, hasDockedTools: true, visible: false, ...extra })
+  // Back on A, its tools not here yet: Chat is shown from A's cached selection, and Hide tabs hides Chat without
+  // sending the stale panel's owner to main.
+  assert.equal(click({ toolsSkewed: true }), false)
+  assert.equal(click({ toolsSkewed: true, visible: true }), false)
+  let tabs: ChatTabs = openChatTab({}, 'A', 3)
+  tabs = setChatTabVisible(tabs, 'A', false)
+  assert.equal(tabs.A?.visible, false)
+  // The tools that arrive later do not reopen it: Chat is still selected, and its own visibility decides.
+  assert.equal(chatTabSelected(tabs.A, { selection: 3, hasDockedTools: true }), true)
+  // With A's own tools, the click also goes to main when the panel is open, or when there is a tool to show.
+  assert.equal(click({}), true)
+  assert.equal(click({ panelVisible: false }), false)
+  assert.equal(click({ panelVisible: false, visible: true }), true)
+  assert.equal(click({ panelVisible: false, visible: true, hasDockedTools: false }), false)
+  // A tool is selected: the click is the tools panel's.
+  assert.equal(click({ chatSelected: false, toolsSkewed: true }), true)
 })
