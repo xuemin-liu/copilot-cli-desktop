@@ -1267,13 +1267,14 @@ export class ProjectToolService {
           delete tab.pageId; delete tab.resource; delete tab.detached; delete tab.error
         } finally { this.suspendingPages.delete(tab.id) }
       }
-      await dropRecordings()
       // Saved after the session's pages close: the Git window stays editable while a page asks whether to leave.
       if (keptGit().length > 0) {
         await Promise.all(keptGit().map(tab => this.options.windows?.flush?.(tab.id).catch(() => undefined)))
         // A write can start meanwhile: check again right before the windows close.
         refuseWhileWriting()
       }
+      // Nothing can refuse the release from here on.
+      await dropRecordings()
       for (const tab of [...project.tabs].filter(tab => tab.ownerId === owner)) {
         // The session's tab windows close with it; a kept tab is docked again for when the session comes back.
         if (this.detachedTool(tab)) { this.options.windows?.close(tab.id); delete tab.detached }

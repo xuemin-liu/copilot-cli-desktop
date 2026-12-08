@@ -11,6 +11,8 @@ const MAX_LABEL = 60
 const CAUSAL_MS = 250
 /** How long after a page opening the input that opened it may be stamped. */
 const CAUSE_SKEW_MS = 50
+/** How far a key is moved to place an action after the one it must follow (keys are epoch ms, exact to about 0.0002). */
+const ORDER_STEP = 0.01
 /** A right-button drag that ends in a context menu within this time is one action. */
 const CONTEXT_FOLD_MS = 100
 /** How long a native context menu from the main process and the page's contextmenu event are matched across. */
@@ -385,27 +387,34 @@ const sameTarget = (a: RecordedTarget | undefined, b: RecordedTarget | undefined
 /** Orders entries in time, puts page openings and navigations after the input that caused them, merges the clicks of a
  * double click into it, folds a right-button drag's context menu into the drag, and resolves context menu kinds. */
 export function normalizeActions(entries: readonly Entry[], nativeMenus: readonly { pageId: number; time: number }[] = []): Omit<RecordedAction, 'seq' | 'offsetMs'>[] {
-  const inputTimes = new Map<number, number[]>()
-  for (const { action } of entries) if (INPUT_ACTIONS.has(action.type)) {
-    let times = inputTimes.get(action.pageId); if (!times) inputTimes.set(action.pageId, times = [])
-    times.push(action.time)
-  }
-  // A page opening follows the input on its opener that caused it. The page script stamps that input while the event is
-  // dispatched, and window.open runs in the same dispatch, so the cause can be stamped a moment after the opening: the
-  // opener's last input up to CAUSE_SKEW_MS after it. Later input on the opener never moves the opening.
+  // Sort keys. A page opening follows the input on its opener that caused it, and that opener's own opening. The page
+  // script stamps the input while the event is dispatched and window.open runs in the same dispatch, so the cause can be
+  // stamped up to CAUSE_SKEW_MS after the opening; later input on the opener never moves it. Nothing on a page comes
+  // before it opened. Openings are placed in time order, so a nested popup sees its parent's opening placed already.
   const opened = new Map<number, number>()
-  for (const { action } of entries) if (action.type === 'page-open') {
-    const times = action.opener !== undefined && action.opener !== null ? inputTimes.get(action.opener) ?? [] : []
-    const cause = Math.max(-Infinity, ...times.filter(input => input <= action.time + CAUSE_SKEW_MS && action.time - input <= CAUSAL_MS))
-    opened.set(action.pageId, cause > action.time ? cause + 0.5 : action.time)
-  }
-  // Nothing on a page comes before it opened.
   const key = (entry: Entry): number => {
     const { action } = entry
     const open = opened.get(action.pageId)
     if (open === undefined) return action.time
     if (action.type === 'page-open') return open
-    return action.time <= open ? open + 0.25 : action.time
+    return action.time <= open ? open + ORDER_STEP : action.time
+  }
+  const openings = entries.filter(entry => entry.action.type === 'page-open').sort((a, b) => a.action.time - b.action.time || a.arrival - b.arrival)
+  for (const opening of openings) {
+    const { action } = opening
+    let at = action.time
+    const opener = action.opener
+    if (opener !== undefined && opener !== null) {
+      const parent = opened.get(opener)
+      if (parent !== undefined) at = Math.max(at, parent + ORDER_STEP)
+      for (const entry of entries) {
+        const input = entry.action
+        if (input.pageId === opener && INPUT_ACTIONS.has(input.type) && input.time <= action.time + CAUSE_SKEW_MS && action.time - input.time <= CAUSAL_MS) {
+          at = Math.max(at, key(entry) + ORDER_STEP)
+        }
+      }
+    }
+    opened.set(action.pageId, at)
   }
   const sorted = entries.map(entry => ({ entry, key: key(entry) }))
     .sort((a, b) => a.key - b.key || a.entry.action.time - b.entry.action.time || a.entry.arrival - b.entry.arrival)
@@ -525,15 +534,31 @@ export function timelineLines(recording: RecordingExport, labels = true): string
 }
 
 /** The block pasted into the prompt box: a header, up to 60 timeline lines, and how to read the whole recording. */
-export function recordingPrompt(recording: RecordingExport, labels: boolean, maxLines = 60): string {
-  const lines = timelineLines(recording, labels)
-  const shown = lines.slice(0, maxLines)
+/** The longest text a prompt insert keeps (the renderer cuts anything longer), with room to spare. */
+export const RECORDING_PROMPT_MAX_CHARS = 11_500
+const PROMPT_LINE_MAX = 300
+const PROMPT_START_PAGES_MAX = 8
+
+/** The block Add to prompt pastes: whole lines only, within maxChars, always ending with how to read the full JSON. */
+export function recordingPrompt(recording: RecordingExport, labels: boolean, maxLines = 60, maxChars = RECORDING_PROMPT_MAX_CHARS): string {
+  const clip = (line: string): string => line.length > PROMPT_LINE_MAX ? `${line.slice(0, PROMPT_LINE_MAX - 1)}…` : line
   const actions = recording.actions.filter(action => action.type !== 'gap' && action.type !== 'unsupported').length
-  return [
-    `[Browser recording] "${recording.name.replace(/"/g, "'")}" ${recording.id}: ${actions} actions over ${formatDuration(recording.durationMs)} across ${recording.pages.length} page${recording.pages.length === 1 ? '' : 's'}${recording.truncated ? ' (truncated)' : ''}`,
-    ...recording.pages.filter(page => page.url).map(page => `page ${page.id} was at ${page.url} when the recording reached it`),
-    ...shown,
-    ...(lines.length > shown.length ? [`… ${lines.length - shown.length} more`] : []),
-    `Full JSON: run the browser helper with: recording ${recording.id}`,
-  ].join('\n')
+  const header = clip(`[Browser recording] "${recording.name.replace(/"/g, "'")}" ${recording.id}: ${actions} actions over ${formatDuration(recording.durationMs)} across ${recording.pages.length} page${recording.pages.length === 1 ? '' : 's'}${recording.truncated ? ' (truncated)' : ''}`)
+  const footer = `Full JSON: run the browser helper with: recording ${recording.id}`
+  const starts = recording.pages.filter(page => page.url).map(page => clip(`page ${page.id} was at ${page.url} when the recording reached it`))
+  const lines = timelineLines(recording, labels).map(clip)
+  // Room for the header, the footer and one "… N more" line, each with its line break.
+  let room = maxChars - header.length - footer.length - 2 - 40
+  const take = (from: string[], limit: number): string[] => {
+    const taken: string[] = []
+    for (const line of from.slice(0, limit)) { if (line.length + 1 > room) break; taken.push(line); room -= line.length + 1 }
+    return taken
+  }
+  const shownStarts = take(starts, PROMPT_START_PAGES_MAX)
+  const shown = take(lines, maxLines)
+  const omitted = [
+    ...(starts.length > shownStarts.length ? [`${starts.length - shownStarts.length} more starting page${starts.length - shownStarts.length === 1 ? '' : 's'}`] : []),
+    ...(lines.length > shown.length ? [`${lines.length - shown.length} more action${lines.length - shown.length === 1 ? '' : 's'}`] : []),
+  ]
+  return [header, ...shownStarts, ...shown, ...(omitted.length ? [`… ${omitted.join(', ')}`] : []), footer].join('\n')
 }

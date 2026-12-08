@@ -454,6 +454,27 @@ if (!process.versions.electron) {
     delete sessions.get('restored-s2').sessionPermissionPreset
     tools.refreshConnections()
     assert.equal((await s2RestoredCall('/status')).status, 200, 'restoring non-read-only preset reconnects browser bridge')
+    // An Unload refused at its last step (a Git write starting while a kept Git window saves) leaves the session's
+    // recording running: a workspace page stays open through Unload, so nothing else ends it.
+    currentSession = null; tools.refreshConnections()
+    await action({ type: 'add', kind: 'browser', url: `${url}/workspace-recording` })
+    const workspaceTab = state().tabs.find(tab => tab.id === state().activeId)
+    assert.equal(workspaceTab.ownerId, undefined)
+    currentSession = 'restored-s2'; tools.refreshConnections()
+    await until(() => contents(workspaceTab) && !contents(workspaceTab).isLoading(), 'workspace page loaded')
+    await tools.startRecording(workspaceTab.resource, { includeText: false, labels: true })
+    const unloadBrowser = tools.resource(workspaceTab.resource).browser
+    const keptGitTab = { id: 'kept-git-fixture', kind: 'git', title: 'Git', ownerId: '22222222-2222-4222-8222-222222222222', detached: true }
+    tools.projects.get('p1').tabs.push(keptGitTab)
+    let writing = false
+    options.windows = { flush: async () => { writing = true }, close() {}, focus: () => false, window: () => null }
+    options.gitBusy = () => writing
+    await assert.rejects(tools.releaseSession('restored-s2', true), /Git operation/)
+    assert.equal(unloadBrowser.activeRecording?.owner, '22222222-2222-4222-8222-222222222222', 'a refused Unload keeps the running recording')
+    delete options.windows; delete options.gitBusy
+    const p1Tabs = tools.projects.get('p1').tabs
+    p1Tabs.splice(p1Tabs.indexOf(keptGitTab), 1)
+    await tools.stopRecording(workspaceTab.resource)
     await tools.dispose()
     const savedManifest = JSON.parse(await readFile(join(options.userData, 'workspace-tool-tabs-v2.json'), 'utf8'))
     const savedP1 = savedManifest.projects.find(project => project.profileId === 'p1')
@@ -462,7 +483,7 @@ if (!process.versions.electron) {
     assert.equal('rev-standalone' in savedP1.layouts, false, 'standalone tempReviewer id is never persisted as a layout owner')
     assert.equal('rev-sandboxed' in savedP1.layouts, false, 'sandboxed reviewer id is never persisted as a layout owner')
     assert.equal(roProfileId in savedP1.layouts, true, 'read-only session human panel layout is preserved')
-    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, checks: ['zero tabs', 'add/focus Git', 'hide retention', 'independent cursors', 'session cookie survival', 'popup opener', 'beforeunload cancellation', 'recording enrolls panel tabs', 'pageless recording ends', 'cancelled close keeps recordings', 'true last close', 'no resurrection', 'bridge survives group disposal', 'lazy restart', 'separate project cookies', 'pop-out retention', 'pop-out leaves the strip', 'agent stays on popped page', 'blank panel', 'global cap', 'workspace removal', 'explicit disconnect', 'tempReviewer owner exclusion'] }, null, 2))
+    await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, checks: ['zero tabs', 'add/focus Git', 'hide retention', 'independent cursors', 'session cookie survival', 'popup opener', 'beforeunload cancellation', 'recording enrolls panel tabs', 'pageless recording ends', 'cancelled close keeps recordings', 'refused Unload keeps recording', 'true last close', 'no resurrection', 'bridge survives group disposal', 'lazy restart', 'separate project cookies', 'pop-out retention', 'pop-out leaves the strip', 'agent stays on popped page', 'blank panel', 'global cap', 'workspace removal', 'explicit disconnect', 'tempReviewer owner exclusion'] }, null, 2))
     console.log('Project tool lifecycle checks passed.')
     win.destroy(); server.close(); app.exit(0)
   } catch (error) {

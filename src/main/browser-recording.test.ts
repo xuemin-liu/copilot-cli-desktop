@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { MAX_RECORDED_ACTIONS, RecordingLog, checkPageAction, recordingPrompt, timelineLines, type RecordedAction } from './browser-recording.js'
 import { RecordingRegistry, MAX_RECORDINGS_PER_OWNER } from './browser-recordings.js'
+import { promptInsertText } from '../renderer/prompt-insert.js'
 
 type Add = Omit<RecordedAction, 'seq' | 'offsetMs'>
 const T0 = 1_700_000_000_000
@@ -70,6 +71,40 @@ test('a page stamped open just before the input that opened it follows that inpu
   recording.add(click(T0 + 1104, { pageId: 2, target: { tag: 'button', selector: '#a' } }))
   assert.deepEqual(recording.actions().map(action => [action.type, action.pageId]),
     [['dblclick', 1], ['page-open', 2], ['navigate', 2], ['click', 2]])
+})
+
+test('an opening stamped in the same millisecond as its trigger, and arriving first, still follows it', () => {
+  const recording = log()
+  recording.add({ type: 'page-open', time: T0 + 500, pageId: 2, opener: 1, kind: 'tab' })
+  recording.add(click(T0 + 500))
+  recording.add({ type: 'navigate', time: T0 + 500, pageId: 2, url: 'https://pacs.example/viewer' })
+  assert.deepEqual(recording.actions().map(action => [action.type, action.pageId]), [['click', 1], ['page-open', 2], ['navigate', 2]])
+})
+
+test('a nested popup follows its parent page opening and the input that opened it', () => {
+  const recording = log()
+  // Page 2 opens (stamped before its trigger), and a click on it at once opens page 3, also stamped early.
+  recording.add({ type: 'page-open', time: T0 + 999, pageId: 2, opener: 1, kind: 'tab' })
+  recording.add({ type: 'page-open', time: T0 + 1000, pageId: 3, opener: 2, kind: 'window' })
+  recording.add(click(T0 + 1000, { pageId: 2, target: { tag: 'button', selector: '#open' } }))
+  recording.add({ ...click(T0 + 1001), type: 'dblclick', detail: 2 })
+  recording.add({ type: 'navigate', time: T0 + 1001, pageId: 3, url: 'https://pacs.example/3d' })
+  assert.deepEqual(recording.actions().map(action => [action.type, action.pageId]),
+    [['dblclick', 1], ['page-open', 2], ['click', 2], ['page-open', 3], ['navigate', 3]])
+})
+
+test('the pasted block keeps whole lines within the paste limit and always ends with the JSON command', () => {
+  const recording = log()
+  for (let id = 1; id <= 12; id++) recording.addPage({ id, opener: null, kind: 'tab', url: `https://pacs.example/${'route/'.repeat(300)}${id}` })
+  for (let index = 0; index < 400; index++) recording.add(click(T0 + index * 10, { target: { tag: 'button', selector: `#${'b'.repeat(250)}${index}`, label: 'Open' } }))
+  const prompt = recordingPrompt(recording.export(T0 + 5000), true)
+  assert.ok(prompt.length <= 11_500, `${prompt.length}`)
+  assert.equal(promptInsertText(prompt, true), prompt, 'nothing is cut when pasted')
+  const lines = prompt.split('\n')
+  assert.equal(lines.at(-1), 'Full JSON: run the browser helper with: recording r100001')
+  assert.match(lines.at(-2)!, /^… 4 more starting pages, \d+ more actions$/)
+  assert.ok(lines.every(line => line.length <= 300))
+  assert.ok(lines.some(line => line.startsWith('#1 ')), 'the first action is shown')
 })
 
 test('page addresses at the start of a recording are listed in its prompt', () => {
@@ -176,7 +211,7 @@ test('the prompt shows at most 60 timeline lines', () => {
   for (let index = 0; index < 75; index++) recording.add({ type: 'key', time: T0 + index * 10, pageId: 1, code: 'ArrowDown' })
   const prompt = recordingPrompt(recording.export(T0 + 1000), true).split('\n')
   assert.equal(prompt.length, 1 + 60 + 1 + 1)
-  assert.equal(prompt[61], '… 15 more')
+  assert.equal(prompt[61], '… 15 more actions')
 })
 
 test('the registry keeps recordings per owner, serves only shared ones, and evicts the least recently used', () => {
