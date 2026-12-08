@@ -26,7 +26,7 @@ import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-type
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
-import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, replayPendingDockShow, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 
 interface CloseConfirmDialogState {
@@ -222,11 +222,10 @@ export function App(): JSX.Element {
   }, [chatOwner, chatOwnerId, chatSelected, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
   useEffect(() => {
     if (pendingDockShow.current === null || !toolsMatchChatOwner) return
-    const owner = pendingDockShow.current
+    const open = replayPendingDockShow(pendingDockShow.current, chatOwnerId,
+      { matchesOwner: toolsMatchChatOwner, panelVisible: Boolean(toolsProject?.visible), hasDockedTools: Boolean(hasDockedTools) })
     pendingDockShow.current = null
-    if (owner !== chatOwnerId || !state.activeProfileId) return
-    // Decided as the click on Chat it was, even if Chat has closed since: a dock with no docked tool stays closed.
-    if (dockToggleSendsTools({ chatSelected: true, toolsSkewed: false, panelVisible: Boolean(toolsProject?.visible), hasDockedTools: Boolean(hasDockedTools), visible: true })) {
+    if (open && state.activeProfileId) {
       void window.copilotDesktop.toolsAction(state.activeProfileId, { type: 'visible', visible: true, expectedOwnerId: toolsProject?.ownerId ?? null })
         .then(setTools).catch(error => setOperationError(errorMessage(error)))
     }

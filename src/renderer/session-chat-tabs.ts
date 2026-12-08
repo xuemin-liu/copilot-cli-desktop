@@ -62,3 +62,12 @@ export function dockToggleSendsTools({ chatSelected, toolsSkewed, panelVisible, 
   // Hiding a dock that only Chat holds open, or showing Chat with no tool to show beside it, is Chat's alone.
   return panelVisible || (visible && hasDockedTools)
 }
+
+/** A Show tabs click on Chat that waited for its session's own tools: whether it now opens that session's tools panel.
+ * It is decided as the click on Chat it was, even if Chat has closed since, so a dock with no docked tool stays closed.
+ * Null when nothing is waiting for this session, or its tools are not here yet. */
+export function replayPendingDockShow(pendingOwnerId: string | null, chatOwnerId: string | null,
+  tools: { matchesOwner: boolean; panelVisible: boolean; hasDockedTools: boolean }): boolean | null {
+  if (pendingOwnerId === null || !tools.matchesOwner || pendingOwnerId !== chatOwnerId) return null
+  return dockToggleSendsTools({ chatSelected: true, toolsSkewed: false, panelVisible: tools.panelVisible, hasDockedTools: tools.hasDockedTools, visible: true })
+}

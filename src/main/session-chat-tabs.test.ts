@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
+import { bindChatTabSelection, chatTabSelected, closeChatTab, dockToggleSendsTools, replayPendingDockShow, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
 test('a Chat tab opened in one session is still there after switching to another session and back', () => {
@@ -111,4 +111,16 @@ test("a Show/Hide tabs click while Chat is shown from another session's tools re
   assert.equal(click({ panelVisible: false, visible: true, hasDockedTools: false }), false)
   // A tool is selected: the click is the tools panel's.
   assert.equal(click({ chatSelected: false, toolsSkewed: true }), true)
+})
+
+test("a Show tabs click that waited for the session's tools is replayed as a Chat click, even after Chat closed", () => {
+  const tools = (hasDockedTools: boolean, matchesOwner = true) => ({ matchesOwner, panelVisible: false, hasDockedTools })
+  // Nothing waits, the tools are still another session's, or another session is in front now: nothing to replay yet.
+  assert.equal(replayPendingDockShow(null, 'A', tools(true)), null)
+  assert.equal(replayPendingDockShow('A', 'A', tools(true, false)), null)
+  assert.equal(replayPendingDockShow('A', 'B', tools(true)), null)
+  // Show tabs, then Chat closed, then A's tools arrive. Nothing about Chat is passed in: closing it cannot change the
+  // outcome. Only a docked tool opens the dock; a workspace whose only tool is in its own window stays closed.
+  assert.equal(replayPendingDockShow('A', 'A', tools(true)), true)
+  assert.equal(replayPendingDockShow('A', 'A', tools(false)), false)
 })
