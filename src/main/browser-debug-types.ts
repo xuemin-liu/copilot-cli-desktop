@@ -1,3 +1,5 @@
+import type { RecordingSummary } from './browser-recording.js'
+
 export interface BrowserConsoleEntry {
   id: number
   pageId: number
@@ -61,6 +63,8 @@ export interface BrowserDebugState {
   find?: { query: string; matches: number; active: number }
   /** Recently visited pages (address only, no query or fragment), newest first, for the address bar suggestions. */
   history: string[]
+  /** Workflow recording for the panel's own session; the desktop adds it per panel, and it is never sent to a CLI. */
+  recording?: BrowserRecordingState
   /** Local Overrides for the selected page; absent until it has been read. */
   overrides?: BrowserOverridesState
   /** A page's certificate was refused and the user has not answered: the selected page's, otherwise a popup window's.
@@ -92,3 +96,15 @@ export interface BrowserOverridesState {
 }
 
 export interface BrowserBounds { x: number; y: number; width: number; height: number }
+
+/** What a browser panel shows about workflow recording. */
+export interface BrowserRecordingState {
+  /** The panel owner's running recording. */
+  active: RecordingSummary | null
+  /** Another session is recording in this project's browser. */
+  busy: boolean
+  /** The owner's newest stopped recording, waiting for review. */
+  review: RecordingSummary | null
+  /** The owner is a session the recording can be shared with (not a workspace tab with no session in front). */
+  canShare: boolean
+}

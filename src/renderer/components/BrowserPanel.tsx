@@ -5,6 +5,7 @@ import type { BrowserCertificateWarning, BrowserDebugState, BrowserViewMode } fr
 import { certificateCanProceed, certificateProblem } from '../../main/browser-certificates.js'
 import { errorMessage } from '../errors.js'
 import { BrowserActivity } from './BrowserActivity.js'
+import { BrowserRecordingPanel, RecordButton, type RecordingOptions } from './BrowserRecording.js'
 import { ConsoleErrorsIcon, PickElementIcon, ScreenshotIcon } from './Icons.js'
 import { attachClipboardImage, insertIntoPrompt } from '../prompt-insert.js'
 import { formatBrowserContext } from '../../main/browser-context-format.js'
@@ -88,6 +89,7 @@ export function BrowserPanel({
   const [selection, setSelection] = useState<string[]>([])
   const [note, setNote] = useState('')
   const [capturing, setCapturing] = useState(false)
+  const [recordingOptions, setRecordingOptions] = useState<RecordingOptions>({ labels: true, includeText: false })
   const [findOpen, setFindOpen] = useState(false)
   const [findText, setFindText] = useState('')
   const findInput = useRef<HTMLInputElement>(null)
@@ -102,6 +104,8 @@ export function BrowserPanel({
   const lastBounds = useRef<string>('null')
   const fitViewport = useRef<(() => Promise<void>) | null>(null)
   const surfaceVisible = active && !obscured
+  // The recording bar and review panel sit above the page, so the page view is placed again when they change.
+  const recordingLayout = `${state.recording?.active?.status ?? ''}|${state.recording?.review?.id ?? ''}|${state.recording?.busy ?? ''}`
   const wasVisible = useRef(false)
   const latest = useRef({ state, picking, sessionTitle })
   latest.current = { state, picking, sessionTitle }
@@ -114,7 +118,11 @@ export function BrowserPanel({
   const urlInput = useRef<HTMLInputElement>(null)
   const lastUrl = useRef('')
   const lastPageId = useRef(0)
-  const accept = (next: BrowserDebugState): void => {
+  // Only desktop:browser-state reports this session's recording; other replies keep the last one it reported.
+  const recordingState = useRef<BrowserDebugState['recording']>(undefined)
+  const accept = (next: BrowserDebugState, withRecording = false): void => {
+    if (withRecording) recordingState.current = next.recording
+    else { const { recording: _recording, ...rest } = next; next = recordingState.current ? { ...rest, recording: recordingState.current } : rest }
     if (independent) next = { ...next, console: next.console.filter(entry => entry.pageId === next.activePageId), network: next.network.filter(entry => entry.pageId === next.activePageId) }
     setState(next)
     const switchedPage = lastPageId.current !== next.activePageId
@@ -125,6 +133,7 @@ export function BrowserPanel({
       setUrl(value => switchedPage || document.activeElement !== urlInput.current || value === previous ? next.url : value)
     }
   }
+  const refreshRecording = (): void => { void window.copilotDesktop.browserState(tabId).then(next => accept(next, true), error => setError(errorMessage(error))) }
   const run = (promise: Promise<BrowserDebugState>, focusAddress = false): void => {
     setError(null)
     void promise.then(next => {
@@ -141,7 +150,7 @@ export function BrowserPanel({
     let disposed = false
     let timer: ReturnType<typeof setTimeout>
     const poll = async (): Promise<void> => {
-      try { const next = await window.copilotDesktop.browserState(tabId); if (!disposed) accept(next) }
+      try { const next = await window.copilotDesktop.browserState(tabId); if (!disposed) accept(next, true) }
       catch (error) { if (!disposed) setError(errorMessage(error)) }
       if (!disposed) timer = setTimeout(() => { void poll() }, 1000)
     }
@@ -187,7 +196,7 @@ export function BrowserPanel({
     window.addEventListener('resize', resize)
     resize()
     return () => { disposed = true; fitViewport.current = null; observer.disconnect(); window.removeEventListener('resize', resize) }
-  }, [tabId, surfaceVisible, ready, error, state.error, state.certificateWarning?.id])
+  }, [tabId, surfaceVisible, ready, error, state.error, state.certificateWarning?.id, recordingLayout])
   useLayoutEffect(() => () => {
     if (lastBounds.current !== 'null') {
       lastBounds.current = 'null'
@@ -328,7 +337,10 @@ export function BrowserPanel({
       </div>
       <div className="browser-context-actions" role="group" aria-label="Browser prompt context and zoom">
         <button type="button" className="browser-pick" title="Select an element on the page and add it to the prompt (Esc cancels). Shift+click to select several elements and add a comment." aria-label="Select element to add to the prompt"
-          aria-pressed={picking} disabled={!state.url || (!showingPage && !picking)} onClick={event => { closeControls(); pickElement(event.shiftKey) }}><PickElementIcon /> Select element</button>
+          aria-pressed={picking} disabled={!state.url || (!showingPage && !picking) || Boolean(state.recording?.active)} onClick={event => { closeControls(); pickElement(event.shiftKey) }}><PickElementIcon /> Select element</button>
+        <RecordButton tabId={tabId} recording={state.recording} options={recordingOptions} setOptions={setRecordingOptions}
+          disabled={!state.url || !showingPage || picking || Boolean(state.testing?.running)} onError={setError}
+          onStarted={() => { closeControls(); setNotice(null); refreshRecording() }} />
         <button type="button" className="browser-pick" title="Attach a screenshot of the page to the prompt (form fields, credentials, frames and canvases are masked)" aria-label="Attach screenshot to the prompt"
           disabled={!state.url || !showingPage || capturing} onClick={addScreenshot}><ScreenshotIcon /> Attach screenshot</button>
         <button type="button" className="browser-pick" title="Add this page's console errors and failed requests to the prompt" aria-label="Add console errors to the prompt"
@@ -381,6 +393,8 @@ export function BrowserPanel({
         <button type="button" onClick={() => { void window.copilotDesktop.browserPickCancel(tabId).catch(() => {}); setSelection([]); setNote('') }}>Clear</button>
       </div>
     </div>}
+    <BrowserRecordingPanel tabId={tabId} recording={state.recording} onError={setError} onNotice={setNotice} onChanged={refreshRecording}
+      promptTarget={() => promptDestination.current ?? null} />
     {!error && !state.error && (picking && !selecting ? <p className="browser-notice" role="status">Click an element in the page. Press Esc to cancel.</p>
       : notice && <p className="browser-notice" role="status">{notice}</p>)}
     <div className={`browser-viewport${state.view === 'page' && activePage?.window ? ' browser-viewport-detached' : ''}`} ref={viewport}>

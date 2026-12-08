@@ -269,6 +269,9 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           action() { return this.snapshot; }
           setBounds(bounds) { lastBounds = bounds; }
           setOwner() {}
+          get activeRecording() { return null; }
+          sweepRecording() {}
+          async discardRecording() { return null; }
           async dispose() { const work = disposeWork; disposeWork = null; disposeStarted?.(); disposeStarted = null; await work; }
         }
       `,

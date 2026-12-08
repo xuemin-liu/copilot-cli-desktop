@@ -274,6 +274,7 @@ Usage:
   copilot-desktop browser scroll <page-id> <frame-id> <pixels> [snapshot-id node-id]
   copilot-desktop browser activate <page-id> <frame-id> <snapshot-id> <node-id>
   copilot-desktop browser test-targets [frame-id]
+  copilot-desktop browser recordings|recording <recording-id>
   copilot-desktop browser test <absolute-plan.json> [new-absolute-report.json]
 
 The controller runs in the background and binds its private control API to

@@ -1,15 +1,16 @@
 /** Runs in a Chromium isolated world with `this` set to the element the user clicked.
  * Returns a bounded description: no values of form controls, no scripts or styles,
  * and no attributes outside a fixed allow-list. The caller filters it again. */
-export function browserPickScript(this: Element, credentialPatternSource: string): unknown {
+export function browserPickScript(this: Element, credentialPatternSource: string, sensitivePatternSource: string): unknown {
   const target = this
   const credentials = new RegExp(credentialPatternSource, 'gi')
+  const sensitivePattern = new RegExp(sensitivePatternSource, 'i')
   const clean = (value: string, max: number): string => {
     const text = value.replace(/\s+/g, ' ').trim()
     if (text.length > 8192) return '[unavailable oversized text]'
     return text.replace(credentials, '[redacted]').slice(0, max)
   }
-  const sensitive = (element: Element): boolean => /password|passwd|credential|secret|token|csrf|xsrf|api[-_]?key|cookie/i.test(
+  const sensitive = (element: Element): boolean => sensitivePattern.test(
     ['id', 'name', 'autocomplete', 'type', 'data-private'].map(key => element.getAttribute(key) ?? '').join(' ')) || element.hasAttribute('data-private')
   const valueControl = (element: Element): boolean => ['INPUT', 'TEXTAREA', 'SELECT'].includes(element.tagName) || element.hasAttribute('contenteditable')
   const excluded = (element: Element): boolean => ['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'META', 'LINK', 'HEAD'].includes(element.tagName)

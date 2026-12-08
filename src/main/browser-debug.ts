@@ -39,6 +39,8 @@ import { BrowserHistory } from './browser-history.js'
 import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, type BrowserPopoutToolbar, type ToolbarCommand } from './browser-popout-toolbar.js'
 import { OVERRIDES_SCRIPT, POPUP_OVERRIDES_LOADED_SCRIPT, POPUP_OVERRIDES_READY_SCRIPT, overridesFromDevtools, overridesFromPreferences, popupOverrideResponseScript, type OverridesSetting } from './browser-overrides.js'
 import { ConsoleBuffer } from './browser-console-buffer.js'
+import { BrowserRecorder } from './browser-recorder.js'
+import type { RecordedAction, RecordingLog } from './browser-recording.js'
 import type { ConsoleMessage } from './browser-test-console.js'
 
 const MAX_ENTRIES = 300
@@ -120,9 +122,13 @@ const ACTIVATION_MS = 5000
 
 /** Own browser session, with native Chromium DevTools, scoped reading and CLI telemetry.
  * Capture uses Electron events, so opening DevTools cannot detach a CDP collector. */
+/** The workflow recording running in this browser: whose it is, which pages it may cover, and the page last selected. */
+interface ActiveRecording { recorder: BrowserRecorder; owner: string; eligible: (pageId: number) => boolean; selected: number | null }
+
 export class BrowserDebug {
   private readonly pages = new Map<number, BrowserPage>()
   private activePageId = 0
+  private recording: ActiveRecording | null = null
   private preferencesWork: Promise<void> | null = null
   private preparingPreferences = false
   private storage!: Session
@@ -334,7 +340,7 @@ export class BrowserDebug {
   hasPage(id: number): boolean { return this.pages.has(id) && !this.pages.get(id)!.contents.isDestroyed() }
   /** Read UI selection without refreshing reader state or validating a command cursor. */
   get uiPageId(): number { return this.activePageId }
-  selectUiPage(id: number): void { if (this.activePageId !== id) { this.selectPage(id); this.changed() } }
+  selectUiPage(id: number): void { if (this.activePageId !== id) { this.selectPage(id); this.recordSelection(id); this.changed() } }
   createPage(): number {
     const limit = this.canCreatePage(); if (limit) throw new Error(limit)
     const page = this.addPage(new WebContentsView({ webPreferences: { session: this.storage, sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: true } }), false)
@@ -359,6 +365,7 @@ export class BrowserDebug {
     page.window = new BaseWindow({ width: 1000, height: 750, minWidth: 280, minHeight: 180, backgroundColor: '#171b22', title: page.contents.getTitle() || 'Browser' })
     page.window.setMenu(null)
     this.showInWindow(page, page.window)
+    this.recordPage(id, { type: 'window', change: 'popped-out' })
     this.layout(); this.changed()
   }
   returnPage(id: number): void {
@@ -370,6 +377,7 @@ export class BrowserDebug {
     this.detach(page)
     page.window = null
     window.destroy()
+    this.recordPage(id, { type: 'window', change: 'returned' })
     this.layout(); this.changed()
   }
   private controlState(pageId: number): BrowserDebugState {
@@ -399,6 +407,7 @@ export class BrowserDebug {
     this.pages.set(contents.id, page)
     if (opener !== null) this.onPopup?.(contents.id, opener)
     this.reader.add(contents)
+    this.followRecording(contents.id)
     if (activate) { this.endFind(); this.reader.stopTest(); this.activePageId = contents.id; this.state.view = 'page' }
     if (window) this.showInWindow(page, window)
     contents.setWindowOpenHandler(details => {
@@ -536,6 +545,8 @@ export class BrowserDebug {
       setImmediate(() => callback(allowed))
     })
     contents.on('did-navigate', (_event, url) => {
+      this.followRecording(contents.id)
+      if (url && url !== 'about:blank') this.recordPage(contents.id, { type: 'navigate', url })
       this.rememberUrl(page, url)
       this.history.record(url)
       const zoom = this.zoom.get(url)
@@ -544,8 +555,16 @@ export class BrowserDebug {
     contents.on('found-in-page', (_event, result) => {
       if (this.activePageId === contents.id && this.findQuery && result.finalUpdate) this.findResult = { matches: result.matches, active: result.activeMatchOrdinal }
     })
-    contents.on('context-menu', (_event, params) => { if ((this.activePageId === contents.id || page.window) && !this.disposed) this.showContextMenu(page, params) })
-    contents.on('focus', () => { if (!this.disposed && this.pages.has(contents.id)) this.onPageFocus?.(contents.id) })
+    contents.on('context-menu', (_event, params) => {
+      // Chromium asks for its menu only when the page did not cancel the event: the recorded right-click opened the browser's menu.
+      if (this.recording?.recorder.enrolled(contents.id)) this.recording.recorder.log.nativeMenuOpened(contents.id, Date.now())
+      if ((this.activePageId === contents.id || page.window) && !this.disposed) this.showContextMenu(page, params)
+    })
+    contents.on('focus', () => {
+      if (this.disposed || !this.pages.has(contents.id)) return
+      this.recordSelection(contents.id)
+      this.onPageFocus?.(contents.id)
+    })
     contents.on('console-message', details => {
       const message = { level: details.level, message: sanitizedText(details.message), source: sanitizedUrl(details.sourceId).slice(0, 2048), line: details.lineNumber }
       // A test run sees every message, even when recording is off or the entry is later evicted.
@@ -567,6 +586,7 @@ export class BrowserDebug {
     contents.on('did-navigate', this.changed)
     contents.on('did-navigate-in-page', this.changed)
     contents.on('did-navigate-in-page', () => this.dropAddressError(page))
+    contents.on('did-navigate-in-page', (_event, url, isMainFrame) => { if (isMainFrame) this.recordPage(contents.id, { type: 'navigate', url }) })
     this.changed()
     contents.once('destroyed', () => this.removePage(id, storage))
     return page
@@ -1232,6 +1252,104 @@ export class BrowserDebug {
     }
   }
 
+  // --- Workflow recording ---------------------------------------------------------------------------------------------
+
+  /** The running recording and whose it is, if any. */
+  get activeRecording(): { log: RecordingLog; owner: string } | null {
+    return this.recording ? { log: this.recording.recorder.log, owner: this.recording.owner } : null
+  }
+
+  /** Starts recording the pages `eligible` allows (the owner's, as the session's browser control sees them). Popups and
+   * pages added later join when they become eligible. Refused when nothing can be recorded. */
+  async startRecording(options: { owner: string; eligible: (pageId: number) => boolean; includeText: boolean; labels: boolean }): Promise<RecordingLog> {
+    if (this.disposed) throw new Error('This browser has closed.')
+    if (this.recording) throw new Error(this.recording.owner === options.owner ? 'A recording is already running.' : "Another session is recording in this project's browser.")
+    if (this.reader.picking) throw new Error('Finish selecting elements before recording.')
+    if (this.reader.testState.running) throw new Error('Wait for the browser test to finish before recording.')
+    const recorder = new BrowserRecorder(this.reader.recorderTransport(), { includeText: options.includeText, labels: options.labels })
+    const record: ActiveRecording = { recorder, owner: options.owner, eligible: options.eligible, selected: this.activePageId || null }
+    this.recording = record
+    this.reader.setRecorder({
+      attached: (pageId, sessionId) => recorder.attached(pageId, sessionId),
+      detached: pageId => recorder.detached(pageId),
+      sessionDetached: (pageId, sessionId) => recorder.sessionDetached(pageId, sessionId),
+      frameLimit: pageId => recorder.frameLimit(pageId),
+      message: (pageId, method, params, sessionId) => recorder.message(pageId, method, params, sessionId),
+      recording: pageId => recorder.enrolled(pageId),
+    })
+    try {
+      await recorder.start([...this.pages.keys()].filter(id => this.hasPage(id) && options.eligible(id)))
+    } catch (error) {
+      if (this.recording === record) { this.recording = null; this.reader.setRecorder(null) }
+      throw error
+    }
+    if (this.recording !== record) { await recorder.discard(); throw new Error('The browser closed while the recording started.') }
+    this.changed()
+    return recorder.log
+  }
+
+  private ownRecording(owner: string): ActiveRecording {
+    if (!this.recording || this.recording.owner !== owner) throw new Error('No recording is running for this session.')
+    return this.recording
+  }
+  async pauseRecording(owner: string): Promise<void> { await this.ownRecording(owner).recorder.pause(); this.changed() }
+  async resumeRecording(owner: string): Promise<void> { await this.ownRecording(owner).recorder.resume(); this.changed() }
+
+  /** Stops the owner's recording after the pages sent what they still buffered. */
+  async stopRecording(owner: string): Promise<RecordingLog> {
+    const record = this.ownRecording(owner)
+    await record.recorder.stop()
+    if (this.recording === record) { this.recording = null; this.reader.setRecorder(null) }
+    this.changed()
+    return record.recorder.log
+  }
+
+  /** Ends the running recording without waiting for what the pages buffer: its owner is leaving, or the browser closes. */
+  async discardRecording(owner?: string): Promise<RecordingLog | null> {
+    const record = this.recording
+    if (!record || (owner !== undefined && record.owner !== owner)) return null
+    this.recording = null
+    this.reader.setRecorder(null)
+    await record.recorder.discard()
+    this.changed()
+    return record.recorder.log
+  }
+
+  /** Takes pages that are no longer the owner's out of the recording for good (a workspace page after the foreground
+   * session changed). Called when ownership may have changed, before the page can send anything more. */
+  sweepRecording(): void {
+    const record = this.recording
+    if (!record) return
+    for (const id of this.pages.keys()) {
+      if (record.recorder.enrolled(id) && !record.eligible(id)) void record.recorder.leave(id, `Page ${id} left the recording: it is no longer this session's page.`).catch(() => {})
+    }
+  }
+
+  /** Enrolls a page that became the owner's after the recording started: a popup, or a tab the panel just added. */
+  private followRecording(id: number): void {
+    const record = this.recording
+    const page = this.pages.get(id)
+    if (!record || !page || record.recorder.includes(id) || !this.hasPage(id) || !record.eligible(id)) return
+    void record.recorder.enroll(id, { id, opener: page.opener, kind: page.window ? 'window' : 'tab' }, true).catch(() => {})
+  }
+
+  /** Adds an action the main process saw (navigation, windows, the browser's own menu) to a recorded page. */
+  private recordPage(id: number, action: Omit<RecordedAction, 'seq' | 'offsetMs' | 'pageId' | 'time'>): void {
+    const record = this.recording
+    if (!record?.recorder.enrolled(id)) return
+    record.recorder.log.add({ ...action, time: Date.now(), pageId: id })
+  }
+
+  /** The user moved to another recorded page: a tab chosen in the panel, or a page window clicked into. */
+  private recordSelection(id: number): void {
+    const record = this.recording
+    if (!record) return
+    this.followRecording(id)
+    if (record.selected === id || !record.recorder.enrolled(id)) return
+    record.selected = id
+    this.recordPage(id, { type: 'page-select' })
+  }
+
   /** User-initiated only (desktop IPC). Resolves to prompt text for the clicked element, or null if cancelled. */
   async pickElement(onElement?: (text: string) => void): Promise<string | null> {
     if (this.disposed) throw new Error('Browser has closed')
@@ -1319,7 +1437,7 @@ export class BrowserDebug {
     const contents = page.contents
     const items = contextMenuItems(params, { canGoBack: contents.navigationHistory.canGoBack(), canGoForward: contents.navigationHistory.canGoForward() })
     const menu = Menu.buildFromTemplate(items.map(item => 'separator' in item ? { type: 'separator' as const }
-      : { label: item.label, enabled: item.enabled, click: () => { this.runContextAction(page, item.id, params) } }))
+      : { label: item.label, enabled: item.enabled, click: () => { this.recordPage(page.contents.id, { type: 'native-menu', item: item.label }); this.runContextAction(page, item.id, params) } }))
     this.showMenu(menu, page.window ?? this.owner)
   }
 
@@ -1420,7 +1538,8 @@ export class BrowserDebug {
       const id = Number(pageAction[2])
       const page = this.pages.get(id)
       if (!page) throw new Error('Unknown browser page')
-      if (pageAction[1] === 'select-page') this.selectPage(id, true)
+      // The panel's tab strip: the user's choice, unlike the assistant's select command.
+      if (pageAction[1] === 'select-page') { this.selectPage(id, true); this.recordSelection(id) }
       // A popup window can always close; the last tab stays.
       else if (this.projectMode) void this.closePage(id).catch(error => this.reportError(String(error)))
       else if (page.window || [...this.pages.values()].filter(entry => !entry.window).length > 1) page.view.webContents.close()
@@ -1549,6 +1668,7 @@ export class BrowserDebug {
   private removePage(id: number, storage: Session): void {
     const page = this.pages.get(id)
     if (!page) return
+    this.recording?.recorder.closed(id)
     const primary = page === this.firstTab
     this.detach(page)
     this.mountTools(page, null)
@@ -1695,7 +1815,7 @@ export class BrowserDebug {
       if (request.url === '/status') {
         this.refreshState()
         const scoped = cursor ? this.controlState(pageId) : this.snapshot
-        const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, ...state } = scoped
+        const { console, network, pages, dialog, sitePermissions: _sitePermissions, history: _history, find: _find, overrides: _overrides, certificateWarning: _certificateWarning, recording: _recording, ...state } = scoped
         send(200, { ...state, ...(dialog && cursor?.allowsPage?.(dialog.pageId) !== false ? { dialog } : {}), url: sanitizedUrl(state.url),
           // Chromium can synthesize titles from URLs without a scheme. Omit titles
           // from CLI metadata rather than exposing credentials in those strings.
@@ -1734,6 +1854,10 @@ export class BrowserDebug {
     // Site permissions and zoom belong to every session's browser; closing this one only stops following them.
     browsersBySession.get(storage)?.delete(this)
     this.unsubscribeZoom()
+    const recording = this.recording
+    this.recording = null
+    this.reader.setRecorder(null)
+    await recording?.recorder.discard().catch(() => {})
     this.reader.dispose()
     await this.serverStart?.catch(() => {})
     if (this.server) { this.server.closeAllConnections(); this.server.close(); this.server = null }

@@ -245,6 +245,55 @@ sent: review the prompt, then press Enter.
   none) and failed requests (HTTP 400 and above, or a network error) as text. Entries are the
   filtered ones the browser already captured, limited to 25 console lines and 10 requests.
 
+## Recording a workflow
+
+**Record** in **More browser controls** (privacy switches under **Options** beside it) records what you do in this session's browser pages, so you can show Copilot a
+workflow instead of describing it. A red **REC** bar shows the elapsed time and the number of actions, with **Pause**,
+**Resume** and **Stop**. Paused time and input are not recorded.
+
+What is recorded, in order across pages, popups and frames (including cross-site frames):
+
+- clicks, double-clicks and right-clicks, and whether a right-click opened the app's own menu or the browser's;
+  the item chosen in either menu
+- drags and drawing (a path of up to 200 points), wheel scrolling, drag and drop, paste
+- typing (as a character count), keys and shortcuts, keyboard focus moves, select and other value changes, form submits
+- navigation, pages and popups opening and closing (with the page that opened them), tab switches and pop-out windows
+
+Each action names its **element** first: a CSS selector (marked `unique` when it matches one element), role, label,
+row and column in tables, grids and lists, and the position among siblings. The click point is secondary: a fraction of
+the element box (`rx`, `ry`), which locates a point on a canvas, and of the viewport (`vx`, `vy`).
+
+### Privacy
+
+- Only the session's own browser pages are recorded, never the rest of the desktop. Pages are recorded while they
+  belong to the session; a workspace page leaves the recording for good when another session takes it over.
+- Password, credential, one-time-code and payment fields record neither value, length nor label.
+- Without **Include page text and typed text** (off by default), typed text, page text and the text of rows, cells,
+  list items, tabs and tree items are not recorded. **Record element labels** (on by default) records the labels of
+  app controls such as buttons, menu items and checkboxes, which identify an action ("Open in MPR"). Labels can still
+  carry data in some apps: turn it off before recording, or uncheck **Include element labels** in the review, which
+  removes every label from the timeline, the prompt and the saved or shared JSON.
+- Addresses keep the origin and path only. Queries, fragments and credentials are dropped; record identifiers
+  (long numbers, UUIDs, DICOM UIDs and similar) become `[id]`, and a name after a collection word
+  (`/patients/jane-doe`) becomes `[slug]`. A name with no such word before it (`/worklist/doe-john`) and a
+  standalone attribute value that matches no identifier pattern are not detected; selectors inside tables, grids and
+  lists use structure only.
+
+### Review, save and add to the prompt
+
+After **Stop** the review shows the timeline, with a ⚠ on gaps (the browser's debugger disconnected) and actions that
+could not be recorded (file choosers, JavaScript dialogs). Rename it, then:
+
+- **Add to prompt** pastes a short timeline into the session's prompt box (not sent) and lets that session's Copilot CLI
+  read the full JSON with `recordings` and `recording <id>`. Only recordings added to that session's prompt are
+  readable, and only by that session.
+- **Save JSON…** saves the recording (format `copilot-desktop-browser-recording`, version 1).
+- **Close** keeps a recording you added to the prompt readable; **Discard** deletes it. Each session keeps its ten most
+  recent recordings until it closes.
+
+While recording, Copilot cannot activate, scroll or test the recorded pages, and **Select element** is unavailable.
+Replay, screenshots of each step and script generation are not part of recording.
+
 ## Sharing between projects
 
 Each project has one browser: its pages are used by every session of that project, and browser

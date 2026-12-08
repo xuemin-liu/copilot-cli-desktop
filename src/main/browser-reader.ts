@@ -4,6 +4,7 @@ import { dialog, nativeImage } from 'electron'
 import type { BaseWindow, WebContents } from 'electron'
 import { browserReadScript } from './browser-read-script.js'
 import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
+import { SENSITIVE_ELEMENT_SOURCE } from './browser-record-privacy.js'
 import { maskAndCrop, sameScreenshotLayout, type Rectangle } from './browser-screenshot-mask.js'
 import type { ScreenshotMaskGeometry, ScreenshotLayout } from './browser-screenshot-mask.js'
 import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, redactBrowserValue } from './browser-read-privacy.js'
@@ -28,6 +29,7 @@ const MAX_BODY_CACHE = 4 * 1024 * 1024
 const MAX_FRAMES = 64
 const MAX_MULTI_PICKS = 10
 const PICK_IDLE_MS = 120_000
+const RECORDING_REFUSAL = 'The user is recording in this page; try again after the recording stops.'
 type Params = Record<string, any> // CDP's JSON events have domain-specific structures.
 async function abortable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return operation
@@ -62,6 +64,17 @@ interface PageReader {
   contents: WebContents; sessions: Map<string, string>; contexts: Map<string, number>; ready: Promise<void> | null
   capture: 'starting' | 'ready' | 'unavailable'
   requests: Map<string, { requestId: string; sessionId?: string; resourceType: string; response: ResponseRecord }>
+}
+/** How a workflow recording follows the reader's debugger connections. */
+export interface ReaderRecorderHooks {
+  attached(pageId: number, sessionId?: string): void
+  detached(pageId: number): void
+  sessionDetached(pageId: number, sessionId: string): void
+  frameLimit(pageId: number): void
+  /** Returns true for the recorder's own events. */
+  message(pageId: number, method: string, params: Params, sessionId?: string): boolean
+  /** Whether the user is recording this page: the assistant's page actions and tests are refused there. */
+  recording(pageId: number): boolean
 }
 export interface BrowserCursor {
   active(): number
@@ -110,6 +123,7 @@ export class BrowserReader {
   private picker: { pageId: number; choose: (backendNodeId: number | null) => void; next: () => Promise<number | null> } | null = null
   private pickAbort: AbortController | null = null
   private progressPageId: number | null = null
+  private recorder: ReaderRecorderHooks | null = null
   private testProgress: Omit<BrowserTestState, 'enabled'> = { running: false, step: 0, total: 0, label: '', report: null }
 
   private readonly closeGuards = new Map<number, { confirm(): Promise<boolean>; cancelled(): void; failed(error: unknown): void }>()
@@ -242,6 +256,7 @@ export class BrowserReader {
   async test(value: unknown, signal: AbortSignal): Promise<unknown> {
     const plan = validateBrowserTestPlan(value)
     const page = this.page()
+    if (this.recorder?.recording(page.contents.id)) throw new Error(RECORDING_REFUSAL)
     const origin = this.httpOrigin(page.contents.getURL())
     if (!origin) throw new Error('Open an HTTP or HTTPS page before starting a test.')
     if (!this.options.visible(page.contents.id)) throw new Error(`Show browser page ${page.contents.id} before starting a test.`)
@@ -342,6 +357,7 @@ export class BrowserReader {
     const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), requests: new Map(), ready: null, capture: 'starting' }
     this.readers.set(contents.id, page)
     contents.debugger.on('detach', () => {
+      this.recorder?.detached(contents.id)
       page.testNetwork?.detached()
       page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear()
       for (const pending of page.requests.values()) { pending.response.state = 'unavailable'; pending.response.reason = 'Debugger disconnected before the body was captured.' }
@@ -375,6 +391,27 @@ export class BrowserReader {
     })
     // Attach before the first request to retain response bodies without replaying it.
     void this.attach(page).catch(() => {})
+  }
+
+  /** Follows a workflow recording, or stops following one (null). */
+  setRecorder(hooks: ReaderRecorderHooks | null): void {
+    this.recorder = hooks
+    if (hooks) this.cancelPick()
+  }
+  get recordingActive(): boolean { return this.recorder !== null }
+
+  /** The recorder's way to a page's debugger: the reader's own connection and its frame sessions. */
+  recorderTransport(): { attach(pageId: number): Promise<void>; sessions(pageId: number): string[]; send(pageId: number, method: string, params?: Params, sessionId?: string): Promise<Params> } {
+    const page = (id: number): PageReader => {
+      const page = this.readers.get(id)
+      if (!page || page.contents.isDestroyed()) throw new Error('This browser page has closed.')
+      return page
+    }
+    return {
+      attach: async id => this.attach(page(id)),
+      sessions: id => [...(this.readers.get(id)?.sessions.values() ?? [])],
+      send: async (id, method, params = {}, sessionId) => this.command(page(id), method, params, sessionId),
+    }
   }
 
   /** Resolves once a page's capture is enabled; rejects when it cannot be. */
@@ -432,20 +469,27 @@ export class BrowserReader {
       if (!page.contents.debugger.isAttached()) page.contents.debugger.attach('1.3')
       await this.enable(page)
       page.capture = 'ready'
+      this.recorder?.attached(page.contents.id)
     })().catch(() => { page.ready = null; page.capture = 'unavailable'; throw new Error('Browser inspection is unavailable. If native DevTools owns the debugger, close DevTools and retry; earlier response bodies may be unavailable.') })
     return page.ready
   }
 
   private async message(page: PageReader, method: string, params: Params, sessionId?: string): Promise<void> {
     if (this.disposed) return
+    // A recording turns the Runtime domain on; a page's console and errors already reach the browser another way.
+    if (method === 'Runtime.consoleAPICalled' || method === 'Runtime.exceptionThrown') return
+    if (this.recorder?.message(page.contents.id, method, params, sessionId)) return
     await page.testNetwork?.message(method, params, sessionId)
     if (method === 'Target.attachedToTarget' && params.targetInfo?.type === 'iframe') {
-      if (page.sessions.size >= MAX_FRAMES) { await this.command(page, 'Target.detachFromTarget', { sessionId: String(params.sessionId) }); return }
+      if (page.sessions.size >= MAX_FRAMES) { this.recorder?.frameLimit(page.contents.id); await this.command(page, 'Target.detachFromTarget', { sessionId: String(params.sessionId) }); return }
       page.sessions.set(String(params.targetInfo.targetId), String(params.sessionId))
-      await this.enable(page, String(params.sessionId)); return
+      await this.enable(page, String(params.sessionId))
+      this.recorder?.attached(page.contents.id, String(params.sessionId))
+      return
     }
     if (method === 'Target.detachedFromTarget') {
       for (const [frameId, session] of page.sessions) if (session === params.sessionId) { page.sessions.delete(frameId); page.contexts.delete(frameId) }
+      this.recorder?.sessionDetached(page.contents.id, String(params.sessionId))
       return
     }
     if (method === 'Overlay.inspectNodeRequested' && !sessionId && this.picker?.pageId === page.contents.id) {
@@ -1375,6 +1419,7 @@ export class BrowserReader {
     this.cursor.getStore()?.validate()
     if (this.disposed) throw new Error('Browser session has closed.')
     if (this.busy || this.pickAbort) throw new Error('Another browser inspection, test or element selection is in progress.')
+    if (this.recorder) throw new Error('Stop the recording before selecting an element.')
     const page = this.page()
     if (!this.options.visible(page.contents.id)) throw new Error('Show the Page view before selecting an element.')
     const abort = new AbortController()
@@ -1437,7 +1482,7 @@ export class BrowserReader {
     if (!objectId) throw new Error('The selected element is no longer available.')
     try {
       const result = await this.command(page, 'Runtime.callFunctionOn', { objectId, returnByValue: true, userGesture: false,
-        functionDeclaration: browserPickScript.toString(), arguments: [{ value: CREDENTIAL_PATTERN_SOURCE }] }, page.sessions.get(frameId))
+        functionDeclaration: browserPickScript.toString(), arguments: [{ value: CREDENTIAL_PATTERN_SOURCE }, { value: SENSITIVE_ELEMENT_SOURCE }] }, page.sessions.get(frameId))
       if (result.exceptionDetails || !result.result?.value) throw new Error('The selected element could not be described. Select it again.')
       return formatPickedElement(result.result.value)
     } finally { await this.command(page, 'Runtime.releaseObject', { objectId }, page.sessions.get(frameId), 1000).catch(() => {}) }
@@ -1451,6 +1496,8 @@ export class BrowserReader {
     this.cursor.getStore()?.validate()
     if (this.disposed) throw new Error('Browser session has closed.')
     if (this.busy) throw new Error('Another browser inspection or approval is in progress. Retry after it finishes.')
+    // Clicking or scrolling for the assistant would be recorded as the user's own action.
+    if ((command === 'activate' || command === 'scroll') && this.recorder?.recording(Number(args[0]))) throw new Error(RECORDING_REFUSAL)
     this.busy = true
     try { return await this.run(command, args, signal) }
     finally { this.busy = false }

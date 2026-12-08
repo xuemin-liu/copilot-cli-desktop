@@ -42,9 +42,9 @@ done
 [ "$output_state" = pending ] && fail "$prefix-OutputPath needs a path."
 case "$command" in
   status|console|network|request) read_command=0 ;;
-  tabs|select|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets) read_command=1 ;;
+  tabs|select|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets|recordings|recording) read_command=1 ;;
   test) read_command=0 ;;
-  *) fail "$prefix""Usage: browser.sh status|console|network|request <id>|tabs|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets|test" ;;
+  *) fail "$prefix""Usage: browser.sh status|console|network|request <id>|tabs|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets|recordings|recording <id>|test" ;;
 esac
 command -v curl >/dev/null 2>&1 || fail "$prefix""The browser helper needs curl. Install it and try again."
 work=$(mktemp -d) || fail "$prefix""Could not create a temporary folder."
@@ -159,7 +159,7 @@ fail "$prefix$message"
 // No Node installation, installed desktop CLI, or third-party MCP is required.
 const BROWSER_HELPER = String.raw`[CmdletBinding(PositionalBinding=$false)]
 param(
-  [Parameter(Position=0)][ValidateSet('status', 'console', 'network', 'request', 'tabs', 'select', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets', 'test')][string]$Command = 'status',
+  [Parameter(Position=0)][ValidateSet('status', 'console', 'network', 'request', 'tabs', 'select', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets', 'recordings', 'recording', 'test')][string]$Command = 'status',
   [Parameter(Position=1, ValueFromRemainingArguments=$true)][string[]]$Arguments,
   [string]$OutputPath
 )
@@ -184,7 +184,7 @@ try {
       throw 'Screenshot output must be a local absolute .png path; network and device paths are not allowed.'
     }
   }
-  $browserReadCommands = @('tabs', 'select', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets')
+  $browserReadCommands = @('tabs', 'select', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets', 'recordings', 'recording')
   $browserIsReadCommand = $browserReadCommands -contains $Command
   if (!$browserIsReadCommand -and (($Command -eq 'request' -and ($Arguments.Count -ne 1 -or $Arguments[0] -notmatch '^\d+$')) -or ($Command -ne 'request' -and $Arguments.Count -gt 0))) {
     throw 'Usage: browser.ps1 status|console|network|request <id>'
@@ -623,6 +623,23 @@ exists, or inspect the screenshot against the user's expectation, reporting
 uncertainty if it cannot be established. View saved PNGs
 with an image tool. Summarize passed, failed and skipped checks, relevant console/
 network evidence (recording limits still apply), and link the report/screenshots.
+
+## Workflow recordings the user made
+
+The user can record a workflow in the browser (clicks, double-clicks, right-clicks and menus, drags on canvases,
+typing, keys, scrolling, popups and navigation) and add it to your prompt. The prompt then shows a
+"[Browser recording]" block with a short timeline and its id. Read the whole recording as JSON:
+
+\`\`\`powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" recordings
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" recording r123456
+\`\`\`
+
+Only recordings the user added to this session's prompt are listed. Actions are in order across pages and frames;
+each names its element (selector, role, label, row/column) first, with coordinates as fractions of the element (rx, ry)
+or viewport (vx, vy) for canvases. Typed text is usually not recorded (only a character count), and gap or
+unsupported entries mark what was not captured. Do not replay a recording unless the user asks; never repeat a
+destructive operation on your own.
 `
 
 /** The instructions with the commands for this platform's shell: `sh` and the helper's path outside Windows. */
