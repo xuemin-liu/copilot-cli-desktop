@@ -77,6 +77,9 @@ if (!process.versions.electron) {
         <input id="pw" type="password" autocomplete="current-password" aria-label="Password">
         <label>Search <input id="search" type="search"></label>
         <div id="editor" role="textbox" contenteditable="true" aria-label="Report"></div>
+        <select id="exp" autocomplete="cc-exp-month" style="position:absolute;left:500px;top:200px"><option>01</option><option>02</option><option>03</option></select>
+        <select id="view" aria-label="Layout" style="position:absolute;left:600px;top:200px"><option>1x1</option><option>2x2</option></select>
+        <input id="when" type="date" aria-label="Study date" style="position:absolute;left:500px;top:240px">
         <iframe id="same" src="/frame" style="left:20px"></iframe>
         <iframe id="cross" src="http://localhost:${port}/frame" style="left:260px"></iframe>`)
     })
@@ -115,6 +118,8 @@ if (!process.versions.electron) {
         target.sendInputEvent({ type: 'keyDown', keyCode, modifiers }); target.sendInputEvent({ type: 'keyUp', keyCode, modifiers }); await delay(80)
       }
 
+      // The first synthetic input to an inactive window can be spent on activation: warm up before recording.
+      await click(contents, [700, 20])
       const recording = await browser.startRecording({ owner: 's1', eligible: () => true, includeText: false, labels: true })
       await assert.rejects(browser.pickElement(), /recording/i, 'the picker is refused while recording')
       await assert.rejects(browser.startRecording({ owner: 's2', eligible: () => true, includeText: false, labels: true }), /Another session/)
@@ -152,6 +157,8 @@ if (!process.versions.electron) {
       await delay(200)
       await click(contents, await center(contents, '#pw'))
       await type(contents, 'hunter2secret')
+      // Option/AltGr-style characters in a protected field are typing, never keys.
+      await key(contents, '2', ['alt'])
       await click(contents, await center(contents, '#search'))
       await type(contents, 'Testpatient')
       await key(contents, 'Enter')
@@ -162,6 +169,12 @@ if (!process.versions.electron) {
       await click(contents, await center(contents, '#editor'))
       await type(contents, 'abc')
       await key(contents, 'z', ['control'])
+
+      // A protected select records that it changed, not to what; an ordinary one keeps its choice.
+      await contents.executeJavaScript("document.getElementById('exp').focus()", true); await key(contents, 'Down')
+      await contents.executeJavaScript("document.getElementById('view').focus()", true); await key(contents, 'Down')
+      // A date field is a value change, not typing.
+      await contents.executeJavaScript("document.getElementById('when').focus()", true); await type(contents, '01022024'); await delay(300)
 
       // Paused input is not recorded.
       await browser.pauseRecording('s1')
@@ -181,7 +194,10 @@ if (!process.versions.electron) {
       // The debugger disconnects: a gap, then capture resumes on the reloaded page.
       contents.debugger.detach()
       await delay(200)
-      contents.reload(); await loaded(contents); await delay(1000)
+      contents.reload(); await loaded(contents)
+      // Input before the recorder is installed again falls inside the gap: wait for capture to resume.
+      await until(() => recording.actions().some(action => action.type === 'gap' && /resumed/.test(action.reason ?? '')), 'capture resumed')
+      await delay(300)
       await click(contents, await center(contents, '#refresh'))
 
       const log = await browser.stopRecording('s1')
@@ -222,6 +238,11 @@ if (!process.versions.electron) {
       assert.ok(actions.some(action => action.type === 'native-menu'), 'the native menu choice is recorded')
       const password = actions.filter(action => action.target?.sensitive)
       assert.ok(password.length > 0 && password.every(action => action.chars === undefined && action.target.label === undefined), 'password: no value, length or label')
+      assert.ok(!actions.some(action => (action.type === 'key' || action.type === 'keys') && action.target?.sensitive && !['Enter', 'Tab', 'Escape'].includes(action.code)), 'only leaving or submitting is recorded in a protected field')
+      const selects = actions.filter(action => action.type === 'change' && action.target?.tag === 'select')
+      assert.ok(selects.some(action => action.target.sensitive && !('selectedIndex' in action)), `protected select records no choice: ${lines.join('\n')}`)
+      assert.ok(selects.some(action => action.target.label === 'Layout' && action.selectedIndex === 1), 'an ordinary select keeps its choice')
+      assert.ok(!actions.some(action => ['type', 'keys'].includes(action.type) && action.target?.label === 'Study date'), 'a date field is not typing')
       const search = actions.find(action => (action.type === 'type' || action.type === 'keys') && action.target?.label === 'Search')
       assert.ok(search && search.chars === 11 && search.text === undefined, 'typing is a character count')
       assert.ok(actions.some(action => action.type === 'key' && action.code === 'Enter'))

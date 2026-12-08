@@ -65,6 +65,8 @@ export class BrowserRecorder {
 
   get active(): boolean { return !this.finished }
   enrolled(pageId: number): boolean { return this.pages.has(pageId) }
+  /** Whether any page is still being recorded. */
+  get recordingAny(): boolean { return this.pages.size > 0 }
   /** Whether the page was ever part of this recording (it may have closed or left since). */
   includes(pageId: number): boolean { return this.pages.has(pageId) || this.ended.has(pageId) || this.log.hasPage(pageId) }
 
@@ -78,8 +80,8 @@ export class BrowserRecorder {
   }
 
   /** Starts on the pages the owner may use. Refused when none of them can be recorded. */
-  async start(pageIds: number[]): Promise<void> {
-    const results = await Promise.allSettled(pageIds.map(id => this.enroll(id, { id, opener: null, kind: 'tab' }, false)))
+  async start(pages: RecordingPage[]): Promise<void> {
+    const results = await Promise.allSettled(pages.map(page => this.enroll(page.id, page, false)))
     if (!results.some(result => result.status === 'fulfilled')) {
       const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
       await this.discard()
@@ -136,11 +138,10 @@ export class BrowserRecorder {
   }
 
   /** Runs one of the world controller's methods in every live world of the page (or of every page). */
-  private async call(method: 'pause()' | 'resume()' | 'stop(false)' | 'stop(true)', pageId?: number): Promise<void> {
+  private async call(method: 'pause()' | 'resume()' | 'stop(false)' | 'stop(true)', only?: { pageId: number; state: PageState }): Promise<void> {
     const expression = `globalThis[${JSON.stringify(this.guard)}]?.${method}`
     const calls: Promise<unknown>[] = []
-    for (const [id, state] of this.pages) {
-      if (pageId !== undefined && id !== pageId) continue
+    for (const [id, state] of only ? [[only.pageId, only.state] as const] : this.pages) {
       for (const context of state.contexts.values()) {
         calls.push(this.transport.send(id, 'Runtime.evaluate', { expression, contextId: context.contextId, returnByValue: true }, context.sessionId).catch(() => null))
       }
@@ -185,12 +186,14 @@ export class BrowserRecorder {
   async leave(pageId: number, reason: string): Promise<void> {
     const state = this.pages.get(pageId)
     if (!state) return
+    // Out of the recording at once: nothing more from or about this page joins the log while its world is torn down.
     state.generation = -1
-    this.ended.add(pageId)
-    this.note(pageId, 'gap', reason)
-    await this.call('stop(true)', pageId)
     this.pages.delete(pageId)
-    if (state.heldTimer) clearTimeout(state.heldTimer)
+    this.ended.add(pageId)
+    if (state.heldTimer) { clearTimeout(state.heldTimer); state.heldTimer = null }
+    state.held = []
+    this.note(pageId, 'gap', reason)
+    await this.call('stop(true)', { pageId, state })
     await Promise.all([...state.installed].map(([key, identifier]) => this.uninstall(pageId, key || undefined, identifier)))
   }
 

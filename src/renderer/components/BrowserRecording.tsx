@@ -27,7 +27,7 @@ export function RecordButton({ tabId, recording, options, setOptions, disabled, 
       <label title="Record the labels of app controls (buttons, menu items, checkboxes). Labels inside rows, cells and lists, of tabs and of protected fields are never recorded by default.">
         <input type="checkbox" checked={options.labels} disabled={running} onChange={event => setOptions({ ...options, labels: event.target.checked })} /> Record element labels
       </label>
-      <label title="Also record typed text and the text of any element. Password and credential fields are never recorded.">
+      <label title="Also record typed text and, with element labels on, the text of any element. Password and credential fields are never recorded.">
         <input type="checkbox" checked={options.includeText} disabled={running} onChange={event => setOptions({ ...options, includeText: event.target.checked })} /> Include page text and typed text
       </label>
     </details>
@@ -61,9 +61,12 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
       .then(result => { if (current) setReview({ id: reviewId, lines: result.lines }) }, error => { if (current) onError(errorMessage(error)) })
     return () => { current = false }
   }, [tabId, reviewId, labels]) // eslint-disable-line react-hooks/exhaustive-deps
+  // A rename runs without disabling the buttons (a click that blurs the name field must still land) and every action
+  // waits for it, so Save and Add to prompt use the new name.
+  const renaming = useRef<Promise<void>>(Promise.resolve())
   const act = (work: () => Promise<unknown>): void => {
     onError(null); setBusy(true)
-    void work().catch(error => onError(errorMessage(error))).finally(() => { setBusy(false); onChanged() })
+    void renaming.current.then(work).catch(error => onError(errorMessage(error))).finally(() => { setBusy(false); onChanged() })
   }
   if (recording?.busy && !recording.active) return <p className="browser-notice" role="status">Another session is recording in this project's browser.</p>
   const active = recording?.active
@@ -82,7 +85,9 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
   const summary = recording.review
   const id = reviewId
   const rename = (): void => {
-    if (name.trim() && name !== summary.name) act(() => window.copilotDesktop.browserRecordRename(tabId, id, name))
+    if (!name.trim() || name === summary.name) return
+    renaming.current = renaming.current.then(() => window.copilotDesktop.browserRecordRename(tabId, id, name))
+      .then(onChanged, error => onError(errorMessage(error)))
   }
   const addToPrompt = (): void => act(async () => {
     const target = promptTarget()
@@ -102,7 +107,7 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
       <span>{summary.actionCount} action{summary.actionCount === 1 ? '' : 's'} · {formatDuration(summary.elapsedMs)} · {summary.pageCount} page{summary.pageCount === 1 ? '' : 's'}</span>
     </div>
     <label title="Unchecking removes every element label from the timeline, the prompt and the saved or shared JSON.">
-      <input type="checkbox" checked={labels} disabled={!summary.labels && !summary.includeText} onChange={event => setLabels(event.target.checked)} /> Include element labels
+      <input type="checkbox" checked={labels} disabled={!summary.labels} onChange={event => setLabels(event.target.checked)} /> Include element labels
     </label>
     <ol className="browser-recording-timeline">
       {(review?.id === id ? review.lines : []).map((line, index) => <li key={index} className={line.includes(' · ⚠') ? 'browser-recording-warning' : undefined}>{line}</li>)}

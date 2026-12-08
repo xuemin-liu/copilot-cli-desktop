@@ -40,7 +40,8 @@ import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, type Browser
 import { OVERRIDES_SCRIPT, POPUP_OVERRIDES_LOADED_SCRIPT, POPUP_OVERRIDES_READY_SCRIPT, overridesFromDevtools, overridesFromPreferences, popupOverrideResponseScript, type OverridesSetting } from './browser-overrides.js'
 import { ConsoleBuffer } from './browser-console-buffer.js'
 import { BrowserRecorder } from './browser-recorder.js'
-import type { RecordedAction, RecordingLog } from './browser-recording.js'
+import type { RecordedAction, RecordingLog, RecordingPage } from './browser-recording.js'
+import { recordingUrl } from './browser-record-privacy.js'
 import type { ConsoleMessage } from './browser-test-console.js'
 
 const MAX_ENTRIES = 300
@@ -1278,7 +1279,7 @@ export class BrowserDebug {
       recording: pageId => recorder.enrolled(pageId),
     })
     try {
-      await recorder.start([...this.pages.keys()].filter(id => this.hasPage(id) && options.eligible(id)))
+      await recorder.start([...this.pages.keys()].filter(id => this.hasPage(id) && options.eligible(id)).map(id => this.recordingPage(id, false)))
     } catch (error) {
       if (this.recording === record) { this.recording = null; this.reader.setRecorder(null) }
       throw error
@@ -1316,21 +1317,33 @@ export class BrowserDebug {
   }
 
   /** Takes pages that are no longer the owner's out of the recording for good (a workspace page after the foreground
-   * session changed). Called when ownership may have changed, before the page can send anything more. */
-  sweepRecording(): void {
+   * session changed). Called when ownership may have changed, before the page can send anything more. Returns the
+   * owner when the recording has no page left: it can record nothing more, and the caller ends it for that owner. */
+  sweepRecording(): string | null {
     const record = this.recording
-    if (!record) return
+    if (!record) return null
     for (const id of this.pages.keys()) {
       if (record.recorder.enrolled(id) && !record.eligible(id)) void record.recorder.leave(id, `Page ${id} left the recording: it is no longer this session's page.`).catch(() => {})
     }
+    return record.recorder.recordingAny ? null : record.owner
   }
 
-  /** Enrolls a page that became the owner's after the recording started: a popup, or a tab the panel just added. */
-  private followRecording(id: number): void {
+  /** A page as the recording first sees it, with its address when it has already loaded one. */
+  private recordingPage(id: number, opened: boolean): RecordingPage {
+    const page = this.pages.get(id)!
+    const url = opened || page.contents.isDestroyed() ? '' : page.contents.getURL()
+    return { id, opener: page.opener, kind: page.window ? 'window' : 'tab', ...(url ? { url: recordingUrl(url) } : {}) }
+  }
+
+  /** Enrolls a page that became the owner's after the recording started: a popup, or a tab the panel just added (the
+   * project panel calls this once the tab is its owner's, before the tab's first navigation). */
+  followRecording(id: number): void {
     const record = this.recording
     const page = this.pages.get(id)
     if (!record || !page || record.recorder.includes(id) || !this.hasPage(id) || !record.eligible(id)) return
-    void record.recorder.enroll(id, { id, opener: page.opener, kind: page.window ? 'window' : 'tab' }, true).catch(() => {})
+    // A page that has not loaded anything is new to the user; one with an address was already there (it changed owner).
+    const fresh = !page.contents.getURL() || page.contents.getURL() === 'about:blank'
+    void record.recorder.enroll(id, this.recordingPage(id, fresh), true).catch(() => {})
   }
 
   /** Adds an action the main process saw (navigation, windows, the browser's own menu) to a recorded page. */

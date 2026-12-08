@@ -405,8 +405,12 @@ export class ProjectToolService {
     return changed
   }
   refreshConnections(): void {
-    // A workspace page belongs to whichever session is in front: a recording loses it as soon as that changes.
-    for (const group of this.groups.values()) group.browser.sweepRecording()
+    // A workspace page belongs to whichever session is in front: a recording loses it as soon as that changes. One left
+    // with no page ends and waits for its owner's review, instead of holding the project's browser for a session not in front.
+    for (const [profileId, group] of this.groups) {
+      const ended = group.browser.sweepRecording()
+      if (ended) void group.browser.discardRecording(ended).then(log => { if (log) this.recordings.add(profileId, ended, log) }).catch(this.options.error)
+    }
     const project = this.shownProject ? this.projects.get(this.shownProject) : undefined
     const id = this.options.currentSession()
     const live = Boolean(id && liveSession(this.options.session(id)?.status))
@@ -529,6 +533,8 @@ export class ProjectToolService {
     } else tab.pageId = group.browser.createPage()
     tab.resource = `tool:${tab.id}`
     group.browser.selectUiPage(tab.pageId)
+    // A new page creation selects already, so selectUiPage may not record it: enroll it before its first navigation.
+    group.browser.followRecording(tab.pageId)
     if (tab.url) void group.browser.navigatePage(tab.pageId, tab.url).catch(this.options.error)
   }
   private async returnBrowserToPanel(profileId: string, pageId: number): Promise<void> {
@@ -756,8 +762,9 @@ export class ProjectToolService {
           tab.title = this.terminalTitle(action.kind, tab.terminal)
         }
         if (action.url) { tab.url = parseBrowserAddress(action.url).href }
-        this.ensurePage(project, tab)
+        // Listed before its page exists: a running recording decides from the tab list whether the page is its owner's.
         project.tabs.push(tab)
+        try { this.ensurePage(project, tab) } catch (error) { project.tabs.splice(project.tabs.indexOf(tab), 1); throw error }
       }
       if (action.replaceId && project.tabs.find(entry => entry.id === action.replaceId)?.kind === 'new') removeToolTab(project, action.replaceId)
       if (windowed) { /* Shown in its own window. */ }
@@ -1231,12 +1238,17 @@ export class ProjectToolService {
     const profileId = session.workspaceProfileId, owner = this.ownerFor(sessionId, profileId)
     const project = this.projects.get(profileId)
     if (!owner) return () => {}
-    // The session's recordings go with it: a running one ends without what its pages still buffer.
-    await this.groups.get(profileId)?.browser.discardRecording(owner)
-    this.recordings.dropOwner(profileId, owner)
+    // The session's recordings go with it, once nothing can cancel the close: a running one ends without what its pages
+    // still buffer. Before that (a page asking whether to leave), the recording keeps running and shared ids keep resolving.
+    const dropRecordings = async (): Promise<void> => {
+      const running = await this.groups.get(profileId)?.browser.discardRecording(owner)
+      // An unloaded session comes back with its conversation, so what its prompt named stays readable; a closed one is gone.
+      if (unload) { if (running) this.recordings.add(profileId, owner, running) }
+      else this.recordings.dropOwner(profileId, owner)
+    }
     this.releasing.add(owner)
     const finish = (): void => { this.releasing.delete(owner); this.refreshConnections() }
-    if (!project) return finish
+    if (!project) { await dropRecordings(); return finish }
     try {
       // A kept Git tab comes back with what its window holds when it closes, including an edit not yet sent (the frame close
       // does the same). Not while a Git write runs: the window that clears a committed message must see the write finish.
@@ -1255,6 +1267,7 @@ export class ProjectToolService {
           delete tab.pageId; delete tab.resource; delete tab.detached; delete tab.error
         } finally { this.suspendingPages.delete(tab.id) }
       }
+      await dropRecordings()
       // Saved after the session's pages close: the Git window stays editable while a page asks whether to leave.
       if (keptGit().length > 0) {
         await Promise.all(keptGit().map(tab => this.options.windows?.flush?.(tab.id).catch(() => undefined)))

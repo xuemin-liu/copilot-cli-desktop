@@ -33,9 +33,10 @@ export interface LabelFacts { role: string; inContainer: boolean; sensitive: boo
  * labelled, never inside a row, cell or list item, never tabs, tree items, options or links (their names are often
  * record data), and never a protected element. "Include page text and typed text" labels everything not protected. */
 export function labelRule(facts: LabelFacts): { label: boolean; ownText: boolean } {
-  if (facts.sensitive) return { label: false, ownText: false }
+  // Without labels no element is named, whatever else is recorded: the export says labels: false and means it.
+  if (facts.sensitive || !facts.labels) return { label: false, ownText: false }
   if (facts.includeText) return { label: true, ownText: true }
-  if (!facts.labels || facts.inContainer) return { label: false, ownText: false }
+  if (facts.inContainer) return { label: false, ownText: false }
   if (['button', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'checkbox', 'radio', 'switch'].includes(facts.role)) return { label: true, ownText: true }
   // A field's label names the field; its own text is its value.
   if (['combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'listbox'].includes(facts.role)) return { label: true, ownText: false }
@@ -61,7 +62,8 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
   const CELL_ROLES = new Set(['gridcell', 'cell', 'columnheader', 'rowheader'])
   const GROUP_ROLES = new Set(['grid', 'table', 'treegrid', 'list', 'listbox', 'tree', 'menu', 'rowgroup'])
   const POSITIONED = new Set(['tab', 'treeitem', 'menuitem', 'menuitemcheckbox', 'menuitemradio'])
-  const NON_TEXT_INPUTS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden'])
+  const DATE_INPUTS = new Set(['date', 'time', 'datetime-local', 'month', 'week'])
+  const NON_TEXT_INPUTS = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'range', 'color', 'hidden', ...DATE_INPUTS])
   const cssIdentifier = /^[A-Za-z_][\w-]{0,60}$/
   const className = /^[A-Za-z][A-Za-z-]{1,30}$/
 
@@ -451,8 +453,9 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     const kind = classify({ key: event.key, ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, isComposing: event.isComposing, altGraph: event.getModifierState('AltGraph') })
     if (kind === 'modifier') return
     if (kind === 'text') {
-      // A text field's typing arrives as input events; anything else (a canvas, a custom editor) is counted here.
-      if (textField(element)) return
+      // A text field's typing arrives as input events and a date field's as its change; anything else (a canvas, a custom
+      // editor) is counted here.
+      if (textField(element) || (element.tagName === 'INPUT' && DATE_INPUTS.has((element as HTMLInputElement).type))) return
       const acted = actedElement(element)
       if (keyRun && keyRun.element !== acted) flushKeys()
       if (!keyRun) { flushEdit(); flushWheel(); keyRun = { element: acted, time: Date.now(), chars: 0, keys: '', target: describe(element).target, sensitive: isSensitive(acted), timer: null } }
@@ -461,12 +464,19 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
       cancel(keyRun.timer); keyRun.timer = later(flushKeys, 800)
       return
     }
+    // A character typed with Alt or Option (macOS) is still typing in a text field, and any character key is in a protected
+    // element: its input event or nothing records it, never its physical key.
+    const sensitive = isSensitive(actedElement(element))
+    if ([...event.key].length === 1 && !event.ctrlKey && !event.metaKey && (sensitive || textField(element))) return
+    // In a protected element even arrows and deletions tell something about its value: only leaving, submitting or a
+    // shortcut is recorded.
+    if (sensitive && !event.ctrlKey && !event.metaKey && !/^(Enter|Tab|Escape)$/.test(event.key)) return
     // Moving and deleting inside a text field are part of the edit.
     if (textField(element) && !event.ctrlKey && !event.altKey && !event.metaKey && /^(Backspace|Delete|Arrow(Left|Right|Up|Down)|Home|End)$/.test(event.key)) return
     const action: Record<string, unknown> = { type: 'key', time: Date.now(), target: describe(element).target, modifiers: modifiers(event) }
     if (event.code) action.code = event.code
     // The physical key names a shortcut; the character it produced is text, kept only with the text option.
-    if (config.includeText || (!event.code && [...event.key].length > 1)) action.key = event.key
+    if (!sensitive && (config.includeText || (!event.code && [...event.key].length > 1))) action.key = event.key
     emit(action)
   })
   on<InputEvent>(window, 'input', event => {
@@ -490,7 +500,9 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     if (!element || textField(element)) return
     if (element.tagName === 'SELECT') {
       const select = element as HTMLSelectElement
-      const action: Record<string, unknown> = { type: 'change', time: Date.now(), target: describe(element).target, selectedIndex: select.selectedIndex }
+      const action: Record<string, unknown> = { type: 'change', time: Date.now(), target: describe(element).target }
+      // A protected select (an expiry month, say) records that it changed, not to what.
+      if (!isSensitive(element)) action.selectedIndex = select.selectedIndex
       if (config.includeText && !isSensitive(element)) { const text = clean(select.selectedOptions[0]?.label ?? '', 80); if (text) action.text = text }
       emit(action)
     } else if (element.tagName === 'INPUT' && ['range', 'color', 'date', 'time', 'datetime-local', 'month', 'week'].includes((element as HTMLInputElement).type)) {

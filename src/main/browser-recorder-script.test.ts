@@ -45,6 +45,9 @@ test('the text option labels everything except protected elements', () => {
   assert.deepEqual(rule('cell', { inContainer: true }), { label: true, ownText: true })
   assert.deepEqual(rule('link'), { label: true, ownText: true })
   assert.deepEqual(rule('textbox', { sensitive: true }), { label: false, ownText: false })
+  // Labels off wins: typed text may be kept, but no element is named.
+  assert.deepEqual(rule('button', { labels: false }), { label: false, ownText: false })
+  assert.deepEqual(rule('cell', { labels: false, inContainer: true }), { label: false, ownText: false })
 })
 
 test('the injected source is self-contained and carries its configuration', () => {

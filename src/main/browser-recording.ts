@@ -9,6 +9,8 @@ const MAX_TEXT = 200
 const MAX_LABEL = 60
 /** How long after an input a page opening or navigation it caused may be stamped earlier and still be ordered after it. */
 const CAUSAL_MS = 250
+/** How long after a page opening the input that opened it may be stamped. */
+const CAUSE_SKEW_MS = 50
 /** A right-button drag that ends in a context menu within this time is one action. */
 const CONTEXT_FOLD_MS = 100
 /** How long a native context menu from the main process and the page's contextmenu event are matched across. */
@@ -104,7 +106,8 @@ export interface RecordedAction {
 /** What the page's world sends, before the main process checks it. */
 export type PageAction = Omit<RecordedAction, 'seq' | 'offsetMs' | 'pageId' | 'frame' | 'frameUrl' | 'menu'> & { menu?: 'cancelled' | 'pending' }
 
-export interface RecordingPage { id: number; opener: number | null; kind: 'tab' | 'window' }
+/** A recorded page. `url` is its redacted address when the recording reached it already loaded. */
+export interface RecordingPage { id: number; opener: number | null; kind: 'tab' | 'window'; url?: string }
 
 export interface RecordingSummary {
   id: string
@@ -387,23 +390,25 @@ export function normalizeActions(entries: readonly Entry[], nativeMenus: readonl
     let times = inputTimes.get(action.pageId); if (!times) inputTimes.set(action.pageId, times = [])
     times.push(action.time)
   }
-  const caused = (time: number, pages: number[]): number => {
-    const later = pages.flatMap(page => inputTimes.get(page) ?? []).filter(input => input >= time && input - time <= CAUSAL_MS)
-    return later.length ? Math.max(...later) + 0.5 : time
-  }
-  // A page opening follows the input on its opener that caused it; the new page's first navigation follows its opening.
+  // A page opening follows the input on its opener that caused it. The page script stamps that input while the event is
+  // dispatched, and window.open runs in the same dispatch, so the cause can be stamped a moment after the opening: the
+  // opener's last input up to CAUSE_SKEW_MS after it. Later input on the opener never moves the opening.
   const opened = new Map<number, number>()
   for (const { action } of entries) if (action.type === 'page-open') {
-    opened.set(action.pageId, action.opener !== undefined && action.opener !== null ? caused(action.time, [action.opener]) : action.time)
+    const times = action.opener !== undefined && action.opener !== null ? inputTimes.get(action.opener) ?? [] : []
+    const cause = Math.max(-Infinity, ...times.filter(input => input <= action.time + CAUSE_SKEW_MS && action.time - input <= CAUSAL_MS))
+    opened.set(action.pageId, cause > action.time ? cause + 0.5 : action.time)
   }
+  // Nothing on a page comes before it opened.
   const key = (entry: Entry): number => {
     const { action } = entry
-    if (action.type === 'page-open') return opened.get(action.pageId) ?? action.time
-    // Another navigation is stamped when it commits, after what caused it: it keeps its time.
-    const open = action.type === 'navigate' ? opened.get(action.pageId) : undefined
-    return open !== undefined && action.time <= open ? open + 0.25 : action.time
+    const open = opened.get(action.pageId)
+    if (open === undefined) return action.time
+    if (action.type === 'page-open') return open
+    return action.time <= open ? open + 0.25 : action.time
   }
-  const sorted = entries.map(entry => ({ entry, key: key(entry) })).sort((a, b) => a.key - b.key || a.entry.arrival - b.entry.arrival)
+  const sorted = entries.map(entry => ({ entry, key: key(entry) }))
+    .sort((a, b) => a.key - b.key || a.entry.action.time - b.entry.action.time || a.entry.arrival - b.entry.arrival)
   const result: (Omit<RecordedAction, 'seq' | 'offsetMs'> & { contextMenu?: 'cancelled' | 'pending' })[] = []
   for (const { entry } of sorted) {
     const action = { ...entry.action, ...(entry.contextMenu ? { contextMenu: entry.contextMenu } : {}) }
@@ -526,6 +531,7 @@ export function recordingPrompt(recording: RecordingExport, labels: boolean, max
   const actions = recording.actions.filter(action => action.type !== 'gap' && action.type !== 'unsupported').length
   return [
     `[Browser recording] "${recording.name.replace(/"/g, "'")}" ${recording.id}: ${actions} actions over ${formatDuration(recording.durationMs)} across ${recording.pages.length} page${recording.pages.length === 1 ? '' : 's'}${recording.truncated ? ' (truncated)' : ''}`,
+    ...recording.pages.filter(page => page.url).map(page => `page ${page.id} was at ${page.url} when the recording reached it`),
     ...shown,
     ...(lines.length > shown.length ? [`… ${lines.length - shown.length} more`] : []),
     `Full JSON: run the browser helper with: recording ${recording.id}`,

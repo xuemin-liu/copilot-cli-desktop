@@ -271,8 +271,11 @@ the element box (`rx`, `ry`), which locates a point on a canvas, and of the view
 - Without **Include page text and typed text** (off by default), typed text, page text and the text of rows, cells,
   list items, tabs and tree items are not recorded. **Record element labels** (on by default) records the labels of
   app controls such as buttons, menu items and checkboxes, which identify an action ("Open in MPR"). Labels can still
-  carry data in some apps: turn it off before recording, or uncheck **Include element labels** in the review, which
-  removes every label from the timeline, the prompt and the saved or shared JSON.
+  carry data in some apps: turn it off before recording (no element is then named, even with page text included), or
+  uncheck **Include element labels** in the review, which removes every label from the timeline, the prompt and the
+  saved or shared JSON.
+- In a protected field only Enter, Tab, Escape and Ctrl or Cmd shortcuts are recorded, and a protected select records
+  that it changed, not its value.
 - Addresses keep the origin and path only. Queries, fragments and credentials are dropped; record identifiers
   (long numbers, UUIDs, DICOM UIDs and similar) become `[id]`, and a name after a collection word
   (`/patients/jane-doe`) becomes `[slug]`. A name with no such word before it (`/worklist/doe-john`) and a
@@ -289,7 +292,10 @@ could not be recorded (file choosers, JavaScript dialogs). Rename it, then:
   readable, and only by that session.
 - **Save JSON…** saves the recording (format `copilot-desktop-browser-recording`, version 1).
 - **Close** keeps a recording you added to the prompt readable; **Discard** deletes it. Each session keeps its ten most
-  recent recordings until it closes.
+  recent recordings until it closes; unloading a session keeps them, and a running recording is kept for review.
+
+A recording started from a workspace Browser tab belongs to the session in front. When another session comes to the
+front, the workspace pages leave the recording; with none left it ends and waits in its session's review.
 
 While recording, Copilot cannot activate, scroll or test the recorded pages, and **Select element** is unavailable.
 Replay, screenshots of each step and script generation are not part of recording.

@@ -49,6 +49,36 @@ test('a page opened by a double click is ordered after it, even when stamped a l
   assert.equal(actions[2]!.url, 'https://pacs.example/study/[id]?…')
 })
 
+test('later input on the opener never moves an opening, and nothing on a page precedes its opening', () => {
+  const recording = log()
+  recording.add(click(T0 + 1100))
+  recording.add({ type: 'page-open', time: T0 + 1101, pageId: 2, opener: 1, kind: 'tab' })
+  recording.add({ type: 'navigate', time: T0 + 1150, pageId: 2, url: 'https://pacs.example/viewer' })
+  recording.add(click(T0 + 1175, { pageId: 2, target: { tag: 'button', selector: '#a' } }))
+  recording.add(click(T0 + 1280, { target: { tag: 'button', selector: '#b' } }))
+  assert.deepEqual(recording.actions().map(action => [action.type, action.pageId]),
+    [['click', 1], ['page-open', 2], ['navigate', 2], ['click', 2], ['click', 1]])
+})
+
+test('a page stamped open just before the input that opened it follows that input, then its own actions', () => {
+  const recording = log()
+  recording.add(click(T0 + 1000, { detail: 1 }))
+  recording.add(click(T0 + 1100, { detail: 2 }))
+  recording.add({ type: 'page-open', time: T0 + 1100, pageId: 2, opener: 1, kind: 'tab' })
+  recording.add({ ...click(T0 + 1102), type: 'dblclick', detail: 2 })
+  recording.add({ type: 'navigate', time: T0 + 1101, pageId: 2, url: 'https://pacs.example/viewer' })
+  recording.add(click(T0 + 1104, { pageId: 2, target: { tag: 'button', selector: '#a' } }))
+  assert.deepEqual(recording.actions().map(action => [action.type, action.pageId]),
+    [['dblclick', 1], ['page-open', 2], ['navigate', 2], ['click', 2]])
+})
+
+test('page addresses at the start of a recording are listed in its prompt', () => {
+  const recording = log()
+  recording.addPage({ id: 1, opener: null, kind: 'tab', url: 'https://pacs.example/worklist' })
+  recording.add(click(T0 + 100))
+  assert.ok(recordingPrompt(recording.export(T0 + 200), true).includes('\npage 1 was at https://pacs.example/worklist when the recording reached it\n#1 '))
+})
+
 test('paused time drops actions and is not counted; gaps are kept even while paused', () => {
   const recording = log()
   recording.add(click(T0 + 100))
