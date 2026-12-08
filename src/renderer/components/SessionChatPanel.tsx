@@ -1,7 +1,29 @@
-import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type JSX, type ReactNode } from 'react'
 import { MAX_SESSION_CHAT_POST_CHARS, type SessionChatAction, type SessionChatView } from '../../main/session-chat-types.js'
 import type { TempReviewerGroupView } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
+import { GIT_PANEL_DEFAULT_WIDTH, ProjectDock } from './ProjectDock.js'
+
+export const SESSION_CHAT_TOOL_ID = 'session-chat'
+
+export function DetachedSessionChatDock({ children, chat, onClose }: { children: ReactNode; chat: ReactNode; onClose(): void }): JSX.Element {
+  const [width, setWidth] = useState(GIT_PANEL_DEFAULT_WIDTH)
+  return <div className="tool-panel-workspace detached-session-workspace">
+    <ProjectDock open={Boolean(chat)} width={width} onWidthChange={setWidth} panel={() => chat && (
+      <aside className="workspace-tools" aria-label="Session chat tools">
+        <div className="workspace-tools-header">
+          <div role="tablist" aria-label="Session tabs">
+            <div className="tool-tab">
+              <button type="button" role="tab" data-tab-id={SESSION_CHAT_TOOL_ID} aria-selected="true" aria-controls={`tool-content-${SESSION_CHAT_TOOL_ID}`}>Chat</button>
+            </div>
+          </div>
+          <button type="button" className="icon-button" aria-label="Close Chat tab" onClick={onClose}>×</button>
+        </div>
+        {chat}
+      </aside>
+    )}>{children}</ProjectDock>
+  </div>
+}
 
 const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   starting: 'Starting background sessions…',
@@ -12,16 +34,17 @@ const STAGE_LABEL: Record<SessionChatView['stage'], string> = {
   closed: 'Chat closed.',
 }
 
-export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose }: {
+export function SessionChatPanel({ tabId, title, chat, group, canStart, active, focusRequest }: {
   tabId: string
   title: string
   chat: SessionChatView | undefined
   group: TempReviewerGroupView | undefined
   canStart: boolean
-  onClose: () => void
+  active: boolean
+  focusRequest: number
 }): JSX.Element {
-  const dialog = useRef<HTMLDialogElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
+  const lastFocusRequest = useRef(0)
   const history = useRef<HTMLDivElement>(null)
   const followLatest = useRef(true)
   const lastFollowedScrollTop = useRef<number | null>(null)
@@ -37,25 +60,28 @@ export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose
 
   const scrollToLatest = useCallback(() => {
     const viewport = history.current
-    if (!viewport || !followLatest.current) return
+    if (!viewport?.clientHeight || !followLatest.current) return
     viewport.scrollTop = viewport.scrollHeight
     lastFollowedScrollTop.current = viewport.scrollTop
   }, [])
 
   useLayoutEffect(() => {
-    const element = dialog.current
     const viewport = history.current
+    if (!active || !viewport) return
     const observer = new ResizeObserver(scrollToLatest)
-    element?.showModal()
-    composer.current?.focus()
-    if (viewport) observer.observe(viewport)
-    return () => {
-      observer.disconnect()
-      element?.close()
-    }
-  }, [scrollToLatest])
+    observer.observe(viewport)
+    return () => observer.disconnect()
+  }, [active, scrollToLatest])
 
-  useLayoutEffect(scrollToLatest, [chat?.id, lastMessageId, scrollToLatest])
+  useLayoutEffect(() => {
+    if (!active || lastFocusRequest.current === focusRequest) return
+    lastFocusRequest.current = focusRequest
+    composer.current?.focus()
+  }, [active, focusRequest])
+
+  useLayoutEffect(() => {
+    if (active) scrollToLatest()
+  }, [active, chat?.id, lastMessageId, scrollToLatest])
 
   const act = (action: SessionChatAction): Promise<void> => window.copilotDesktop.sessionChatAction(tabId, action)
   const submit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
@@ -92,18 +118,15 @@ export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose
   }
 
   return (
-    <dialog ref={dialog} className="input-dialog session-chat-dialog" aria-labelledby="session-chat-title"
-      onCancel={event => { event.preventDefault(); onClose() }}>
+    <section id={`tool-content-${SESSION_CHAT_TOOL_ID}`} className="session-chat-panel" role="tabpanel"
+      aria-labelledby="session-chat-title" hidden={!active}>
       <header className="session-chat-header">
-        <div>
-          <h2 id="session-chat-title">Session chat</h2>
-          <span className="session-chat-session" title={title}>{title}</span>
-        </div>
-        <button type="button" className="icon-button" aria-label="Close chat window" onClick={onClose}>×</button>
+        <h2 id="session-chat-title" title={title}>{title}</h2>
       </header>
       <div className="session-chat-history" ref={history} role="log" aria-label="Chat messages" tabIndex={0}
         onScroll={event => {
           const viewport = event.currentTarget
+          if (!active || !viewport.clientHeight) return
           // A scroll we queued may arrive after a resize has moved the bottom again.
           if (viewport.scrollTop === lastFollowedScrollTop.current) return
           lastFollowedScrollTop.current = null
@@ -146,6 +169,6 @@ export function SessionChatDialog({ tabId, title, chat, group, canStart, onClose
           <button type="submit" className="primary-button" disabled={!canSend || !draft.trim() || busy || stopping}>Send</button>
         </div>
       </form>
-    </dialog>
+    </section>
   )
 }

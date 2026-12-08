@@ -131,6 +131,8 @@ export interface ToolTab {
 }
 export interface PanelLayout { activeId: string | null; visible: boolean }
 export interface ProjectTools extends PanelLayout {
+  /** In-memory revision of explicit dock selections, including reselecting the current tab. */
+  selectionRevision?: number
   ownerId?: string | undefined
   profileId: string
   browserProfileId: string

@@ -331,8 +331,14 @@ export class ProjectToolService {
       delete tab.detached
       this.fileWatchers.unwatch(tab.id)
     }
-    if (select && this.canAccess(tab, project.ownerId, project.profileId)) { project.activeId = tab.id; project.visible = true }
+    if (select && this.canAccess(tab, project.ownerId, project.profileId)) this.showDockedTab(project, tab)
     else if (!project.activeId && panelTabs(project).some(entry => entry.id === tab.id)) project.activeId = tab.id
+  }
+
+  private showDockedTab(project: PanelProject, tab: ToolTab): void {
+    project.activeId = tab.id
+    project.visible = true
+    project.selectionRevision = (project.selectionRevision ?? 0) + 1
   }
   /** The tab's window went away by itself (closed by its frame, crashed, or failed to load): dock the tab without
    * changing which session or project is in front. A failed load also selects it, so it is not lost from view. */
@@ -644,7 +650,7 @@ export class ProjectToolService {
       }
       if (action.replaceId && project.tabs.find(entry => entry.id === action.replaceId)?.kind === 'new') removeToolTab(project, action.replaceId)
       if (windowed) { /* Shown in its own window. */ }
-      else if (foreground) { project.activeId = tab.id; project.visible = true }
+      else if (foreground) this.showDockedTab(project, tab)
       else if (owner) project.layouts[owner] = { activeId: tab.id, visible: true }
       if (isTerminalKind(tab.kind)) { this.save(); await this.startTerminal(profileId, tab.id) }
     } else if (action.type === 'visible') {
@@ -692,7 +698,7 @@ export class ProjectToolService {
           this.resource(tab.resource).browser.popOutPage(tab.pageId!)
           this.focusPage(project, tab.pageId!)
         } else if (this.detachedTool(tab)) this.options.windows?.focus(tab.id)
-        else { this.ensurePage(project, tab); project.activeId = tab.id; project.visible = true }
+        else { this.ensurePage(project, tab); this.showDockedTab(project, tab) }
       } else if (action.type === 'close') {
         this.closeSplit(profileId, tab.id)
         this.closeTerminal(profileId, tab.id)
@@ -723,7 +729,7 @@ export class ProjectToolService {
         // cannot overwrite a newer notification with the old window ownership.
         // After a pop-out this also moves the panel to the nearest docked tab.
         this.reconcile(profileId)
-        if (action.type === 'return') { project.activeId = tab.id; project.visible = true }
+        if (action.type === 'return') this.showDockedTab(project, tab)
       }
     }
     const selected = project.tabs.find(tab => tab.id === project.activeId)
@@ -787,8 +793,7 @@ export class ProjectToolService {
     }
     // A file open in its own window moves to the new line there.
     if (this.detachedTool(tab) && this.options.windows?.focus(tab.id)) { this.save(); return { ...this.state(), windowed: true } }
-    project.activeId = tab.id
-    project.visible = true
+    this.showDockedTab(project, tab)
     this.groups.get(profileId)?.browser.setBounds(null)
     this.save()
     return this.state()
