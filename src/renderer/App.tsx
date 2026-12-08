@@ -129,17 +129,20 @@ export function App(): JSX.Element {
     setChatTab(current => ({ ownerId: chatOwnerId, selectedAfter: toolSelection, visible: true,
       focusRequest: (current?.focusRequest ?? 0) + (focusComposer ? 1 : 0) }))
   }
+  const focusAfterChatClose = useRef(false)
   const closeChat = useCallback((): void => {
+    focusAfterChatClose.current = true
     setChatTab(null)
-    requestAnimationFrame(() => {
-      if (document.activeElement?.closest('.session-chat-panel')) return
-      const visible = (selector: string): HTMLElement | undefined =>
-        [...document.querySelectorAll<HTMLElement>(selector)].find(element => element.getClientRects().length > 0)
-      const target = visible('.workspace-tools [role="tab"][aria-selected="true"]')
-        ?? visible(':is(.session-pane-focused, .session-window) .xterm-helper-textarea') ?? visible('.session-chat-toggle')
-      target?.focus()
-    })
   }, [])
+  useLayoutEffect(() => {
+    if (chatTab || !focusAfterChatClose.current) return
+    focusAfterChatClose.current = false
+    const visible = (selector: string): HTMLElement | undefined =>
+      [...document.querySelectorAll<HTMLElement>(selector)].find(element => element.getClientRects().length > 0)
+    const target = visible('.workspace-tools [role="tab"][aria-selected="true"]')
+      ?? visible(':is(.session-pane-focused, .session-window) .xterm-helper-textarea') ?? visible('.session-chat-toggle')
+    target?.focus()
+  }, [chatTab])
   const chatControl = chatOwnerId && chatOwner && canStartChat(chatOwner) ? (
     <button type="button" aria-expanded={chatVisible} aria-label="Open session chat" className="session-chat-toggle"
       aria-controls={currentChatTab ? `tool-content-${SESSION_CHAT_TOOL_ID}` : undefined} onClick={() => showChat(true)}>Chat</button>
@@ -169,12 +172,16 @@ export function App(): JSX.Element {
     void window.copilotDesktop.toolsState(readToolDockPreferences(localStorage).width).then(setTools).catch(error => setOperationError(errorMessage(error)))
   }, [state.activeProfileId, state.windowSessionId])
   const actOnTools = useCallback((profileId: string, action: ToolsAction): void => {
-    if (action.type === 'visible' && chatSelected && profileId === state.activeProfileId) {
+    if (action.type === 'visible' && profileId === state.activeProfileId) {
       setChatTab(current => current?.ownerId === chatOwnerId ? { ...current, visible: action.visible } : current)
-      if (action.visible || !toolsProject?.visible) return
+      if (chatSelected && !toolsProject?.visible && (!action.visible || !hasDockedTools)) return
     }
     void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId: toolsProject?.ownerId ?? null }).then(setTools).catch(error => setOperationError(errorMessage(error)))
-  }, [chatOwnerId, chatSelected, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
+  }, [chatOwnerId, chatSelected, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
+  useEffect(() => {
+    if (chatSelected || !projectPanel?.visible) return
+    setChatTab(current => current?.ownerId === chatOwnerId && !current.visible ? { ...current, visible: true } : current)
+  }, [chatOwnerId, chatSelected, projectPanel?.visible, toolSelection])
   // True only while the workspace is on screen, so the shortcut cannot flip the saved state where no panel can show.
   const gitPanelAvailable = useRef(false)
   const [operationError, setOperationError] = useState<string | null>(null)
@@ -554,13 +561,21 @@ export function App(): JSX.Element {
       console.error('Failed to close session tab', error)
     })
   }, [activeWorkspaceTabId, canOpenTab, effectiveFocusedPeekTabId, updatePeekReviewer])
+  const closeDetachedShortcut = useCallback((target: unknown): void => {
+    if (!state.windowSessionId) return
+    if (tabShortcutOwner(target) === 'tools') closeChat()
+    else {
+      setOperationError(null)
+      void window.copilotDesktop.dockTab(state.windowSessionId).catch(error => setOperationError(errorMessage(error)))
+    }
+  }, [closeChat, state.windowSessionId])
   // The same keys as a menu accelerator, which reaches the page as a request, not a key event.
   useEffect(() => window.copilotDesktop.onTabShortcutRequest((key) => {
     if (closeConfirmRef.current !== null) return
-    const owner = tabShortcutOwner(document.activeElement)
-    if (owner === 'session') sessionShortcut(key)
-    else if (key === 'w' && state.windowSessionId && owner === 'tools') closeChat()
-  }), [closeChat, sessionShortcut, state.windowSessionId])
+    if (state.windowSessionId) {
+      if (key === 'w') closeDetachedShortcut(document.activeElement)
+    } else if (tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
+  }), [closeDetachedShortcut, sessionShortcut, state.windowSessionId])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -570,8 +585,7 @@ export function App(): JSX.Element {
         if (event.key.toLowerCase() === 'w') {
           event.preventDefault()
           event.stopPropagation()
-          if (tabShortcutOwner(event.target) === 'tools') closeChat()
-          else handleOperation(window.copilotDesktop.dockTab(state.windowSessionId))
+          closeDetachedShortcut(event.target)
         }
         return
       }
@@ -597,7 +611,7 @@ export function App(): JSX.Element {
     const capture = Boolean(state.windowSessionId)
     window.addEventListener('keydown', handleKeyDown, capture)
     return () => window.removeEventListener('keydown', handleKeyDown, capture)
-  }, [activeWorkspaceTabId, closeChat, effectiveFocusedPeekTabId, sessionShortcut, state.windowSessionId])
+  }, [activeWorkspaceTabId, closeDetachedShortcut, effectiveFocusedPeekTabId, sessionShortcut, state.windowSessionId])
 
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)
