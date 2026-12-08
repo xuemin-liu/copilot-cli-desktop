@@ -579,6 +579,10 @@ export function App(): JSX.Element {
       if (key === 'w') closeDetachedShortcut(document.activeElement)
     } else if (!shortcutsBlocked() && tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
   }), [closeDetachedShortcut, sessionShortcut, shortcutsBlocked, state.windowSessionId])
+  useEffect(() => window.copilotDesktop.onSettingsShortcutRequest(() => {
+    if (shortcutsBlocked()) return
+    void window.copilotDesktop.openSettings()
+  }), [shortcutsBlocked])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {

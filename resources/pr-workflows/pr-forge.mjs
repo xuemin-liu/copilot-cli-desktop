@@ -308,8 +308,11 @@ function readOriginBoundEnvCredential(endpoint) {
 /** How a host's Git credential (`git credential fill`) is sent to its forge's REST API, or null without a password. */
 export function gitCredentialFor(forge, username, password) {
   if (!password) return null
-  // GitLab's REST API takes no Basic auth. Its Git credential is a personal or OAuth token (username `oauth2`) or a job
-  // token: Bearer carries all of them, where `PRIVATE-TOKEN` would refuse an OAuth one.
+  // GitLab's REST API takes no Basic auth. A personal, project or group access token, or an OAuth token (username
+  // `oauth2`), goes as Bearer, where `PRIVATE-TOKEN` would refuse the OAuth one. A CI job token (username
+  // `gitlab-ci-token`) goes in GitLab's own `JOB-TOKEN` header. GitLab takes it on a few endpoints only, and not for
+  // posting merge request notes, so a reviewer that posts its verdict needs one of the access tokens.
+  if (forge === 'gitlab' && username === 'gitlab-ci-token') return { kind: 'gitlab-job-token', token: password }
   if (forge === 'gitee' || forge === 'gitlab') return { kind: 'bearer', token: password }
   return username
     ? { kind: 'basic', basic: Buffer.from(`${username}:${password}`, 'utf8').toString('base64') }
@@ -350,6 +353,7 @@ export function buildAuthHeaders(cred) {
   if (cred.kind === 'token') return { authorization: `token ${cred.token}` }
   if (cred.kind === 'bearer') return { authorization: `Bearer ${cred.token}` }
   if (cred.kind === 'gitlab-token') return { 'private-token': cred.token }
+  if (cred.kind === 'gitlab-job-token') return { 'job-token': cred.token }
   if (cred.kind === 'basic') return { authorization: `Basic ${cred.basic}` }
   return {}
 }

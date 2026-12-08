@@ -236,8 +236,11 @@ async function readHostBoundGitCredentials(
 /** The headers for a host's Git credential (`git credential fill`) on its forge's REST API. */
 export function gitCredentialHeaders(forge: string, username: string, password: string): Record<string, string> {
   if (!password) return {}
-  // GitLab's REST API takes no Basic auth. Its Git credential is a personal or OAuth token (username `oauth2`) or a job
-  // token: Bearer carries all of them, where `PRIVATE-TOKEN` would refuse an OAuth one.
+  // GitLab's REST API takes no Basic auth. A personal, project or group access token, or an OAuth token (username
+  // `oauth2`), goes as Bearer, where `PRIVATE-TOKEN` would refuse the OAuth one. A CI job token (username
+  // `gitlab-ci-token`) goes in GitLab's own `JOB-TOKEN` header. GitLab takes it on a few endpoints only, and not for
+  // posting merge request notes, so a reviewer that posts its verdict needs one of the access tokens.
+  if (forge === 'gitlab' && username === 'gitlab-ci-token') return { 'job-token': password }
   if (forge === 'gitee' || forge === 'gitlab') return { authorization: `Bearer ${password}` }
   return username
     ? { authorization: `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}` }

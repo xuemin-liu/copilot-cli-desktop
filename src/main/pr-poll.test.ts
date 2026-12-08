@@ -2149,14 +2149,17 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
   }
 })
 
-test('a GitLab Git credential is sent as a Bearer token whatever its username, in Desktop and the scripts', async () => {
+test('a GitLab access or OAuth token from Git is sent as Bearer, and a CI job token as JOB-TOKEN, in Desktop and the scripts', async () => {
   const forge = await import(pathToFileURL(join(TOOLS_DIR, 'pr-forge.mjs')).href) as PrForgeModule
   // GitLab's REST API takes no Basic auth, and PRIVATE-TOKEN refuses an OAuth token (username oauth2).
-  for (const username of ['alice', '', 'oauth2', 'gitlab-ci-token']) {
+  for (const username of ['alice', '', 'oauth2']) {
     const expected = { authorization: 'Bearer glpat-secret' }
     assert.deepEqual(gitCredentialHeaders('gitlab', username, 'glpat-secret'), expected, `Desktop, username "${username}"`)
     assert.deepEqual(forge.buildAuthHeaders(forge.gitCredentialFor('gitlab', username, 'glpat-secret')), expected, `scripts, username "${username}"`)
   }
+  // A job token is not a Bearer token: GitLab documents its own header for it.
+  assert.deepEqual(gitCredentialHeaders('gitlab', 'gitlab-ci-token', 'job-secret'), { 'job-token': 'job-secret' })
+  assert.deepEqual(forge.buildAuthHeaders(forge.gitCredentialFor('gitlab', 'gitlab-ci-token', 'job-secret')), { 'job-token': 'job-secret' })
   // Other forges keep what they had.
   const basic = `Basic ${Buffer.from('alice:pw').toString('base64')}`
   assert.deepEqual(gitCredentialHeaders('gitea', 'alice', 'pw'), { authorization: basic })

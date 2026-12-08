@@ -187,6 +187,10 @@ if (!process.versions.electron) {
     assert.equal(await ui('Boolean(document.querySelector(".input-dialog:not(.close-session-dialog)"))'), false, 'Ctrl/Cmd+T did not open new-session dialog')
     assert.equal((await getTabs()).length, 6, 'Ctrl/Cmd+W did not close any session')
     assert.equal(settingsCalls.length, 0, 'Ctrl/Cmd+, did not open Settings behind the dialog')
+    // The same key as the native menu accelerator (how it arrives on macOS) is handed to the page, which also waits.
+    win.webContents.send('desktop:settings-shortcut-request')
+    await delay(200)
+    assert.equal(settingsCalls.length, 0, 'the Settings menu accelerator did not open Settings behind the dialog')
 
     // Cancel dismisses dialog and restores focus to header ×.
     await clickEl('.close-session-dialog .input-dialog-actions button:first-child')
@@ -222,6 +226,9 @@ if (!process.versions.electron) {
     pressKey(',', [shortcutMod])
     for (let index = 0; index < 50 && settingsCalls.length === 0; index++) await delay(30)
     assert.equal(settingsCalls.length, 1, 'with no dialog open, Ctrl/Cmd+, opens Settings')
+    win.webContents.send('desktop:settings-shortcut-request')
+    for (let index = 0; index < 50 && settingsCalls.length === 1; index++) await delay(30)
+    assert.equal(settingsCalls.length, 2, 'with no dialog open, the Settings menu accelerator opens Settings')
 
     // 2. Deferred IPC reply -> pending state traps focus; resolved reply where tab survives (beforeunload Stay) clears dialog.
     await clickEl(headerCloseSel)

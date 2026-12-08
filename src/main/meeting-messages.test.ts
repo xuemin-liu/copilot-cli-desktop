@@ -22,6 +22,10 @@ test('a secret file whose path Git had to quote is still withheld, under its rea
     // A new line in the name must not end the note's comment line.
     section(['diff --git "a/odd\\nname/.env" "b/odd\\nname/.env"', '--- /dev/null', '+++ "b/odd\\nname/.env"']),
     section(['diff --git "a/docs/\\"quoted\\" notes.md" "b/docs/\\"quoted\\" notes.md"', '--- /dev/null', '+++ "b/docs/\\"quoted\\" notes.md"'], '+just docs'),
+    // With core.quotepath off, an emoji stays literal inside the quotes: a character outside the BMP, kept whole.
+    section(['diff --git "a/folder 🎬 \\"demo\\"/server.pem" "b/folder 🎬 \\"demo\\"/server.pem"', '--- /dev/null', '+++ "b/folder 🎬 \\"demo\\"/server.pem"']),
+    // A binary change names its files only in this line, and a quoted name may hold " and " itself.
+    ['diff --git "a/x and \\"y\\"/id_rsa" "b/x and \\"y\\"/id_rsa"', 'Binary files "a/x and \\"y\\"/id_rsa" and "b/x and \\"y\\"/id_rsa" differ'].join('\n'),
     '',
   ].join('\n')
   const shared = shareablePatch(patch)
@@ -33,8 +37,11 @@ test('a secret file whose path Git had to quote is still withheld, under its rea
   assert.match(shared, /^# Changes to café\/\.env withheld/m)
   assert.match(shared, /^# Changes to odd\\nname\/\.env withheld: /m, 'the control character is shown, not acted on')
   assert.match(shared, /\+just docs/, 'a quoted path that is not a secret is kept')
-  assert.match(shared, /# 6 files that look like they hold secrets are named below/)
-  assert.equal(shared.match(/^# Changes to /gm)?.length, 6, 'one note per section')
+  assert.match(shared, /^# Changes to folder 🎬 "demo"\/server\.pem withheld/mu)
+  assert.match(shared, /^# Changes to x and "y"\/id_rsa withheld/m)
+  assert.doesNotMatch(shared, /�/, 'no character was cut in half')
+  assert.match(shared, /# 8 files that look like they hold secrets are named below/)
+  assert.equal(shared.match(/^# Changes to /gm)?.length, 8, 'one note per section')
 })
 
 test('the shared patch withholds files that hold secrets and masks credential-looking values elsewhere', () => {

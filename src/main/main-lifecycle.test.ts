@@ -3231,6 +3231,29 @@ test('Ctrl/Cmd+W and +T as menu accelerators in the main window are handed to th
   assert.deepEqual(requests(), ['w', 't'])
 }))
 
+test('Ctrl/Cmd+, as a menu accelerator in the main window is handed to the page, which may have a dialog open', async () => fixture(async (harness, directory) => {
+  configure(harness, directory)
+  harness.createTestWindow()
+  await harness.createMain()
+  harness.refreshAppMenu()
+  const window = harness.windowFor()
+  type MenuEntry = { label?: string; accelerator?: string; submenu?: MenuEntry[]; click?: (...args: unknown[]) => void }
+  const settings = (window.menu as MenuEntry[]).flatMap(menu => menu.submenu ?? []).find(entry => entry.accelerator === 'CmdOrCtrl+,')!
+  const requests = () => window.messages.filter(message => message.channel === 'desktop:settings-shortcut-request').length
+  const settle = async (): Promise<void> => { for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve)) }
+  harness.focusMainWindow(true)
+  settings.click!({}, undefined, { triggeredByAccelerator: true })
+  await settle()
+  assert.equal(requests(), 1)
+  assert.equal(harness.settingsWindow(), null, 'the accelerator did not open Settings past the page')
+  // Chosen with the mouse, or with another window focused, the item opens Settings itself.
+  harness.focusMainWindow(false)
+  settings.click!({}, undefined, { triggeredByAccelerator: true })
+  await settle()
+  assert.equal(requests(), 1)
+  assert.equal(harness.settingsWindow()?.destroyed, false)
+}))
+
 test('a main window whose page process died loads the page again, a bounded number of times, then asks', async () => fixture(async (harness, directory) => {
   configure(harness, directory)
   harness.createTestWindow()

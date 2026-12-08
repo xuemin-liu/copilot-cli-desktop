@@ -336,14 +336,21 @@ export function parseVote(text: string): MeetingVote {
 /** A path Git wrapped in double quotes because it holds `"`, `\`, a control character or (with `core.quotepath`) non-ASCII. */
 const QUOTED_PATH = /"(?:\\.|[^"\\])*"/g
 const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+/** `Binary files <old> and <new> differ`, a quoted name taken whole: it may hold " and " itself. */
+const BINARY_FILES = /^Binary files ("(?:\\.|[^"\\])*"|.+?) and ("(?:\\.|[^"\\])*"|.+?) differ$/gm
 
 /** Git's C-style quoting undone: `"b/my \"x\"/.env"` is `b/my "x"/.env`, and octal escapes are UTF-8 bytes. */
 function unquoteGitPath(quoted: string): string {
   const bytes: number[] = []
   const body = quoted.slice(1, -1)
   for (let index = 0; index < body.length; index++) {
-    const char = body[index]!
-    if (char !== '\\') { bytes.push(...Buffer.from(char, 'utf8')); continue }
+    // Whole code points: with `core.quotepath` off, a name keeps its emoji literal, and half of one is not UTF-8.
+    const code = body.codePointAt(index)!
+    if (code !== 92) {
+      bytes.push(...Buffer.from(String.fromCodePoint(code), 'utf8'))
+      if (code > 0xffff) index += 1
+      continue
+    }
     const octal = /^[0-3][0-7]{2}/.exec(body.slice(index + 1))
     if (octal) { bytes.push(parseInt(octal[0], 8)); index += 3; continue }
     const escaped = C_ESCAPES[body[index + 1] ?? '']
@@ -370,7 +377,7 @@ function sectionPaths(section: string): string[] {
   const first = section.slice(0, section.indexOf('\n') === -1 ? undefined : section.indexOf('\n'))
   if (first.startsWith('diff --git ')) candidates.push(first.slice('diff --git '.length))
   for (const match of section.matchAll(/^(?:--- |\+\+\+ |rename from |rename to |copy from |copy to )(.+?)\t?$/gm)) candidates.push(match[1]!)
-  for (const match of section.matchAll(/^Binary files (.+?) and (.+?) differ$/gm)) candidates.push(match[1]!, match[2]!)
+  for (const match of section.matchAll(BINARY_FILES)) candidates.push(match[1]!, match[2]!)
   return candidates.flatMap(headerPaths)
     .map((path) => path.trim()).filter((path) => path && path !== '/dev/null')
 }
@@ -387,7 +394,7 @@ function noteName(raw: string): string {
 function sectionName(section: string): string {
   const name = /^(?:\+\+\+ |rename to |copy to )(.+?)\t?$/m.exec(section)?.[1]?.trim()
   if (name && name !== '/dev/null') return noteName(name)
-  const binary = /^Binary files .+? and (.+?) differ$/m.exec(section)?.[1]?.trim()
+  const binary = [...section.matchAll(BINARY_FILES)][0]?.[2]?.trim()
   if (binary && binary !== '/dev/null') return noteName(binary)
   const first = section.slice(0, section.indexOf('\n') === -1 ? undefined : section.indexOf('\n'))
   const header = first.replace(/^diff --git /, '')

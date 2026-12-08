@@ -902,6 +902,18 @@ function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | un
   return true
 }
 
+/**
+ * Ctrl/Cmd+, from the menu while the main window has focus: the page may have a dialog open that this key must not get past,
+ * so it is handed to the page as well. Answers false when the key came from the mouse, another window, or no page.
+ */
+function forwardSettingsShortcut(triggeredByAccelerator: boolean | undefined): boolean {
+  if (!triggeredByAccelerator) return false
+  const window = BrowserWindow.getFocusedWindow()
+  if (!window || window.isDestroyed() || window !== mainWindow) return false
+  window.webContents.send('desktop:settings-shortcut-request')
+  return true
+}
+
 function requestNewSession(attachments: boolean): void {
   const window = mainWindow
   if (!window || window.isDestroyed()) return
@@ -11017,7 +11029,10 @@ function installApplicationMenu(): void {
   const focusedPopoutId = focusedWindow ? sessionWindowId(focusedWindow.webContents) : undefined
   const menuTabId = focusedPopoutId ?? (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId())
   const mac = process.platform === 'darwin'
-  const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,', click: () => observe(showSettingsWindow(), 'Could not open Settings') }
+  const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,',
+    click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => {
+      if (!forwardSettingsShortcut(event?.triggeredByAccelerator)) observe(showSettingsWindow(), 'Could not open Settings')
+    } }
   const quitItem = { label: mac ? 'Quit Copilot CLI Desktop' : 'Quit', accelerator: 'CmdOrCtrl+Q', click: () => void requestExplicitQuit() }
   const menu = Menu.buildFromTemplate([
     // macOS puts About, Settings and Quit in the application menu, and its copy and paste keys work only through an Edit menu.
