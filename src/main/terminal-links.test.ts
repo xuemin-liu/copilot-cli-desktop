@@ -380,6 +380,14 @@ test('scanLineForLinks decodes plain-text, quoted, and backtick local file:// UR
     scanLineForLinks('Unencoded file:///D:/repo/my file.md here').map(({ text }) => text),
     ['D:/repo/my file.md'],
   )
+  assert.deepEqual(
+    scanLineForLinks('Unencoded file:///D:/repo/my file.md#L10-L20.').map(({ text, line }) => ({ text, line })),
+    [{ text: 'D:/repo/my file.md', line: 10 }],
+  )
+  assert.deepEqual(
+    scanLineForLinks('See file:///D:/repo/archive.7z notes.md').map(({ text }) => text),
+    ['D:/repo/archive.7z'],
+  )
   for (const line of [
     'Ignore file://server/share/a.txt here',
     'Ignore "file://server/share/a.txt" here',
@@ -403,11 +411,20 @@ test('scanLineForLinks detects backtick-delimited relative paths with spaces whi
   // Negative cases: commands, flags, multi-file arguments, and embedded path roots stay split cleanly.
   assert.deepEqual(scanLineForLinks('`scripts/run.sh foo.txt`').map((link) => link.text), ['scripts/run.sh'])
   assert.deepEqual(scanLineForLinks('`video/a.mp4 video/b.mp4`').map((link) => link.text), ['video/a.mp4', 'video/b.mp4'])
+  assert.deepEqual(scanLineForLinks('`video/a.7z video/b.7z`').map((link) => link.text), ['video/a.7z', 'video/b.7z'])
   assert.deepEqual(scanLineForLinks('`src/a.ts src/b.ts`').map((link) => link.text), ['src/a.ts', 'src/b.ts'])
   assert.deepEqual(scanLineForLinks('`bin/tool --config app.json`'), [])
+  assert.deepEqual(scanLineForLinks('`bin/python 3.12`'), [])
+  assert.deepEqual(scanLineForLinks('`scripts/check 1.2`'), [])
+  assert.deepEqual(scanLineForLinks('`origin/main 2.0`'), [])
   assert.deepEqual(scanLineForLinks('`scripts/run ./src/app.ts`').map((link) => link.text), ['./src/app.ts'])
   assert.deepEqual(scanLineForLinks('`bin/open /tmp/a.txt`').map((link) => link.text), ['/tmp/a.txt'])
   assert.deepEqual(scanLineForLinks('`bin/cat C:\\repo\\a.txt`').map((link) => link.text), [String.raw`C:\repo\a.txt`])
+  // Embedded spaced paths inside inline-code commands or angle brackets stay clickable.
+  assert.deepEqual(scanLineForLinks('Run `cat docs/my notes.md`').map((link) => link.text), ['docs/my notes.md'])
+  assert.deepEqual(scanLineForLinks('Run `cat ./my notes.md`').map((link) => link.text), ['./my notes.md'])
+  assert.deepEqual(scanLineForLinks('Run `open file:///D:/repo/my file.md`').map((link) => link.text), ['D:/repo/my file.md'])
+  assert.deepEqual(scanLineForLinks('See <docs/my notes.md>').map((link) => link.text), ['docs/my notes.md'])
   // Root-level filenames with no separator remain unmatched by plain-text scanner.
   assert.deepEqual(scanLineForLinks('`my notes.md`'), [])
 })
@@ -497,6 +514,18 @@ test('scanLineForLinks detects unquoted paths with spaces without regressing pro
   assert.deepEqual(texts('compare origin/main src/app.ts'), ['src/app.ts'])
   assert.deepEqual(texts('git mv src/old src/new.ts'), ['src/new.ts'])
   assert.deepEqual(texts('diff --git a/src/old b/src/app.ts'), ['b/src/app.ts'])
+  // Digit-leading extensions already terminate a path and must not merge with a following filename.
+  assert.deepEqual(texts('See docs/archive.7z notes.md'), ['docs/archive.7z'])
+  assert.deepEqual(texts('See ./archive.7z other.txt'), ['./archive.7z'])
+  assert.deepEqual(texts(String.raw`See C:\repo\a.7z b.md`), [String.raw`C:\repo\a.7z`])
+  // Tokens sliced mid-word by maxLength must never produce a truncated extension match.
+  assert.deepEqual(texts(`docs/${'a'.repeat(145)} report.markdown`), [])
+  // Explicit-root executables and mixed-separator commands must not swallow bare relative file arguments.
+  assert.deepEqual(texts('/usr/bin/node dist/src/cli/cli.js'), ['/usr/bin/node', 'dist/src/cli/cli.js'])
+  assert.deepEqual(texts('./node_modules/.bin/tsc src/main.ts'), ['./node_modules/.bin/tsc', 'src/main.ts'])
+  assert.deepEqual(texts('/usr/bin/git diff src/main.ts'), ['/usr/bin/git', 'src/main.ts'])
+  assert.deepEqual(texts(String.raw`C:\tools\python scripts/build.py`), [String.raw`C:\tools\python`, 'scripts/build.py'])
+  assert.deepEqual(texts(String.raw`C:\tools\bin\my tool.exe`), [String.raw`C:\tools\bin\my tool.exe`])
 })
 
 test('buildLogicalLine and scanLineForLinks keep a spaced filename intact across a soft wrap', () => {

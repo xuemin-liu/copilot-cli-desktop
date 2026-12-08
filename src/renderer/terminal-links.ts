@@ -37,12 +37,15 @@ const WHOLE_PATH_PATTERN = new RegExp(`^(?:${PATH_PATTERN.source})$`, 'u')
 const EXPLICIT_PATH_PREFIX = /^(?:[A-Za-z]:[\\/]|\\\\[\p{L}\p{N}_.-]+[\\/]|\.{1,2}[\\/]|\/[^\s/])/u
 const LOCAL_FILE_URI_PREFIX = /^file:\/\/(?:(\/)|localhost(?=\/))/i
 const UNSAFE_DECODED_PATH = /[\x00-\x1f\x7f]|^[\\/]{2}|^[\\/]\?\?[\\/]/
-const COMPLETE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/
-const ANY_FILE_EXTENSION = /\.[A-Za-z0-9]{1,10}$/
+// File extension with at least one ASCII letter (e.g. ".md", ".mp4", ".7z"),
+// excluding all-digit numeric suffixes like ".0" or "3.12".
+const EXTENSION_WITH_LETTER = /\.(?=[A-Za-z0-9]{1,10}$)[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*$/
+const HASH_LINE_FRAGMENT = /#L([1-9]\d*)(?:-L?[1-9]\d*)?$/i
 const EMBEDDED_ROOT_OR_URL = /\s(?:https?:\/\/|file:\/\/|[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|\/)/i
 const START_OF_ROOT_OR_URL = /^(?:https?:\/\/|file:\/\/|[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|\/|--?[A-Za-z])/i
-const PRIOR_ALPHA_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}\s/
+const PRIOR_ALPHA_EXTENSION = /\.(?=[A-Za-z0-9]{1,10}\s)[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*\s/
 const CLI_FLAG_TOKEN = /\s--?[A-Za-z]/
+const BIN_EXECUTABLE_PREFIX = /(?:^|[\\/])\.?s?bin[\\/][^\\/]+$/i
 // Pure-lexical trade-off for unquoted spaced paths: without filesystem access,
 // standalone lowercase prose connectors must stop lookahead so extensionless
 // paths ("/usr/bin/git and notepad.exe", "./scripts/build to create bundle.js")
@@ -92,7 +95,7 @@ function decodePercentSafe(text: string): string {
 function isSpacedRelativeBacktickPath(text: string): boolean {
   if (/^\s|\s$|[\t\r\n;=&<>|"'`*?]|^[^\s\\/]*\s/.test(text)) return false
   if (!/^[^\s\\/]+[\\/]/.test(text)) return false
-  if (!ANY_FILE_EXTENSION.test(text)) return false
+  if (!EXTENSION_WITH_LETTER.test(text)) return false
   if (CLI_FLAG_TOKEN.test(text) || PRIOR_ALPHA_EXTENSION.test(text) || EMBEDDED_ROOT_OR_URL.test(text)) return false
   return true
 }
@@ -330,18 +333,22 @@ function hasUnbalancedDelimiters(text: string): boolean {
   return parens !== 0 || brackets !== 0
 }
 
-const EXTENSION_WITH_LETTER = /\.(?=[A-Za-z0-9]{1,10}$)[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*$/
-
 /**
  * Extend an unquoted path prefix across single spaces until the first token ending in a file extension
- * (plus an optional `:line[:col]` or `(line,col)` location suffix). Bounded in word count and length so
- * long lines stay O(n).
+ * (plus an optional `:line[:col]`, `(line,col)`, or `#L<line>` location suffix). Bounded in word count
+ * and length so long lines stay O(n).
  */
 function extendSpacedPath(
   line: string,
   start: number,
   initialEnd: number,
-  options: { allowSeparators: boolean; maxSpaces: number; maxLength: number },
+  options: {
+    allowSeparators: boolean
+    expectedSeparator?: '/' | '\\'
+    allowHashLine?: boolean
+    maxSpaces: number
+    maxLength: number
+  },
 ): { candidate: string; end: number } | null {
   let pos = initialEnd
   let spaces = 0
@@ -354,15 +361,24 @@ function extendSpacedPath(
     if (line[pos] !== ' ' || pos + 1 >= limit || /\s/.test(line[pos + 1]!)) break
     const tokenStart = pos + 1
     let tokenEnd = tokenStart
-    while (tokenEnd < limit && !/\s/.test(line[tokenEnd]!)) tokenEnd++
+    while (tokenEnd < limit && !/[\s<>"'`|]/.test(line[tokenEnd]!)) tokenEnd++
+    // Never accept a token sliced mid-word by the maxLength bound.
+    if (tokenEnd === limit && tokenEnd < line.length && !/[\s<>"'`|]/.test(line[tokenEnd]!)) break
+    const stoppedAtDelimiter = tokenEnd < line.length && /[<>"'`|]/.test(line[tokenEnd]!)
     const rawToken = line.slice(tokenStart, tokenEnd)
-    if (!rawToken || START_OF_ROOT_OR_URL.test(rawToken) || /[<>"'`|*?]/.test(rawToken)) break
+    if (!rawToken || START_OF_ROOT_OR_URL.test(rawToken) || /[*?]/.test(rawToken)) break
 
     const trimmedToken = trimTrailingPunctuation(rawToken)
     if (!trimmedToken) break
-    const { text: tokenBase, line: tokenLine } = splitLocation(trimmedToken)
-    if (!tokenBase || /[<>"'`|*?;,:]/.test(tokenBase) || hasUnbalancedDelimiters(tokenBase)) break
+    const hashLine = options.allowHashLine ? HASH_LINE_FRAGMENT.exec(trimmedToken) : null
+    const tokenWithoutHash = hashLine ? trimmedToken.slice(0, hashLine.index) : trimmedToken
+    const { text: tokenBase, line: tokenLine } = splitLocation(tokenWithoutHash)
+    if (!tokenBase || /[*?;,:]/.test(tokenBase) || hasUnbalancedDelimiters(tokenBase)) break
     if (!options.allowSeparators && /[\\/]/.test(tokenBase)) break
+    if (options.allowSeparators && options.expectedSeparator) {
+      const disallowedSeparator = options.expectedSeparator === '\\' ? '/' : '\\'
+      if (tokenBase.includes(disallowedSeparator)) break
+    }
 
     if (options.allowSeparators && /[\\/]/.test(tokenBase) && seenDeferredWith) {
       seenSeparatorAfterWith = true
@@ -374,8 +390,8 @@ function extendSpacedPath(
       return { candidate: line.slice(start, end), end }
     }
 
-    // Do not cross sentence punctuation or location suffixes attached to a non-extension word.
-    if (trimmedToken.length < rawToken.length || tokenLine !== undefined) break
+    // Do not cross closing delimiters, sentence punctuation, or location suffixes on a non-extension word.
+    if (stoppedAtDelimiter || trimmedToken.length < rawToken.length || tokenLine !== undefined || hashLine !== null) break
 
     const lower = tokenBase.toLowerCase()
     if (lower === 'with' && options.allowSeparators && !seenDeferredWith) {
@@ -445,9 +461,15 @@ export function scanLineForLinks(line: string): DetectedLink[] {
       candidate.length === match[0].length
       && !/[?#]/.test(candidate)
       && parsed.line === undefined
-      && !COMPLETE_EXTENSION.test(parsed.text)
+      && !EXTENSION_WITH_LETTER.test(parsed.text)
     ) {
-      const extended = extendSpacedPath(line, start, end, { allowSeparators: true, maxSpaces: 6, maxLength: 256 })
+      const extended = extendSpacedPath(line, start, end, {
+        allowSeparators: true,
+        expectedSeparator: '/',
+        allowHashLine: true,
+        maxSpaces: 6,
+        maxLength: 256,
+      })
       if (extended) {
         const extendedParsed = parseLocalFileUri(extended.candidate)
         if (extendedParsed) {
@@ -467,14 +489,17 @@ export function scanLineForLinks(line: string): DetectedLink[] {
     if (isBlocked(links, blocked, start, rawEnd)) continue
     let candidate = trimTrailingPunctuation(match[0])
     let { text, ...location } = splitLocation(candidate)
-    if (candidate.length === match[0].length && location.line === undefined && !COMPLETE_EXTENSION.test(text)) {
+    if (candidate.length === match[0].length && location.line === undefined && !EXTENSION_WITH_LETTER.test(text)) {
       const explicit = EXPLICIT_PATH_PREFIX.test(text)
       if (explicit || (!isNumbersOnly(text) && !PROSE_SLASH_PAIRS.has(text.toLowerCase()))) {
+        const expectedSeparator = text.includes('\\') ? '\\' : '/'
         const extended = extendSpacedPath(
           line,
           start,
           start + candidate.length,
-          explicit ? { allowSeparators: true, maxSpaces: 6, maxLength: 256 } : { allowSeparators: false, maxSpaces: 4, maxLength: 160 },
+          explicit
+            ? { allowSeparators: !BIN_EXECUTABLE_PREFIX.test(text), expectedSeparator, maxSpaces: 6, maxLength: 256 }
+            : { allowSeparators: false, maxSpaces: 4, maxLength: 160 },
         )
         if (extended) {
           candidate = extended.candidate
@@ -496,7 +521,7 @@ export function scanLineForLinks(line: string): DetectedLink[] {
     const prefix = match[0]
     const prefixEnd = start + prefix.length
     if (isBlocked(links, blocked, start, prefixEnd)) continue
-    if (COMPLETE_EXTENSION.test(prefix) || isNumbersOnly(prefix) || PROSE_SLASH_PAIRS.has(prefix.toLowerCase())) continue
+    if (EXTENSION_WITH_LETTER.test(prefix) || isNumbersOnly(prefix) || PROSE_SLASH_PAIRS.has(prefix.toLowerCase())) continue
     const extended = extendSpacedPath(line, start, prefixEnd, { allowSeparators: false, maxSpaces: 4, maxLength: 160 })
     if (!extended) continue
     const { text, ...location } = splitLocation(extended.candidate)
