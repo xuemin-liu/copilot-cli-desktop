@@ -303,7 +303,8 @@ test('scanning a long line with no separators, or a link followed by many bracke
   // 200,000 characters: about a quarter of a minute before, when every character restarted a scan to the end of the run.
   // The last two have separators and no file extension: every separator was a place to start again.
   for (const run of ['a'.repeat(200_000), 'A1b2C3d4'.repeat(25_000), `${'f'.repeat(100_000)} ${'0'.repeat(100_000)}`,
-    'a/'.repeat(100_000), `${'A'.repeat(63)}/`.repeat(3_125), 'ab\\'.repeat(60_000)]) {
+    'a/'.repeat(100_000), `${'A'.repeat(63)}/`.repeat(3_125), 'ab\\'.repeat(60_000),
+    `docs/${'word '.repeat(40_000)}`, `C:\\${'word '.repeat(40_000)}`, 'a/b '.repeat(50_000)]) {
     const elapsed = Math.min(timed(run), timed(run))
     assert.ok(elapsed < 500, `${run.slice(0, 8)}… took ${Math.round(elapsed)} ms`)
   }
@@ -312,6 +313,205 @@ test('scanning a long line with no separators, or a link followed by many bracke
   assert.ok(elapsed < 500, `brackets took ${Math.round(elapsed)} ms`)
   assert.equal(scanLineForLinks(brackets)[0]?.text, 'https://example.com/a')
   assert.equal(scanLineForLinks('https://en.wikipedia.org/wiki/Function_(mathematics)).')[0]?.text, 'https://en.wikipedia.org/wiki/Function_(mathematics)')
+})
+
+test('OSC 8 local file:// URIs decode spaces, drive letters, and locations while rejecting remote/UNC/device targets', () => {
+  assert.deepEqual(parseTerminalHyperlink('file:///D:/repo/my%20file.md'), { type: 'path', text: 'D:/repo/my file.md' })
+  assert.deepEqual(parseTerminalHyperlink('file:///D:/repo/my%20file.md#L10-L20'), {
+    type: 'path', text: 'D:/repo/my file.md', line: 10,
+  })
+  assert.deepEqual(parseTerminalHyperlink('file:///D:/repo/my%20file.md:12:3'), {
+    type: 'path', text: 'D:/repo/my file.md', line: 12, column: 3,
+  })
+  assert.deepEqual(parseTerminalHyperlink('file:///D:/repo/my file.md'), { type: 'path', text: 'D:/repo/my file.md' })
+  assert.deepEqual(parseTerminalHyperlink('file:///C%3A/repo/my%20file.md'), { type: 'path', text: 'C:/repo/my file.md' })
+  assert.deepEqual(parseTerminalHyperlink('file://localhost/D:/repo/my%20file.md'), { type: 'path', text: 'D:/repo/my file.md' })
+  assert.deepEqual(parseTerminalHyperlink('file://LOCALHOST/Users/me/my%20file.md#L5'), {
+    type: 'path', text: '/Users/me/my file.md', line: 5,
+  })
+  assert.deepEqual(parseTerminalHyperlink('file:///Users/me/my%20file.md'), { type: 'path', text: '/Users/me/my file.md' })
+  assert.deepEqual(parseTerminalHyperlink('file:///D:/repo/100%%20done.md'), { type: 'path', text: 'D:/repo/100% done.md' })
+  assert.deepEqual(parseTerminalHyperlink('docs/100%%20done.md'), { type: 'path', text: 'docs/100% done.md' })
+  assert.equal(isSupportedOsc8Payload('id=1;file:///D:/repo/my%20file.md#L10'), true)
+
+  for (const uri of [
+    'file://server/share/a.txt',
+    'file://user@localhost/Users/me/a.txt',
+    'file://localhost:80/Users/me/a.txt',
+    'file://localhost.evil/Users/me/a.txt',
+    'file:////server/share/a.txt',
+    'file:///\\\\server\\share\\a.txt',
+    'file:///%5C%5Cserver%5Cshare%5Ca.txt',
+    'file:///%2Fserver/share/a.txt',
+    'file:///%3F%3F/C:/secret.txt',
+    '/%3F%3F/C:/secret.txt',
+    'file:///C:',
+    'file:///C%3A',
+    'file:///D:/repo/%00file.md',
+  ]) {
+    assert.equal(parseTerminalHyperlink(uri), null, uri)
+    assert.equal(isSupportedOsc8Payload(`id=1;${uri}`), false, uri)
+  }
+})
+
+test('scanLineForLinks decodes plain-text, quoted, and backtick local file:// URIs and suppresses remote file:// spans', () => {
+  assert.deepEqual(
+    scanLineForLinks('See file:///D:/repo/my%20file.md#L10-L20.').map(({ type, text, line, start, end }) => ({
+      type, text, line, raw: 'See file:///D:/repo/my%20file.md#L10-L20.'.slice(start, end),
+    })),
+    [{ type: 'path', text: 'D:/repo/my file.md', line: 10, raw: 'file:///D:/repo/my%20file.md#L10-L20' }],
+  )
+  assert.deepEqual(
+    scanLineForLinks('Open file:///Users/me/my%20file.md for details').map(({ text }) => text),
+    ['/Users/me/my file.md'],
+  )
+  assert.deepEqual(
+    scanLineForLinks('Open file://localhost/D:/repo/my%20file.md:8:2').map(({ text, line, column }) => ({ text, line, column })),
+    [{ text: 'D:/repo/my file.md', line: 8, column: 2 }],
+  )
+  assert.deepEqual(
+    scanLineForLinks('Open "file:///D:/repo/my file.md" and `file:///Users/me/my notes.md#L4`').map(({ text, line }) => ({ text, line })),
+    [
+      { text: 'D:/repo/my file.md', line: undefined },
+      { text: '/Users/me/my notes.md', line: 4 },
+    ],
+  )
+  assert.deepEqual(
+    scanLineForLinks('Unencoded file:///D:/repo/my file.md here').map(({ text }) => text),
+    ['D:/repo/my file.md'],
+  )
+  for (const line of [
+    'Ignore file://server/share/a.txt here',
+    'Ignore "file://server/share/a.txt" here',
+    'Ignore `file://server/share/a.txt` here',
+    'Ignore file:////server/share/a.txt here',
+    'Ignore file:///%3F%3F/C:/secret.txt here',
+  ]) {
+    assert.deepEqual(scanLineForLinks(line), [], line)
+  }
+})
+
+test('scanLineForLinks detects backtick-delimited relative paths with spaces while keeping commands intact', () => {
+  const where = (line: string): unknown => scanLineForLinks(line).map(({ text, line, column }) => ({ text, line, column }))
+  assert.deepEqual(where('See `docs/my notes.md` here'), [{ text: 'docs/my notes.md', line: undefined, column: undefined }])
+  assert.deepEqual(where('See `docs/my notes.md:42:7` here'), [{ text: 'docs/my notes.md', line: 42, column: 7 }])
+  assert.deepEqual(where('See `docs/sub dir/my notes.md(12,5)`'), [{ text: 'docs/sub dir/my notes.md', line: 12, column: 5 }])
+  assert.deepEqual(where('See `docs/Report - Final.pdf`'), [{ text: 'docs/Report - Final.pdf', line: undefined, column: undefined }])
+  assert.deepEqual(where('See `docs/v1.0 notes.md`'), [{ text: 'docs/v1.0 notes.md', line: undefined, column: undefined }])
+  assert.deepEqual(where('See `docs/笔记 1.md`'), [{ text: 'docs/笔记 1.md', line: undefined, column: undefined }])
+
+  // Negative cases: commands, flags, multi-file arguments, and embedded path roots stay split cleanly.
+  assert.deepEqual(scanLineForLinks('`scripts/run.sh foo.txt`').map((link) => link.text), ['scripts/run.sh'])
+  assert.deepEqual(scanLineForLinks('`video/a.mp4 video/b.mp4`').map((link) => link.text), ['video/a.mp4', 'video/b.mp4'])
+  assert.deepEqual(scanLineForLinks('`src/a.ts src/b.ts`').map((link) => link.text), ['src/a.ts', 'src/b.ts'])
+  assert.deepEqual(scanLineForLinks('`bin/tool --config app.json`'), [])
+  assert.deepEqual(scanLineForLinks('`scripts/run ./src/app.ts`').map((link) => link.text), ['./src/app.ts'])
+  assert.deepEqual(scanLineForLinks('`bin/open /tmp/a.txt`').map((link) => link.text), ['/tmp/a.txt'])
+  assert.deepEqual(scanLineForLinks('`bin/cat C:\\repo\\a.txt`').map((link) => link.text), [String.raw`C:\repo\a.txt`])
+  // Root-level filenames with no separator remain unmatched by plain-text scanner.
+  assert.deepEqual(scanLineForLinks('`my notes.md`'), [])
+})
+
+test('scanLineForLinks detects unquoted paths with spaces without regressing prose or multi-path lines', () => {
+  const where = (line: string): unknown => scanLineForLinks(line).map(({ text, line, column }) => ({ text, line, column }))
+
+  // Windows absolute, explicit relative, POSIX absolute, and bare relative paths with spaces.
+  assert.deepEqual(where(String.raw`Wrote C:\Users\me\My Documents\Q4 Report 2026.pdf to disk`), [
+    { text: String.raw`C:\Users\me\My Documents\Q4 Report 2026.pdf`, line: undefined, column: undefined },
+  ])
+  assert.deepEqual(where(String.raw`See C:\repo\folder with spaces\file.txt:12:4 - error`), [
+    { text: String.raw`C:\repo\folder with spaces\file.txt`, line: 12, column: 4 },
+  ])
+  assert.deepEqual(where('See ./my notes.md for details'), [
+    { text: './my notes.md', line: undefined, column: undefined },
+  ])
+  assert.deepEqual(where('See ./folder with spaces/my file.txt:9:2 for details'), [
+    { text: './folder with spaces/my file.txt', line: 9, column: 2 },
+  ])
+  assert.deepEqual(where('See ../docs/my notes.md'), [
+    { text: '../docs/my notes.md', line: undefined, column: undefined },
+  ])
+  assert.deepEqual(where('error at /Users/me/My Project/my file.ts:12:4'), [
+    { text: '/Users/me/My Project/my file.ts', line: 12, column: 4 },
+  ])
+  assert.deepEqual(where('Edited docs/my notes.md'), [
+    { text: 'docs/my notes.md', line: undefined, column: undefined },
+  ])
+  assert.deepEqual(where('docs/sub/my file.tsx(12,5): error TS1005'), [
+    { text: 'docs/sub/my file.tsx', line: 12, column: 5 },
+  ])
+  assert.deepEqual(where('See docs/report (1).pdf, docs/other (2).pdf'), [
+    { text: 'docs/report (1).pdf', line: undefined, column: undefined },
+    { text: 'docs/other (2).pdf', line: undefined, column: undefined },
+  ])
+  assert.deepEqual(where('See docs/v1.0 release notes.md'), [
+    { text: 'docs/v1.0 release notes.md', line: undefined, column: undefined },
+  ])
+  assert.deepEqual(where('See docs/archive 2026.7z'), [
+    { text: 'docs/archive 2026.7z', line: undefined, column: undefined },
+  ])
+  assert.deepEqual(where('See docs/笔记 1.md and 笔记/my file.md and /home/me/笔记 1.md'), [
+    { text: 'docs/笔记 1.md', line: undefined, column: undefined },
+    { text: '笔记/my file.md', line: undefined, column: undefined },
+    { text: '/home/me/笔记 1.md', line: undefined, column: undefined },
+  ])
+
+  // Clickable range checks for unquoted spaced paths with surrounding punctuation and locations.
+  for (const [line, clickable] of [
+    ['at docs/my notes.md:42.', 'docs/my notes.md:42'],
+    ['(docs/my notes.md:42:7)', 'docs/my notes.md:42:7'],
+    ['docs/my file.tsx(12,5): error', 'docs/my file.tsx(12,5)'],
+    ['(docs/report (1).pdf)', 'docs/report (1).pdf'],
+    ['docs/my notes.md:0', 'docs/my notes.md'],
+  ] as const) {
+    const [link] = scanLineForLinks(line)
+    assert.ok(link, line)
+    assert.equal(line.slice(link.start, link.end), clickable, line)
+  }
+
+  // Regression guards: extensionless explicit-root paths, prose slash-pairs, multi-path lines,
+  // numeric versions, double-space columns, and unbalanced parentheticals must not merge.
+  const texts = (line: string): string[] => scanLineForLinks(line).map((link) => link.text)
+  assert.deepEqual(texts('see /usr/bin/git and notepad.exe'), ['/usr/bin/git'])
+  assert.deepEqual(texts('see /usr/bin/git for details in README.md'), ['/usr/bin/git'])
+  assert.deepEqual(texts('Run ./scripts/build to create bundle.js'), ['./scripts/build'])
+  assert.deepEqual(texts(String.raw`Open C:\Users\dev\repo and edit package.json`), [String.raw`C:\Users\dev\repo`])
+  assert.deepEqual(texts(String.raw`See C:\repo\a.ts and b.ts`), [String.raw`C:\repo\a.ts`])
+  assert.deepEqual(texts('See ./script with file.txt'), ['./script'])
+  assert.deepEqual(texts('See /usr/bin/python 3.12'), ['/usr/bin/python'])
+  assert.deepEqual(texts(String.raw`See C:\repo\dir (see app.txt)`), [String.raw`C:\repo\dir`])
+  assert.deepEqual(texts('docs/my  file.md'), [])
+  assert.deepEqual(texts('C:\\repo\\my  file.md'), ['C:\\repo\\my'])
+  assert.deepEqual(texts('score 3.5/4.0 in test.ts'), [])
+  for (const prose of [
+    'and/or use app.js',
+    'read/write in config.json',
+    'macOS/Linux via Node.js',
+    'CI/CD for workflow.yml',
+    'origin/main has app.js',
+    'text/plain in README.md',
+  ]) {
+    assert.deepEqual(texts(prose), [], prose)
+  }
+  assert.deepEqual(texts('Use and/or src/app.ts'), ['src/app.ts'])
+  assert.deepEqual(texts('compare origin/main src/app.ts'), ['src/app.ts'])
+  assert.deepEqual(texts('git mv src/old src/new.ts'), ['src/new.ts'])
+  assert.deepEqual(texts('diff --git a/src/old b/src/app.ts'), ['b/src/app.ts'])
+})
+
+test('buildLogicalLine and scanLineForLinks keep a spaced filename intact across a soft wrap', () => {
+  const rowOne = asciiLine('Check out docs/my ', false)
+  const rowTwo = asciiLine('notes.md:14:2 here', true)
+  const getLine = (row: number): BufferLineLike | undefined => (row === 0 ? rowOne : row === 1 ? rowTwo : undefined)
+
+  for (const clickedRow of [0, 1]) {
+    const logical = buildLogicalLine(getLine, 18, clickedRow)
+    assert.equal(logical.text, 'Check out docs/my notes.md:14:2 here')
+    const [link] = scanLineForLinks(logical.text)
+    assert.deepEqual(link, { type: 'path', text: 'docs/my notes.md', line: 14, column: 2, start: 10, end: 31 })
+    assert.deepEqual(logical.cells[link!.start], { row: 0, column: 10, width: 1 })
+    assert.deepEqual(logical.cells[link!.end - 1], { row: 1, column: 12, width: 1 })
+  }
 })
 
 test('on a line wrapped over more rows than are read, the rows around the one asked about are the ones read', () => {

@@ -12,6 +12,7 @@ export interface DetectedLink extends TerminalLinkTarget {
 }
 
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`]+/g
+const FILE_URL_PATTERN = /\bfile:\/\/[^\s<>"'`]+/gi
 const QUOTED_PATH_PATTERN = /"([^"\r\n]{1,4096})"|'([^'\r\n]{1,4096})'/g
 const BACKTICK_PATH_PATTERN = /`([^`\r\n]{1,4096})`/g
 // Matches an absolute Windows/UNC path or an explicit relative path (./, ../),
@@ -23,21 +24,90 @@ const BACKTICK_PATH_PATTERN = /`([^`\r\n]{1,4096})`/g
 // (base64, hex, a minified line) the match is retried from every character and
 // each try reads to the end of the run, which takes a second at 40,000
 // characters.
-const PATH_PATTERN = /(?:[A-Za-z]:[\\/]|\\\\[\w.-]+[\\/]|\.{1,2}[\\/])[^\s<>"'`|]+|(?<![\w.-])\/[\w.@+-]+(?:\/[\w.@+-]+)+\/?(?::\d+(?::\d+)?)?|(?<![\w.\\/-])(?:[\w.-]+[\\/])+[\w.-]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))?/g
+const PATH_PATTERN = /(?:[A-Za-z]:[\\/]|\\\\[\p{L}\p{N}_.-]+[\\/]|\.{1,2}[\\/])[^\s<>"'`|]+|(?<![\p{L}\p{N}_.-])\/[\p{L}\p{N}_.@+-]+(?:\/[\p{L}\p{N}_.@+-]+)+\/?(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))?|(?<![\p{L}\p{N}_.\\/-])(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))?/gu
+// Prefix of a bare relative path whose filename continues across single spaces
+// (e.g. "docs/my file.md"). Always anchored before a non-path boundary and only
+// tried when followed by a space, keeping long lines linear-time.
+const BARE_SPACED_PREFIX_PATTERN = /(?<![\p{L}\p{N}_.\\/-])(?:[\p{L}\p{N}_.-]+[\\/])+[\p{L}\p{N}_.-]+(?= )/gu
 // Trailing "path:line" or "path:line:column" location suffix many CLIs print
 // (e.g. tsc, eslint) — the number(s) are not part of the filesystem path, but
 // say where in the file the link points. tsc also prints "path(line,column)".
 const LOCATION_SUFFIX = /(?::(\d+)(?::(\d+))?|\((\d+)(?:,(\d+))?\))$/
-const WHOLE_PATH_PATTERN = new RegExp(`^(?:${PATH_PATTERN.source})$`)
-const EXPLICIT_PATH_PREFIX = /^(?:[A-Za-z]:[\\/]|\\\\[\w.-]+[\\/]|\.{1,2}[\\/]|\/[^\s/])/
+const WHOLE_PATH_PATTERN = new RegExp(`^(?:${PATH_PATTERN.source})$`, 'u')
+const EXPLICIT_PATH_PREFIX = /^(?:[A-Za-z]:[\\/]|\\\\[\p{L}\p{N}_.-]+[\\/]|\.{1,2}[\\/]|\/[^\s/])/u
+const LOCAL_FILE_URI_PREFIX = /^file:\/\/(?:(\/)|localhost(?=\/))/i
+const UNSAFE_DECODED_PATH = /[\x00-\x1f\x7f]|^[\\/]{2}|^[\\/]\?\?[\\/]/
+const COMPLETE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/
+const ANY_FILE_EXTENSION = /\.[A-Za-z0-9]{1,10}$/
+const EMBEDDED_ROOT_OR_URL = /\s(?:https?:\/\/|file:\/\/|[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|\/)/i
+const START_OF_ROOT_OR_URL = /^(?:https?:\/\/|file:\/\/|[A-Za-z]:[\\/]|\\\\|\.{1,2}[\\/]|\/|--?[A-Za-z])/i
+const PRIOR_ALPHA_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}\s/
+const CLI_FLAG_TOKEN = /\s--?[A-Za-z]/
+// Pure-lexical trade-off for unquoted spaced paths: without filesystem access,
+// standalone lowercase prose connectors must stop lookahead so extensionless
+// paths ("/usr/bin/git and notepad.exe", "./scripts/build to create bundle.js")
+// and slash-pairs ("and/or use app.js", "read/write in config.json") do not
+// merge with surrounding prose. Filenames literally containing these words
+// still open via quotes, backticks, file:// URIs, or OSC 8 links.
+const PROSE_CONNECTORS = new Set([
+  'and', 'or', 'to', 'for', 'in', 'from', 'via', 'by', 'of', 'on', 'at', 'as',
+  'is', 'are', 'was', 'were', 'has', 'have', 'into', 'onto', 'that', 'then', 'when', 'while',
+  'use', 'see', 'open', 'edit', 'run', 'create', 'with',
+])
+const PROSE_SLASH_PAIRS = new Set(['and/or', 'or/and', 'yes/no', 'true/false', 'read/write'])
+
+function decodePercentSafe(text: string): string {
+  try {
+    return decodeURIComponent(text)
+  } catch {
+    // Decode valid UTF-8 percent-encoded runs while preserving literal '%' characters (e.g. "100%%20done.md").
+    return text.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+      try {
+        return decodeURIComponent(run)
+      } catch {
+        let out = ''
+        for (let index = 0; index < run.length;) {
+          let decoded: string | null = null
+          for (let bytes = 4; bytes >= 1; bytes--) {
+            const end = index + bytes * 3
+            if (end > run.length) continue
+            try {
+              decoded = decodeURIComponent(run.slice(index, end))
+              index = end
+              break
+            } catch { /* Try a shorter UTF-8 byte sequence. */ }
+          }
+          if (decoded !== null) out += decoded
+          else {
+            out += run.slice(index, index + 3)
+            index += 3
+          }
+        }
+        return out
+      }
+    })
+  }
+}
+
+function isSpacedRelativeBacktickPath(text: string): boolean {
+  if (/^\s|\s$|[\t\r\n;=&<>|"'`*?]|^[^\s\\/]*\s/.test(text)) return false
+  if (!/^[^\s\\/]+[\\/]/.test(text)) return false
+  if (!ANY_FILE_EXTENSION.test(text)) return false
+  if (CLI_FLAG_TOKEN.test(text) || PRIOR_ALPHA_EXTENSION.test(text) || EMBEDDED_ROOT_OR_URL.test(text)) return false
+  return true
+}
 
 function isBacktickPath(text: string): boolean {
   if (/[<>"'`|*?\r\n]/.test(text)) return false
   // Inline code holds ratios and versions too.
   if (!EXPLICIT_PATH_PREFIX.test(text) && isNumbersOnly(text)) return false
-  // Inline code also contains commands. Spaced paths need an explicit root
-  // (C:\, ./, ../) so "node dist/app.js" still links only "dist/app.js".
-  return /\s/.test(text) ? EXPLICIT_PATH_PREFIX.test(text) : WHOLE_PATH_PATTERN.test(text)
+  // Inline code also contains commands. Spaced paths need either an explicit root
+  // (C:\, ./, ../) or a non-spaced first directory segment ending in a file extension,
+  // so "node dist/app.js" still links only "dist/app.js".
+  if (/\s/.test(text)) {
+    return EXPLICIT_PATH_PREFIX.test(text) || isSpacedRelativeBacktickPath(text)
+  }
+  return WHOLE_PATH_PATTERN.test(text)
 }
 
 function splitLocation(candidate: string): { text: string; line?: number; column?: number } {
@@ -56,16 +126,39 @@ export function formatTerminalLinkPreview(link: TerminalLinkTarget): string {
 }
 
 /**
+ * Parse a local `file://` URI (empty authority or `localhost` only) into a local filesystem path target.
+ * Remote hosts, UNC shares, Windows `\??\` device paths, and control characters return `null`.
+ */
+function parseLocalFileUri(uri: string): TerminalLinkTarget | null {
+  const raw = uri.split(/[?#]/, 1)[0] ?? ''
+  const prefix = LOCAL_FILE_URI_PREFIX.exec(raw)
+  if (!prefix) return null
+  const rawPath = prefix[1] ? raw.slice('file://'.length) : raw.slice('file://localhost'.length)
+  if (/^\/[\\/]/.test(rawPath)) return null
+
+  const { text: encodedPath, ...location } = splitLocation(rawPath)
+  let text = decodePercentSafe(encodedPath)
+  if (!text.trim() || UNSAFE_DECODED_PATH.test(text) || /^\/[\\/]/.test(text)) return null
+  // Normalize Windows drive URIs ("/C:/..." or percent-encoded "/C%3A/...") after decoding.
+  if (/^\/[A-Za-z]:[\\/]/.test(text)) text = text.slice(1)
+  if (/^\/[A-Za-z]:$/.test(text) || UNSAFE_DECODED_PATH.test(text)) return null
+  if (/^[a-z][a-z\d+.-]*:/i.test(text) && !/^[a-z]:[\\/]/i.test(text)) return null
+
+  const fragmentLine = /#L([1-9]\d*)(?:-L?[1-9]\d*)?$/i.exec(uri)
+  return { type: 'path', text, ...(fragmentLine ? { line: Number(fragmentLine[1]) } : {}), ...location }
+}
+
+/**
  * Interpret the OSC 8 destination independently of its displayed label.
  */
 export function parseTerminalHyperlink(uri: string): TerminalLinkTarget | null {
   if (uri.length > 8_192 || /[\x00-\x1f\x7f]/.test(uri)) return null
   if (/^https?:\/\//i.test(uri)) return { type: 'url', text: uri }
+  if (/^file:\/\//i.test(uri)) return parseLocalFileUri(uri)
 
   const { text: encodedPath, ...location } = splitLocation(uri.split(/[?#]/, 1)[0] ?? '')
-  let text = encodedPath
-  try { text = decodeURIComponent(text) } catch { /* Allow literal percent signs in CLI paths. */ }
-  if (!text.trim() || /[\x00-\x1f\x7f]|^[\\/]{2}/.test(text)) return null
+  const text = decodePercentSafe(encodedPath)
+  if (!text.trim() || UNSAFE_DECODED_PATH.test(text)) return null
   if (/^[a-z][a-z\d+.-]*:/i.test(text) && !/^[a-z]:[\\/]/i.test(text)) return null
 
   const fragmentLine = /#L([1-9]\d*)(?:-L?[1-9]\d*)?$/i.exec(uri)
@@ -206,43 +299,212 @@ function trimTrailingPunctuation(text: string): string {
   return text.slice(0, end)
 }
 
-function pushIfClear(links: DetectedLink[], candidate: DetectedLink): void {
+interface TextSpan {
+  start: number
+  end: number
+}
+
+function overlapsRange(ranges: readonly TextSpan[], start: number, end: number): boolean {
+  return ranges.some((existing) => start < existing.end && end > existing.start)
+}
+
+function isBlocked(links: readonly DetectedLink[], blocked: readonly TextSpan[], start: number, end: number): boolean {
+  return overlapsRange(links, start, end) || overlapsRange(blocked, start, end)
+}
+
+function pushIfClear(links: DetectedLink[], blocked: readonly TextSpan[], candidate: DetectedLink): void {
   if (candidate.text.length === 0) return
-  if (links.some((existing) => candidate.start < existing.end && candidate.end > existing.start)) return
+  if (isBlocked(links, blocked, candidate.start, candidate.end)) return
   links.push(candidate)
+}
+
+function hasUnbalancedDelimiters(text: string): boolean {
+  let parens = 0
+  let brackets = 0
+  for (const char of text) {
+    if (char === '(') parens++
+    else if (char === ')') { if (--parens < 0) return true }
+    else if (char === '[') brackets++
+    else if (char === ']') { if (--brackets < 0) return true }
+  }
+  return parens !== 0 || brackets !== 0
+}
+
+const EXTENSION_WITH_LETTER = /\.(?=[A-Za-z0-9]{1,10}$)[A-Za-z0-9]*[A-Za-z][A-Za-z0-9]*$/
+
+/**
+ * Extend an unquoted path prefix across single spaces until the first token ending in a file extension
+ * (plus an optional `:line[:col]` or `(line,col)` location suffix). Bounded in word count and length so
+ * long lines stay O(n).
+ */
+function extendSpacedPath(
+  line: string,
+  start: number,
+  initialEnd: number,
+  options: { allowSeparators: boolean; maxSpaces: number; maxLength: number },
+): { candidate: string; end: number } | null {
+  let pos = initialEnd
+  let spaces = 0
+  let seenDeferredWith = false
+  let seenSeparatorAfterWith = false
+  const limit = Math.min(line.length, start + options.maxLength)
+
+  while (spaces < options.maxSpaces && pos < limit) {
+    // Only single spaces join words in an unquoted filename; multi-space runs are column padding.
+    if (line[pos] !== ' ' || pos + 1 >= limit || /\s/.test(line[pos + 1]!)) break
+    const tokenStart = pos + 1
+    let tokenEnd = tokenStart
+    while (tokenEnd < limit && !/\s/.test(line[tokenEnd]!)) tokenEnd++
+    const rawToken = line.slice(tokenStart, tokenEnd)
+    if (!rawToken || START_OF_ROOT_OR_URL.test(rawToken) || /[<>"'`|*?]/.test(rawToken)) break
+
+    const trimmedToken = trimTrailingPunctuation(rawToken)
+    if (!trimmedToken) break
+    const { text: tokenBase, line: tokenLine } = splitLocation(trimmedToken)
+    if (!tokenBase || /[<>"'`|*?;,:]/.test(tokenBase) || hasUnbalancedDelimiters(tokenBase)) break
+    if (!options.allowSeparators && /[\\/]/.test(tokenBase)) break
+
+    if (options.allowSeparators && /[\\/]/.test(tokenBase) && seenDeferredWith) {
+      seenSeparatorAfterWith = true
+    }
+
+    if (EXTENSION_WITH_LETTER.test(tokenBase)) {
+      if (seenDeferredWith && !seenSeparatorAfterWith) break
+      const end = tokenStart + trimmedToken.length
+      return { candidate: line.slice(start, end), end }
+    }
+
+    // Do not cross sentence punctuation or location suffixes attached to a non-extension word.
+    if (trimmedToken.length < rawToken.length || tokenLine !== undefined) break
+
+    const lower = tokenBase.toLowerCase()
+    if (lower === 'with' && options.allowSeparators && !seenDeferredWith) {
+      seenDeferredWith = true
+    } else if (PROSE_CONNECTORS.has(lower)) {
+      break
+    }
+
+    pos = tokenEnd
+    spaces++
+  }
+
+  return null
 }
 
 export function scanLineForLinks(line: string): DetectedLink[] {
   const links: DetectedLink[] = []
+  const blocked: TextSpan[] = []
+
+  // Pass 1: HTTP(S) URLs.
   for (const match of line.matchAll(URL_PATTERN)) {
     const text = trimTrailingPunctuation(match[0])
-    if (text.length > 0) pushIfClear(links, { type: 'url', text, start: match.index, end: match.index + text.length })
+    if (text.length > 0) pushIfClear(links, blocked, { type: 'url', text, start: match.index, end: match.index + text.length })
   }
+
+  // Pass 2 & 3: Quoted paths, then backtick paths.
   // Quoted paths are checked before the bare pattern so a path containing
   // spaces (e.g. "C:\Program Files\Git\bin\git.exe") is treated as one link
   // instead of splitting at the first space.
   // Scan quotes separately so rejecting a backtick command doesn't consume
   // an embedded quoted filename, such as `node "./folder name/app.js"`.
+  // Intercept `file://` before plain-text `file://` so quoted/backtick URIs
+  // with literal spaces stay intact and rejected remote/UNC spans are reserved.
   for (const pattern of [QUOTED_PATH_PATTERN, BACKTICK_PATH_PATTERN]) {
     for (const match of line.matchAll(pattern)) {
       const inner = match[1] ?? match[2] ?? ''
+      const start = match.index
+      const end = start + match[0].length
+      if (/^file:\/\//i.test(inner)) {
+        if (isBlocked(links, blocked, start, end)) continue
+        const parsed = parseLocalFileUri(inner)
+        if (parsed) pushIfClear(links, blocked, { ...parsed, start, end })
+        else blocked.push({ start, end })
+        continue
+      }
       if (!/[\\/]/.test(inner)) continue
       const { text, ...location } = splitLocation(inner)
       if (text.length < 3) continue
       if (pattern === BACKTICK_PATH_PATTERN && !isBacktickPath(text)) continue
-      pushIfClear(links, { type: 'path', text, start: match.index, end: match.index + match[0].length, ...location })
+      pushIfClear(links, blocked, { type: 'path', text, start, end, ...location })
     }
   }
-  for (const match of line.matchAll(PATH_PATTERN)) {
-    const candidate = trimTrailingPunctuation(match[0])
-    const { text, ...location } = splitLocation(candidate)
+
+  // Pass 4: Plain-text `file://` URIs (local only; remote/UNC spans are reserved).
+  for (const match of line.matchAll(FILE_URL_PATTERN)) {
     const start = match.index
+    const rawEnd = start + match[0].length
+    if (isBlocked(links, blocked, start, rawEnd)) continue
+    let candidate = trimTrailingPunctuation(match[0])
+    let end = start + candidate.length
+    let parsed = parseLocalFileUri(candidate)
+    if (!parsed) {
+      blocked.push({ start, end: rawEnd })
+      continue
+    }
+    if (
+      candidate.length === match[0].length
+      && !/[?#]/.test(candidate)
+      && parsed.line === undefined
+      && !COMPLETE_EXTENSION.test(parsed.text)
+    ) {
+      const extended = extendSpacedPath(line, start, end, { allowSeparators: true, maxSpaces: 6, maxLength: 256 })
+      if (extended) {
+        const extendedParsed = parseLocalFileUri(extended.candidate)
+        if (extendedParsed) {
+          candidate = extended.candidate
+          end = extended.end
+          parsed = extendedParsed
+        }
+      }
+    }
+    pushIfClear(links, blocked, { ...parsed, start, end })
+  }
+
+  // Pass 5: Explicit-root and non-spaced bare relative paths (with bounded space continuation).
+  for (const match of line.matchAll(PATH_PATTERN)) {
+    const start = match.index
+    const rawEnd = start + match[0].length
+    if (isBlocked(links, blocked, start, rawEnd)) continue
+    let candidate = trimTrailingPunctuation(match[0])
+    let { text, ...location } = splitLocation(candidate)
+    if (candidate.length === match[0].length && location.line === undefined && !COMPLETE_EXTENSION.test(text)) {
+      const explicit = EXPLICIT_PATH_PREFIX.test(text)
+      if (explicit || (!isNumbersOnly(text) && !PROSE_SLASH_PAIRS.has(text.toLowerCase()))) {
+        const extended = extendSpacedPath(
+          line,
+          start,
+          start + candidate.length,
+          explicit ? { allowSeparators: true, maxSpaces: 6, maxLength: 256 } : { allowSeparators: false, maxSpaces: 4, maxLength: 160 },
+        )
+        if (extended) {
+          candidate = extended.candidate
+          ;({ text, ...location } = splitLocation(candidate))
+        }
+      }
+    }
     const end = start + (location.line === undefined ? text.length : candidate.length)
     if (text.length < 3) continue
     // Only the bare form can be made of numbers alone; a path with a root (C:\, ./, /usr) is a path whatever its names.
     if (!EXPLICIT_PATH_PREFIX.test(text) && isNumbersOnly(text)) continue
-    pushIfClear(links, { type: 'path', text, start, end, ...location })
+    pushIfClear(links, blocked, { type: 'path', text, start, end, ...location })
   }
+
+  // Pass 6: Bare relative paths whose filename contains spaces (e.g. "docs/my file.md").
+  // Separators are forbidden after the first space so adjacent paths and slash-pairs stay intact.
+  for (const match of line.matchAll(BARE_SPACED_PREFIX_PATTERN)) {
+    const start = match.index
+    const prefix = match[0]
+    const prefixEnd = start + prefix.length
+    if (isBlocked(links, blocked, start, prefixEnd)) continue
+    if (COMPLETE_EXTENSION.test(prefix) || isNumbersOnly(prefix) || PROSE_SLASH_PAIRS.has(prefix.toLowerCase())) continue
+    const extended = extendSpacedPath(line, start, prefixEnd, { allowSeparators: false, maxSpaces: 4, maxLength: 160 })
+    if (!extended) continue
+    const { text, ...location } = splitLocation(extended.candidate)
+    const end = start + (location.line === undefined ? text.length : extended.candidate.length)
+    if (text.length < 3 || isNumbersOnly(text)) continue
+    pushIfClear(links, blocked, { type: 'path', text, start, end, ...location })
+  }
+
   return links.sort((left, right) => left.start - right.start)
 }
 

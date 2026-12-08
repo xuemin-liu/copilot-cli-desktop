@@ -4117,6 +4117,32 @@ test('file links reveal existing workspace files and report missing targets', as
   })
 })
 
+test('desktop:open-file opens a workspace file whose filename contains spaces', async () => {
+  await fixture(async (harness, directory) => {
+    const { profile } = configure(harness, directory)
+    harness.createTestWindow()
+    const state = await harness.createMain()
+    const docs = join(directory, 'docs')
+    const spacedFile = join(docs, 'my notes.md')
+    await mkdir(docs, { recursive: true })
+    await writeFile(spacedFile, '# My Notes\nline 2\n')
+
+    assert.deepEqual(await harness.request('desktop:open-file', { tabId: state.activeTabId }, 'docs/my notes.md', { line: 2 }), { ok: true })
+    assert.deepEqual(await harness.request('desktop:open-file', { tabId: state.activeTabId }, spacedFile, null), { ok: true })
+    const tools = await harness.request('desktop:tools-state', 800) as {
+      projects: { profileId: string; tabs: { id: string; kind: string; title: string; file?: { root: string; path: string; line?: number } }[] }[]
+    }
+    const fileTabs = tools.projects.find(project => project.profileId === profile.id)!.tabs.filter(tab => tab.kind === 'file')
+    assert.equal(fileTabs.length, 1, 'relative and absolute paths with spaces open the same file tab')
+    assert.equal(fileTabs[0]!.title, 'my notes.md')
+    assert.equal(fileTabs[0]!.file?.path, 'docs/my notes.md')
+    const read = await harness.request('desktop:file-read', profile.id, fileTabs[0]!.id, null) as { status: string; kind?: string; text?: string }
+    assert.equal(read.status, 'ok')
+    assert.equal(read.kind, 'markdown')
+    assert.equal(read.text, '# My Notes\nline 2\n')
+  })
+})
+
 test('profile permission edits affect new sessions but restart preserves an existing session permission', async () => {
   await fixture(async (harness, directory) => {
     const { profile } = configure(harness, directory)
