@@ -117,6 +117,10 @@ interface Harness {
   setProjectOriginOverride(origin:string|null):void
   startPrReviewForTest(url:string,profileId?:string):Promise<{profileId:string}>
   sweepReviewerAreasForTest():Promise<void>
+  /** Holds the next save of the review reservations until the returned function is called. */
+  holdReservationSaveForTest(fail?:boolean):() => void
+  reviewReservationIdsForTest():string[]
+  reviewLaunchIdsForTest():{ live:string[]; run:string[] }
   openFollowupsForTest():Promise<import('./workflow-followups.js').WorkflowFollowups>
   seedHeldInputForTest(tabId:string,items:string[]):void
   readHeldInputForTest(tabId:string):string[]|undefined
@@ -633,6 +637,16 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             return startPrReview(url, profileId);
           },
           sweepReviewerAreasForTest: () => { app.isReady = () => true; return sweepReviewerAreas(); },
+          holdReservationSaveForTest: (fail = false) => {
+            const store = reviewReservations();
+            const original = store.save;
+            let release;
+            const held = new Promise((resolve) => { release = resolve; });
+            store.save = async function () { store.save = original; await held; if (fail) throw new Error('The disk is full'); return original.call(store); };
+            return () => release();
+          },
+          reviewReservationIdsForTest: () => (reviewReservations()?.list() ?? []).map((record) => record.launchId),
+          reviewLaunchIdsForTest: () => ({ live: [...reviewLaunches], run: [...currentRunReviewLaunchIds] }),
           openFollowupsForTest: () => {
             app.isReady = () => true;
             workflows();
@@ -1092,7 +1106,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           waitForQuit: async () => { await quitCleanupForTest; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
-          configureUpdate(flush, install) { usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {} }; updateController = { snapshot: { canInstall: true }, install, installationDidNotQuit() {} }; },
+          configureUpdate(flush, install) { usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, install, installationDidNotQuit() {} }; },
           configureUsageUnavailable(phase) {
             const error = new UsageServiceUnavailableError('Usage worker repeatedly failed');
             if (phase === 'pause') usageService.pauseCollection = () => { throw error; };
@@ -2638,6 +2652,47 @@ test('a no-op installer releases the admission lock without stopping collection'
   assert.equal(flushes, 2)
 }))
 
+test('sessions an install stopped are shown as not running, and resume, when the app outlives the install', async (t) => {
+  for (const outcome of ['flush fails', 'installer does nothing'] as const) await fixture(async (harness, directory) => {
+    const { profile, capabilities } = configure(harness, directory)
+    harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+    const created = await harness.createMain()
+    const tabId = created.activeTabId!
+    const spawned = harness.spawns.length
+    if (outcome === 'flush fails') {
+      harness.configureUpdate(async () => { throw new Error('source collection failed') }, () => assert.fail('installer must not start'))
+      await assert.rejects(async () => harness.requestSettings('desktop-settings:install-update'), /source collection failed/)
+    } else {
+      harness.configureUpdate(async () => {}, () => {})
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      try {
+        await harness.requestSettings('desktop-settings:install-update')
+        assert.equal(harness.updateBusy(), true)
+        t.mock.timers.tick(10_001)
+      } finally { t.mock.timers.reset() }
+    }
+    assert.equal(harness.updateBusy(), false)
+    assert.equal(harness.spawns.at(-1)!.stopped, true, `${outcome}: the install stopped the session`)
+    const settled = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === tabId)!
+    assert.equal(settled.status, 'dormant', `${outcome}: the stopped session is shown as not running, not stopping`)
+    assert.equal(settled.processId ?? null, null)
+    await harness.request('desktop:restart-tab', tabId)
+    assert.equal(harness.spawns.length, spawned + 1, `${outcome}: Resume starts the session again`)
+    assert.notEqual((await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === tabId)!.status, 'dormant')
+  })
+})
+
+test('a quit leaves the sessions it stopped as they stood', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  const tabId = (await harness.createMain()).activeTabId!
+  assert.equal(harness.beginQuit(), true)
+  await harness.waitForQuit()
+  assert.equal(harness.spawns.at(-1)!.stopped, true)
+  // Nothing settles them: a meeting they are in is saved as it stands, and goes on after the next start.
+  assert.notEqual((await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === tabId)!.status, 'dormant')
+}))
+
 test('a stuck pre-install flush returns an error without launching an unprotected installer', async (t) => fixture(async (harness) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let installed = false
@@ -3174,6 +3229,29 @@ test('Ctrl/Cmd+W and +T as menu accelerators in the main window are handed to th
   item('New Session Tab').click!({}, undefined, { triggeredByAccelerator: true })
   assert.equal(newSessions(), 2)
   assert.deepEqual(requests(), ['w', 't'])
+}))
+
+test('Ctrl/Cmd+, as a menu accelerator in the main window is handed to the page, which may have a dialog open', async () => fixture(async (harness, directory) => {
+  configure(harness, directory)
+  harness.createTestWindow()
+  await harness.createMain()
+  harness.refreshAppMenu()
+  const window = harness.windowFor()
+  type MenuEntry = { label?: string; accelerator?: string; submenu?: MenuEntry[]; click?: (...args: unknown[]) => void }
+  const settings = (window.menu as MenuEntry[]).flatMap(menu => menu.submenu ?? []).find(entry => entry.accelerator === 'CmdOrCtrl+,')!
+  const requests = () => window.messages.filter(message => message.channel === 'desktop:settings-shortcut-request').length
+  const settle = async (): Promise<void> => { for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve)) }
+  harness.focusMainWindow(true)
+  settings.click!({}, undefined, { triggeredByAccelerator: true })
+  await settle()
+  assert.equal(requests(), 1)
+  assert.equal(harness.settingsWindow(), null, 'the accelerator did not open Settings past the page')
+  // Chosen with the mouse, or with another window focused, the item opens Settings itself.
+  harness.focusMainWindow(false)
+  settings.click!({}, undefined, { triggeredByAccelerator: true })
+  await settle()
+  assert.equal(requests(), 1)
+  assert.equal(harness.settingsWindow()?.destroyed, false)
 }))
 
 test('a main window whose page process died loads the page again, a bounded number of times, then asks', async () => fixture(async (harness, directory) => {
@@ -7416,6 +7494,76 @@ test('concurrent automation runs under one rule isolate single-run cancellation 
   assert.deepEqual(runB.spawn.written.slice(beforePauseB), ['\x03'], 'project pause interrupts concurrent run B')
   runA.stopAuth()
   runB.stopAuth()
+}))
+
+test('a sweep while a PR review is saving its reservation leaves that review alone, and a failed save forgets it', async () => fixture(async (h, directory) => {
+  const gitExe = await findGitForTests()
+  if (!gitExe) return
+  const bare = join(directory, 'origin.git')
+  const repo = join(directory, 'review-project')
+  await mkdir(bare, { recursive: true })
+  await mkdir(repo, { recursive: true })
+  execFileSync(gitExe.path, ['init', '--bare', '-q', bare])
+  const plain = (...args: string[]): string => execFileSync(gitExe.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' })
+  plain('init', '-q', '-b', 'main')
+  await writeFile(join(repo, 'file.txt'), 'base\n')
+  plain('add', '.')
+  plain('commit', '-qm', 'base')
+  const baseSha = plain('rev-parse', 'HEAD').trim()
+  plain('checkout', '-qb', 'pr-42')
+  await writeFile(join(repo, 'file.txt'), 'pr change\n')
+  plain('add', '.')
+  plain('commit', '-qm', 'pr head')
+  const headSha = plain('rev-parse', 'HEAD').trim()
+  plain('push', '-q', bare, 'main:refs/heads/main', 'pr-42:refs/pull/42/head')
+  execFileSync(gitExe.path, ['config', 'uploadpack.allowAnySHA1InWant', 'true'], { cwd: bare })
+  plain('checkout', '-q', 'main')
+  plain('remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  h.setProjectOriginOverride(bare)
+  const { capabilities } = configure(h, directory)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+  await h.createMain()
+  h.setGithubApi(async (path) => {
+    if (path === 'user') return { id: 77, login: 'me' }
+    if (path === 'repos/owner/repo/pulls/42') {
+      return { state: 'open', merged: false, user: { id: 77, login: 'me' },
+        head: { sha: headSha, ref: 'pr-42', repo: { full_name: 'owner/repo' } }, base: { sha: baseSha, ref: 'main', repo: { full_name: 'owner/repo' } } }
+    }
+    return [[]]
+  })
+  const waitFor = async (probe: () => boolean | Promise<boolean>, label: string): Promise<void> => {
+    const deadline = Date.now() + 30_000
+    while (!(await probe())) { if (Date.now() >= deadline) assert.fail(`Timed out waiting for ${label}`); await pause(20) }
+  }
+
+  // The reservation is recorded in memory, then saved: the sweep runs while that save is held.
+  const release = h.holdReservationSaveForTest()
+  const review = h.startPrReviewForTest('https://github.com/owner/repo/pull/42', profile.id)
+  void review.catch(() => {})
+  await waitFor(() => h.reviewReservationIdsForTest().length === 1, 'the reservation is recorded')
+  const [launchId] = h.reviewReservationIdsForTest()
+  await h.sweepReviewerAreasForTest()
+  assert.deepEqual(h.reviewReservationIdsForTest(), [launchId], 'the sweep left the starting review its reservation')
+  assert.ok(h.reviewLaunchIdsForTest().live.includes(launchId!))
+  release()
+  await waitFor(() => h.spawns.length === 2, 'the review session starts')
+  const reviewTab = (await h.request('desktop:get-state')).tabs.find((tab) => tab.reviewer)!
+  await h.request('desktop:close-tab', reviewTab.id)
+  await assert.rejects(review)
+  await waitFor(() => h.reviewReservationIdsForTest().length === 0, 'the closed review is swept')
+
+  // A save that fails leaves the launch in neither set, so nothing is held for a review that never started.
+  const before = h.reviewLaunchIdsForTest()
+  const fail = h.holdReservationSaveForTest(true)
+  const failing = h.startPrReviewForTest('https://github.com/owner/repo/pull/42', profile.id)
+  void failing.catch(() => {})
+  await waitFor(() => h.reviewReservationIdsForTest().length === 1, 'the second reservation is recorded')
+  fail()
+  await assert.rejects(failing, /The disk is full/)
+  assert.deepEqual(h.reviewReservationIdsForTest(), [])
+  assert.deepEqual(h.reviewLaunchIdsForTest(), before)
 }))
 
 test('sandboxed PR review tabs enforce full isolation, provenance checks, close cleanup, and legacy startup filtering', async () => fixture(async (h, directory) => {

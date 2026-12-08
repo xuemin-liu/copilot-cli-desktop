@@ -200,6 +200,7 @@ import {
   reviewerHelperDirAccess,
   reviewerPromptLine,
   shutdownActiveReviewerSeats,
+  snapshotReviewerSeats,
   TempReviewerRegistry,
   type TempReviewerGroup,
   type TempReviewerSeat,
@@ -391,6 +392,8 @@ function recoverUpdateAttempt(): void {
   usageService?.resumeCollection()
   if (desktopConfig.showCliUsage) void cliQuotaService?.setEnabled(true).catch(() => {})
   updateController?.installationDidNotQuit()
+  // The sessions the install stopped stay stopped: they are shown as such, and can be resumed.
+  settleTabsStoppedForShutdown()
   refreshMenus()
 }
 
@@ -896,6 +899,18 @@ function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | un
   if (!window || window.isDestroyed()) return false
   if (window !== mainWindow && (key !== 'w' || !sessionWindowId(window.webContents))) return false
   window.webContents.send('desktop:tab-shortcut-request', key)
+  return true
+}
+
+/**
+ * Ctrl/Cmd+, from the menu while the main window has focus: the page may have a dialog open that this key must not get past,
+ * so it is handed to the page as well. Answers false when the key came from the mouse, another window, or no page.
+ */
+function forwardSettingsShortcut(triggeredByAccelerator: boolean | undefined): boolean {
+  if (!triggeredByAccelerator) return false
+  const window = BrowserWindow.getFocusedWindow()
+  if (!window || window.isDestroyed() || window !== mainWindow) return false
+  window.webContents.send('desktop:settings-shortcut-request')
   return true
 }
 
@@ -1697,9 +1712,16 @@ async function startPrReview(url:string,profileId?:string):Promise<{profileId:st
   // Recorded before anything is made: a second start of this review is refused, and a crash leaves nothing unaccounted for.
   const area=planReviewerArea(reviewerAreaBase()),launchId=basename(area.root)
   await clearDetachedReviewHold(store,pull.repository,pull.number,String(me.id))
-  await store.reserve({launchId,repository:pull.repository,number:pull.number,reviewer:String(me.id),project:resolve(profile.path),root:area.root,checkout:area.checkout,ref:area.ref})
+  // Claimed before the record exists: `reserve` adds it, then waits for the save, and a sweep in that wait must find it ours.
   reviewLaunches.add(launchId)
   currentRunReviewLaunchIds.add(launchId)
+  try{
+    await store.reserve({launchId,repository:pull.repository,number:pull.number,reviewer:String(me.id),project:resolve(profile.path),root:area.root,checkout:area.checkout,ref:area.ref})
+  }catch(error){
+    reviewLaunches.delete(launchId)
+    currentRunReviewLaunchIds.delete(launchId)
+    throw error
+  }
   let tabId:string|null=null
   try{
     await makeReviewerArea(area)
@@ -2995,26 +3017,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
     if (tempSeat && tempSeat.group.stage !== 'ended' && !tempSeatLaunchCancelled(tempSeat.seat)) {
       if (status === 'approval-needed') { tempSeat.seat.needsAttention = true; tempReviewers.wakeAll() }
       else if (status === 'running') { tempSeat.seat.needsAttention = false }
-      else if (!shuttingDown() && (status === 'crashed' || status === 'completed') && (tempSeat.seat.lifecycle === 'starting' || tempSeat.seat.lifecycle === 'running')) {
-        const expectedRound = tempSeat.group.round
-        const expectedGeneration = tempSeat.seat.generation
-        const eventArea = tempSeat.seat.area
-        const eventLaunchId = tempSeat.seat.launchId
-        clearTempSeatTimer(tempSeat.seat)
-        if (session.lastSessionId) tempSeat.seat.lastSessionId = session.lastSessionId
-        const pidToKill = pidBeforeStatus ?? session.processId
-        void (async () => {
-          if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
-          if (tempSeat.seat.generation === expectedGeneration) {
-            await cleanupReviewerSeatCredentials(eventArea).catch(() => {})
-            if (eventLaunchId) await reviewReservations()?.setCodexAuthSync(eventLaunchId, null).catch(() => {})
-          }
-          await reconcileTempReviewerSeatEvidence(tempSeat.group, tempSeat.seat, status, {
-            expectedRound,
-            expectedGeneration,
-          })
-        })()
-      }
+      else if (status === 'crashed' || status === 'completed') settleEndedTempSeat(tempSeat, status, pidBeforeStatus ?? session.processId, session.lastSessionId)
     }
     if (managedTabs.get(id)?.session === session && (status === 'completed' || status === 'crashed')) {
       void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
@@ -3091,6 +3094,35 @@ function wireSessionEvents(id: string, session: PtySession): void {
     const window = sessionWindows.get(id) ?? mainWindow
     if (window && !window.isDestroyed()) window.webContents.send('desktop:tab-exit', { tabId: id, exit })
   })
+}
+
+/**
+ * A temporary reviewer seat whose session ended: its process tree is ended, its credentials are cleaned while the seat is
+ * still on that generation, and its verdict is read from the PR. Not while the app quits, and not for a seat that is
+ * ended, being taken over, or already past its run.
+ */
+function settleEndedTempSeat(tempSeat: { group: TempReviewerGroup; seat: TempReviewerSeat }, status: 'crashed' | 'completed',
+  pidToKill: number | null, lastSessionId: string | null): void {
+  const { group, seat } = tempSeat
+  if (shuttingDown() || group.stage === 'ended' || tempSeatLaunchCancelled(seat)) return
+  if (seat.lifecycle !== 'starting' && seat.lifecycle !== 'running') return
+  const expectedRound = group.round
+  const expectedGeneration = seat.generation
+  const eventArea = seat.area
+  const eventLaunchId = seat.launchId
+  clearTempSeatTimer(seat)
+  if (lastSessionId) seat.lastSessionId = lastSessionId
+  void (async () => {
+    if (pidToKill && pidToKill > 1) await killProcessTree(pidToKill).catch(() => {})
+    // In the seat's area queue: a round or Retry that takes the seat over (a new generation, perhaps in the same area)
+    // runs either before, and this leaves its files alone, or after this has finished.
+    await shutdownActiveReviewerSeats([{ seat, generation: expectedGeneration, area: eventArea, launchId: eventLaunchId }],
+      reviewReservations(), undefined, withTempSeatArea)
+    await reconcileTempReviewerSeatEvidence(group, seat, status, {
+      expectedRound,
+      expectedGeneration,
+    })
+  })()
 }
 
 function applySessionPermissionMode(id: string, session: PtySession, mode: SessionPermissionMode): void {
@@ -6953,7 +6985,9 @@ async function prepareNativeDelivery(
   ])
   const origin = fetchUrls[0]
   const pushUrl = pushUrls[0]
-  if (!root || resolve(root) !== checkout || fetchUrls.length !== 1 || pushUrls.length !== 1 || !origin || !pushUrl) {
+  // Git prints the root as it is spelled on disk; the session's folder may be spelled otherwise (case, on Windows).
+  const atRoot = !!root && (samePath(resolve(root), checkout) || await sameFolderOnDisk(root, checkout))
+  if (!atRoot || fetchUrls.length !== 1 || pushUrls.length !== 1 || !origin || !pushUrl) {
     throw new MeetingError('Delivery requires the repository root and one fetch and push destination on origin.')
   }
   const endpoint = resolveTrustedForgeEndpoint({ origin, prNumber: 1, prUrl: null })
@@ -9243,7 +9277,7 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
 
 async function closeSessionTab(tabId: string): Promise<DesktopState> {
   cancelHeldInput(tabId)
-  noteTurn((turns) => turns.tabClosed(tabId))
+  // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
   // Share the queue with restartSessionTab: closing a tab while its restart
   // is still in flight could otherwise stop the very session the restart is
   // about to replace, then delete the tab from tabsState — after which the
@@ -10995,7 +11029,10 @@ function installApplicationMenu(): void {
   const focusedPopoutId = focusedWindow ? sessionWindowId(focusedWindow.webContents) : undefined
   const menuTabId = focusedPopoutId ?? (activeFocusedPeekTabId() ?? activeWorkspaceRegularTabId())
   const mac = process.platform === 'darwin'
-  const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,', click: () => observe(showSettingsWindow(), 'Could not open Settings') }
+  const settingsItem = { label: mac ? 'Settings…' : 'Desktop Settings…', accelerator: 'CmdOrCtrl+,',
+    click: (_item: unknown, _window: unknown, event?: { triggeredByAccelerator?: boolean }) => {
+      if (!forwardSettingsShortcut(event?.triggeredByAccelerator)) observe(showSettingsWindow(), 'Could not open Settings')
+    } }
   const quitItem = { label: mac ? 'Quit Copilot CLI Desktop' : 'Quit', accelerator: 'CmdOrCtrl+Q', click: () => void requestExplicitQuit() }
   const menu = Menu.buildFromTemplate([
     // macOS puts About, Settings and Quit in the application menu, and its copy and paste keys work only through an Edit menu.
@@ -11451,8 +11488,52 @@ function scheduleAutomaticUpdateCheck(delayMs = 15_000): void {
   updateCheckTimer.unref()
 }
 
+/**
+ * Tabs a shutdown stopped. A quit never looks at them again. An update install the app outlives (its flush failed, or the
+ * installer never quit the app) leaves them stopped without the exit a stop does not report: `settleTabsStoppedForShutdown`
+ * then marks them as ended, as an unload or an exit would.
+ */
+const tabsStoppedForShutdown = new Set<string>()
+
+function settleTabsStoppedForShutdown(): void {
+  if (shuttingDown() || tabsStoppedForShutdown.size === 0) return
+  const ids = [...tabsStoppedForShutdown]
+  tabsStoppedForShutdown.clear()
+  let settled = false
+  for (const id of ids) {
+    const tab = tabsState.tabs.find((candidate) => candidate.id === id)
+    if (!tab || managedTabs.has(id)) continue
+    const regular = !tab.remote && !tab.tempReviewer && !tab.reviewer
+    // A regular session resumes from Not running; the others are not resumed, so they show as ended. None is closed.
+    tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === id
+      ? { ...candidate, status: regular ? 'dormant' as const : 'completed' as const, processId: null, activity: null, activityDetail: null }
+      : candidate) }
+    void projectToolService?.stopBridge(id).catch(error => logBrowserError(String(error)))
+    void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
+    if (regular) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', id)
+    settled = true
+    // One tab's cleanup failing leaves the others to settle: the set they were in is already cleared.
+    try {
+      const tempSeat = tempReviewers.seatByTabId(id)
+      if (tempSeat) settleEndedTempSeat(tempSeat, 'completed', null, tab.lastSessionId ?? null)
+      onMeetingReviewerExit(id, 'completed')
+      // As after an exit: a session that is not running cannot answer, so it leaves its meeting (closing it, for a host).
+      forgetMeetingSession(id)
+    } catch (error) {
+      void writeAppLog(`Could not settle session ${id} after an update install: ${String(error)}`).catch(() => {})
+    }
+  }
+  if (!settled) return
+  syncTabState()
+  broadcastState()
+  refreshMenus()
+}
+
 async function stopAllSessions(): Promise<void> {
   meetingHub.closeChatsForShutdown()
+  // Each seat as it stands now: a Retry after an install the app outlived gives it a new generation, which the credential
+  // cleanup below must leave alone however late it runs.
+  const seatSnapshots = snapshotReviewerSeats(tempReviewers.list())
   // Route every stop through the same per-tab queue restart/close use, so
   // this can't snapshot managedTabs out from under an in-flight restart —
   // stopping the old process it's about to replace while missing the
@@ -11467,16 +11548,20 @@ async function stopAllSessions(): Promise<void> {
     const managed = managedTabs.get(tabId)
     if (!managed) return
     await managed.session.stop().catch(() => {})
+    // A stop can return before `exit` fires, and the listeners go next.
+    retireAndCleanupQuotaSpawn(tabId, true)
     noteTurn((turns) => turns.tabClosed(tabId))
     managed.session.removeAllListeners()
     managedTabs.delete(tabId)
+    tabsStoppedForShutdown.add(tabId)
+    // A stop that outlasted an install the app survived: the tab is settled now, not left stopping.
+    settleTabsStoppedForShutdown()
   }))
   await Promise.all([tieredReviews.stop(), ...tabStops])
   // Sync any rotated Codex OAuth refresh tokens from active/starting temporary reviewers back to the user's real
   // CODEX_HOME and delete seat credentials before Desktop exits on quit or update install.
-  const activeTempGroups = tempReviewers.list()
-  if (activeTempGroups.length > 0) {
-    await shutdownActiveReviewerSeats(activeTempGroups, reviewReservations())
+  if (seatSnapshots.length > 0) {
+    await shutdownActiveReviewerSeats(seatSnapshots, reviewReservations(), undefined, withTempSeatArea)
   }
 }
 

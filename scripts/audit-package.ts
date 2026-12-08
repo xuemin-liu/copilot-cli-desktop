@@ -70,7 +70,7 @@ const executables = applicationExecutables()
 if (executables.length === 0) throw new Error(`No application executable was found in ${unpackedRoot}`)
 
 const archiveEntries = listPackage(asarPath, { isPack: false })
-const forbiddenEntries = archiveEntries.filter((entry) => /(?:\.test\.js|\.map)$|[\\/]fixtures[\\/]|^[\\/]dist[\\/]scripts[\\/]/i.test(entry))
+const forbiddenEntries = archiveEntries.filter((entry) => /(?:\.test\.js|\.suite\.(?:js|d\.ts)|\.map)$|[\\/]fixtures[\\/]|^[\\/]dist[\\/]scripts[\\/]/i.test(entry))
 if (forbiddenEntries.length > 0) throw new Error(`Packaged archive contains development-only files: ${forbiddenEntries.join(', ')}`)
 
 const applicationExecutable = executables[0]!

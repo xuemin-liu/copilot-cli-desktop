@@ -230,16 +230,27 @@ async function readHostBoundGitCredentials(
     const eq = line.indexOf('=')
     if (eq > 0) fields.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim())
   }
-  const username = fields.get('username') ?? ''
-  const password = fields.get('password') ?? ''
+  return gitCredentialHeaders(endpoint.forge, fields.get('username') ?? '', fields.get('password') ?? '')
+}
+
+/** The headers for a host's Git credential (`git credential fill`) on its forge's REST API. */
+export function gitCredentialHeaders(forge: string, username: string, password: string): Record<string, string> {
   if (!password) return {}
-  if (endpoint.forge === 'gitee') return { authorization: `Bearer ${password}` }
-  if (endpoint.forge === 'gitlab' && (!username || username === 'oauth2')) {
-    return { 'private-token': password }
-  }
+  // GitLab's REST API takes no Basic auth. A personal, project or group access token, or an OAuth token (username
+  // `oauth2`), goes as Bearer, where `PRIVATE-TOKEN` would refuse the OAuth one. A CI job token (username
+  // `gitlab-ci-token`) goes in GitLab's own `JOB-TOKEN` header. GitLab takes it on a few endpoints only, and not for
+  // posting merge request notes, so a reviewer that posts its verdict needs one of the access tokens.
+  if (forge === 'gitlab' && username === 'gitlab-ci-token') return { 'job-token': password }
+  if (forge === 'gitee' || forge === 'gitlab') return { authorization: `Bearer ${password}` }
   return username
     ? { authorization: `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}` }
     : { authorization: `token ${password}` }
+}
+
+/** The first of these that is a non-empty string, lower-cased: Gitea sends "" for a commit it does not know. */
+export function giteaInlineCommitId(...candidates: unknown[]): string | null {
+  for (const candidate of candidates) if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim().toLowerCase()
+  return null
 }
 
 function matchesConfiguredEnvOrigin(
@@ -916,11 +927,9 @@ export async function fetchForgePullEvidence(options: {
               user: cUser.login ?? '',
               userId: cUser.id ?? null,
               body: typeof cRec.body === 'string' ? cRec.body : '',
-              commitId: typeof cRec.original_commit_id === 'string'
-                ? cRec.original_commit_id.toLowerCase()
-                : typeof cRec.commit_id === 'string'
-                  ? cRec.commit_id.toLowerCase()
-                  : reviewCommitId,
+              // Gitea fills `original_commit_id` from a field its review comments never set (so it is ""), and the
+              // comment's own `commit_id` can be the commit that last touched the line: the review's revision comes first.
+              commitId: giteaInlineCommitId(cRec.original_commit_id, reviewCommitId, cRec.commit_id),
               createdAtMs: parseTimestampMs(cRec.updated_at ?? cRec.created_at),
             })
           }

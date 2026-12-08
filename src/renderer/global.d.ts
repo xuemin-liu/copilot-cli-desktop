@@ -121,6 +121,8 @@ export interface CopilotDesktopBridge {
   onNewSessionRequest(listener: (attachments: boolean) => void): () => void
   /** Ctrl/Cmd+W or Ctrl/Cmd+T arrived as a menu accelerator; the page decides what has focus. */
   onTabShortcutRequest(listener: (key: 'w' | 't') => void): () => void
+  /** Ctrl/Cmd+, arrived as a menu accelerator in the main window; the page opens Settings unless a dialog is open. */
+  onSettingsShortcutRequest(listener: () => void): () => void
   listSessionHistory(): Promise<SessionHistoryEntry[]>
   openSessionHistory(sessionId: string): Promise<DesktopState>
   onSessionHistoryRequest(listener: () => void): () => void

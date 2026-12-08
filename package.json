@@ -156,6 +156,8 @@
       "!**/*.map",
       "!**/*.test.js",
       "!**/*.test.d.ts",
+      "!**/*.suite.js",
+      "!**/*.suite.d.ts",
       "!**/test/**",
       "!**/tests/**",
       "!**/fixtures/**",

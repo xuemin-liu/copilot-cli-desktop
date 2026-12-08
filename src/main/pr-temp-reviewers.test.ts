@@ -34,6 +34,7 @@ import {
   resolveOtherCliReviewerArgs,
   reviewerHelperDirAccess,
   shutdownActiveReviewerSeats,
+  snapshotReviewerSeats,
   submitSeatReceipt,
   TempReviewerRegistry,
   type TempReviewerSeat,
@@ -945,7 +946,7 @@ test('prepareAgnosticReviewWorktree, refreshAgnosticReviewWorktree, and inspectR
       origin: upstream,
     })
     group.requiredSeats.get('copilot')!.area = area
-    await shutdownActiveReviewerSeats(registry.list(), reservations, async () => { stoppedSeat = true })
+    await shutdownActiveReviewerSeats(snapshotReviewerSeats(registry.list()), reservations, async () => { stoppedSeat = true })
     assert.equal(stoppedSeat, true)
     assert.equal(existsSync(area.helper), false)
 
@@ -957,6 +958,70 @@ test('prepareAgnosticReviewWorktree, refreshAgnosticReviewWorktree, and inspectR
     writeFileSync(join(sweptArea.helper, 'reviewer-brief.md'), 'brief')
     assert.equal(await recoverSweptReviewerCredentials({ launchId: 'l1', root: sweptArea.root }, reservations), 'clean')
     assert.equal(existsSync(sweptArea.helper), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shutdown credential cleanup touches only the seat generation it captured, in the seat area queue', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'seat-shutdown-'))
+  try {
+    const registry = new TempReviewerRegistry()
+    const { group } = registry.createGroup({
+      hostTabId: 'tab-1',
+      hostSessionId: 'sess-1',
+      profileId: 'prof-1',
+      projectPath: dir,
+      repository: 'owner/repo',
+      prLabel: 'PR #12',
+      prNumber: 12,
+      prUrl: 'https://github.com/owner/repo/pull/12',
+      head: HEAD,
+      base: HEAD2,
+      reviewers: resolvedReviewers(['copilot']),
+      allowAll: true,
+      origin: 'https://github.com/owner/repo.git',
+    })
+    const seat = group.requiredSeats.get('copilot')!
+    const area = await makeReviewerArea(planReviewerArea(join(dir, 'areas')))
+    seat.area = area
+    seat.launchId = 'launch-1'
+    writeFileSync(join(area.helper, 'seat-receipt.json'), '{}')
+    const synced: string[] = []
+    const reservations = { setCodexAuthSync: async (launchId: string) => { synced.push(launchId) } } as unknown as Pick<ReviewReservations, 'setCodexAuthSync'>
+
+    // Captured when an install began; the app outlived it and the seat was retried in the same area (keepArea).
+    const captured = snapshotReviewerSeats(registry.list())
+    registry.resetSeatGeneration(group.id, 'copilot', { keepArea: true })
+    assert.equal(seat.area, area)
+    assert.equal(seat.launchId, 'launch-1')
+    await shutdownActiveReviewerSeats(captured, reservations)
+    assert.equal(existsSync(join(area.helper, 'seat-receipt.json')), true, 'the newer generation keeps its credentials')
+    assert.deepEqual(synced, [])
+
+    // Cleanup for the current generation waits for area work already queued, and later work waits for it.
+    const order: string[] = []
+    const queue = new Map<TempReviewerSeat, Promise<unknown>>()
+    const serialize = <T>(target: TempReviewerSeat, work: () => Promise<T>): Promise<T> => {
+      const next = (queue.get(target) ?? Promise.resolve()).catch(() => {}).then(work)
+      queue.set(target, next.catch(() => {}))
+      return next
+    }
+    let releaseEarlier!: () => void
+    const earlier = serialize(seat, () => new Promise<void>((resolve) => {
+      order.push('earlier')
+      releaseEarlier = () => { order.push('earlier done'); resolve() }
+    }))
+    const recording = { setCodexAuthSync: async (launchId: string) => { order.push(`cleaned ${launchId}`) } } as unknown as Pick<ReviewReservations, 'setCodexAuthSync'>
+    const cleaning = shutdownActiveReviewerSeats(snapshotReviewerSeats(registry.list()), recording, undefined, serialize)
+    const later = serialize(seat, async () => { order.push('later') })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(order, ['earlier'], 'the cleanup has not started while earlier area work runs')
+    assert.equal(existsSync(area.helper), true)
+    releaseEarlier()
+    await Promise.all([earlier, cleaning, later])
+    assert.deepEqual(order, ['earlier', 'earlier done', 'cleaned launch-1', 'later'])
+    assert.equal(existsSync(area.helper), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

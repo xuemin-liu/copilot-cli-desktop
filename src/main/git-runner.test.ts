@@ -1,7 +1,7 @@
 import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { createGitFixture, findGitForTests, shellPath } from './fixtures/git-fixture.js'
@@ -201,6 +201,20 @@ test('an abort that arrives while the hooks directory is being prepared never st
   assert.equal(result.cancelled, true)
   assert.equal(result.exitCode, null)
   assert.equal(spawned, 0, 'git was started for a call that was already cancelled')
+})
+
+test('a hooks directory that could not be made is tried again by the next command', { skip }, async (t) => {
+  const fixture = (await createGitFixture())!
+  t.after(() => fixture.cleanup())
+  const hooks = join(fixture.root, 'blocked-hooks')
+  // A file where the folder should go: mkdir fails until it is moved away.
+  writeFileSync(hooks, 'not a folder')
+  const runner = new GitRunner({ gitPath: fixture.git.path, hooksDirectory: hooks, baseEnvironment: fixture.env, trackProcess: null })
+  await assert.rejects(runner.run({ cwd: fixture.root, args: ['--version'] }))
+  rmSync(hooks)
+  const result = await runner.run({ cwd: fixture.root, args: ['--version'] })
+  assert.equal(result.exitCode, 0, 'the earlier failure was not kept')
+  assert.ok(existsSync(hooks))
 })
 
 test('the process is tracked by the watchdog and released when it ends', { skip }, async (t) => {

@@ -149,6 +149,11 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
     ipcRenderer.on('desktop:tab-shortcut-request', handler)
     return () => ipcRenderer.removeListener('desktop:tab-shortcut-request', handler)
   },
+  onSettingsShortcutRequest: (listener) => {
+    const handler = () => listener()
+    ipcRenderer.on('desktop:settings-shortcut-request', handler)
+    return () => ipcRenderer.removeListener('desktop:settings-shortcut-request', handler)
+  },
   listSessionHistory: () => ipcRenderer.invoke('desktop:list-session-history'),
   openSessionHistory: (sessionId) => ipcRenderer.invoke('desktop:open-session-history', sessionId),
   onSessionHistoryRequest: (listener) => {

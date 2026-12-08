@@ -163,6 +163,13 @@ test('a Git handoff is kept whole, by repository path, or refused whole', () => 
   assert.deepEqual(validGitHandoff({ ...handoff(), amend: { repo: '', headOid: HEAD, branch: null } })?.amend, { repo: '', headOid: HEAD, branch: null }, 'or a detached HEAD')
   assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], items: [['k', { ...comment, side: 'both' }]] }] }), null)
   assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], diffText: 'd'.repeat(GIT_HANDOFF_LIMITS.diffText + 1) }] }), null)
+  // A comment on a deleted line sorts between the lines around it (GitDiffView: `newNext - 0.5`).
+  const deleted = { ...comment, side: 'old' as const, quote: '-x', index: 3.5 }
+  assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], items: [['old:3', deleted]], pending: [deleted] }] })?.comments[0]?.items[0]?.[1].index, 3.5,
+    'a comment on a deleted line moves with its fractional position')
+  for (const index of [Number.NaN, Number.POSITIVE_INFINITY, '2', null]) {
+    assert.equal(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], items: [['k', { ...comment, index }]] }] }), null, `index ${String(index)} is refused`)
+  }
   const longLine = { ...comment, quote: '+' + 'y'.repeat(110_000) }
   assert.ok(validGitHandoff({ ...handoff(), comments: [{ ...full.comments[0], items: [['k', longLine]] }] }), 'a short comment on a long diff line moves')
   assert.equal(validGitHandoff({ messages: {} }), null)

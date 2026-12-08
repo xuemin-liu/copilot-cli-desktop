@@ -615,8 +615,9 @@ cancel execution. Do not automatically retry actions after failure or an uncerta
 transport result. Inspect Last test in the browser before deciding what to do.
 Reports and screenshot files use new filenames and never overwrite existing files.
 Test screenshots mask forms, credential-marked elements and embedded frames but
-include canvas pixels. imageLoaded proves decoding, canvasPainted checks a nonempty
-2D canvas; neither proves correct visual content. For WebGL/visual correctness,
+include canvas pixels. imageLoaded proves decoding, canvasPainted is a best-effort check
+that a copy of the canvas is nonempty (it never gives the canvas a context; WebGL may read
+as empty); neither proves correct visual content. For WebGL/visual correctness,
 assert application readiness, then use compareScreenshot when a reference image
 exists, or inspect the screenshot against the user's expectation, reporting
 uncertainty if it cannot be established. View saved PNGs

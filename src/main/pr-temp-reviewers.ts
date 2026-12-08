@@ -592,23 +592,49 @@ export async function cleanupReviewerSeatCredentials(
   return 'clean'
 }
 
-export async function shutdownActiveReviewerSeats(
-  groups: Iterable<Pick<TempReviewerGroup, 'requiredSeats'>>,
-  reservations: Pick<ReviewReservations, 'setCodexAuthSync'> | null | undefined,
-  stopSeatProcess?: (seat: TempReviewerSeat) => Promise<void>,
-): Promise<void> {
+/** A seat as it stood when a shutdown began: its cleanup touches only this generation's area and launch. */
+export interface ReviewerSeatShutdownSnapshot {
+  seat: TempReviewerSeat
+  generation: string
+  area: ReviewerArea | null
+  launchId: string
+}
+
+export function snapshotReviewerSeats(groups: Iterable<Pick<TempReviewerGroup, 'requiredSeats'>>): ReviewerSeatShutdownSnapshot[] {
+  const snapshots: ReviewerSeatShutdownSnapshot[] = []
   for (const group of groups) {
     for (const seat of group.requiredSeats.values()) {
-      if (stopSeatProcess) {
-        await stopSeatProcess(seat).catch(() => {})
-      }
-      if (seat.area) {
-        await cleanupReviewerSeatCredentials(seat.area)
-      }
-      if (seat.launchId && reservations) {
-        await reservations.setCodexAuthSync(seat.launchId, null).catch(() => {})
-      }
+      snapshots.push({ seat, generation: seat.generation, area: seat.area, launchId: seat.launchId })
     }
+  }
+  return snapshots
+}
+
+/**
+ * Cleans each seat's credentials as they stood when the shutdown began. An install the app outlives can be followed by a
+ * Retry, which gives the seat a new generation (perhaps in the same area, with `keepArea`): this cleanup then leaves the
+ * seat alone. It runs in the seat's area queue (`serialize`), so it never overlaps a Retry or a round working on the area.
+ * A seat whose session ended on its own is cleaned the same way, from the generation it ended in.
+ */
+export async function shutdownActiveReviewerSeats(
+  snapshots: Iterable<ReviewerSeatShutdownSnapshot>,
+  reservations: Pick<ReviewReservations, 'setCodexAuthSync'> | null | undefined,
+  stopSeatProcess?: (seat: TempReviewerSeat) => Promise<void>,
+  serialize: <T>(seat: TempReviewerSeat, work: () => Promise<T>) => Promise<T> = (_seat, work) => work(),
+): Promise<void> {
+  for (const snapshot of snapshots) {
+    await serialize(snapshot.seat, async () => {
+      if (snapshot.seat.generation !== snapshot.generation) return
+      if (stopSeatProcess) {
+        await stopSeatProcess(snapshot.seat).catch(() => {})
+      }
+      if (snapshot.area) {
+        await cleanupReviewerSeatCredentials(snapshot.area)
+      }
+      if (snapshot.launchId && reservations) {
+        await reservations.setCodexAuthSync(snapshot.launchId, null).catch(() => {})
+      }
+    }).catch(() => {})
   }
 }
 
