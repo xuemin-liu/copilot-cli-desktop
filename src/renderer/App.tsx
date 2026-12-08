@@ -208,10 +208,14 @@ export function App(): JSX.Element {
     if (action.type === 'visible' && profileId === state.activeProfileId) {
       if (chatOwnerId) setChatTabs(current => setChatTabVisible(current, chatOwnerId, action.visible))
       if (!dockToggleSendsTools({ chatSelected, toolsSkewed: chatToolsSkewed, panelVisible: Boolean(toolsProject?.visible),
-        hasDockedTools: Boolean(hasDockedTools), visible: action.visible })) return
+        hasDockedTools: chatToolsSkewed ? Boolean(chatTools?.hasDockedTools) : Boolean(hasDockedTools), visible: action.visible })) return
     }
-    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId: toolsProject?.ownerId ?? null }).then(setTools).catch(error => setOperationError(errorMessage(error)))
-  }, [chatOwnerId, chatSelected, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
+    // The tools shown may still be another session's: the click is for the session in front, and main refuses it if
+    // that session is no longer in front there.
+    const expectedOwnerId = action.type === 'visible' && profileId === state.activeProfileId && chatToolsSkewed && chatOwner
+      ? chatOwner.browserProfileId ?? chatOwner.id : toolsProject?.ownerId ?? null
+    void window.copilotDesktop.toolsAction(profileId, { ...action, expectedOwnerId }).then(setTools).catch(error => setOperationError(errorMessage(error)))
+  }, [chatOwner, chatOwnerId, chatSelected, chatTools?.hasDockedTools, chatToolsSkewed, hasDockedTools, state.activeProfileId, toolsProject?.ownerId, toolsProject?.visible])
   useEffect(() => {
     if (chatSelected || !projectPanel?.visible || !chatOwnerId || !toolsMatchChatOwner) return
     setChatTabs(current => setChatTabVisible(current, chatOwnerId, true))

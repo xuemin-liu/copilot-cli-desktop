@@ -84,13 +84,16 @@ test('a dock selection in one session leaves the stamp another session comes bac
   assert.equal(chatTabSelected(chatOnA, { selection: current, hasDockedTools: true }), false)
 })
 
-test("a Show/Hide tabs click while Chat is shown from another session's tools stays with Chat", () => {
+test("a Show/Hide tabs click while Chat is shown from another session's tools reaches Chat and that session's panel", () => {
   const click = (extra: Partial<Parameters<typeof dockToggleSendsTools>[0]>): boolean =>
     dockToggleSendsTools({ chatSelected: true, toolsSkewed: false, panelVisible: true, hasDockedTools: true, visible: false, ...extra })
-  // Back on A, its tools not here yet: Chat is shown from A's cached selection, and Hide tabs hides Chat without
-  // sending the stale panel's owner to main.
-  assert.equal(click({ toolsSkewed: true }), false)
-  assert.equal(click({ toolsSkewed: true, visible: true }), false)
+  // Back on A, its tools not here yet: Chat is shown from A's cached selection, and whether A's panel is open is not
+  // known. Hide tabs goes to main as well, which hides A's panel if it was open.
+  assert.equal(click({ toolsSkewed: true, panelVisible: false }), true)
+  // Show tabs goes to main when A has a docked tool (as last known), so closing Chat afterwards leaves that tool shown.
+  assert.equal(click({ toolsSkewed: true, panelVisible: false, visible: true }), true)
+  // With no docked tool, Show tabs only shows Chat.
+  assert.equal(click({ toolsSkewed: true, panelVisible: false, visible: true, hasDockedTools: false }), false)
   let tabs: ChatTabs = openChatTab({}, 'A', 3)
   tabs = setChatTabVisible(tabs, 'A', false)
   assert.equal(tabs.A?.visible, false)
