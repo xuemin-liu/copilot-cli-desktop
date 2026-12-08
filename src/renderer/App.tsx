@@ -26,7 +26,7 @@ import { emptyCliQuotasState, type CliQuotasState } from '../main/cli-quota-type
 import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.js'
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
-import { chatTabSelected, closeChatTab, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
+import { bindChatTabSelection, chatTabSelected, closeChatTab, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs, type ChatToolsInfo } from './session-chat-tabs.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
 
 interface CloseConfirmDialogState {
@@ -121,13 +121,14 @@ export function App(): JSX.Element {
   // Main sends a session switch's tools before its state: another session's tools say nothing about this session's Chat.
   const toolsMatchChatOwner = Boolean(toolsProject && chatOwner && toolsProject.ownerId === (chatOwner.browserProfileId ?? chatOwner.id))
   const chatToolsSkewed = Boolean(toolsProject) && !toolsMatchChatOwner
-  const lastChatTools = useRef<{ ownerId: string; tools: ChatToolsInfo } | null>(null)
+  // Each session's last own tools info, used while the tools shown belong to another session (or are still loading).
+  const lastChatTools = useRef<Record<string, ChatToolsInfo>>({})
   let chatTools: ChatToolsInfo | null = null
-  if (toolsProject && chatOwnerId) {
+  if (chatOwnerId) {
     if (toolsMatchChatOwner) {
       chatTools = { selection: toolSelection, hasDockedTools: Boolean(hasDockedTools) }
-      lastChatTools.current = { ownerId: chatOwnerId, tools: chatTools }
-    } else if (lastChatTools.current?.ownerId === chatOwnerId) chatTools = lastChatTools.current.tools
+      lastChatTools.current[chatOwnerId] = chatTools
+    } else chatTools = lastChatTools.current[chatOwnerId] ?? null
   }
   // Even reselecting the same tool takes over. Chat takes over again when it is the last docked tab.
   const chatSelected = chatTabSelected(currentChatTab ?? undefined, chatTools)
@@ -141,7 +142,8 @@ export function App(): JSX.Element {
     state.profiles.some(profile => profile.id === tab.workspaceProfileId && !profile.general)
   const showChat = (focusComposer = false): void => {
     if (!chatOwnerId) return
-    const ownerId = chatOwnerId, selectedAfter = chatTools?.selection ?? 0
+    // Until this session's own tools arrive, Chat stays selected and takes the stamp they bring.
+    const ownerId = chatOwnerId, selectedAfter = toolsMatchChatOwner ? toolSelection : null
     setChatTabs(current => openChatTab(current, ownerId, selectedAfter))
     if (focusComposer) setChatFocus(current => ({ ownerId, count: (current?.ownerId === ownerId ? current.count : 0) + 1 }))
   }
@@ -175,10 +177,14 @@ export function App(): JSX.Element {
     setChatFocus(current => current && current.ownerId !== chatOwnerId ? null : current)
     focusAfterChatClose.current = false
   }, [chatOwnerId])
+  useEffect(() => {
+    if (chatOwnerId && toolsMatchChatOwner) setChatTabs(current => bindChatTabSelection(current, chatOwnerId, toolSelection))
+  }, [chatOwnerId, toolsMatchChatOwner, toolSelection])
   // A closed session's Chat tab goes; so does a popped-out one's here, as its own window keeps its own Chat tab.
   useEffect(() => {
     const live = new Set(state.tabs.filter(tab => state.windowSessionId || !state.poppedOutTabIds?.includes(tab.id)).map(tab => tab.id))
     setChatTabs(current => pruneChatTabs(current, live))
+    for (const id of Object.keys(lastChatTools.current)) if (!live.has(id)) delete lastChatTools.current[id]
   }, [state.tabs, state.poppedOutTabIds, state.windowSessionId])
   const anyModalOpenRef = useRef(false)
   anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null

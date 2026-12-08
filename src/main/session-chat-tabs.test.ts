@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { chatTabSelected, closeChatTab, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
+import { bindChatTabSelection, chatTabSelected, closeChatTab, openChatTab, pruneChatTabs, setChatTabVisible, type ChatTabs } from '../renderer/session-chat-tabs.js'
 import { swapSelectionRevision } from './tool-tabs.js'
 
 test('a Chat tab opened in one session is still there after switching to another session and back', () => {
@@ -47,6 +47,20 @@ test('Chat is selected unless a tool was selected after it', () => {
   assert.equal(chatTabSelected(entry, { selection: 6, hasDockedTools: true }), false)
   // Chat takes over again when it is the last docked tab.
   assert.equal(chatTabSelected(entry, { selection: 6, hasDockedTools: false }), true)
+})
+
+test("Chat selected before the session's tools arrive stays selected and binds to the stamp they bring", () => {
+  // Back on A, its state arrived before its tools: a Chat click cannot know A's stamp yet.
+  let tabs: ChatTabs = openChatTab({}, 'A', null)
+  assert.equal(chatTabSelected(tabs.A, { selection: 9, hasDockedTools: true }), true)
+  // A's tools arrive with the stamp of a tool A selected earlier: Chat, clicked after it, keeps the dock.
+  tabs = bindChatTabSelection(tabs, 'A', 9)
+  assert.deepEqual(tabs.A, { selectedAfter: 9, visible: true })
+  assert.equal(chatTabSelected(tabs.A, { selection: 9, hasDockedTools: true }), true)
+  // Bound once: later tools do not rebind it, and a later tool selection takes over.
+  assert.equal(bindChatTabSelection(tabs, 'A', 10), tabs)
+  assert.equal(chatTabSelected(tabs.A, { selection: 10, hasDockedTools: true }), false)
+  assert.equal(bindChatTabSelection(tabs, 'missing', 10), tabs)
 })
 
 test('a dock selection in one session leaves the stamp another session comes back to', () => {
