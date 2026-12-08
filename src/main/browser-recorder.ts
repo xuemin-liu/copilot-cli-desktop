@@ -16,37 +16,45 @@ export interface RecorderTransport {
   /** The page's attached frame sessions (out-of-process iframes). */
   sessions(pageId: number): string[]
   send(pageId: number, method: string, params?: Params, sessionId?: string): Promise<Params>
-  /** Takes (use) or releases a hold on Runtime for a debugger session: it stays enabled while anyone holds it. */
-  runtime(pageId: number, use: boolean, sessionId?: string): Promise<void>
+  /** Takes a hold on Runtime for a debugger session, which stays enabled while anyone holds it. */
+  runtime(pageId: number, sessionId?: string): Promise<RuntimeRelease>
 }
 
+/** Releases one hold taken with RuntimeHolds.take: a no-op once released, or once its debugger connection is gone. */
+export type RuntimeRelease = () => Promise<void>
+
 /** Runtime holds on one page's debugger sessions ('' is the page's own): Runtime is enabled for the first holder of a
- * session and disabled after the last, so a recorder still tearing down never disables it under a newer one. */
+ * session and disabled after the last, so a recorder still tearing down never disables it under a newer one. Each hold
+ * belongs to the connection it was taken on: when the session or the page's debugger goes away its holds are dropped,
+ * and a release from before then can never touch a hold taken after it. */
 export class RuntimeHolds {
-  private readonly users = new Map<string, number>()
+  private readonly sessions = new Map<string, { holders: Set<symbol>; enabled: Promise<unknown> }>()
   constructor(private readonly send: (method: 'Runtime.enable' | 'Runtime.disable', sessionId: string | undefined) => Promise<unknown>) {}
-  async take(sessionId: string | undefined): Promise<void> {
-    const key = sessionKey(sessionId), users = this.users.get(key) ?? 0
-    this.users.set(key, users + 1)
-    if (users > 0) return
-    try { await this.send('Runtime.enable', sessionId) } catch (error) { this.drop(key); throw error }
+  async take(sessionId: string | undefined): Promise<RuntimeRelease> {
+    const key = sessionKey(sessionId)
+    let session = this.sessions.get(key)
+    if (!session) {
+      const enabled = this.send('Runtime.enable', sessionId)
+      session = { holders: new Set(), enabled }
+      this.sessions.set(key, session)
+      // A failed enable ends the session's holds: every holder waiting on it fails too.
+      const current = session
+      enabled.catch(() => { if (this.sessions.get(key) === current) this.sessions.delete(key) })
+    }
+    const current = session, hold = Symbol('runtime hold')
+    current.holders.add(hold)
+    try { await current.enabled } catch (error) { current.holders.delete(hold); throw error }
+    return async () => {
+      if (!current.holders.delete(hold) || this.sessions.get(key) !== current || current.holders.size > 0) return
+      this.sessions.delete(key)
+      await this.send('Runtime.disable', sessionId)
+    }
   }
-  async release(sessionId: string | undefined): Promise<void> {
-    const key = sessionKey(sessionId), users = this.users.get(key) ?? 0
-    if (users === 0) return
-    if (users > 1) { this.users.set(key, users - 1); return }
-    this.users.delete(key)
-    await this.send('Runtime.disable', sessionId)
-  }
-  count(sessionId: string | undefined): number { return this.users.get(sessionKey(sessionId)) ?? 0 }
+  count(sessionId: string | undefined): number { return this.sessions.get(sessionKey(sessionId))?.holders.size ?? 0 }
   /** The session went away, and Runtime with it. */
-  forget(sessionId: string | undefined): void { this.users.delete(sessionKey(sessionId)) }
+  forget(sessionId: string | undefined): void { this.sessions.delete(sessionKey(sessionId)) }
   /** The page's debugger disconnected: every session's Runtime is gone. */
-  clear(): void { this.users.clear() }
-  private drop(key: string): void {
-    const users = this.users.get(key) ?? 0
-    if (users > 1) this.users.set(key, users - 1); else this.users.delete(key)
-  }
+  clear(): void { this.sessions.clear() }
 }
 
 /** Bounds on what a page's world can send. */
@@ -61,8 +69,8 @@ interface PageState {
   mainFrameId: string | null
   /** Sessions ('' for the page itself) the recorder was installed in, with their new-document script identifiers. */
   installed: Map<string, string | null>
-  /** Sessions this recorder holds Runtime on (see RecorderTransport.runtime): released only by whoever took them. */
-  runtime: Set<string>
+  /** This recorder's Runtime holds, by session (see RecorderTransport.runtime). */
+  runtime: Map<string, RuntimeRelease>
   contexts: Map<string, WorldContext>
   held: { params: Params; sessionId: string | undefined; at: number }[]
   heldTimer: ReturnType<typeof setTimeout> | null
@@ -126,7 +134,7 @@ export class BrowserRecorder {
    * is noted as unsupported; a page at the start rejects, so a recording never starts with nothing in it. */
   async enroll(pageId: number, page: RecordingPage, announce: boolean): Promise<void> {
     if (this.finished || this.ended.has(pageId) || this.pages.has(pageId)) return
-    const state: PageState = { generation: ++this.generations, mainFrameId: null, installed: new Map(), runtime: new Set(), contexts: new Map(), held: [], heldTimer: null, gapSince: null }
+    const state: PageState = { generation: ++this.generations, mainFrameId: null, installed: new Map(), runtime: new Map(), contexts: new Map(), held: [], heldTimer: null, gapSince: null }
     this.pages.set(pageId, state)
     this.log.addPage(page)
     // A new page starts blank: its first navigation carries its address.
@@ -148,8 +156,7 @@ export class BrowserRecorder {
     if (!state || this.finished || state.installed.has(key)) return
     state.installed.set(key, null)
     try {
-      await this.transport.runtime(pageId, true, sessionId)
-      state.runtime.add(key)
+      state.runtime.set(key, await this.transport.runtime(pageId, sessionId))
       await this.transport.send(pageId, 'Runtime.addBinding', { name: this.binding, executionContextName: this.world }, sessionId)
       if (!sessionId) {
         const tree = await this.transport.send(pageId, 'Page.getFrameTree', {}).catch(() => null)
@@ -160,16 +167,22 @@ export class BrowserRecorder {
       state.installed.set(key, typeof result.identifier === 'string' ? result.identifier : null)
     } catch (error) {
       if (state.installed.get(key) === null) state.installed.delete(key)
-      if (state.runtime.delete(key)) await this.transport.runtime(pageId, false, sessionId).catch(() => null)
+      await this.releaseRuntime(state, key)
       throw error
     }
+  }
+
+  private async releaseRuntime(state: PageState, key: string): Promise<void> {
+    const release = state.runtime.get(key)
+    state.runtime.delete(key)
+    await release?.().catch(() => null)
   }
 
   private async uninstall(pageId: number, state: PageState, sessionId: string | undefined, identifier: string | null): Promise<void> {
     const send = (method: string, params: Params = {}): Promise<unknown> => this.transport.send(pageId, method, params, sessionId).catch(() => null)
     if (identifier) await send('Page.removeScriptToEvaluateOnNewDocument', { identifier })
     await send('Runtime.removeBinding', { name: this.binding })
-    if (state.runtime.delete(sessionKey(sessionId))) await this.transport.runtime(pageId, false, sessionId).catch(() => null)
+    await this.releaseRuntime(state, sessionKey(sessionId))
   }
 
   /** Runs one of the world controller's methods in every live world of the page (or of every page). */

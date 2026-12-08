@@ -272,8 +272,8 @@ if (!process.versions.electron) {
       for (const label of ['Refresh list', 'Open in MPR', 'Search', 'Report']) assert.ok(!stripped.includes(label), `stripped of ${label}`)
       assert.ok(!timelineLines(log.export(Date.now(), { labels: false }), false).join('\n').includes('Refresh list'))
 
-      // A discarded recording tears down asynchronously: a replacement started meanwhile keeps capturing after the old
-      // teardown releases Runtime and the page navigates.
+      // A discarded recording tears down asynchronously: a replacement started meanwhile, even on a new debugger
+      // connection, keeps capturing after the old teardown releases Runtime and the page navigates.
       const reader = browser.reader
       const transport = reader.recorderTransport.bind(reader)
       let release; const held = new Promise(resolve => { release = resolve })
@@ -282,12 +282,15 @@ if (!process.versions.electron) {
         const base = transport()
         if (!slow) return base
         slow = false
-        return { ...base, runtime: async (id, use, session) => { if (!use) await held; return base.runtime(id, use, session) } }
+        return { ...base, runtime: async (id, session) => { const release = await base.runtime(id, session); return async () => { await held; return release() } } }
       }
       const old = await browser.startRecording({ owner: 's1', eligible: () => true, includeText: false, labels: true })
       await delay(300)
       const discarding = browser.discardRecording('s1')
       await until(() => browser.activeRecording === null, 'old recording detached')
+      // The debugger also disconnects while the old teardown waits: the replacement attaches a new connection.
+      contents.debugger.detach()
+      await delay(200)
       const replacement = await browser.startRecording({ owner: 's2', eligible: () => true, includeText: false, labels: true })
       await delay(300)
       release(); await discarding

@@ -5,7 +5,7 @@ import type { BaseWindow, WebContents } from 'electron'
 import { browserReadScript } from './browser-read-script.js'
 import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
 import { SENSITIVE_ELEMENT_SOURCE } from './browser-record-privacy.js'
-import { RuntimeHolds } from './browser-recorder.js'
+import { RuntimeHolds, type RuntimeRelease } from './browser-recorder.js'
 import { maskAndCrop, sameScreenshotLayout, type Rectangle } from './browser-screenshot-mask.js'
 import type { ScreenshotMaskGeometry, ScreenshotLayout } from './browser-screenshot-mask.js'
 import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, redactBrowserValue } from './browser-read-privacy.js'
@@ -405,7 +405,7 @@ export class BrowserReader {
   get recordingActive(): boolean { return this.recorder !== null }
 
   /** The recorder's way to a page's debugger: the reader's own connection and its frame sessions. */
-  recorderTransport(): { attach(pageId: number): Promise<void>; sessions(pageId: number): string[]; send(pageId: number, method: string, params?: Params, sessionId?: string): Promise<Params>; runtime(pageId: number, use: boolean, sessionId?: string): Promise<void> } {
+  recorderTransport(): { attach(pageId: number): Promise<void>; sessions(pageId: number): string[]; send(pageId: number, method: string, params?: Params, sessionId?: string): Promise<Params>; runtime(pageId: number, sessionId?: string): Promise<RuntimeRelease> } {
     const page = (id: number): PageReader => {
       const page = this.readers.get(id)
       if (!page || page.contents.isDestroyed()) throw new Error('This browser page has closed.')
@@ -415,8 +415,7 @@ export class BrowserReader {
       attach: async id => this.attach(page(id)),
       sessions: id => [...(this.readers.get(id)?.sessions.values() ?? [])],
       send: async (id, method, params = {}, sessionId) => this.command(page(id), method, params, sessionId),
-      // Runtime is enabled for the first user of a session and disabled after the last one.
-      runtime: async (id, use, sessionId) => { const holds = page(id).runtimeUsers; await (use ? holds.take(sessionId) : holds.release(sessionId)) },
+      runtime: async (id, sessionId) => page(id).runtimeUsers.take(sessionId),
     }
   }
 
