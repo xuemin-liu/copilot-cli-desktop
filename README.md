@@ -193,8 +193,9 @@ handle, only input/output/resize events.
   first-class `run --prompt` command for official non-interactive Copilot
   execution, JSONL output, custom agents, models, and transcript export.
 - Packaging via `electron-builder` (Windows NSIS installer, macOS dmg and zip,
-  Linux AppImage and deb), post-package runtime auditing, and signed
-  tag-triggered Windows releases with unsigned publication blocked.
+  Linux AppImage and deb), post-package runtime auditing, and tag-triggered
+  Windows releases built as drafts that a person publishes, signed when the
+  signing secrets are set.
 
 ## Other CLIs in session tabs
 
@@ -778,11 +779,11 @@ pnpm pack:win   # unpacked application
 pnpm dist:win   # NSIS installer
 ```
 
-Artifacts are written to `release/`. Local and explicitly manual historical
-builds may be unsigned. Automated public tagged releases require the GitHub
-Actions secrets `WINDOWS_CSC_LINK` and `WINDOWS_CSC_KEY_PASSWORD`; without them
-the release workflow ends with a notice, builds nothing and publishes nothing, so
-unsigned publication stays impossible without failing the run. Packaging audits the archive, native
+Artifacts are written to `release/`. Local builds may be unsigned. A tagged
+release is signed when the GitHub Actions secrets `WINDOWS_CSC_LINK` and
+`WINDOWS_CSC_KEY_PASSWORD` are set; without them the release workflow notes it,
+builds an unsigned installer and puts it in a draft release named "(unsigned)",
+which nobody sees until a person publishes it. Packaging audits the archive, native
 `node-pty` addon, required executables, Electron fuses, and production-only files.
 
 ## macOS and Linux packaging
@@ -797,8 +798,9 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 ## Releases
 
 Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which builds the NSIS
-installer and publishes it plus `latest.yml` (required by the in-app updater) to a GitHub
-release. It refuses to publish without Windows code signing. Then it dispatches
+installer and puts it plus `latest.yml` (required by the in-app updater) in a draft GitHub
+release that a person publishes. Without the Windows signing secrets the installer is unsigned and
+the draft's name ends in "(unsigned)". Then it dispatches
 `.github/workflows/release-unix.yml` (which also runs when a person publishes a release), which builds the macOS and Linux
 packages from the tag and adds them,
 with `latest-mac.yml` and `latest-linux.yml`, to the same release. macOS builds are signed and

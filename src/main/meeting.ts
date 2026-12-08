@@ -1090,6 +1090,10 @@ export class MeetingHub {
           : Math.max(0, Math.min(CO_WORK_GRACE_MS, meeting.graceUntil - this.timers.now()))
         meeting.cancelTimer = this.timers.set(() => this.timeOut(meeting), timeout)
       }
+    } else if (meeting.stage === 'waiting' && meeting.participants.size > 0) {
+      // A first round held back for reviewers being started (`hold`) is not saved as held, and they are not started
+      // again: those that joined before the restart would wait for a round nothing opens. It opens for them, as `join` would.
+      this.openRound(meeting)
     }
     if (meeting.coWork && meeting.stage === 'host' && !meeting.hostBlock) this.watchCoWorkHost(meeting)
     this.changed(meeting)

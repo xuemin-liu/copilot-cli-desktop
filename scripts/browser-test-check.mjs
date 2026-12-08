@@ -323,6 +323,22 @@ if (!process.versions.electron) {
       assert.equal(browser.snapshot.testing.report.status, 'passed')
       const savedPassword = await browser.view.webContents.executeJavaScript('document.querySelector("#password").value')
       assert.equal(savedPassword, 'fixture-private-password')
+      // canvasPainted reads a copy and never gives the page's canvas a context: one polled before the page draws still
+      // gets WebGL afterwards, and a blank 2D canvas fails with a reason.
+      await browser.view.webContents.executeJavaScript(`(() => { for (const id of ['probe-blank', 'probe-late', 'probe-gl']) document.getElementById(id)?.remove()
+        const make = id => { const canvas = document.createElement('canvas'); canvas.id = id; canvas.width = 20; canvas.height = 20; canvas.style.display = 'block'; document.body.append(canvas); return canvas }
+        make('probe-blank').getContext('2d'); make('probe-late')
+        const gl = make('probe-gl').getContext('webgl', { preserveDrawingBuffer: true }); gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); return true })()`)
+      const blank = await execute([step('assert', 'Blank canvas', { selector: '#probe-blank', condition: 'canvasPainted' })])
+      assert.equal(blank.status, 'failed', JSON.stringify(blank))
+      assert.match(JSON.stringify(blank), /Nothing is painted on the canvas yet/)
+      const early = await execute([step('assert', 'Canvas without a context', { selector: '#probe-late', condition: 'canvasPainted' })])
+      assert.equal(early.status, 'failed', JSON.stringify(early))
+      assert.equal(await browser.view.webContents.executeJavaScript(`!!document.getElementById('probe-late').getContext('webgl')`), true,
+        'a canvas the probe looked at can still be given a WebGL context')
+      await execute([step('assert', 'Initialised WebGL canvas', { selector: '#probe-gl', condition: 'canvasPainted' })])
+      assert.equal(await browser.view.webContents.executeJavaScript(`(() => { const canvas = document.getElementById('probe-gl'); return !!canvas.getContext('webgl') && canvas.getContext('2d') === null })()`), true,
+        'an initialised WebGL canvas keeps its context')
       const replacement = await execute([step('fill', 'Replace input', { selector: '#search', value: 'replacement 中文' }),
         step('assert', 'Input replaced', { selector: '#search', condition: 'value', expected: 'replacement 中文' }),
         step('fill', 'Clear input', { selector: '#search', value: '' }), step('assert', 'Input cleared', { selector: '#search', condition: 'value', expected: '' })])

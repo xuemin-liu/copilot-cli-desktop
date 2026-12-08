@@ -195,7 +195,7 @@ export async function githubCliApi(cwd: string, signal?: AbortSignal): Promise<G
   if (!executable || !isAbsolute(executable)) throw new Error('Install GitHub CLI and sign in before enabling follow-ups')
   return (path,paged=false) => new Promise((resolve,reject) => {
     const args=['api','--hostname','github.com',path,...(paged?['--paginate','--slurp']:[])]
-    execFile(executable,args,{cwd,env:{...process.env,GH_PROMPT_DISABLED:'1'},windowsHide:true,timeout:30_000,maxBuffer:2*1024*1024,...(signal ? { signal } : {})},(error,stdout,stderr) => {
+    execFile(executable,args,{cwd,env:{...process.env,GH_PROMPT_DISABLED:'1'},windowsHide:true,timeout:30_000,maxBuffer:16*1024*1024,...(signal ? { signal } : {})},(error,stdout,stderr) => {
       if (error) {reject(readFailure(String(stderr??'')));return}
       try {resolve(JSON.parse(stdout))} catch {reject(new Error('GitHub returned an invalid response'))}
     })

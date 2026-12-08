@@ -1196,7 +1196,8 @@ the app's state after the drop:
 
 Assertions check visibility, hidden state, visible element count, text containment,
 exact field value, checkbox/radio state, URL containment, decoded images, or a
-nonempty 2D canvas. Waits poll the same conditions. A plan must include an assertion
+nonempty canvas (a best-effort 2D check: the probe copies the canvas and never gives it a
+context of its own, and a WebGL canvas may read as empty). Waits poll the same conditions. A plan must include an assertion
 or a `compareScreenshot` step;
 the assistant must cover each user expectation or explain what remains unverified.
 Every step requires an `action`. `label` is optional and defaults to

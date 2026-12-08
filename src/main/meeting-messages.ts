@@ -333,11 +333,37 @@ export function parseVote(text: string): MeetingVote {
   return /^AGREE\b/i.test(first.replace(VOTE_DECORATION, '')) ? 'agree' : 'object'
 }
 
+/** A path Git wrapped in double quotes because it holds `"`, `\`, a control character or (with `core.quotepath`) non-ASCII. */
+const QUOTED_PATH = /"(?:\\.|[^"\\])*"/g
+const C_ESCAPES: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 }
+
+/** Git's C-style quoting undone: `"b/my \"x\"/.env"` is `b/my "x"/.env`, and octal escapes are UTF-8 bytes. */
+function unquoteGitPath(quoted: string): string {
+  const bytes: number[] = []
+  const body = quoted.slice(1, -1)
+  for (let index = 0; index < body.length; index++) {
+    const char = body[index]!
+    if (char !== '\\') { bytes.push(...Buffer.from(char, 'utf8')); continue }
+    const octal = /^[0-3][0-7]{2}/.exec(body.slice(index + 1))
+    if (octal) { bytes.push(parseInt(octal[0], 8)); index += 3; continue }
+    const escaped = C_ESCAPES[body[index + 1] ?? '']
+    if (escaped !== undefined) { bytes.push(escaped); index += 1; continue }
+    bytes.push(92)
+  }
+  return Buffer.from(bytes).toString('utf8')
+}
+
+/** A header line whole, each path Git quoted in it unquoted (it may hold spaces), and the line's other words. */
+function headerPaths(line: string): string[] {
+  const quoted = [...line.matchAll(QUOTED_PATH)].map((match) => unquoteGitPath(match[0]))
+  return [line, ...quoted, ...line.replace(QUOTED_PATH, ' ').split(/\s+/)]
+}
+
 /**
  * Every path a file's section of a patch may name: the `diff --git` line, `---` / `+++`, renames and binary notes. The
  * helper asks Git for `a/` and `b/` prefixes, but nothing here relies on them: Git's configuration can drop them
  * (`diff.noprefix`) or change them (`diff.mnemonicPrefix`), so each line is taken whole and also split at spaces, and a
- * secret-looking name matches with or without a prefix in front of it.
+ * secret-looking name matches with or without a prefix in front of it. A path Git quoted is also read unquoted, whole.
  */
 function sectionPaths(section: string): string[] {
   const candidates: string[] = []
@@ -345,18 +371,28 @@ function sectionPaths(section: string): string[] {
   if (first.startsWith('diff --git ')) candidates.push(first.slice('diff --git '.length))
   for (const match of section.matchAll(/^(?:--- |\+\+\+ |rename from |rename to |copy from |copy to )(.+?)\t?$/gm)) candidates.push(match[1]!)
   for (const match of section.matchAll(/^Binary files (.+?) and (.+?) differ$/gm)) candidates.push(match[1]!, match[2]!)
-  return candidates.flatMap((line) => [line, ...line.split(/\s+/)])
+  return candidates.flatMap(headerPaths)
     .map((path) => path.trim()).filter((path) => path && path !== '/dev/null')
+}
+
+/** A file name for a `#` note: unquoted, without its `a/` or `b/`, and with control characters shown, not acted on. */
+function noteName(raw: string): string {
+  const trimmed = raw.trim()
+  const unquoted = /^"(?:\\.|[^"\\])*"$/.test(trimmed) ? unquoteGitPath(trimmed) : trimmed
+  return unquoted.replace(/^[ab]\//, '').replace(/[\u0000-\u001f\u007f]/g, (char) => char === '\n' ? '\\n' : char === '\t' ? '\\t'
+    : `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`)
 }
 
 /** The file a section is about, for the note that withholds it: the new name when the patch gives one. */
 function sectionName(section: string): string {
   const name = /^(?:\+\+\+ |rename to |copy to )(.+?)\t?$/m.exec(section)?.[1]?.trim()
-  if (name && name !== '/dev/null') return name.replace(/^b\//, '')
+  if (name && name !== '/dev/null') return noteName(name)
   const binary = /^Binary files .+? and (.+?) differ$/m.exec(section)?.[1]?.trim()
-  if (binary && binary !== '/dev/null') return binary.replace(/^b\//, '')
+  if (binary && binary !== '/dev/null') return noteName(binary)
   const first = section.slice(0, section.indexOf('\n') === -1 ? undefined : section.indexOf('\n'))
-  return first.replace(/^diff --git /, '').split(/\s+/).at(-1)?.replace(/^b\//, '') || 'a file'
+  const header = first.replace(/^diff --git /, '')
+  const quoted = [...header.matchAll(QUOTED_PATH)].at(-1)?.[0]
+  return noteName(quoted ?? header.split(/\s+/).at(-1) ?? '') || 'a file'
 }
 
 /**

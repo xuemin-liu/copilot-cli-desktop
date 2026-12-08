@@ -39,10 +39,12 @@ if (!process.versions.electron) {
   let deferredResolver = null
   let realGetStateHandler = null
   const closeCalls = []
+  const settingsCalls = []
 
   const origHandle = ipcMain.handle.bind(ipcMain)
   ipcMain.handle = (name, handler) => {
     if (name === 'desktop:get-state') realGetStateHandler = handler
+    if (name === 'desktop:open-settings') return origHandle(name, async () => { settingsCalls.push(Date.now()) })
     if (name === 'desktop:close-tab') {
       return origHandle(name, async (event, tabId, ...rest) => {
         closeCalls.push({ tabId, mode: closeMode })
@@ -176,13 +178,15 @@ if (!process.versions.electron) {
     await ui('document.querySelector(".session-pane-visible .xterm-helper-textarea")?.focus()')
     await until('document.activeElement?.closest(".close-session-dialog") !== null', 'stray background focusin is pulled back into dialog')
 
-    // Ctrl/Cmd+W and Ctrl/Cmd+T are suppressed while confirmation is open.
+    // Ctrl/Cmd+W, Ctrl/Cmd+T and Ctrl/Cmd+, are suppressed while confirmation is open.
     pressKey('W', [shortcutMod])
     pressKey('T', [shortcutMod])
+    pressKey(',', [shortcutMod])
     await delay(200)
     assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), true, 'close confirm remains open')
     assert.equal(await ui('Boolean(document.querySelector(".input-dialog:not(.close-session-dialog)"))'), false, 'Ctrl/Cmd+T did not open new-session dialog')
     assert.equal((await getTabs()).length, 6, 'Ctrl/Cmd+W did not close any session')
+    assert.equal(settingsCalls.length, 0, 'Ctrl/Cmd+, did not open Settings behind the dialog')
 
     // Cancel dismisses dialog and restores focus to header ×.
     await clickEl('.close-session-dialog .input-dialog-actions button:first-child')
@@ -201,6 +205,23 @@ if (!process.versions.electron) {
     await until('document.querySelector(".close-session-dialog")', 'Shift+Space still opens confirmation')
     pressKey('Escape')
     await until('!document.querySelector(".close-session-dialog")', 'Escape closes after Shift+Space')
+
+    // Behind any other main-window dialog (here New session, opened with Ctrl/Cmd+T), the same keys wait too.
+    pressKey('T', [shortcutMod])
+    await until('document.querySelector(".input-dialog:not(.close-session-dialog)")', 'Ctrl/Cmd+T opens the new-session dialog')
+    pressKey('W', [shortcutMod])
+    pressKey('T', [shortcutMod])
+    pressKey(',', [shortcutMod])
+    await delay(200)
+    assert.equal((await getTabs()).length, 6, 'Ctrl/Cmd+W behind the new-session dialog closed nothing')
+    assert.equal(await ui('document.querySelectorAll(".input-dialog").length'), 1, 'Ctrl/Cmd+T behind it opened nothing more')
+    assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), false, 'Ctrl/Cmd+W behind it asked to close nothing')
+    assert.equal(settingsCalls.length, 0, 'Ctrl/Cmd+, behind it did not open Settings')
+    pressKey('Escape')
+    await until('!document.querySelector(".input-dialog")', 'Escape closes the new-session dialog')
+    pressKey(',', [shortcutMod])
+    for (let index = 0; index < 50 && settingsCalls.length === 0; index++) await delay(30)
+    assert.equal(settingsCalls.length, 1, 'with no dialog open, Ctrl/Cmd+, opens Settings')
 
     // 2. Deferred IPC reply -> pending state traps focus; resolved reply where tab survives (beforeunload Stay) clears dialog.
     await clickEl(headerCloseSel)

@@ -305,6 +305,17 @@ function readOriginBoundEnvCredential(endpoint) {
   return null
 }
 
+/** How a host's Git credential (`git credential fill`) is sent to its forge's REST API, or null without a password. */
+export function gitCredentialFor(forge, username, password) {
+  if (!password) return null
+  // GitLab's REST API takes no Basic auth. Its Git credential is a personal or OAuth token (username `oauth2`) or a job
+  // token: Bearer carries all of them, where `PRIVATE-TOKEN` would refuse an OAuth one.
+  if (forge === 'gitee' || forge === 'gitlab') return { kind: 'bearer', token: password }
+  return username
+    ? { kind: 'basic', basic: Buffer.from(`${username}:${password}`, 'utf8').toString('base64') }
+    : { kind: 'token', token: password }
+}
+
 export function readForgeCredentials(endpoint) {
   // 1. Only use an environment token when that specific token's own origin/host env var matches this destination.
   const envCred = readOriginBoundEnvCredential(endpoint)
@@ -326,26 +337,15 @@ export function readForgeCredentials(endpoint) {
       const idx = line.indexOf('=')
       if (idx > 0) fields.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim())
     }
-    const username = fields.get('username') ?? ''
-    const password = fields.get('password') ?? ''
-    if (password) {
-      if (endpoint.forge === 'gitee') return { kind: 'bearer', token: password }
-      if (endpoint.forge === 'gitlab') {
-        return username && username !== 'oauth2'
-          ? { kind: 'basic', basic: Buffer.from(`${username}:${password}`, 'utf8').toString('base64') }
-          : { kind: 'gitlab-token', token: password }
-      }
-      return username
-        ? { kind: 'basic', basic: Buffer.from(`${username}:${password}`, 'utf8').toString('base64') }
-        : { kind: 'token', token: password }
-    }
+    const cred = gitCredentialFor(endpoint.forge, fields.get('username') ?? '', fields.get('password') ?? '')
+    if (cred) return cred
   } catch {
     // Fall through to unauthenticated request when no host-scoped Git credential exists.
   }
   return null
 }
 
-function buildAuthHeaders(cred) {
+export function buildAuthHeaders(cred) {
   if (!cred) return {}
   if (cred.kind === 'token') return { authorization: `token ${cred.token}` }
   if (cred.kind === 'bearer') return { authorization: `Bearer ${cred.token}` }
@@ -659,9 +659,10 @@ export async function fetchForgePullSnapshot(endpoint, { includeActor = true, gh
           user: c.user?.login ?? '',
           userId: c.user?.id ?? null,
           body,
-          commitId: (c.original_commit_id ?? c.commit_id ?? c._parentCommitId)
-            ? String(c.original_commit_id ?? c.commit_id ?? c._parentCommitId).toLowerCase()
-            : null,
+          // Gitea sends `original_commit_id: ""` for review comments, and the comment's `commit_id` can be the commit that
+          // last touched the line: the review's own revision comes before it.
+          commitId: [c.original_commit_id, c._parentCommitId, c.commit_id]
+            .find((value) => typeof value === 'string' && value.trim() !== '')?.trim().toLowerCase() ?? null,
           inReplyTo: c.resolver ? null : null,
           updatedAt,
           versionKey: itemVersionKey({ updatedAt, body }),

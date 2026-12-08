@@ -8,6 +8,35 @@ test('on Windows the helper runs inside the agent shell, and a nested powershell
   assert.match(MEETING_HELPER_NOTE, /running scripts is disabled.*powershell\.exe -NoProfile -ExecutionPolicy Bypass -File/)
 })
 
+test('a secret file whose path Git had to quote is still withheld, under its real name', () => {
+  // Git C-quotes a path holding `"`, `\`, a control character or (with core.quotepath) non-ASCII, even with spaces in it.
+  const section = (header: string[], body = '+SECRET=hunter2-very-secret') => [...header, '@@ -0,0 +1 @@', body].join('\n')
+  const patch = [
+    section(['diff --git "a/deploy \\"prod\\"/.env" "b/deploy \\"prod\\"/.env"', '--- /dev/null', '+++ "b/deploy \\"prod\\"/.env"']),
+    // Mode-only change: no ---/+++ lines, so only the diff --git line names it, with a space inside the quotes.
+    ['diff --git "a/my \\"x\\"/.env" "b/my \\"x\\"/.env"', 'old mode 100644', 'new mode 100755'].join('\n'),
+    ['diff --git "a/keys/\\"ci\\"/id_rsa" "b/keys/\\"ci\\"/id_rsa"', 'Binary files "a/keys/\\"ci\\"/id_rsa" and "b/keys/\\"ci\\"/id_rsa" differ'].join('\n'),
+    section(['diff --git "a/tls\\\\server.pem" "b/tls\\\\server.pem"', '--- /dev/null', '+++ "b/tls\\\\server.pem"']),
+    // Octal escapes are UTF-8 bytes: "café" here.
+    section(['diff --git "a/caf\\303\\251/.env" "b/caf\\303\\251/.env"', '--- /dev/null', '+++ "b/caf\\303\\251/.env"']),
+    // A new line in the name must not end the note's comment line.
+    section(['diff --git "a/odd\\nname/.env" "b/odd\\nname/.env"', '--- /dev/null', '+++ "b/odd\\nname/.env"']),
+    section(['diff --git "a/docs/\\"quoted\\" notes.md" "b/docs/\\"quoted\\" notes.md"', '--- /dev/null', '+++ "b/docs/\\"quoted\\" notes.md"'], '+just docs'),
+    '',
+  ].join('\n')
+  const shared = shareablePatch(patch)
+  assert.doesNotMatch(shared, /hunter2/)
+  assert.match(shared, /^# Changes to deploy "prod"\/\.env withheld/m)
+  assert.match(shared, /^# Changes to my "x"\/\.env withheld/m)
+  assert.match(shared, /^# Changes to keys\/"ci"\/id_rsa withheld/m)
+  assert.match(shared, /^# Changes to tls\\server\.pem withheld/m)
+  assert.match(shared, /^# Changes to café\/\.env withheld/m)
+  assert.match(shared, /^# Changes to odd\\nname\/\.env withheld: /m, 'the control character is shown, not acted on')
+  assert.match(shared, /\+just docs/, 'a quoted path that is not a secret is kept')
+  assert.match(shared, /# 6 files that look like they hold secrets are named below/)
+  assert.equal(shared.match(/^# Changes to /gm)?.length, 6, 'one note per section')
+})
+
 test('the shared patch withholds files that hold secrets and masks credential-looking values elsewhere', () => {
   const patch = [
     'diff --git a/login.cfg b/login.cfg',

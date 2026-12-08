@@ -68,6 +68,9 @@ test('key chords come from a fixed list without Win-key, system or the app’s o
   for (const allowed of ['tab', 'shift+tab', 'ctrl+tab', 'escape', 'shift+escape', 'alt+f4', 'alt+enter']) assert.doesNotThrow(() => parseDesktopChord(allowed, reserved), allowed)
   assert.throws(() => parseDesktopChord('ctrl+nope', reserved), /Unknown key/)
   assert.throws(() => parseDesktopChord('hyper+a', reserved), /Unknown modifier/)
+  // Names an object inherits are not keys or modifiers (the parser lowercases, so these are the reachable ones).
+  for (const key of ['constructor', '__proto__', 'hasownproperty', 'valueof']) assert.throws(() => parseDesktopChord(key, reserved), /Unknown key/, key)
+  for (const chord of ['constructor+a', '__proto__+a', 'ctrl+constructor+a']) assert.throws(() => parseDesktopChord(chord, reserved), /Unknown modifier/, chord)
   assert.equal(acceleratorChord('CommandOrControl+Alt+H'), 'ctrl+alt+h')
 })
 

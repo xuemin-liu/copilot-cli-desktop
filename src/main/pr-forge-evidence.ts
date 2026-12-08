@@ -230,16 +230,24 @@ async function readHostBoundGitCredentials(
     const eq = line.indexOf('=')
     if (eq > 0) fields.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim())
   }
-  const username = fields.get('username') ?? ''
-  const password = fields.get('password') ?? ''
+  return gitCredentialHeaders(endpoint.forge, fields.get('username') ?? '', fields.get('password') ?? '')
+}
+
+/** The headers for a host's Git credential (`git credential fill`) on its forge's REST API. */
+export function gitCredentialHeaders(forge: string, username: string, password: string): Record<string, string> {
   if (!password) return {}
-  if (endpoint.forge === 'gitee') return { authorization: `Bearer ${password}` }
-  if (endpoint.forge === 'gitlab' && (!username || username === 'oauth2')) {
-    return { 'private-token': password }
-  }
+  // GitLab's REST API takes no Basic auth. Its Git credential is a personal or OAuth token (username `oauth2`) or a job
+  // token: Bearer carries all of them, where `PRIVATE-TOKEN` would refuse an OAuth one.
+  if (forge === 'gitee' || forge === 'gitlab') return { authorization: `Bearer ${password}` }
   return username
     ? { authorization: `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}` }
     : { authorization: `token ${password}` }
+}
+
+/** The first of these that is a non-empty string, lower-cased: Gitea sends "" for a commit it does not know. */
+export function giteaInlineCommitId(...candidates: unknown[]): string | null {
+  for (const candidate of candidates) if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim().toLowerCase()
+  return null
 }
 
 function matchesConfiguredEnvOrigin(
@@ -916,11 +924,9 @@ export async function fetchForgePullEvidence(options: {
               user: cUser.login ?? '',
               userId: cUser.id ?? null,
               body: typeof cRec.body === 'string' ? cRec.body : '',
-              commitId: typeof cRec.original_commit_id === 'string'
-                ? cRec.original_commit_id.toLowerCase()
-                : typeof cRec.commit_id === 'string'
-                  ? cRec.commit_id.toLowerCase()
-                  : reviewCommitId,
+              // Gitea fills `original_commit_id` from a field its review comments never set (so it is ""), and the
+              // comment's own `commit_id` can be the commit that last touched the line: the review's revision comes first.
+              commitId: giteaInlineCommitId(cRec.original_commit_id, reviewCommitId, cRec.commit_id),
               createdAtMs: parseTimestampMs(cRec.updated_at ?? cRec.created_at),
             })
           }

@@ -158,6 +158,9 @@ export function App(): JSX.Element {
   }, [chatOwnerId])
   const anyModalOpenRef = useRef(false)
   anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null
+  /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
+   * as it opens, before the render that updates `anyModalOpenRef`. */
+  const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
   const previousDockOpen = useRef(dockOpen)
   useLayoutEffect(() => {
     const closing = previousDockOpen.current && !dockOpen
@@ -550,7 +553,7 @@ export function App(): JSX.Element {
   }, [closeConfirm, state.tabs])
 
   const sessionShortcut = useCallback((key: 'w' | 't'): void => {
-    if (closeConfirmRef.current !== null) return
+    if (shortcutsBlocked()) return
     if (key === 't') { if (canOpenTab) openNewSession(); return }
     const action = resolveCloseShortcutAction({ activeWorkspaceTabId, effectiveFocusedPeekTabId })
     if (action.kind === 'hide-peek') {
@@ -560,7 +563,7 @@ export function App(): JSX.Element {
     if (action.kind === 'close-tab') window.copilotDesktop.closeTab(action.tabId).catch((error: unknown) => {
       console.error('Failed to close session tab', error)
     })
-  }, [activeWorkspaceTabId, canOpenTab, effectiveFocusedPeekTabId, updatePeekReviewer])
+  }, [activeWorkspaceTabId, canOpenTab, effectiveFocusedPeekTabId, shortcutsBlocked, updatePeekReviewer])
   const closeDetachedShortcut = useCallback((target: unknown): void => {
     if (!state.windowSessionId) return
     if (tabShortcutOwner(target) === 'tools') closeChat()
@@ -574,8 +577,8 @@ export function App(): JSX.Element {
     if (closeConfirmRef.current !== null) return
     if (state.windowSessionId) {
       if (key === 'w') closeDetachedShortcut(document.activeElement)
-    } else if (tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
-  }), [closeDetachedShortcut, sessionShortcut, state.windowSessionId])
+    } else if (!shortcutsBlocked() && tabShortcutOwner(document.activeElement) === 'session') sessionShortcut(key)
+  }), [closeDetachedShortcut, sessionShortcut, shortcutsBlocked, state.windowSessionId])
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -590,7 +593,7 @@ export function App(): JSX.Element {
         return
       }
       const key = event.key.toLowerCase()
-      if (closeConfirmRef.current !== null && (key === 't' || key === 'w')) {
+      if (shortcutsBlocked() && (key === 't' || key === 'w' || event.key === ',')) {
         event.preventDefault()
         event.stopPropagation()
         return
@@ -611,7 +614,7 @@ export function App(): JSX.Element {
     const capture = Boolean(state.windowSessionId)
     window.addEventListener('keydown', handleKeyDown, capture)
     return () => window.removeEventListener('keydown', handleKeyDown, capture)
-  }, [activeWorkspaceTabId, closeDetachedShortcut, effectiveFocusedPeekTabId, sessionShortcut, state.windowSessionId])
+  }, [activeWorkspaceTabId, closeDetachedShortcut, effectiveFocusedPeekTabId, sessionShortcut, shortcutsBlocked, state.windowSessionId])
 
   if (state.windowSessionId) {
     const tab = state.tabs.find(tab => tab.id === state.windowSessionId)

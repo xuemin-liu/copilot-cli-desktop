@@ -12,6 +12,7 @@ import {
   ghPagedItems,
   ghConfigMayKnowHost,
   ghEnterpriseChildEnv,
+  gitCredentialHeaders,
   hashSeatReceiptToken,
   isVerifiedGitea,
   isItemExplicitApproval,
@@ -23,6 +24,8 @@ import {
 import type { GitRunner } from './git-runner.js'
 
 interface PrForgeModule {
+  gitCredentialFor: (forge: string, username: string, password: string) => Record<string, string> | null
+  buildAuthHeaders: (cred: Record<string, string> | null) => Record<string, string>
   evaluateRevisionApprovals: (opts: Record<string, unknown>) => { approvalForHead: boolean }
   forgePaginateArray: (
     endpoint: { forge: string; httpOrigin: string },
@@ -2036,7 +2039,10 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     position: index + 1,
     user: { id: 7, login: 'alice' },
     body: `Non-blocking: ${tag} inline note ${index}`,
-    original_commit_id: HEAD_1,
+    // As Gitea sends them: `original_commit_id` is always "" for review comments, and `commit_id` can name the commit
+    // that last touched the line (BASE_2 here), not the revision the review was made on.
+    original_commit_id: '',
+    commit_id: index % 2 === 0 ? BASE_2 : '',
     created_at: '2026-11-26T00:00:30Z',
     updated_at: '2026-11-26T00:00:30Z',
   }))
@@ -2097,6 +2103,8 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     const snapJson = JSON.parse(snap.stdout)
     assert.equal(snapJson.newInline.length, manyInline.length, 'every inline comment of the review is read')
     assert.equal(snapJson.newInline.at(-1).id, manyInline.at(-1)!.id)
+    assert.deepEqual([...new Set(snapJson.newInline.map((item: { commitId: unknown }) => item.commitId))], [HEAD_1],
+      'each inline comment is dated to the revision its review was made on')
     assert.equal(reviewCommentRequests, 1, 'the per-review comments are read once, not page after page')
     assert.equal(snapJson.approvalForHead, false, 'a dismissed approval does not approve the head')
     assert.equal(snapJson.approvedReview, false)
@@ -2111,6 +2119,8 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     assert.equal(endpoint?.forge, 'gitea')
     const evidence = await fetchForgePullEvidence({ endpoint: endpoint!, userDataDir: dir, projectCwd: dir, runner: null })
     assert.equal(evidence.items.filter((item) => item.kind === 'inline').length, manyInline.length)
+    assert.deepEqual([...new Set(evidence.items.filter((item) => item.kind === 'inline').map((item) => item.commitId))], [HEAD_1],
+      'Desktop dates them to the review too, not to "" or the stale commit')
     assert.equal(reviewCommentRequests, 1, 'Desktop reads the per-review comments once too')
     const dismissed = evidence.items.find((item) => item.kind === 'review' && item.id === 12)!
     assert.equal(dismissed.state, 'DISMISSED')
@@ -2137,6 +2147,24 @@ test('Gitea: a review with 50+ inline comments is read in one request, a dismiss
     await closeServer(giteaServer)
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('a GitLab Git credential is sent as a Bearer token whatever its username, in Desktop and the scripts', async () => {
+  const forge = await import(pathToFileURL(join(TOOLS_DIR, 'pr-forge.mjs')).href) as PrForgeModule
+  // GitLab's REST API takes no Basic auth, and PRIVATE-TOKEN refuses an OAuth token (username oauth2).
+  for (const username of ['alice', '', 'oauth2', 'gitlab-ci-token']) {
+    const expected = { authorization: 'Bearer glpat-secret' }
+    assert.deepEqual(gitCredentialHeaders('gitlab', username, 'glpat-secret'), expected, `Desktop, username "${username}"`)
+    assert.deepEqual(forge.buildAuthHeaders(forge.gitCredentialFor('gitlab', username, 'glpat-secret')), expected, `scripts, username "${username}"`)
+  }
+  // Other forges keep what they had.
+  const basic = `Basic ${Buffer.from('alice:pw').toString('base64')}`
+  assert.deepEqual(gitCredentialHeaders('gitea', 'alice', 'pw'), { authorization: basic })
+  assert.deepEqual(forge.buildAuthHeaders(forge.gitCredentialFor('gitea', 'alice', 'pw')), { authorization: basic })
+  assert.deepEqual(gitCredentialHeaders('gitea', '', 'pw'), { authorization: 'token pw' })
+  assert.deepEqual(gitCredentialHeaders('gitee', 'alice', 'pw'), { authorization: 'Bearer pw' })
+  assert.deepEqual(gitCredentialHeaders('gitlab', 'alice', ''), {})
+  assert.equal(forge.gitCredentialFor('gitlab', 'alice', ''), null)
 })
 
 test('pr-forge.mjs: a GitHub review dismissed after its "Approved at" body approves nothing', async () => {

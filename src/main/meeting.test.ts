@@ -1447,6 +1447,34 @@ test('a meeting that closes while its first round is held is not left gathering'
   assert.deepEqual(h.to('tab-b'), [])
 })
 
+test('a restart while the first round is held opens it for whoever had joined', () => {
+  const h = harness()
+  const { id } = h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.hold(id)
+  h.hub.join(reviewerB, id)
+  assert.deepEqual(h.to('tab-b'), [])
+  // The desktop restarts before the reviewers it was starting are all in: nothing will release the hold now.
+  const restored = harness()
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  assert.equal(restored.hub.isGathering(id), false)
+  assert.equal(restored.hub.views()[0]!.stage, 'reviewing')
+  assert.equal(restored.to('tab-b').at(-1)?.kind, 'post', 'the reviewer who joined is sent round 1')
+  assert.deepEqual([...restored.hub.views()[0]!.waitingFor], ['tab-b'])
+  restored.hub.turnCompleted('tab-b', restored.last('tab-b'), 'fine')
+  assert.equal(restored.to('tab-host').at(-1)?.kind, 'digest')
+})
+
+test('a meeting restored waiting with nobody in it stays waiting', () => {
+  const h = harness()
+  const { id } = h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })
+  h.hub.hold(id)
+  const restored = harness()
+  assert.ok(restored.hub.restore(JSON.parse(h.files.get(at(id, 'meeting.json'))!), '', restoreParty))
+  assert.equal(restored.hub.views()[0]!.stage, 'waiting')
+  restored.hub.join(reviewerB, id)
+  assert.equal(restored.to('tab-b').at(-1)?.kind, 'post')
+})
+
 test('a seat that replaces another mid-round gets nothing until the next round', () => {
   const h = harness()
   h.hub.start(host, { topic: 'plan', post: 'plan', changes: null })

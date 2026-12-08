@@ -354,10 +354,17 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         case 'canvasPainted': {
           if (!(target instanceof HTMLCanvasElement) || !target.width || !target.height) return { passed: false }
           if (target.width * target.height > 4000000) return { passed: false, reason: 'Canvas exceeds the pixel inspection limit.' }
+          // Read through a copy: getContext on the page's own canvas would give it a 2D context before the page asks
+          // for WebGL, and then the page's WebGL request returns null. The copy is in the canvas's own document.
           try {
-            const context = target.getContext('2d')
-            if (!context) return { passed: false, reason: 'For WebGL, assert the application ready state and inspect a test screenshot.' }
-            return { passed: context.getImageData(0, 0, target.width, target.height).data.some(value => value !== 0) }
+            const scratch = target.ownerDocument.createElement('canvas')
+            scratch.width = target.width
+            scratch.height = target.height
+            const context = scratch.getContext('2d', { willReadFrequently: true })
+            if (!context) return { passed: false, reason: 'Canvas pixels are unavailable. Assert the application ready state instead.' }
+            context.drawImage(target, 0, 0)
+            if (context.getImageData(0, 0, scratch.width, scratch.height).data.some(value => value !== 0)) return { passed: true }
+            return { passed: false, reason: 'Nothing is painted on the canvas yet. For WebGL, which may read as empty, assert the application ready state and inspect a test screenshot.' }
           } catch { return { passed: false, reason: 'Canvas pixels are unavailable. Assert the application ready state instead.' } }
         }
       }
