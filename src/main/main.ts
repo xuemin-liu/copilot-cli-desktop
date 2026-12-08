@@ -887,12 +887,14 @@ function requestSessionHistory(): void {
 }
 
 /**
- * Ctrl/Cmd+W and Ctrl/Cmd+T pressed in the main window belong to whatever has focus there: a session, or a tool tab.
+ * The main window routes both tab shortcuts by focus. A detached session routes Close by focus as well.
  * Only the page knows which, so a menu accelerator hands the key to it. Answers false when there is no page to ask.
  */
 function forwardTabShortcut(key: 'w' | 't', triggeredByAccelerator: boolean | undefined): boolean {
-  const window = mainWindow
-  if (!triggeredByAccelerator || !window || window.isDestroyed() || BrowserWindow.getFocusedWindow() !== window) return false
+  if (!triggeredByAccelerator) return false
+  const window = BrowserWindow.getFocusedWindow()
+  if (!window || window.isDestroyed()) return false
+  if (window !== mainWindow && (key !== 'w' || !sessionWindowId(window.webContents))) return false
   window.webContents.send('desktop:tab-shortcut-request', key)
   return true
 }

@@ -918,54 +918,29 @@ button:disabled {
   color: #ff858d;
 }
 
-.input-dialog.session-chat-dialog {
-  width: min(660px, calc(100vw - 32px));
-  height: min(520px, calc(100vh - 36px));
-  min-width: min(330px, calc(100vw - 32px));
-  min-height: min(320px, calc(100vh - 36px));
-  max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 36px);
+.session-chat-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  gap: 8px;
   padding: 12px;
   container-type: size;
-  resize: both;
   color: #f2f5fa;
   overflow: auto;
 }
 
-.session-chat-dialog[open] {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.session-chat-dialog::backdrop {
-  background: rgb(4 6 10 / 72%);
-}
+.session-chat-panel[hidden] { display: none; }
 
 .session-chat-header {
-  display: flex;
-  flex: none;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.session-chat-header > div {
-  min-width: 0;
-}
-
-.session-chat-header > button {
   flex: none;
 }
 
 .session-chat-header h2 {
-  margin: 0 0 3px;
-}
-
-.session-chat-session {
-  display: block;
+  margin: 0;
+  font-size: 14px;
   overflow: hidden;
-  color: #9faabe;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -1028,14 +1003,14 @@ button:disabled {
   list-style: none;
 }
 
-.session-chat-seats, .session-chat-status, .session-chat-dialog .input-dialog-error {
+.session-chat-seats, .session-chat-status, .session-chat-panel .input-dialog-error {
   flex: none;
   max-height: min(100px, 20cqh);
   overflow: auto;
   overflow-wrap: anywhere;
 }
 
-.session-chat-dialog .input-dialog-error {
+.session-chat-panel .input-dialog-error {
   margin: 0;
 }
 
@@ -1051,7 +1026,9 @@ button:disabled {
 }
 
 .session-chat-composer label {
+  display: block;
   margin-bottom: 4px;
+  color: #b8c0cc;
 }
 
 .session-chat-composer textarea {
@@ -1059,7 +1036,7 @@ button:disabled {
   box-sizing: border-box;
   width: 100%;
   min-height: 58px;
-  /* Reserve space for the header, conversation and composer controls in a small dialog. */
+  /* Reserve space for the conversation and composer controls at short dock heights. */
   max-height: max(58px, min(40cqh, 100cqh - 190px));
   resize: vertical;
   padding: 8px 10px;
@@ -1073,6 +1050,11 @@ button:disabled {
 .session-chat-composer .input-dialog-actions {
   flex-wrap: wrap;
   margin-top: 8px;
+}
+
+.session-chat-composer .input-dialog-actions button {
+  min-height: 30px;
+  padding-inline: 9px;
 }
 
 .session-chat-composer .session-chat-stop {
@@ -1440,6 +1422,7 @@ button:disabled {
 .side-chat-badge { min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; color: #91c8bc; font-size: 11px; white-space: nowrap; }
 .session-terminal { flex: 1; position: relative; min-height: 0; }
 .session-window { display: flex; flex-direction: column; height: 100vh; min-width: 0; }
+.detached-session-workspace { height: 100vh; }
 .side-chat-divider { grid-column: 2; grid-row: 1; background: #292d35; cursor: col-resize; touch-action: none; }
 .side-chat-divider:hover, .side-chat-divider:focus-visible { background: #4f88ff; outline: none; }
 .session-operation-error { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; color: #ffb3bb; background: #3a1c28; overflow-wrap: anywhere; }

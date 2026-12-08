@@ -19,6 +19,7 @@ import { canOpenToolWindow } from '../tool-window-state.js'
 import { flushGitDrafts } from '../git-drafts.js'
 import { flushTerminalHandoff } from '../tool-terminal-handoff.js'
 import { errorMessage } from '../errors.js'
+import { SESSION_CHAT_TOOL_ID } from './SessionChatPanel.js'
 
 /** Adding another tool requires an adapter here, not a permanent slot in the layout. */
 export const TOOL_TYPES: readonly { kind: Exclude<ToolTabKind, 'new' | 'file'>; label: string; description: string }[] = [
@@ -32,33 +33,34 @@ interface Props {
   children: ReactNode
   desktop: DesktopState
   tools: ToolsState
+  open: boolean
+  chatTab: { active: boolean; content: ReactNode; select(): void; close(): void } | null
   obscured: boolean
   act(profileId: string, action: ToolsAction): void
   /** A failure that happens before an action is sent (a Git tab's drafts could not be kept). */
   reportError?(message: string): void
 }
 
-export function ToolPanelWorkspace({ children, desktop, tools, obscured, act, reportError }: Props): JSX.Element {
+export function ToolPanelWorkspace({ children, desktop, tools, open, chatTab, obscured, act, reportError }: Props): JSX.Element {
   const project = tools.projects.find(project => project.profileId === desktop.activeProfileId)
   // Do not pass peekTabId here: peeking a temporary reviewer must not resize the right-side panel or force ProjectDock
   // into full-window takeover mode. SessionWorkspace handles narrow widths with its compact switcher.
   const { main, side } = visibleSessionTabs({ tabs: desktop.tabs, activeTabId: desktop.activeTabId }, null, desktop.activeProfileId)
-  // The panel can stay open with nothing docked, after its last tab moves to its own window.
-  const visible = Boolean(project?.visible)
   return <div className="tool-panel-workspace">
-    <ProjectDock open={visible} width={project?.width ?? 420} twoTerminals={Boolean(side)}
+    <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side)}
       onWidthChange={width => { if (project) act(project.profileId, { type: 'width', width }) }}
       panel={({ takeover }) => <>
         {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId} project={entry} desktop={desktop} tools={tools}
-          visibleMain={main} shown={entry.profileId === desktop.activeProfileId && visible} obscured={obscured} takeover={takeover} act={act}
+          chatTab={entry.profileId === desktop.activeProfileId ? chatTab : null}
+          visibleMain={main} shown={entry.profileId === desktop.activeProfileId && open} obscured={obscured} takeover={takeover} act={act}
           {...(reportError ? { reportError } : {})} />)}
       </>}>{children}</ProjectDock>
   </div>
 }
 
-function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscured, takeover, act, reportError }: Omit<Props, 'children'> & { project: ProjectTools; visibleMain: DesktopState['tabs'][number] | null; shown: boolean; takeover: boolean }): JSX.Element {
+function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown, obscured, takeover, act, reportError }: Omit<Props, 'children' | 'open'> & { project: ProjectTools; visibleMain: DesktopState['tabs'][number] | null; shown: boolean; takeover: boolean }): JSX.Element {
   const action = (value: ToolsAction): void => act(project.profileId, value)
-  const selected = project.tabs.find(tab => tab.id === project.activeId)
+  const selected = chatTab?.active ? undefined : project.tabs.find(tab => tab.id === project.activeId)
   const profile = desktop.profiles.find(profile => profile.id === project.profileId)
   const strip = panelTabs(project)
   const sessions = desktop.tabs.filter(tab => tab.workspaceProfileId === project.profileId)
@@ -82,13 +84,23 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
   useEffect(() => {
     terminalProject.store.setState({ activeTabId: project.activeId, broadcastMode: Boolean(project.broadcast) })
   }, [terminalProject, project.activeId, project.broadcast])
+  // A page in its own window leaves the strip, as in Chrome; Return to panel in that window brings it back.
+  const tabs = strip.filter(tab => !tab.detached).map(tab => ({ id: tab.id, label: (project.ownerId && !tab.ownerId ? 'Workspace · ' : '') + (tab.label || tab.title), color: tab.color, terminal: isTerminalKind(tab.kind),
+    isLocal: tab.kind !== 'ssh', config: tab.terminal?.temporary ? tab.terminal : null, sessionId: tab.terminal?.temporary ? null : tab.terminal?.connectionId }))
+  // Put the transient tab last so indexes for real tabs still match the docked strip.
+  if (chatTab) tabs.push({ id: SESSION_CHAT_TOOL_ID, label: 'Chat', color: undefined, terminal: false, isLocal: true, config: null, sessionId: null })
+  const closeTab = (id: string): void => {
+    if (id === SESSION_CHAT_TOOL_ID) chatTab?.close()
+    else action({ type: 'close', id })
+  }
   const tabState = {
-    // A page in its own window leaves the strip, as in Chrome; Return to panel in that window brings it back.
-    tabs: strip.filter(tab => !tab.detached).map(tab => ({ id: tab.id, label: (project.ownerId && !tab.ownerId ? 'Workspace · ' : '') + (tab.label || tab.title), color: tab.color, terminal: isTerminalKind(tab.kind),
-      isLocal: tab.kind !== 'ssh', config: tab.terminal?.temporary ? tab.terminal : null, sessionId: tab.terminal?.temporary ? null : tab.terminal?.connectionId })),
-    activeTabId: project.activeId, broadcastMode: Boolean(project.broadcast),
-    setActiveTab: (id: string) => action({ type: 'select', id }), closeTab: (id: string) => action({ type: 'close', id }),
-    updateTab: (id: string, patch: {label?: string; color?: string | null}) => action({ type: 'metadata', id, ...patch }),
+    tabs, activeTabId: chatTab?.active ? SESSION_CHAT_TOOL_ID : project.activeId, broadcastMode: Boolean(project.broadcast),
+    setActiveTab: (id: string) => {
+      if (id === SESSION_CHAT_TOOL_ID) chatTab?.select()
+      else action({ type: 'select', id })
+    },
+    closeTab,
+    updateTab: (id: string, patch: {label?: string; color?: string | null}) => { if (id !== SESSION_CHAT_TOOL_ID) action({ type: 'metadata', id, ...patch }) },
     reorderTabs: (from: number, to: number) => { const move = dockedReorder(strip, from, to); if (move) action({ type: 'reorder', ...move }) },
     toggleBroadcast: () => action({ type: 'broadcast', enabled: !project.broadcast }),
   }
@@ -106,7 +118,7 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
   }, [])
   const toolShortcut = (key: string): void => {
     if (key === 't') action({ type: 'add', kind: 'new' })
-    else if (project.activeId) action({ type: 'close', id: project.activeId })
+    else if (tabState.activeTabId) closeTab(tabState.activeTabId)
   }
   const root = useRef<HTMLElement>(null)
   const shortcut = useRef(toolShortcut)
@@ -125,9 +137,20 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
     }
   }}>
     <div className="myterminal-embedded workspace-tabbar-host"
+      onContextMenuCapture={event => {
+        if (event.target instanceof Element && event.target.closest('.tool-tab')?.querySelector(`[data-tab-id="${SESSION_CHAT_TOOL_ID}"]`)) {
+          event.preventDefault()
+          event.stopPropagation()
+        }
+      }}
       onDragStartCapture={event => {
         const source = event.target instanceof Element ? event.target.closest('.tool-tab') : null
         const id = source?.querySelector<HTMLElement>('[data-tab-id]')?.dataset.tabId
+        if (id === SESSION_CHAT_TOOL_ID) {
+          event.preventDefault()
+          event.stopPropagation()
+          return
+        }
         draggedTool.current = strip.find(tab => tab.id === id && !tab.detached && canOpenToolWindow(tab.kind)) ?? null
       }}
       onDropCapture={() => { draggedTool.current = null }}
@@ -146,7 +169,7 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
           <button type="button" aria-label="New tab" title="New tab" onClick={() => action({ type: 'add', kind: 'new' })}>+</button>
           <button type="button" aria-label="Hide tabs" title={takeover ? 'Hide tabs and return to CLI' : 'Hide tabs'} onClick={() => action({ type: 'visible', visible: false })}>▥</button></> }} />
     </div>
-    {!selected && <div className="tool-empty-panel" role="status">
+    {!selected && !chatTab?.active && <div className="tool-empty-panel" role="status">
       <p>No tabs</p>
       <button type="button" onClick={() => action({ type: 'add', kind: 'new' })}>New tab</button>
     </div>}
@@ -156,7 +179,7 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
     {selected?.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
     {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <BrowserPanel tabId={tab.resource!} sessionTitle={tab.title} independent promptTargetId={prompt?.id ?? null}
-        active={shown && selected?.id === tab.id} obscured={obscured || tabMenuOpen} dock={{
+        active={shown && project.visible && selected?.id === tab.id} obscured={obscured || tabMenuOpen} dock={{
           openInWindow: () => action({ type: 'pop-out', id: tab.id }),
           settings: <details className="browser-settings"><summary>Browser settings</summary>
             <p>{tab.ownerId ? 'This browser tab belongs to its session.' : 'The active session can use this workspace tab.'}</p>
@@ -183,6 +206,7 @@ function ProjectToolsHost({ project, desktop, tools, visibleMain, shown, obscure
     {project.tabs.filter(tab => isTerminalKind(tab.kind) && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-terminal-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <ToolTerminalPanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} promptTargetId={prompt?.id ?? null} />
     </div>)}
+    {chatTab?.content}
   </aside>
 }
 
