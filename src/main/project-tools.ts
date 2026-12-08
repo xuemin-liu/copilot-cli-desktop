@@ -1273,8 +1273,8 @@ export class ProjectToolService {
         // A write can start meanwhile: check again right before the windows close.
         refuseWhileWriting()
       }
-      // Nothing can refuse the release from here on.
-      await dropRecordings()
+      // Nothing can refuse the release from here on. The kept windows close in this same turn as the last Git check, so
+      // no write can start between them; the recordings, which await the browser, go last.
       for (const tab of [...project.tabs].filter(tab => tab.ownerId === owner)) {
         // The session's tab windows close with it; a kept tab is docked again for when the session comes back.
         if (this.detachedTool(tab)) { this.options.windows?.close(tab.id); delete tab.detached }
@@ -1298,6 +1298,7 @@ export class ProjectToolService {
           project.broadcast = false
         }
       }
+      await dropRecordings()
       return finish
     } catch (error) {
       finish(); throw error

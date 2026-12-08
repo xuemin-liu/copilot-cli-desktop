@@ -80,6 +80,8 @@ if (!process.versions.electron) {
         <select id="exp" autocomplete="cc-exp-month" style="position:absolute;left:500px;top:200px"><option>01</option><option>02</option><option>03</option></select>
         <select id="view" aria-label="Layout" style="position:absolute;left:600px;top:200px"><option>1x1</option><option>2x2</option></select>
         <input id="when" type="date" aria-label="Study date" style="position:absolute;left:500px;top:240px">
+        <input id="share" type="checkbox" data-private aria-label="Share record" style="position:absolute;left:700px;top:240px">
+        <input id="grid" type="checkbox" aria-label="Show grid" style="position:absolute;left:740px;top:240px">
         <iframe id="same" src="/frame" style="left:20px"></iframe>
         <iframe id="cross" src="http://localhost:${port}/frame" style="left:260px"></iframe>`)
     })
@@ -176,6 +178,10 @@ if (!process.versions.electron) {
       // A date field is a value change, not typing.
       await contents.executeJavaScript("document.getElementById('when').focus()", true); await type(contents, '01022024'); await delay(300)
 
+      // A protected checkbox records the click, not whether it is now checked; an ordinary one keeps its state.
+      await click(contents, await center(contents, '#share'))
+      await click(contents, await center(contents, '#grid'))
+
       // Paused input is not recorded.
       await browser.pauseRecording('s1')
       assert.equal(browser.activeRecording.log.status, 'paused')
@@ -243,6 +249,9 @@ if (!process.versions.electron) {
       assert.ok(selects.some(action => action.target.sensitive && !('selectedIndex' in action)), `protected select records no choice: ${lines.join('\n')}`)
       assert.ok(selects.some(action => action.target.label === 'Layout' && action.selectedIndex === 1), 'an ordinary select keeps its choice')
       assert.ok(!actions.some(action => ['type', 'keys'].includes(action.type) && action.target?.label === 'Study date'), 'a date field is not typing')
+      const share = actions.find(action => action.type === 'click' && action.target?.tag === 'input' && action.target.sensitive && action.target.role === 'checkbox')
+      assert.ok(share && !('checked' in share.target), 'a protected checkbox records no checked state')
+      assert.ok(actions.some(action => action.type === 'click' && action.target?.label === 'Show grid' && action.target.checked === true), 'an ordinary checkbox keeps its state')
       const search = actions.find(action => (action.type === 'type' || action.type === 'keys') && action.target?.label === 'Search')
       assert.ok(search && search.chars === 11 && search.text === undefined, 'typing is a character count')
       assert.ok(actions.some(action => action.type === 'key' && action.code === 'Enter'))

@@ -471,10 +471,21 @@ if (!process.versions.electron) {
     options.gitBusy = () => writing
     await assert.rejects(tools.releaseSession('restored-s2', true), /Git operation/)
     assert.equal(unloadBrowser.activeRecording?.owner, '22222222-2222-4222-8222-222222222222', 'a refused Unload keeps the running recording')
+    // A committed Unload closes the kept Git window in the same turn as its last Git check; the recording, which awaits
+    // the browser, ends after that and is kept for review.
+    writing = false
+    const order = []
+    options.windows = { flush: async () => {}, close: () => { order.push('close window') }, focus: () => false, window: () => null }
+    const discard = unloadBrowser.discardRecording.bind(unloadBrowser)
+    unloadBrowser.discardRecording = async owner => { order.push('end recording'); return discard(owner) }
+    const unloaded = await tools.releaseSession('restored-s2', true)
+    assert.equal(typeof unloaded, 'function')
+    unloaded()
+    assert.deepEqual(order, ['close window', 'end recording'])
+    assert.equal(unloadBrowser.activeRecording, null)
+    assert.equal(tools.recordingState(workspaceTab.resource).review?.status, 'stopped', 'an unloaded session keeps its recording for review')
+    delete unloadBrowser.discardRecording
     delete options.windows; delete options.gitBusy
-    const p1Tabs = tools.projects.get('p1').tabs
-    p1Tabs.splice(p1Tabs.indexOf(keptGitTab), 1)
-    await tools.stopRecording(workspaceTab.resource)
     await tools.dispose()
     const savedManifest = JSON.parse(await readFile(join(options.userData, 'workspace-tool-tabs-v2.json'), 'utf8'))
     const savedP1 = savedManifest.projects.find(project => project.profileId === 'p1')

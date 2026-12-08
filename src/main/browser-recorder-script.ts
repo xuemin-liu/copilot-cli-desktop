@@ -291,7 +291,9 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     if (element.tagName === 'CANVAS') target.canvas = true
     if (editable(element)) target.editable = true
     if (sensitive) target.sensitive = true
-    if (element.tagName === 'INPUT' && ['checkbox', 'radio'].includes((element as HTMLInputElement).type)) target.checked = (element as HTMLInputElement).checked
+    // A protected control's checked state is its value: never recorded.
+    if (sensitive) { /* nothing */ }
+    else if (element.tagName === 'INPUT' && ['checkbox', 'radio'].includes((element as HTMLInputElement).type)) target.checked = (element as HTMLInputElement).checked
     else if (element.getAttribute('aria-checked') === 'true' || element.getAttribute('aria-checked') === 'false') target.checked = element.getAttribute('aria-checked') === 'true'
     return { element, target }
   }
