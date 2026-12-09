@@ -9,6 +9,7 @@ import {
   AntigravitySessionDiscovery,
   CodexSessionDiscovery,
   agentCliHelp,
+  antigravityConversationInFolder,
   antigravityDataRoot,
   antigravitySessionStored,
   buildAgentCliArgs,
@@ -484,6 +485,25 @@ test('CodexSessionDiscovery takes the new session in the tab folder and nothing 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('a final Codex rollout check claims a newly written conversation only once', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-cli-codex-'))
+  try {
+    const now = Date.now()
+    const folder = dayFolder(root, now)
+    const cwd = join(root, 'project')
+    await mkdir(folder, { recursive: true })
+    const claimed: string[] = []
+    const discovery = new CodexSessionDiscovery({ root, cwd, now: () => now, claim: id => { claimed.push(id); return true } })
+    await discovery.ready()
+    assert.equal(await discovery.check(), null)
+    await writeFile(join(folder, `rollout-2026-01-01T00-00-02-${ID}.jsonl`), rollout(ID, cwd))
+    discovery.cancel()
+    assert.equal(await discovery.find(), null)
+    assert.deepEqual(await Promise.all([discovery.check(), discovery.check()]), [ID, ID])
+    assert.deepEqual(claimed, [ID])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('CodexSessionDiscovery never takes a fork the desktop is making for a side chat, in either order', async () => {
   const SIDE_SOURCE = '33333333-3333-4333-8333-333333333333'
   for (const forkFirst of [true, false]) {
@@ -672,6 +692,25 @@ test('antigravitySessionStored checks stored conversation files and summaries sa
     assert.equal(await antigravitySessionStored(OTHER_ID, env), false)
     writeAntigravitySummary(root, { id: OTHER_ID, workspaces: [join(gemini, 'project')] })
     assert.equal(await antigravitySessionStored(OTHER_ID, env), true)
+  } finally { await rm(gemini, { recursive: true, force: true }) }
+})
+
+test('Antigravity exact resume needs a top-level payload in the recorded workspace', async () => {
+  const gemini = await mkdtemp(join(tmpdir(), 'agent-cli-agy-resume-'))
+  try {
+    const env = { ANTIGRAVITY_GEMINI_DIR: gemini }
+    const root = antigravityDataRoot(env)
+    const cwd = join(gemini, 'project')
+    await mkdir(cwd)
+    const conversations = join(root, 'conversations')
+    await mkdir(conversations, { recursive: true })
+    writeAntigravitySummary(root, { id: ID, workspaces: [cwd] })
+    assert.equal(await antigravityConversationInFolder(ID, cwd, env), false)
+    await writeFile(join(conversations, `${ID}.pb`), 'conversation payload')
+    assert.equal(await antigravityConversationInFolder(ID, cwd, env), true)
+    assert.equal(await antigravityConversationInFolder(ID, gemini, env), false)
+    writeAntigravitySummary(root, { id: ID, workspaces: [cwd], parentId: OTHER_ID, nestingDepth: 1 })
+    assert.equal(await antigravityConversationInFolder(ID, cwd, env), false)
   } finally { await rm(gemini, { recursive: true, force: true }) }
 })
 

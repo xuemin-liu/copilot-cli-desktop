@@ -69,6 +69,21 @@ test('two launches at once each adopt their own session, whichever log appears f
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('a final check can claim a worktree session before the next polling interval', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'store-discovery-'))
+  try {
+    const since = Date.now()
+    const discovery = new SessionStoreDiscovery({ root, since, launchCwd: join(root, 'project'), worktreeName: 'desktop-final-abc123' })
+    await discovery.ready()
+    assert.equal(await discovery.check(), null)
+    const id = '44444444-4444-4444-8444-444444444444'
+    await session(root, id, start(since + 1, join(root, 'project.worktrees', 'desktop-final-abc123')))
+    discovery.cancel()
+    assert.equal(await discovery.find(), null)
+    assert.deepEqual(await Promise.all([discovery.check(), discovery.check()]), [id, id])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('ready() completes the pre-spawn snapshot, so a directory created right after it is new', async () => {
   const root = await mkdtemp(join(tmpdir(), 'store-discovery-'))
   try {

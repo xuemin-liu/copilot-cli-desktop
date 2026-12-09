@@ -133,12 +133,9 @@ export class SessionStoreDiscovery {
 
   private async scanOnce(): Promise<string | null> {
     const known = await this.baseline
-    if (this.cancelled) return null
-    if (this.foundId !== null) return this.foundId
     for (const id of await this.list(this.options.root)) {
       if (known.has(id)) continue
       const start = await readSessionStart(join(this.options.root, id, 'events.jsonl'))
-      if (this.cancelled) return null
       if (!start) continue
       known.add(id)
       if (start.startTime < this.options.since - this.slackMs) continue
@@ -151,6 +148,7 @@ export class SessionStoreDiscovery {
   }
 
   check(): Promise<string | null> {
+    if (this.foundId !== null) return Promise.resolve(this.foundId)
     if (this.inFlight) return this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
@@ -163,6 +161,7 @@ export class SessionStoreDiscovery {
     const deadline = begun + this.timeoutMs
     while (!this.cancelled && this.now() < deadline) {
       const id = await this.check()
+      if (this.cancelled) return null
       if (id) return id
       await this.sleep(this.now() - begun >= this.slowAfterMs ? this.slowPollMs : this.pollMs)
     }

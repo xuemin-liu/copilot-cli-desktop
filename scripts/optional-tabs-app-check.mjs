@@ -48,7 +48,11 @@ if (!process.versions.electron) {
     await import('../dist/src/main/main.js')
     await app.whenReady()
     let win
-    for (let index = 0; index < 150 && !win; index++) { win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html')); if (!win) await delay(100) }
+    const startupDeadline = Date.now() + 45_000
+    while (!win && Date.now() < startupDeadline) {
+      win = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().endsWith('index.html'))
+      if (!win) await delay(100)
+    }
     assert.ok(win)
     win.setContentSize(1500, 900)
     const ui = code => win.webContents.executeJavaScript(code).catch(error => { throw new Error(`${error}\n${code}`) })
@@ -79,7 +83,7 @@ if (!process.versions.electron) {
       await until(`document.querySelector('${openRow} .desktop-session-summary')?.textContent === 'Revisit desktop fixtures'`, 'saved summary')
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(active.id)})`)
       await until('document.querySelector(".empty-state > .session-tools-toggle")', 'dock toggle works with no open sessions')
-      if (!await ui('Boolean(document.querySelector(".desktop-sessions-panel"))')) await click('.empty-state > .session-tools-toggle')
+      if (!await ui('Boolean(document.querySelector(".desktop-sessions-panel:not([hidden])"))')) await click('.empty-state > .session-tools-toggle')
       await until(`document.querySelector('.desktop-sessions-results li .desktop-session-summary')?.textContent === 'Revisit desktop fixtures' && [...document.querySelectorAll('.desktop-session-details')].every(detail => !detail.innerText.includes('Open'))`, 'closed session keeps the summary')
       await type('[aria-label="Search sessions"]', 'desktop fixtures')
       await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'search by summary')

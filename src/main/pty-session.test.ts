@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import { EventEmitter, once } from 'node:events'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import test from 'node:test'
+import { CodexSessionDiscovery } from './agent-cli.js'
 import { PtySession } from './pty-session.js'
 import { SessionPermissionMonitor } from './session-permission-monitor.js'
 import { MeetingTurnReader } from './meeting-turns.js'
 import { SessionBindingReader } from './session-binding.js'
+import { SessionStoreDiscovery } from './session-store-discovery.js'
 import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
 import { spawnChildProcessPty } from './child-process-pty-backend.js'
 import { tmpdir } from 'node:os'
@@ -672,6 +675,51 @@ test('a session without an id adopts the new store directory, announces it, and 
     assert.deepEqual(session.monitorDiagnostic, { sessionId: id, logPath: join(root, id, 'events.jsonl'), replayHistory: false })
     await session.stop()
   } finally { await rm(home, { recursive: true, force: true }) }
+})
+
+test('PTY stop captures a Codex or Copilot worktree ID written between polls', async t => {
+  for (const cli of ['codex', 'copilot'] as const) await t.test(cli, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'pty-final-store-check-'))
+    const id = '12345678-1234-4321-8765-123456789abc'
+    const cwd = join(root, 'project')
+    const worktreeName = 'desktop-tests-abc123'
+    const now = new Date()
+    let polling!: () => void
+    let resume!: () => void
+    const polled = new Promise<void>(resolve => { polling = resolve })
+    const wait = new Promise<void>(resolve => { resume = resolve })
+    const sleep = () => { polling(); return wait }
+    const discovery = cli === 'codex'
+      ? new CodexSessionDiscovery({ root, cwd, now: () => now.getTime(), claim: () => true, sleep })
+      : new SessionStoreDiscovery({ root, since: now.getTime(), launchCwd: cwd, worktreeName, sleep })
+    const pty = new FakePty()
+    pty.pid = 0
+    const session = new PtySession({ file: cli, args: [], cwd, spawnPty: fakeSpawnPty(pty),
+      sessionIdDiscovery: discovery, forceKillTimeoutMs: 50 })
+    try {
+      await session.start()
+      await polled
+      if (cli === 'codex') {
+        const folder = join(root, String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'),
+          String(now.getDate()).padStart(2, '0'))
+        await mkdir(folder, { recursive: true })
+        await writeFile(join(folder, `rollout-2026-01-01T00-00-00-${id}.jsonl`),
+          JSON.stringify({ type: 'session_meta', payload: { id, cwd } }) + '\n')
+      } else {
+        await mkdir(join(root, id))
+        await writeFile(join(root, id, 'events.jsonl'), JSON.stringify({
+          type: 'session.start', data: { sessionId: id, startTime: now.toISOString(), context: { cwd: join(root, worktreeName) } },
+        }) + '\n')
+      }
+      assert.equal(session.lastSessionId, null)
+      await session.stop()
+      assert.equal(session.lastSessionId, id)
+    } finally {
+      resume()
+      await session.stop()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
 
 test('store discovery is cancelled by stop and never overrides an id learned another way', async () => {

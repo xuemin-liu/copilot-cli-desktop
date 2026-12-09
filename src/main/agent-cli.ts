@@ -590,12 +590,9 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 
   private async scanOnce(): Promise<string | null> {
     await this.snapshot
-    if (this.cancelled) return null
-    if (this.foundId !== null) return this.foundId
     for (const file of await rolloutFiles(this.options.root, this.now())) {
       if (this.before.has(file) || this.rejected.has(file)) continue
       const meta = await rolloutMeta(file)
-      if (this.cancelled) return null
       if (meta === undefined) continue
       const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
       // A pending side chat gets its own fork before this tab can claim a rollout created by a manual fork.
@@ -608,6 +605,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
   }
 
   check(): Promise<string | null> {
+    if (this.foundId !== null) return Promise.resolve(this.foundId)
     if (this.inFlight) return this.inFlight
     const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
     this.inFlight = scan
@@ -622,7 +620,7 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
       await sleep(slow ? this.options.slowPollMs ?? 10_000 : this.options.pollMs ?? 2_000)
       if (this.cancelled) break
       const id = await this.check()
-      if (id) return id
+      if (id) return this.cancelled ? null : id
     }
     return null
   }

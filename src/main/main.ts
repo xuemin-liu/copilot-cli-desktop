@@ -218,7 +218,7 @@ import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
 import {
   catalogNativeKey, isCatalogTab, normalizeCatalogId, normalizeSessionSummary, pageDesktopSessions,
   readDesktopSessionArchive, readDesktopSessionQuery, recordDesktopSessionClose,
-  type ClosedDesktopSession, type DesktopSessionRow, type DesktopSessionsPage,
+  type ClosedDesktopSession, type DesktopSessionArchive, type DesktopSessionRow, type DesktopSessionsPage,
 } from './desktop-session-catalog.js'
 import { readRestoredTabs } from './desktop-config.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
@@ -9363,7 +9363,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       tabsState = closeTab(tabsState, tabId)
       if (catalogClose) {
         try {
-          const archive = desktopSessionArchive()
+          const archive = editDesktopSessionArchive()
           recordDesktopSessionClose(archive, catalogClose)
           desktopConfig.sessionArchive = archive
         } catch (error) { void writeAppLog(`Could not record the closed session: ${String(error)}`).catch(() => {}) }
@@ -10257,8 +10257,19 @@ function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
   return tab.catalogId ??= randomUUID()
 }
 
-function desktopSessionArchive() {
-  return readDesktopSessionArchive(desktopConfig.sessionArchive, readRestoredTabs)
+let cachedSessionArchive: { source: unknown; archive: DesktopSessionArchive } | null = null
+
+function desktopSessionArchive(): DesktopSessionArchive {
+  const source = desktopConfig.sessionArchive
+  if (cachedSessionArchive && cachedSessionArchive.source === source) return cachedSessionArchive.archive
+  const archive = readDesktopSessionArchive(source, readRestoredTabs)
+  cachedSessionArchive = { source, archive }
+  return archive
+}
+
+function editDesktopSessionArchive(): DesktopSessionArchive {
+  const archive = desktopSessionArchive()
+  return { ...archive, summaries: { ...archive.summaries } }
 }
 
 function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, processCwd?: string | null): ClosedDesktopSession | null {
@@ -10266,7 +10277,9 @@ function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, 
   const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
   if (!profile) return null
   const worktree = [tab.launchWorktreePath, tab.worktree?.path].find(path => path && isAbsolute(path))
-  const knownCwd = [worktree, tab.sessionCwd, processCwd].find(path => path && isAbsolute(path))
+  const reportedCwd = [processCwd, tab.sessionCwd].find(path =>
+    path && isAbsolute(path) && (!worktree || isSameOrInside(path, worktree)))
+  const knownCwd = reportedCwd ?? worktree
   const cwd = tab.launchWorktree && (!knownCwd || samePath(knownCwd, profile.path)) ? null : knownCwd ?? profile.path
   const savedWorktree = worktree ?? (tab.launchWorktree ? cwd : null)
   return {
@@ -10352,7 +10365,7 @@ async function saveDesktopSessionSummary(id: string, input: unknown): Promise<vo
   let updated: ReturnType<typeof desktopSessionArchive> | undefined
   await persistConfig(() => {
     if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
-    const archive = desktopSessionArchive()
+    const archive = editDesktopSessionArchive()
     if (!openCatalogSessions().some(row => row.id === id) && !archive.closed.some(row => row.id === id)) {
       throw new Error('That session is no longer in the list.')
     }

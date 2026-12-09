@@ -23,7 +23,7 @@ import type { CliQuotasState } from './cli-quota-types.js'
 import type { AgentCliResolution } from './agent-cli.js'
 import type { CodexUpdateState } from './codex-npm-update.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
-import type { DesktopSessionsPage } from './desktop-session-catalog.js'
+import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-session-catalog.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -78,6 +78,7 @@ interface Harness {
   chooseFolder(path: string): void
   /** The projects whose tools were cleaned up, as they happen. */
   watchProjectRemovals(): string[]
+  refuseNextBrowserClose(): void
   /** How many times the browser state of a tool tab is copied from here on. */
   countBrowserSnapshots(resource: string): { count: number }
   /** What the next capability recheck finds, in place of asking a real CLI. Returns how many rechecks ran. */
@@ -252,8 +253,9 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       './browser-debug.js': `
         export let lastBounds;
         export const browserConfigs = [];
-        let disposeWork, disposeStarted;
+        let disposeWork, disposeStarted, refuseClose = false;
         export function blockBrowserDispose(work, started) { disposeWork = work; disposeStarted = started; }
+        export function refuseNextBrowserClose() { refuseClose = true; }
         export class BrowserDebug {
           constructor(owner, settings, options) { this.options=options; browserConfigs.push({ settings, options }); }
           pages = [{id:12,title:"Browser",url:""}];
@@ -263,7 +265,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           hasPage(id){return this.pages.some(p=>p.id===id);}
           selectUiPage(id){this.snapshot.activePageId=id;}
           createPage(){const id=this.pages.length+12;this.pages.push({id,title:"Browser",url:""});return id;}
-          async closePage(id){this.pages=this.pages.filter(p=>p.id!==id);this.options.changed?.();return true;}
+          async closePage(id){if (refuseClose) { refuseClose = false; return false; } this.pages=this.pages.filter(p=>p.id!==id);this.options.changed?.();return true;}
           snapshot = { activePageId:12, url: '', console: [], network: [] };
           async open() { return this.snapshot; }
           async navigate(url) { this.snapshot.url = url; return this.snapshot; }
@@ -480,7 +482,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import { holdCodexUpdate } from './codex-npm-update.js';
         import { sessionFolders } from './agent-cli.js';
         import { codexSideChatFixture } from './codex-side-chat.js';
-        import { lastBounds, blockBrowserDispose, browserConfigs } from './browser-debug.js';
+        import { lastBounds, blockBrowserDispose, browserConfigs, refuseNextBrowserClose } from './browser-debug.js';
         import { blockWorktreeLookups } from './git-discovery.js';
         import { holdMeetingWrite } from './meeting-session.js';
         import { setTestGithubApi } from './workflow-github.js';
@@ -522,6 +524,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             try { await saveSettingsAtStartup(true); await Promise.resolve(); } finally { persistConfig = save; writeAppLog = log; } return logged; },
           chooseFolder(path) { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }); },
           watchProjectRemovals() { const service = projectTools(), original = service.removeProject.bind(service), seen = []; service.removeProject = async (id) => { seen.push(id); return original(id); }; return seen; },
+          refuseNextBrowserClose,
           countBrowserSnapshots(resource) { const browser = projectTools().resource(resource).browser, state = browser.snapshot, calls = { count: 0 }; Object.defineProperty(browser, 'snapshot', { configurable: true, get() { calls.count++; return state; } }); return calls; },
           recheckFinds(capabilities) { const calls = { count: 0 }; recheckCopilotCapabilities = async () => { calls.count++; copilotCapabilities = capabilities; }; return calls; },
           activityChanged(tabId) { managedTabs.get(tabId).session.emit('activity-detail', null); },
@@ -3969,6 +3972,11 @@ test('Desktop session catalog records close, keeps the note, and resumes only a 
   assert.equal(original.status, 'running')
   const tab = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!
   await harness.request('desktop:save-session-summary', original.id, 'Follow up on refresh tokens')
+  await harness.request('desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })
+  harness.refuseNextBrowserClose()
+  await harness.request('desktop:close-tab', tab.id)
+  assert.equal((await list()).rows[0]?.status, 'running')
+  assert.deepEqual((await list({ status: 'closed' })).rows, [])
   await harness.request('desktop:close-tab', tab.id)
   await harness.flushConfig()
   const saved = await readDesktopConfig(join(directory, 'desktop.json'))
@@ -3990,6 +3998,10 @@ test('Desktop session catalog records close, keeps the note, and resumes only a 
     type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: directory } },
   }) + '\n')
   const reopen = () => harness.request('desktop:open-desktop-session', original.id) as Promise<DesktopState>
+  harness.setNextSpawn(async () => { throw new Error('temporary PTY failure') })
+  await assert.rejects(reopen(), /temporary PTY failure/)
+  assert.equal((await harness.request('desktop:get-state') as DesktopState).tabs.length, 0)
+  assert.deepEqual((await list()).rows, [closed])
   const [first, second] = await Promise.all([reopen(), reopen()])
   assert.equal(first.activeTabId, second.activeTabId)
   assert.equal(harness.spawns.length, before + 1)
@@ -4000,6 +4012,15 @@ test('Desktop session catalog records close, keeps the note, and resumes only a 
   await harness.flushConfig()
   const reopened = await readDesktopConfig(join(directory, 'desktop.json'))
   assert.equal(reopened.profiles[0]!.tabs[0]?.catalogId, original.id)
+  const reopenedTab = first.activeTabId!
+  await harness.request('desktop:pop-out-tab', reopenedTab)
+  const window = harness.windowFor(reopenedTab)
+  const beforeFocus = window.focused
+  await reopen()
+  assert.equal(window.focused, beforeFocus + 1)
+  await assert.rejects(async () => harness.requestIn(reopenedTab, 'desktop:list-desktop-sessions', query), /main window/)
+  window.close()
+  assert.equal((await list()).rows[0]?.status, 'running', 'redocking does not archive the tab')
 }))
 
 test('Desktop lists and opens an individual cold session from another workspace without Copilot', async () => fixture(async (harness, directory) => {
@@ -4030,6 +4051,57 @@ test('Desktop lists and opens an individual cold session from another workspace 
   assert.equal(state.tabs.length, 1, 'the other cold tabs stay unhydrated')
   assert.deepEqual((await list()).rows.map(row => row.id).sort(), rows.map(row => row.id).sort())
   assert.equal((await list()).rows.find(row => row.id === codex.id)?.summary, 'Compare the two APIs')
+}))
+
+test('Desktop keeps closed rows when their provider data or original worktree is unavailable', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  const missingWorktree = join(directory, 'removed-worktree')
+  const providers = ['claude', 'codex', 'antigravity'] as const
+  const closed: ClosedDesktopSession[] = providers.map(cli => ({
+    id: randomUUID(), workspaceId: profile.id, workspaceName: profile.name, workspacePath: directory,
+    cwd: directory, tab: { title: cli, lastSessionId: randomUUID(), cli }, closedAt: Date.now(),
+  }))
+  const worktree: ClosedDesktopSession = {
+    ...closed[0]!, id: randomUUID(), cwd: missingWorktree,
+    tab: { title: 'Removed worktree', lastSessionId: SOURCE, launchWorktreePath: missingWorktree },
+  }
+  closed.push(worktree)
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id,
+    sessionArchive: { version: 1, closed, summaries: {} } }, capabilities)
+  harness.mockOtherCliSideChat()
+  harness.createTestWindow()
+  const open = (id: string) => harness.request('desktop:open-desktop-session', id)
+  for (const row of closed) await assert.rejects(open(row.id), row === worktree ? /original Git worktree/ : /no readable copy/)
+  assert.equal(harness.spawns.length, 0)
+  const query = { text: '', workspaceId: null, cli: null, status: 'closed', offset: 0 }
+  const result = await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage
+  assert.deepEqual(result.rows.map(row => row.id).sort(), closed.map(row => row.id).sort())
+}))
+
+test('Desktop resumes a closed session in its recorded subfolder within a linked worktree', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  const worktree = await linkedWorktree(directory, 'linked', 'feature')
+  const cwd = join(worktree, 'package')
+  await mkdir(cwd)
+  harness.createTestWindow()
+  const state = await harness.request('desktop:create-tab', 'new', profile.id, 'Worktree package', { worktreePath: worktree }) as DesktopState
+  const active = state.tabs.find(tab => tab.id === state.activeTabId)!
+  const id = active.lastSessionId!
+  assert.ok(id)
+  const store = join(directory, 'session-state', id)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd } },
+  }) + '\n')
+  await waitFor(async () => (await harness.request('desktop:get-state') as DesktopState).tabs.find(tab => tab.id === active.id)?.sessionCwd,
+    value => value != null && sameFolderText(value, cwd), 'the CLI records the package folder')
+  await harness.request('desktop:close-tab', active.id)
+  const query = { text: '', workspaceId: null, cli: null, status: 'closed', offset: 0 }
+  const [row] = (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  assert.ok(row)
+  await harness.request('desktop:open-desktop-session', row.id)
+  assert.ok(harness.spawns.at(-1)!.args.includes(`--resume=${id}`))
+  assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, cwd))
 }))
 
 test('opening a History session in a project startup has not listed yet keeps that project\'s saved tabs', async (t) => fixture(async (harness, directory) => {
