@@ -81,6 +81,8 @@ export interface BrowserTestStep extends BrowserTestCondition {
   inputSelector?: string
   inputRef?: string
   point?: { x: number; y: number }
+  /** Fractions of the selected frame's current CSS viewport. */
+  viewportPoint?: { x: number; y: number }
   modifiers?: ('Alt' | 'Control' | 'Meta' | 'Shift')[]
   button?: 'left' | 'middle' | 'right'
   url?: string
@@ -364,7 +366,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       networkSummary: ['networkMatch', 'minRequests', 'maxRequests', 'maxBytes', 'minCacheHits', 'maxFailures'],
       sampleMetrics: ['selector', 'targetRef', 'frame', 'samples', 'since'],
       assertMeasurement: ['selector', 'targetRef', 'frame', 'expected', 'tolerance', 'unit'],
-      click: [...pointer, 'button', 'dialog'], doubleClick: [...pointer, 'button', 'dialog'], hover: pointer,
+      click: [...pointer, 'viewportPoint', 'button', 'dialog'], doubleClick: [...pointer, 'viewportPoint', 'button', 'dialog'], hover: pointer,
       drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs'],
       dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'durationMs', 'dialog'],
       fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'], select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'],
@@ -440,7 +442,16 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       if (![p.x, p.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 20000)) fail('coordinates must be finite CSS pixels within 0–19999.')
     }
     if (step.point !== undefined) point(step.point)
-    if (step.action !== 'drag' && (step.inputSelector !== undefined || step.inputRef !== undefined) && step.point === undefined) fail('pointer input surface requires a point.')
+    if (step.viewportPoint !== undefined) {
+      if (step.point !== undefined) fail('use one point or viewportPoint.')
+      const viewportPoint = object(step.viewportPoint)
+      fields(viewportPoint, ['x', 'y'])
+      if (![viewportPoint.x, viewportPoint.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 1)) {
+        fail('viewportPoint needs finite x and y fractions from 0 up to, but excluding, 1.')
+      }
+    }
+    if (step.action !== 'drag' && (step.inputSelector !== undefined || step.inputRef !== undefined)
+      && step.point === undefined && step.viewportPoint === undefined) fail('pointer input surface requires a point.')
     if (step.modifiers !== undefined && (!Array.isArray(step.modifiers) || step.modifiers.length > 4 || new Set(step.modifiers).size !== step.modifiers.length || step.modifiers.some(m => !['Alt', 'Control', 'Meta', 'Shift'].includes(String(m))))) fail('invalid modifiers.')
     if (step.button !== undefined && !['left', 'middle', 'right'].includes(String(step.button))) fail('unsupported pointer button.')
     if (step.dialog !== undefined) {

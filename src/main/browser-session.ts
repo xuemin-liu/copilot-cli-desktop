@@ -385,8 +385,11 @@ replaced elements fail as stale. Do not invent references or reuse stale ones.
 
 click, doubleClick and hover accept point:{x,y}, using the same CSS pixels
 relative to selector/targetRef as drag. They support canvas/SVG and a separate
-inputSelector or inputRef; a click/hover overlay requires point. For example:
+inputSelector or inputRef; a click/hover overlay requires an explicit coordinate. For example:
 {action:"doubleClick",selector:"#image",inputSelector:"#overlay",point:{x:140,y:70}}.
+click and doubleClick can take viewportPoint:{x,y} instead of point. Each fraction must be
+at least 0 and less than 1, relative to the selected frame's current CSS viewport.
+The point must be within the target and hit its input surface without scrolling.
 Pointer actions support button left/middle/right (default left), and pointer
 actions and press support modifiers:["Shift","Control","Alt","Meta"] (unique
 entries). Drag is a bounded down/move/up sequence; buttons/modifiers are always
@@ -635,11 +638,24 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BR
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" recording r123456
 \`\`\`
 
-Only recordings the user added to this session's prompt are listed. Actions are in order across pages and frames;
-each names its element (selector, role, label, row/column) first, with coordinates as fractions of the element (rx, ry)
-or viewport (vx, vy) for canvases. Typed text is usually not recorded (only a character count), and gap or
-unsupported entries mark what was not captured. Do not replay a recording unless the user asks; never repeat a
+Only recordings the user added to this session's prompt are listed. Read the full recording JSON before translating
+it into a test plan. Actions are in order across pages and frames. Typed text is usually recorded as a character count,
+and gap or unsupported entries mark what was not captured. Replay only when the user asks; never repeat a
 destructive operation on your own.
+
+For a position-dependent pointer click, prefer a selector for the actual pane or its input overlay. Before
+replaying any click by position on a shared surface, inspect the live frame and verify that the point will hit
+the intended element. Do this for older recordings and when hitSelector is missing. If present, hitSelector
+is a clue about the surface under the recorded pointer. The browser delivers the new click to whatever is
+under the point, even if the plan keeps the original shared selector. Stop replay at that step if the
+intended recipient cannot be verified.
+
+When the recorded point is valid for the verified live surface, carry point.vx and point.vy into click or
+doubleClick as viewportPoint:{x:vx,y:vy}. Use frames to resolve a recorded frame alias to the live frame ID.
+Each fraction must be at least 0 and less than 1. When the layout has changed or a fraction is invalid
+(for example, rounded to 1), locate and verify a point in the live frame before replay. Add a waitFor or
+assert for the intended pane's active state or the resulting control becoming visible or enabled before
+its next click. A delivered click inside a shared element alone does not verify the application result.
 `
 
 /** The instructions with the commands for this platform's shell: `sh` and the helper's path outside Windows. */

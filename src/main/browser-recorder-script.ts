@@ -304,6 +304,19 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     else if (element.getAttribute('aria-checked') === 'true' || element.getAttribute('aria-checked') === 'false') target.checked = element.getAttribute('aria-checked') === 'true'
     return { element, target }
   }
+  const clickHitSelector = (event: MouseEvent, raw: Element, element: Element): string | undefined => {
+    if (event.detail <= 0 || !raw.isConnected || element !== raw || CONTROL.has(roleOf(raw))
+      || ['BODY', 'HTML', 'LABEL', 'CANVAS'].includes(raw.tagName) || isSensitive(raw)) return undefined
+    // Chromium can report the common ancestor when press and release hit different
+    // children. The surface under the pointer is evidence, independent of the dispatched target.
+    const root = rootOf(raw)
+    const hit = root.elementFromPoint(event.clientX, event.clientY)
+    if (!hit || hit === raw || !raw.contains(hit) || rootOf(hit) !== root || isSensitive(hit)
+      || (hit.tagName !== 'CANVAS' && (!anchor(hit) || actedElement(hit) !== hit || CONTROL.has(roleOf(hit))
+        || hit.tagName === 'LABEL'))) return undefined
+    const { selector, unique: isUnique } = selectorFor(hit, containerOf(hit).row)
+    return isUnique && selector.length <= 300 ? selector : undefined
+  }
   const pointOf = (event: MouseEvent, element: Element): Record<string, number> => {
     const point: Record<string, number> = { x: event.clientX, y: event.clientY, vx: event.clientX / Math.max(1, innerWidth), vy: event.clientY / Math.max(1, innerHeight) }
     const box = element.getBoundingClientRect()
@@ -421,19 +434,22 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     if (element.tagName === 'INPUT' && (element as HTMLInputElement).type === 'file') {
       emit({ type: 'unsupported', time: Date.now(), target, reason: 'A file chooser opened; chosen files are not recorded.' }); return
     }
-    emit({ type: 'click', time: Date.now(), target, button: BUTTONS[event.button] ?? 'left', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
+    emit({ type: 'click', time: Date.now(), target, hitSelector: clickHitSelector(event, raw, element),
+      button: BUTTONS[event.button] ?? 'left', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
   })
   on<MouseEvent>(window, 'auxclick', event => {
     if (paused || event.button !== 1) return
     const raw = elementOf(event); if (!raw) return
     const { element, target } = describe(raw)
-    emit({ type: 'click', time: Date.now(), target, button: 'middle', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
+    emit({ type: 'click', time: Date.now(), target, hitSelector: clickHitSelector(event, raw, element),
+      button: 'middle', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
   })
   on<MouseEvent>(window, 'dblclick', event => {
     if (paused) return
     const raw = elementOf(event); if (!raw) return
     const { element, target } = describe(raw)
-    emit({ type: 'dblclick', time: Date.now(), target, button: BUTTONS[event.button] ?? 'left', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
+    emit({ type: 'dblclick', time: Date.now(), target, hitSelector: clickHitSelector(event, raw, element),
+      button: BUTTONS[event.button] ?? 'left', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
   })
   on<MouseEvent>(window, 'contextmenu', event => {
     if (paused) return

@@ -1112,7 +1112,9 @@ export class BrowserReader {
         current = parent
       }
       check()
-      this.testDiagnostics.pointer = { x: point.x, y: point.y, hit: point.hit, frame: frame.id, devicePixelRatio: point.devicePixelRatio, zoomFactor: page.contents.getZoomFactor(), coordinateSystem: 'CSS pixels relative to target; mapped to top viewport' }
+      this.testDiagnostics.pointer = { x: point.x, y: point.y, hit: point.hit, frame: frame.id, devicePixelRatio: point.devicePixelRatio,
+        zoomFactor: page.contents.getZoomFactor(), coordinateSystem: step.viewportPoint
+          ? 'Frame viewport fractions mapped to top viewport CSS pixels' : 'CSS pixels relative to target; mapped to top viewport' }
       return point
     }
     if (step.action === 'drag') {
@@ -1334,13 +1336,14 @@ export class BrowserReader {
     const pressless = step.action === 'hover' || step.action === 'wheel'
     const settling = pressless ? 'pointer settling' : 'pre-press settling'
     const first = point; let samples = 0
+    const settlingGeometry = step.viewportPoint ? geometry : ['x', 'y']
     const stableUntil = Date.now() + 2000
     while (true) {
       check()
       await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: point.x, y: point.y }, undefined, 10000, signal)
       if (!(await evaluate('settle')).painted) throw new Error('Page is not painting. Show the page and retry the test.')
       const fresh = await targetPoint(false, step.point, false); samples++
-      if (Math.abs(fresh.x - point.x) < 0.5 && Math.abs(fresh.y - point.y) < 0.5) { point = fresh; break }
+      if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
       if (Date.now() >= stableUntil) {
         geometryFailure(settling, first, fresh, changed(first, fresh), { samples, windowMs: 2000 })
         throw new Error(`Target did not stabilize during ${settling}: it kept moving for 2 seconds of pointer movement over it.${pressless ? '' : ' No button press was sent.'} Changed: ${changed(first, fresh).join(', ') || 'point'}. See data.geometry; a stable condition before this step can wait for the layout to settle.`)

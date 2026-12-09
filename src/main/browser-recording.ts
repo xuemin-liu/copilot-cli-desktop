@@ -72,6 +72,8 @@ export interface RecordedAction {
   frame?: string
   frameUrl?: string
   target?: RecordedTarget
+  /** A more precise surface under the pointer when it differs from the dispatched click target. */
+  hitSelector?: string
   button?: 'left' | 'middle' | 'right' | 'back' | 'forward'
   modifiers?: string[]
   /** The click count Chromium reported (1, 2, 3...). */
@@ -144,8 +146,12 @@ function text(value: unknown, max: number): string | undefined {
 function count(value: unknown, max = 1_000_000): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max ? value : undefined
 }
+function boundedFraction(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(-1, Math.min(2, value)) : undefined
+}
 function fraction(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.max(-1, Math.min(2, value)) * 1000) / 1000 : undefined
+  const bounded = boundedFraction(value)
+  return bounded === undefined ? undefined : Math.round(bounded * 1000) / 1000
 }
 function pixels(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.max(-100_000, Math.min(100_000, value))) : undefined
@@ -186,7 +192,7 @@ function checkTarget(value: unknown, redact: (text: string) => string): Recorded
 function checkPoint(value: unknown): RecordedPoint | undefined {
   if (!value || typeof value !== 'object') return undefined
   const raw = value as Record<string, unknown>
-  const x = pixels(raw.x), y = pixels(raw.y), vx = fraction(raw.vx), vy = fraction(raw.vy)
+  const x = pixels(raw.x), y = pixels(raw.y), vx = boundedFraction(raw.vx), vy = boundedFraction(raw.vy)
   if (x === undefined || y === undefined || vx === undefined || vy === undefined) return undefined
   return defined<RecordedPoint>({ x, y, rx: fraction(raw.rx), ry: fraction(raw.ry), vx, vy })
 }
@@ -203,9 +209,11 @@ export function checkPageAction(value: unknown, redact: (text: string) => string
       .filter((point): point is [number, number] => point.length === 2 && point.every(item => item !== undefined))
     : undefined
   const modifiers = Array.isArray(raw.modifiers) ? [...new Set(raw.modifiers.filter((item): item is string => typeof item === 'string' && MODIFIERS.has(item)))] : undefined
+  const hitSelector = type === 'click' || type === 'dblclick' ? text(raw.hitSelector, 1200) : undefined
   return defined<PageAction>({
     type, time: Math.round(raw.time),
     target: checkTarget(raw.target, redact),
+    hitSelector: hitSelector === undefined ? undefined : redact(hitSelector).slice(0, 300),
     source: checkTarget(raw.source, redact),
     button: typeof raw.button === 'string' && BUTTONS.has(raw.button) ? raw.button as RecordedAction['button'] : undefined,
     modifiers: modifiers?.length ? modifiers : undefined,
@@ -374,7 +382,7 @@ export interface RecordingExport {
 
 export const RECORDING_NOTES = [
   'Actions are in the order they happened, across pages and frames. time is epoch milliseconds; offsetMs is recording time with pauses excluded.',
-  'Elements are identified first by selector, role, label and row/column position; point coordinates are secondary. rx/ry are fractions of the element box (useful on canvases), vx/vy fractions of the frame viewport. Coordinates inside an embedded frame are relative to that frame.',
+  'Elements are identified by selector, role, label and row/column position. Where present, hitSelector identifies a different surface under the pointer, while target identifies the action. Keep the point for position-dependent actions on a canvas or shared element. rx/ry are fractions of the element box, and vx/vy are fractions of the frame viewport. Coordinates inside an embedded frame are relative to that frame.',
   'Page addresses keep origin and path only; record identifiers and name slugs after a collection word are replaced. A name in a path with no such word, or in a standalone attribute value that matches no identifier pattern, is not detected.',
   'Without "Include page text and typed text", typed text and page text are not recorded: typing is a character count and printable keys outside fields a count. Password and credential fields record neither value nor length.',
   'Control labels (buttons, menu items, checkboxes...) are recorded unless switched off; labels of controls inside rows, cells and list items, and of tabs and tree items, are never recorded by default.',
@@ -486,7 +494,9 @@ export function describeTarget(target: RecordedTarget | undefined, labels = true
 const at = (action: RecordedAction): string => {
   const point = action.point
   if (!point) return ''
-  return point.rx !== undefined && (action.target?.canvas || !action.target?.selector) ? ` at ${percent(point.rx)}, ${percent(point.ry)} of it` : ''
+  if (point.rx !== undefined && (action.target?.canvas || !action.target?.selector)) return ` at ${percent(point.rx)}, ${percent(point.ry)} of it`
+  const pointerClick = (action.type === 'click' || action.type === 'dblclick') && action.detail !== 0
+  return pointerClick && !action.target?.role && !action.target?.label ? ` at ${percent(point.vx)}, ${percent(point.vy)} of the view` : ''
 }
 const withModifiers = (action: RecordedAction, name: string): string => action.modifiers?.length ? `${action.modifiers.join('+')}+${name}` : name
 

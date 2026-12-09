@@ -372,7 +372,8 @@ export function browserTestScript(operation: string, args: Record<string, any>):
     }
     const dragging = args.action === 'drag' || args.action === 'dragTo'
     const pointer = ['drag', 'dragTo', 'click', 'doubleClick', 'hover', 'wheel'].includes(args.action)
-    const coordinate = dragging || Boolean(args.point)
+    const viewportPoint = args.viewportPoint as { x: number; y: number } | undefined
+    const coordinate = dragging || Boolean(args.point || viewportPoint)
     if (matches.length !== 1 || (!pointer && !(matches[0] instanceof HTMLElement))) return { error: `${args.action === 'dragTo' ? `Drag ${args.dragPoint}: ` : ''}Action needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : found.length ? 'target is hidden' : 'no matching target exists'}. Refine the selector or discover a reference.` }
     const target = matches[0]!
     const inputs = coordinate && args.inputRef ? [fromRef(String(args.inputRef))].filter(visible) : coordinate && args.inputSelector ? find(String(args.inputSelector), false).filter(visible) : [target]
@@ -397,12 +398,12 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       y: args.offset ? rect.top + args.offset.y : Math.max(0, rect.top) + Math.min(rect.height, innerHeight - Math.max(0, rect.top)) / 2,
     })
     let rect = target.getBoundingClientRect()
-    let { x, y } = pointAt(rect)
+    let { x, y } = viewportPoint ? { x: viewportPoint.x * innerWidth, y: viewportPoint.y * innerHeight } : pointAt(rect)
     let hit = hitAt(x, y)
     const pointVisible = coordinate && args.offset && x >= 0 && x < innerWidth && y >= 0 && y < innerHeight && contains(input, hit)
-    // A viewport point may still be clipped by a scroll panel. Nearest scrolling
-    // exposes it without centering an oversized canvas that is already onscreen.
-    if (args.scroll !== false && !pointVisible) {
+    // A target-relative offset can be exposed by nearest scrolling. Scrolling
+    // would change the hit under a fixed viewport fraction.
+    if (!viewportPoint && args.scroll !== false && !pointVisible) {
       target.scrollIntoView({ block: coordinate ? 'nearest' : 'center', inline: coordinate ? 'nearest' : 'center', behavior: 'instant' })
       rect = target.getBoundingClientRect(); ({ x, y } = pointAt(rect)); hit = hitAt(x, y)
     }
@@ -410,6 +411,9 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${x}, ${y}): ${error} Hit element: ${JSON.stringify(metadata(hit))}.` })
     if (args.offset && (![args.offset.x, args.offset.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)
       || args.offset.x >= rect.width || args.offset.y >= rect.height)) return failPoint('Drag point is outside the target bounds.')
+    if (viewportPoint && (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom)) {
+      return failPoint('Viewport point is outside the target bounds.')
+    }
     if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return failPoint('Target is outside the viewport.')
     if (!contains(input, hit)) return failPoint('Target is covered or outside the viewport.')
     const inputRect = input.getBoundingClientRect()

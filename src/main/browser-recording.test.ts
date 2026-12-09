@@ -182,6 +182,20 @@ test('page actions are checked: unknown types, bad fields and long text are drop
   assert.equal(checkPageAction({ type: 'click', time: 1, target: { tag: '<script>' } }, redact)!.target, undefined)
 })
 
+test('recorded viewport fractions preserve the pointer position at pane boundaries', () => {
+  const width = 2400
+  const x = 1201
+  const action = checkPageAction({
+    type: 'click', time: 1, target: { tag: 'div', selector: '#viewer' },
+    hitSelector: '#pane-fixture', point: { x, y: 9, vx: x / width, vy: 0.99975 },
+  }, value => value.replace('fixture', '[redacted]'))!
+  assert.equal(action.target?.selector, '#viewer')
+  assert.equal(action.hitSelector, '#pane-[redacted]')
+  assert.equal(action.point!.vx * width, x)
+  assert.equal(action.point!.vy, 0.99975)
+  assert.equal(checkPageAction({ type: 'wheel', time: 1, hitSelector: '#pane' }, value => value)?.hitSelector, undefined)
+})
+
 test('the timeline leads with the element, and the review can strip labels everywhere', () => {
   const recording = log()
   recording.addPage({ id: 1, opener: null, kind: 'tab' })
