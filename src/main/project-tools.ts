@@ -162,6 +162,9 @@ export class ProjectToolService {
             && !tabs.some(tab => tab.kind === 'folder' && tab.ownerId === (ownerId ?? undefined))) {
             tabs.push({ id: entry.id, kind: 'folder', title: 'Folder' })
           }
+          if (entry.kind === 'sessions' && !ownerId && !tabs.some(tab => tab.kind === 'sessions')) {
+            tabs.push({ id: entry.id, kind: 'sessions', title: 'Sessions' })
+          }
           const tab = tabs[count]
           if (!tab) continue
           seenIds.add(tab.id)
@@ -170,7 +173,7 @@ export class ProjectToolService {
           if (typeof entry.label === 'string') tab.label = entry.label.trim().slice(0, 128)
           if (typeof entry.color === 'string' && /^#[0-9a-f]{6}$/i.test(entry.color)) tab.color = entry.color
           const windowBounds = readToolWindowBounds(entry.windowBounds)
-          if (windowBounds && tab.kind !== 'folder') tab.windowBounds = windowBounds
+          if (windowBounds && tab.kind !== 'folder' && tab.kind !== 'sessions') tab.windowBounds = windowBounds
         }
         const layouts: Record<string, PanelLayout> = Object.create(null)
         for (const [key, value] of Object.entries(candidate.layouts ?? {})) {
@@ -227,7 +230,7 @@ export class ProjectToolService {
   }
   /** A Git, File or terminal tab shown in its own window (a browser page in its own window is the browser's own). */
   private detachedTool(tab: ToolTab | undefined): boolean {
-    return Boolean(tab?.detached && tab.kind !== 'browser' && tab.kind !== 'new' && tab.kind !== 'folder')
+    return Boolean(tab?.detached && tab.kind !== 'browser' && tab.kind !== 'new' && tab.kind !== 'folder' && tab.kind !== 'sessions')
   }
   /** The tab a terminal pane belongs to: a split pane is part of the tab it split. */
   rootTabId(profileId: string, id: string): string {
@@ -743,7 +746,7 @@ export class ProjectToolService {
     if (this.releasing.has(owner ?? '') || (!actor && this.releasing.has(this.foreground(profileId) ?? ''))) throw new Error('Session tools are closing')
     if (action.expectedOwnerId !== undefined && action.expectedOwnerId !== (project.ownerId ?? null)) throw new Error('The active session changed. Try again in its panel.')
     if (action.type === 'add') {
-      if (!['new', 'browser', 'git', 'folder'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
+      if (!['new', 'browser', 'git', 'folder', 'sessions'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
       if (action.kind === 'git' && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')
       if (action.kind === 'folder' && !isWorkspaceFolderRoot(this.options.project(profileId)?.path)) throw new Error('Workspace Folder requires a local workspace folder')
       const replacing = action.replaceId ? project.tabs.find(tab => tab.id === action.replaceId && tab.kind === 'new' && this.canAccess(tab, owner, profileId)) : undefined
@@ -751,13 +754,14 @@ export class ProjectToolService {
       const currentId = actor ? actor.sessionId : this.options.currentSession()
       const session = currentId ? this.options.session(currentId) : undefined
       const workspaceOnly = !actor && session && ['dormant', 'completed', 'crashed'].includes(session.status)
-      const newOwner = replacing ? replacing.ownerId : (workspaceOnly ? undefined : owner)
-      let tab = action.kind === 'git' || action.kind === 'folder'
+      const newOwner = action.kind === 'sessions' ? undefined : replacing ? replacing.ownerId : (workspaceOnly ? undefined : owner)
+      let tab = action.kind === 'git' || action.kind === 'folder' || action.kind === 'sessions'
         ? project.tabs.find(tab => tab.kind === action.kind && tab.ownerId === newOwner) : undefined
       // The Git tab is in its own window: bring that forward instead of showing an empty panel.
       const windowed = tab !== undefined && this.detachedTool(tab) && this.options.windows?.focus(tab.id) === true
       if (!tab) {
-        const title = action.kind === 'folder' ? 'Folder' : action.kind === 'new' ? 'New tab' : action.kind === 'git' ? 'Git' : 'Browser'
+        const titles = { folder: 'Folder', new: 'New tab', git: 'Git', sessions: 'Sessions' }
+        const title = Object.hasOwn(titles, action.kind) ? titles[action.kind as keyof typeof titles] : 'Browser'
         tab = { id: randomUUID(), ownerId: newOwner, kind: action.kind, title }
         if (action.kind === 'git' && newOwner) tab.gitSelectionKey = tab.id
         if (isTerminalKind(action.kind)) {
@@ -841,7 +845,7 @@ export class ProjectToolService {
         this.gitDrafts.delete(tab.id)
         removeToolTab(project, tab.id)
       } else if (!tab.resource && (action.type === 'pop-out' || action.type === 'return')) {
-        if (tab.kind === 'new' || tab.kind === 'browser' || tab.kind === 'folder') throw new Error('This tab cannot open in its own window')
+        if (tab.kind === 'new' || tab.kind === 'browser' || tab.kind === 'folder' || tab.kind === 'sessions') throw new Error('This tab cannot open in its own window')
         if (action.type === 'pop-out') this.popOutTool(project, tab, action.atCursor === true)
         else {
           if (tab.kind === 'git' && this.detachedTool(tab) && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
@@ -1349,7 +1353,7 @@ export class ProjectToolService {
    */
   projectsWithTools(): string[] {
     const ids = new Set<string>()
-    for (const [id, project] of this.projects) if (project.tabs.some(tab => tab.kind !== 'new')) ids.add(id)
+    for (const [id, project] of this.projects) if (project.tabs.some(tab => tab.kind !== 'new' && tab.kind !== 'sessions')) ids.add(id)
     for (const child of this.splits.values()) ids.add(child.profileId)
     return [...ids]
   }

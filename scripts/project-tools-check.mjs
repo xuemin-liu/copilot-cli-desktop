@@ -41,6 +41,18 @@ if (!process.versions.electron) {
     const action = value => tools.action('p1', value)
     const until = async (test, name) => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { if (await test()) return; await delay(30) } throw new Error(`Timed out: ${name}`) }
     const contents = tab => webContents.fromId(tab.pageId)
+    currentSession = 's1'
+    await action({ type: 'add', kind: 'new' })
+    await action({ type: 'add', kind: 'sessions', replaceId: state().activeId })
+    const sessionsId = state().activeId
+    assert.equal(state().tabs.find(tab => tab.id === sessionsId).ownerId, undefined)
+    await action({ type: 'add', kind: 'sessions' })
+    assert.equal(state().activeId, sessionsId, 'a workspace has one shared Sessions tab')
+    assert.deepEqual(tools.projectsWithTools(), [], 'a Sessions tab alone does not pin its workspace')
+    await assert.rejects(action({ type: 'pop-out', id: sessionsId }), /cannot open in its own window/)
+    currentSession = 's2'
+    assert.equal(state().tabs[0].id, sessionsId)
+    await action({ type: 'close', id: sessionsId })
     // Folder tabs belong to the selected dock and cannot be moved into their own windows.
     currentSession = 's1'
     await action({ type: 'add', kind: 'folder' })

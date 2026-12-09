@@ -20,9 +20,12 @@ import { DEFAULT_MEETING_MAX_ROUNDS, DEFAULT_MEETING_ROUND_TIMEOUT_MINUTES, norm
 import { DEFAULT_MINOR_DEFERRAL_ROUNDS, isMinorDeferralRounds } from './review-deferral.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, normalizeMaxSessionTabs } from './session-tab-limit.js'
 import type { CliUpdatePreferences } from './cli-update-preferences.js'
+import { normalizeCatalogId } from './desktop-session-catalog.js'
 
 export interface DesktopConfig extends CliUpdatePreferences {
   profiles: WorkspaceProfile[]
+  /** Validated by the session catalog when used. Preserve newer or damaged archives on unrelated config writes. */
+  sessionArchive?: unknown
   activeProfileId: string | null
   lastRunVersion: string | null
   rollbackVersion: string | null
@@ -335,7 +338,7 @@ function otherCliTabFields(cli: OtherCli, config: unknown): Pick<RestoredTab, 'c
   return { cli, ...(Object.keys(otherCliConfig).length > 0 ? { otherCliConfig } : {}) }
 }
 
-function readRestoredTabs(value: unknown): RestoredTab[] {
+export function readRestoredTabs(value: unknown): RestoredTab[] {
   if (!Array.isArray(value)) return []
   const tabs: RestoredTab[] = []
   for (const candidate of value) {
@@ -346,6 +349,7 @@ function readRestoredTabs(value: unknown): RestoredTab[] {
       ? tab.lastSessionId
       : null
     const browserProfileId = normalizeBrowserProfileId(tab.browserProfileId)
+    const catalogId = normalizeCatalogId(tab.catalogId)
     const sideChat = tab.sideChat === true
     // A side chat of a CLI that cannot run one restricted is left out: restored as a regular tab it would get that
     // CLI's full permissions. One that can keeps only its model and effort, never approval or sandbox settings.
@@ -359,6 +363,9 @@ function readRestoredTabs(value: unknown): RestoredTab[] {
     tabs.push({
       title: tab.title,
       lastSessionId,
+      ...(catalogId ? { catalogId } : {}),
+      ...(typeof tab.lastActivityAt === 'number' && Number.isFinite(new Date(tab.lastActivityAt).getTime()) && tab.lastActivityAt > 0
+        ? { lastActivityAt: tab.lastActivityAt } : {}),
       ...cliFields,
       ...(browserProfileId ? { browserProfileId } : {}),
       ...(isPermissionPreset(tab.sessionPermissionPreset)
@@ -442,6 +449,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
   }
   const value = parsed as Record<string, unknown>
   const profiles: WorkspaceProfile[] = []
+  const catalogIds = new Set<string>()
   if (Array.isArray(value.profiles)) {
     for (const candidate of value.profiles) {
       if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) continue
@@ -459,6 +467,12 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
       const id = typeof profile.id === 'string' && STORED_PROFILE_ID.test(profile.id) && !taken.has(profile.id)
         ? profile.id
         : newWorkspaceProfileId(normalized, taken)
+      const tabs = readRestoredTabs(profile.tabs)
+      for (const tab of tabs) {
+        if (!tab.catalogId) continue
+        if (catalogIds.has(tab.catalogId)) delete tab.catalogId
+        else catalogIds.add(tab.catalogId)
+      }
       profiles.push({
         id,
         name: typeof profile.name === 'string' && profile.name.trim().length > 0
@@ -471,7 +485,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
         ...otherCliProfileField(profile.otherCli),
         ...workspaceReviewerFields(profile),
         ...tieredProfileFields(profile.tieredReview),
-        tabs: readRestoredTabs(profile.tabs),
+        tabs,
         ...(profile.manualSessionStart === true ? { manualSessionStart: true } : {}),
         ...(profile.general === true ? { general: true as const } : {}),
       })
@@ -482,6 +496,7 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
   const activeProfile = profiles.find((profile) => profile.id === requestedActiveId) ?? profiles[0] ?? null
   return {
     profiles,
+    ...(Object.hasOwn(value, 'sessionArchive') ? { sessionArchive: value.sessionArchive } : {}),
     activeProfileId: activeProfile?.id ?? null,
     lastRunVersion: typeof value.lastRunVersion === 'string' && /^[0-9A-Za-z.+-]{1,50}$/.test(value.lastRunVersion)
       ? value.lastRunVersion

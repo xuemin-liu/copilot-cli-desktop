@@ -1,7 +1,7 @@
-import { existsSync } from 'node:fs'
-import { access, open, readdir, readFile, realpath } from 'node:fs/promises'
+import { constants, existsSync } from 'node:fs'
+import { access, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, delimiter, join, win32 } from 'node:path'
+import { basename, delimiter, isAbsolute, join, win32 } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { OTHER_CLI_CACHE_MS } from './agent-cli-cache.js'
@@ -465,6 +465,32 @@ export async function antigravitySessionStored(sessionId: string, env: NodeJS.Pr
   return summaries?.some((row) => row.id === id) ?? false
 }
 
+/** A summary or history entry by itself does not make a deleted conversation resumable. */
+export async function antigravityConversationInFolder(sessionId: string, cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (!UUID.test(sessionId)) return false
+  const root = antigravityDataRoot(env)
+  const id = sessionId.toLowerCase()
+  const files = await Promise.all(['.db', '.pb'].map(async ext => {
+    const file = join(root, 'conversations', id + ext)
+    const info = await stat(file).catch(() => null)
+    if (!info?.isFile() || info.size === 0) return false
+    return access(file, constants.R_OK).then(() => true, () => false)
+  }))
+  if (!files.some(Boolean)) return false
+  const row = readAntigravitySummaries(root)?.find(entry => entry.id === id)
+  if (row?.isSubagent) return false
+  const paths = row?.workspacePaths.length ? row.workspacePaths
+    : (await readAntigravityHistory(root)).filter(entry => entry.id === id).map(entry => entry.workspace)
+  const realCwd = await realpath(cwd).catch(() => null)
+  for (const path of paths) {
+    if (!isAbsolute(path)) continue
+    if (samePath(path, cwd)) return true
+    const resolved = await realpath(path).catch(() => null)
+    if (resolved && realCwd && samePath(resolved, realCwd)) return true
+  }
+  return false
+}
+
 /** What a PtySession needs from something that finds its session id after the process has started. */
 export interface SessionIdDiscovery {
   /** Resolves once everything that existed before the spawn has been recorded. */
@@ -546,6 +572,8 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
   private readonly before = new Set<string>()
   private readonly rejected = new Set<string>()
   private cancelled = false
+  private foundId: string | null = null
+  private inFlight: Promise<string | null> | null = null
   private readonly started: number
   private readonly snapshot: Promise<void>
 
@@ -560,6 +588,30 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
 
   cancel(): void { this.cancelled = true }
 
+  private async scanOnce(): Promise<string | null> {
+    await this.snapshot
+    for (const file of await rolloutFiles(this.options.root, this.now())) {
+      if (this.before.has(file) || this.rejected.has(file)) continue
+      const meta = await rolloutMeta(file)
+      if (meta === undefined) continue
+      const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
+      // A pending side chat gets its own fork before this tab can claim a rollout created by a manual fork.
+      if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
+      if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
+      this.foundId = id
+      return id
+    }
+    return null
+  }
+
+  check(): Promise<string | null> {
+    if (this.foundId !== null) return Promise.resolve(this.foundId)
+    if (this.inFlight) return this.inFlight
+    const scan = this.scanOnce().finally(() => { if (this.inFlight === scan) this.inFlight = null })
+    this.inFlight = scan
+    return scan
+  }
+
   async find(): Promise<string | null> {
     await this.snapshot
     const sleep = this.options.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms).unref() }))
@@ -567,17 +619,8 @@ export class CodexSessionDiscovery implements SessionIdDiscovery {
       const slow = this.now() - this.started > (this.options.slowAfterMs ?? 120_000)
       await sleep(slow ? this.options.slowPollMs ?? 10_000 : this.options.pollMs ?? 2_000)
       if (this.cancelled) break
-      for (const file of await rolloutFiles(this.options.root, this.now())) {
-        if (this.before.has(file) || this.rejected.has(file)) continue
-        const meta = await rolloutMeta(file)
-        if (meta === undefined) continue
-        const id = ROLLOUT.exec(basename(file))?.[1]?.toLowerCase()
-        // While the desktop is forking the same session for a side chat, a fork of it waits: once the side chat has
-        // claimed its own fork, that one is refused by `claim` and any other (a `/fork` made in this tab) is this tab's.
-        if (meta?.forkedFrom && this.options.skipFork?.(meta.forkedFrom) === true) continue
-        if (meta === null || !id || !samePath(meta.cwd, this.options.cwd) || !this.options.claim(id)) { this.rejected.add(file); continue }
-        return this.cancelled ? null : id
-      }
+      const id = await this.check()
+      if (id) return this.cancelled ? null : id
     }
     return null
   }

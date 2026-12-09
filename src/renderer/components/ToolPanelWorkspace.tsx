@@ -21,9 +21,11 @@ import { flushGitDrafts } from '../git-drafts.js'
 import { flushTerminalHandoff } from '../tool-terminal-handoff.js'
 import { errorMessage } from '../errors.js'
 import { SESSION_CHAT_TOOL_ID } from './SessionChatPanel.js'
+import { DesktopSessionsPanel } from './DesktopSessionsPanel.js'
 
 /** Adding another tool requires an adapter here, not a permanent slot in the layout. */
 export const TOOL_TYPES: readonly { kind: Exclude<ToolTabKind, 'new' | 'file'>; label: string; description: string }[] = [
+  { kind: 'sessions', label: 'Sessions', description: 'Find open and closed Desktop sessions across workspaces' },
   { kind: 'browser', label: 'Browser', description: 'Open a web page in a new tab' },
   { kind: 'folder', label: 'Workspace Folder', description: 'Browse this workspace and open files in tabs' },
   { kind: 'git', label: 'Git', description: 'Changes, commits, branches and worktrees' },
@@ -207,6 +209,8 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
     </div>)}
     {project.tabs.filter(tab => tab.kind === 'folder').map(tab => <WorkspaceFolderPanel key={`${tab.id}:${profile?.path ?? ''}`} profileId={project.profileId} tabId={tab.id}
       workspaceName={profile?.name ?? 'Workspace'} ownerId={project.ownerId} active={shown && selected?.id === tab.id} />)}
+    {project.tabs.filter(tab => tab.kind === 'sessions').map(tab => <DesktopSessionsPanel key={tab.id} tabId={tab.id}
+      desktop={desktop} active={shown && selected?.id === tab.id} />)}
     {project.tabs.filter(tab => isTerminalKind(tab.kind) && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-terminal-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <ToolTerminalPanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} promptTargetId={prompt?.id ?? null} />
     </div>)}
