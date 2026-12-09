@@ -91,6 +91,8 @@ function nextRecordingId(): string {
 }
 
 const sessionKey = (sessionId: string | undefined): string => sessionId ?? ''
+/** Whether the recorder is installed in a page itself on its current debugger connection, with no attempt in progress. */
+const rootInstalled = (state: PageState): boolean => state.installed.has('') && !state.attempts.has('')
 const contextKey = (sessionId: string | undefined, contextId: number): string => `${sessionId ?? ''}:${contextId}`
 const errorText = (error: unknown): string => sanitizedText(error instanceof Error ? error.message : String(error)).slice(0, 200)
 
@@ -128,10 +130,28 @@ export class BrowserRecorder {
   /** Starts on the pages the owner may use. Refused when none of them can be recorded. */
   async start(pages: RecordingPage[]): Promise<void> {
     const results = await Promise.allSettled(pages.map(page => this.enroll(page.id, page, false)))
+    // The caller reports cancellation if the recording was discarded during enrollment.
+    if (this.finished) return
     if (!results.some(result => result.status === 'fulfilled')) {
       const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
       await this.discard()
       throw new Error(failure ? `This browser page cannot be recorded: ${errorText(failure.reason)}` : 'Open a browser page to record.')
+    }
+    // A debugger may have disconnected during frame setup. An in-flight reconnect can also be superseded while we wait.
+    const awaited = new Set<Promise<boolean>>()
+    while (!this.finished) {
+      const states = [...this.pages.values()]
+      if (states.some(rootInstalled)) return
+      const reconnects = states.map(state => state.resuming)
+        .filter((promise): promise is Promise<boolean> => promise !== null && !awaited.has(promise))
+      if (!reconnects.length) {
+        await this.discard()
+        throw new Error(states.length
+          ? "This browser page cannot be recorded: the browser's debugger disconnected before capture started"
+          : 'No browser page remained available when recording started.')
+      }
+      for (const promise of reconnects) awaited.add(promise)
+      await Promise.allSettled(reconnects)
     }
   }
 
@@ -150,10 +170,8 @@ export class BrowserRecorder {
       // The debugger disconnected mid-install. A starting page counts only once a reconnect has installed the recorder
       // again, so Record never reports success with nothing capturing; a page opened later resumes when it reconnects.
       if (!installed && !announce && !this.finished && this.pages.get(pageId) === state) {
-        // A reinstall that already finished left the page installed, with no attempt in progress.
-        const ready = (): boolean => state.installed.has('') && !state.attempts.has('')
-        if (!ready()) installed = (await state.resuming?.catch(() => false)) ?? false
-        if (!installed && !ready()) throw new Error("the browser's debugger disconnected before capture started")
+        if (!rootInstalled(state)) installed = (await state.resuming?.catch(() => false)) ?? false
+        if (!installed && !rootInstalled(state)) throw new Error("the browser's debugger disconnected before capture started")
       }
       for (const sessionId of this.transport.sessions(pageId)) await this.install(pageId, sessionId).catch(() => {})
     } catch (error) {

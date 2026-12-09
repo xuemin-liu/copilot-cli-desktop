@@ -82,6 +82,17 @@ if (!process.versions.electron) {
         <input id="when" type="date" aria-label="Study date" style="position:absolute;left:500px;top:240px">
         <input id="share" type="checkbox" data-private aria-label="Share record" style="position:absolute;left:700px;top:240px">
         <input id="grid" type="checkbox" aria-label="Show grid" style="position:absolute;left:740px;top:240px">
+        <div id="scratch-container" style="position:absolute;left:500px;top:290px;width:160px">Shared notes
+          <div id="scratch" contenteditable="true" style="height:28px;border:1px solid #888"></div>
+        </div>
+        <label style="position:absolute;left:500px;top:360px;width:160px">Review notes
+          <span id="label-editor" contenteditable="true" style="display:block;height:28px;border:1px solid #888"></span>
+          <input id="labelled" style="width:100%">
+        </label>
+        <button id="direct-reference" aria-labelledby="scratch direct-caption" style="position:absolute;left:690px;top:300px">
+          <span id="direct-caption">Open editor</span>
+        </button>
+        <button id="container-reference" aria-labelledby="scratch-container" style="position:absolute;left:690px;top:340px">Open notes</button>
         <iframe id="same" src="/frame" style="left:20px"></iframe>
         <iframe id="cross" src="http://localhost:${port}/frame" style="left:260px"></iframe>`)
     })
@@ -301,6 +312,35 @@ if (!process.versions.electron) {
       await click(contents, await center(contents, '#refresh'))
       await until(() => replacement.actions().some(action => action.type === 'click' && action.target?.label === 'Refresh list'), 'the replacement records after the old teardown and a navigation')
       await browser.stopRecording('s2')
+
+      // With page text and labels on, paused text must stay out of direct, native, and referenced labels.
+      const texts = await browser.startRecording({ owner: 's3', eligible: () => true, includeText: true, labels: true })
+      await delay(300)
+      await browser.pauseRecording('s3')
+      await click(contents, await center(contents, '#scratch'))
+      await type(contents, 'pausednote')
+      // Clicking inside a native label can forward focus to its input, so focus the editor directly.
+      await contents.executeJavaScript("document.querySelector('#label-editor').focus()")
+      await type(contents, 'pauseddraft')
+      assert.equal(await contents.executeJavaScript("document.querySelector('#scratch').textContent"), 'pausednote')
+      assert.equal(await contents.executeJavaScript("document.querySelector('#label-editor').textContent"), 'pauseddraft')
+      await browser.resumeRecording('s3')
+      await delay(200)
+      const expectedLabels = [
+        ['#scratch', undefined],
+        ['#labelled', 'Review notes'],
+        ['#direct-reference', 'Open editor'],
+        ['#container-reference', 'Shared notes'],
+      ]
+      for (const [selector] of expectedLabels) await click(contents, await center(contents, selector))
+      await browser.stopRecording('s3')
+      const exportedTexts = texts.export(Date.now())
+      for (const [selector, expectedLabel] of expectedLabels) {
+        const action = exportedTexts.actions.find(action => action.type === 'click' && action.target?.selector === selector)
+        assert.ok(action, `the click after resume is recorded for ${selector}`)
+        assert.equal(action.target.label, expectedLabel, `only static label text is recorded for ${selector}`)
+      }
+      assert.doesNotMatch(JSON.stringify(exportedTexts), /pausednote|pauseddraft/, 'text typed while paused stays out of the recording')
 
       // The recorder runs in its own isolated world: the page's scripts never saw its binding.
       assert.equal(await contents.executeJavaScript("Object.keys(globalThis).some(name => name.startsWith('__cdr'))"), false, 'nothing in the page world')

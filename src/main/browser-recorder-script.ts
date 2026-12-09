@@ -175,14 +175,21 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     const style = getComputedStyle(element)
     return style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0
   }
+  /** Whether an element is, or is inside, a field whose text was typed while paused, pasted or replaced: none of that
+   * text is ever read back, as a value or as a label. */
+  const taintedWithin = (element: Element): boolean => {
+    for (let current: Element | null = element; current; current = parentOf(current)) if (tainted.has(current)) return true
+    return false
+  }
   const visibleText = (element: Element, max: number): string => {
+    if (taintedWithin(element)) return ''
     let text = ''
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
     let inspected = 0
     for (let node = walker.nextNode(); node && text.length < max * 2 && ++inspected < 500; node = walker.nextNode()) {
       let skip = false
       for (let parent = node.parentElement; parent; parent = parent === element ? null : parent.parentElement) {
-        if (['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'SELECT', 'TEXTAREA', 'OPTION'].includes(parent.tagName) || parent.hasAttribute('data-private') || hidden(parent)) { skip = true; break }
+        if (['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT', 'SELECT', 'TEXTAREA', 'OPTION'].includes(parent.tagName) || parent.hasAttribute('data-private') || tainted.has(parent) || hidden(parent)) { skip = true; break }
       }
       if (!skip) text += ` ${node.textContent ?? ''}`
     }
