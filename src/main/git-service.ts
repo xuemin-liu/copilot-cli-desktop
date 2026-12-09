@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { lstatSync } from 'node:fs'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
@@ -1278,10 +1279,31 @@ export class GitService {
     if (view.prunable !== null) return blocked(`Git already considers this worktree prunable (${view.prunable}). Run git worktree prune from a terminal.`)
     if (!view.head) return unknown('The checkout has no verified tip.')
     try {
-      const entry = await inspectRegisteredWorktree(view.path, repo.discovered.root)
-      if (!entry || entry.issue || entry.branch !== view.branch) return unknown('Its linked checkout identity changed.')
-      const trust = this.options.trustStore
       const selectedRoot = repo.discovered.root
+      const listed = await inspectRegisteredWorktree(view.path, selectedRoot)
+      if (!listed || listed.issue || listed.branch !== view.branch) return unknown('Its linked checkout identity changed.')
+      const liveSet = (): Array<string | null> => [...(this.options.liveSessionFolders?.(profileId) ?? [])]
+      const sameSet = (left: Array<string | null>, right: Array<string | null>): boolean =>
+        left.length === right.length && left.every((folder, index) => folder === right[index])
+      let folders = liveSet()
+      for (let round = 0; ; round += 1) {
+        for (const folder of folders) {
+          if (folder === null) return blocked('A session has not reported where it runs yet; it might be this worktree. Wait for it, or close it, then try again.', 'agent-working')
+          const real = await realPathNative(folder).catch(() => null)
+          if (real === null) return blocked('A session’s folder cannot be checked, so the worktree is not removed. Close that session, then try again.', 'agent-working')
+          if (isSameOrInside(real, listed.root)) return blocked('A session is running in this worktree. Close it first.', 'agent-working')
+        }
+        const again = liveSet()
+        if (sameSet(folders, again)) break
+        if (round >= 4) return blocked('Sessions kept starting or moving while the worktree was being checked. Try again when they settle.', 'agent-working')
+        folders = again
+      }
+      const entry = await inspectRegisteredWorktree(view.path, selectedRoot)
+      if (!entry || entry.issue || entry.branch !== view.branch
+        || !sameFolder(entry.root, listed.root) || !sameFolder(entry.gitDir, listed.gitDir)) {
+        return unknown('Its linked checkout identity changed.')
+      }
+      const trust = this.options.trustStore
       const scan = await scanRepoConfig(runtime.runner, entry.root, signal, {
         areIncludesApproved: async (path, ownHash) => await trust.areIncludesApproved(path, ownHash)
           || (repo.scan?.ownHash === ownHash && await trust.areIncludesApproved(selectedRoot, ownHash)),
@@ -1291,8 +1313,6 @@ export class GitService {
         && !(repo.scan?.hash === scan.hash && await trust.isTrusted(selectedRoot, scan.hash))) {
         return unknown('Its Git settings need review.')
       }
-      const stamps = await Promise.all([entry.root, entry.gitDir, join(entry.root, '.git')].map(path => lstat(path, { bigint: true })))
-      const identity = JSON.stringify([entry.root, entry.gitDir, ...stamps.map(stat => `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`)])
       const where = { cwd: entry.root, signal }
       const actual = await runtime.runner.run({ ...where, args: ['rev-parse', '--show-toplevel', '--absolute-git-dir'] })
       const [actualRoot, actualGitDir] = actual.stdout.toString('utf8').trimEnd().split(/\r?\n/)
@@ -1307,6 +1327,8 @@ export class GitService {
           return unknown('The index contains unchecked paths or could not be read completely.')
         }
       }
+      // Keep the strict file scan after the asynchronous session-folder checks.
+      // Git worktree remove itself would allow ignored files.
       const result = await runtime.runner.run({ ...where, args: worktreeStatusArgs(protectIgnored) })
       if (!gitSucceeded(result)) return unknown('Local files could not be checked completely.')
       const status = parseStatusV2(result.stdout.toString('utf8'))
@@ -1318,20 +1340,14 @@ export class GitService {
         const ignored = status.entries.some(item => item.kind === 'ignored')
         return blocked(`The worktree has ${ignored ? 'ignored files or local changes' : 'uncommitted changes'}${paths ? ` (${paths})` : ''}.`, 'local-changes')
       }
-      const liveSet = (): Array<string | null> => [...(this.options.liveSessionFolders?.(profileId) ?? [])]
-      let folders = liveSet()
-      for (let round = 0; ; round += 1) {
-        for (const folder of folders) {
-          if (folder === null) return blocked('A session has not reported where it runs yet; it might be this worktree. Wait for it, or close it, then try again.', 'agent-working')
-          const real = await realPathNative(folder).catch(() => null)
-          if (real === null) return blocked('A session’s folder cannot be checked, so the worktree is not removed. Close that session, then try again.', 'agent-working')
-          if (isSameOrInside(real, entry.root)) return blocked('A session is running in this worktree. Close it first.', 'agent-working')
-        }
-        const again = liveSet()
-        if (folders.length === again.length && folders.every((folder, index) => folder === again[index])) break
-        if (round >= 4) return blocked('Sessions kept starting or moving while the worktree was being checked. Try again when they settle.', 'agent-working')
-        folders = again
+      if (!sameSet(folders, liveSet())) {
+        return blocked('Sessions changed while local files were being checked. Try again when they settle.', 'agent-working')
       }
+      const stamps = [entry.root, entry.gitDir, join(entry.root, '.git')].map(path => lstatSync(path, { bigint: true }))
+      if (!stamps[0]?.isDirectory() || !stamps[1]?.isDirectory() || !stamps[2]?.isFile()) {
+        return unknown('Its linked checkout identity changed.')
+      }
+      const identity = JSON.stringify([entry.root, entry.gitDir, ...stamps.map(stat => `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`)])
       return { identity }
     } catch {
       return unknown('Its checkout identity or local state could not be read.')

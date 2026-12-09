@@ -3023,16 +3023,16 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   assert.equal(raced.reason, 'agent-working', raced.message)
   assert.ok(existsSync(done), 'the folder survived the race')
   // A session appears while the final attempt is resolving folders: the first snapshot of that attempt is clean, the
-  // re-read after the awaited path reads is not. Calls: pre-confirm check (snapshot, re-read), attempt check (snapshot,
-  // re-read); only the fourth read sees the new, not-yet-located session.
+  // re-read after the awaited path reads is not. The pre-confirmation check makes three reads, including the
+  // final session snapshot after checking files. The first read of the next check still sees only the known session.
   let reads = 0
-  liveFn = () => { reads += 1; return reads >= 4 ? [join(trees, 'elsewhere'), null] : [join(trees, 'elsewhere')] }
+  liveFn = () => { reads += 1; return reads >= 5 ? [join(trees, 'elsewhere'), null] : [join(trees, 'elsewhere')] }
   const racedLate = await remove(done)
   assert.equal(racedLate.ok, false)
   assert.equal(racedLate.reason, 'agent-working', racedLate.message)
   assert.match(racedLate.message, /has not reported where it runs/)
   assert.ok(existsSync(done), 'the folder survived the late arrival')
-  assert.ok(reads >= 4, `the set was re-read after the path reads (${reads} reads)`)
+  assert.ok(reads >= 5, `the set was re-read after the path reads (${reads} reads)`)
   liveFn = () => live
   // Finally: removed, folder gone, list shorter, branch kept.
   live = []
@@ -3082,6 +3082,7 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
   let onTrackingRead: (() => void) | undefined
   let duringConfirm: (() => void) | undefined
   let duringFreshEvidence: (() => void) | undefined
+  let duringSessionCheck: (() => void) | undefined
   let lockRemoval = false
   let confirmationCount = 0
   let requested = 0
@@ -3122,7 +3123,12 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
         return result
       } } as GitRunner,
     }),
-    liveSessionFolders: () => live,
+    liveSessionFolders: () => {
+      const action = duringSessionCheck
+      duringSessionCheck = undefined
+      action?.()
+      return live
+    },
     confirm: async (_profile, request) => {
       confirmationCount++
       assert.match(request.detail, /PR #21 into main/)
@@ -3272,12 +3278,18 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
   duringConfirm = () => { duringFreshEvidence = () => writeFileSync(join(folder, '.env'), 'late ignored contents') }
   await blocked(/ignored files/)
   rmSync(join(folder, '.env'))
+  duringConfirm = () => { duringSessionCheck = () => writeFileSync(join(folder, '.env'), 'created while checking live sessions') }
+  await blocked(/ignored files/)
+  assert.equal(readFileSync(join(folder, '.env'), 'utf8'), 'created while checking live sessions')
+  rmSync(join(folder, '.env'))
   duringConfirm = () => { duringFreshEvidence = () => { live = [folder] } }
   await blocked(/running in this worktree/)
   live = []
   duringConfirm = () => {
-    h.fixture.plain(h.project, 'worktree', 'remove', folder)
-    h.fixture.plain(h.project, 'worktree', 'add', '-q', folder, branch)
+    duringSessionCheck = () => {
+      h.fixture.plain(h.project, 'worktree', 'remove', folder)
+      h.fixture.plain(h.project, 'worktree', 'add', '-q', folder, branch)
+    }
   }
   await blocked(/changed after it was checked/)
   duringConfirm = undefined
