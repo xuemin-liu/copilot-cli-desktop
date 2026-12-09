@@ -35,7 +35,7 @@ if (!process.versions.electron) {
   void run().catch(error => { console.error(error); app.exit(1) })
 
   async function run() {
-    const workspace = join(directory, 'workspace'), worktree = join(directory, 'linked-worktree'), outside = join(directory, 'outside')
+    const workspace = join(directory, 'workspace'), worktree = join(workspace, 'worktrees', 'linked-worktree'), outside = join(directory, 'outside')
     process.env.COPILOT_HOME = join(directory, 'copilot-home')
     process.env.COPILOT_DISABLE_KEYTAR = '1'
     const revealed = []
@@ -48,6 +48,7 @@ if (!process.versions.electron) {
       await mkdir(join(workspace, 'src'), { recursive: true })
       await mkdir(join(workspace, 'docs', 'img'), { recursive: true })
       await mkdir(join(workspace, 'folder with spaces'))
+      await mkdir(join(workspace, 'worktrees'))
       await mkdir(outside)
       execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
       await writeFile(join(workspace, 'src', 'app.ts'), ['// main version', 'export function answer(): number {', '  const value = 42', '  return value', '}', '/* a block', '   comment */', ''].join('\n'))
@@ -109,6 +110,23 @@ if (!process.versions.electron) {
     const tools = async () => (await ui('window.copilotDesktop.toolsState()')).projects.find(project => project.profileId === profileId)
     const fileTabs = async () => (await tools()).tabs.filter(tab => tab.kind === 'file')
     const action = value => ui(`window.copilotDesktop.toolsAction(${JSON.stringify(profileId)}, ${JSON.stringify(value)})`)
+    const folderPanel = '.workspace-folder-panel:not([hidden])'
+    const folderItem = name => `[...document.querySelectorAll(${JSON.stringify(folderPanel + ' .workspace-folder-entries button')})].find(button => button.title === ${JSON.stringify(name)})`
+    const chooseFolderItem = async name => { await until(folderItem(name), `folder entry ${name}`); await ui(`${folderItem(name)}.click()`) }
+    const launchFolder = async () => {
+      const launcher = '.workspace-tools:not([hidden]) .tool-launcher'
+      if (!await ui(`!!document.querySelector(${JSON.stringify(launcher)})`)) {
+        await ui(`(document.querySelector('.workspace-tools:not([hidden]) [aria-label="New tab"]') ?? document.querySelector('.session-tools-toggle')).click()`)
+      }
+      await until(`document.querySelector(${JSON.stringify(launcher)})`, 'right-sidebar New tab launcher')
+      await ui(`[...document.querySelectorAll(${JSON.stringify(launcher + ' button')})].find(button => button.querySelector('strong')?.textContent === 'Workspace Folder').click()`)
+      await until(`document.querySelector(${JSON.stringify(folderPanel)})`, 'Workspace Folder is selected')
+      const project = await tools()
+      const folderTab = project.tabs.find(tab => tab.id === project.activeId)
+      assert.equal(folderTab.kind, 'folder')
+      return folderTab
+    }
+    const locationEndsWith = suffix => `document.querySelector(${JSON.stringify(folderPanel + ' .workspace-folder-path')})?.textContent.endsWith(${JSON.stringify(suffix)})`
     await until('document.querySelector(".session-pane")', 'initial session tab')
 
     if (pass === '2') {
@@ -117,6 +135,11 @@ if (!process.versions.electron) {
       assert.deepEqual(tabs.map(tab => tab.file.path), ['src/app.ts', 'src/app.ts'], 'both files with the same relative path came back')
       const [main, linked] = tabs
       assert.notEqual(main.file.root, linked.file.root)
+      const folder = (await tools()).tabs.find(tab => tab.kind === 'folder')
+      assert.ok(folder, 'Workspace Folder comes back after restart')
+      await action({ type: 'select', id: folder.id })
+      await until(folderItem('src'), 'restored folder starts at the workspace root')
+      assert.equal(await ui(`document.querySelector(${JSON.stringify(folderPanel + ' .workspace-folder-toolbar button')}).disabled`), true)
       await action({ type: 'select', id: main.id })
       await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('main version')`, 'restored main file')
       await action({ type: 'select', id: linked.id })
@@ -143,6 +166,26 @@ if (!process.versions.electron) {
     // --- Nothing is loaded or shown before the first file. ---
     assert.equal(await ui('typeof window.copilotFileViewers'), 'undefined', 'no viewer code is loaded at start-up')
     assert.equal((await fileTabs()).length, 0)
+
+    // --- The New tab launcher opens a folder. Clicking a file opens the existing viewer in the dock. ---
+    const firstFolder = await launchFolder()
+    await until(folderItem('src'), 'initial workspace contents')
+    assert.equal(await ui(`Boolean(${folderItem('escape')})`), false, 'folder links are not browsable entries')
+    await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+    await shot('workspace-folder.png')
+    await chooseFolderItem('src')
+    await until(locationEndsWith(' / src'), 'navigated to src')
+    await chooseFolderItem('app.ts')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('main version')`, 'file clicked in folder appears in a new File tab')
+    assert.equal((await fileTabs()).length, 1)
+    const firstFileId = (await fileTabs())[0].id
+    assert.notEqual(firstFileId, firstFolder.id)
+    await action({ type: 'select', id: firstFolder.id })
+    await until(locationEndsWith(' / src'), 'the folder tab keeps its location while viewing a file')
+    await chooseFolderItem('app.ts')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('main version')`, 'clicking the same file selects its existing tab')
+    assert.deepEqual((await fileTabs()).map(tab => tab.id), [firstFileId])
+    await action({ type: 'close', id: firstFolder.id })
 
     // --- A bare path with a location opens in a File tab, at that line. ---
     assert.deepEqual(await open('src/app.ts', { line: 3, column: 9 }), { ok: true })
@@ -729,14 +772,81 @@ if (!process.versions.electron) {
     assert.deepEqual(await open('../outside/secret.txt', null, { profileId, folder: workspace }), { ok: false, reason: 'outside-workspace' })
 
     // --- Two worktrees hold different versions of the same relative path: two tabs. ---
+    assert.deepEqual(await open('worktrees/linked-worktree/src/app.ts'), { ok: true })
+    await until(shows('worktree version'), 'a main workspace terminal link can open the nested worktree file')
+    const fromMainTerminal = (await tools()).activeId
+    await writeFile(join(worktree, 'src', 'workspace-image.md'), '# Workspace image\n\n![Workspace picture](../../../docs/img/dot.png)\n')
+    assert.deepEqual(await open('worktrees/linked-worktree/src/workspace-image.md'), { ok: true })
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-markdown img`)})?.naturalWidth === 2`, 'nested Markdown opened from the workspace can still read an image in the workspace')
+    await action({ type: 'close', id: (await tools()).activeId })
     const linkedSession = await ui(`window.copilotDesktop.createTab('new',${JSON.stringify(profileId)},'Worktree session', {worktreePath:${JSON.stringify(worktree)}}).then(state => state.activeTabId)`)
+    const markdownImage = `document.querySelector(${JSON.stringify(`${panel} .file-markdown img`)})?.naturalWidth === 2`
+    const missingPicture = `document.querySelector(${JSON.stringify(`${panel} .file-image-note`)})?.textContent.includes('picture not found')`
+    assert.deepEqual(await open('src/workspace-image.md', null, { tabId: linkedSession }), { ok: true })
+    await until(missingPicture, 'a worktree-terminal open uses its narrower image root')
+    const markdownTabId = (await tools()).activeId
+    await click('Find')
+    await ui(`(() => { const input = document.querySelector(${JSON.stringify(`${panel} .file-find input`)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Workspace image'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`)
+    const liveMatch = `(() => { const range = CSS.highlights.get('file-find-current')?.values().next().value; return range && document.querySelector(${JSON.stringify(`${panel} .file-markdown`)})?.contains(range.startContainer); })()`
+    await until(liveMatch, 'Find highlights the title before reopening the Markdown tab')
+    assert.deepEqual(await open('worktrees/linked-worktree/src/workspace-image.md'), { ok: true })
+    await until(markdownImage, 'reopening from the workspace loads the image in the existing Markdown tab')
+    assert.equal((await tools()).activeId, markdownTabId)
+    await until(liveMatch, 'Find highlights the title in the refreshed workspace preview')
+    assert.deepEqual(await open('src/workspace-image.md', null, { tabId: linkedSession }), { ok: true })
+    await until(missingPicture, 'reopening from the worktree drops the now-outside image from the same tab')
+    assert.equal((await tools()).activeId, markdownTabId)
+    await until(liveMatch, 'Find highlights the title in the refreshed worktree preview')
+    await action({ type: 'close', id: markdownTabId })
     assert.deepEqual(await open('src/app.ts', { line: 2 }, { tabId: linkedSession }), { ok: true })
     await until(shows('worktree version'), 'the worktree file')
-    const apps = (await fileTabs()).filter(tab => tab.file.path === 'src/app.ts')
-    assert.equal(apps.length, 2, 'same relative path, two roots, two tabs')
-    assert.deepEqual(apps.map(tab => tab.file.root).sort(), [worktree, workspace].sort())
-    await action({ type: 'select', id: apps.find(tab => tab.file.root === workspace).id })
+    const apps = (await fileTabs()).filter(tab => tab.file.path.endsWith('src/app.ts'))
+    assert.equal(apps.length, 2, 'one tab for each file across both terminal entry points')
+    assert.equal((await tools()).activeId, fromMainTerminal, 'the terminal links share the nested worktree File tab')
+    assert.equal(apps.find(tab => tab.id === fromMainTerminal).file.root, worktree, 'the reused viewer takes on the linked opener’s root')
+    const mainFile = apps.find(tab => tab.file.root === workspace)
+    await action({ type: 'pop-out', id: mainFile.id })
+    assert.equal((await fileTabs()).find(tab => tab.id === mainFile.id).detached, true)
+    const folder = await launchFolder()
+    await chooseFolderItem('src')
+    await chooseFolderItem('app.ts')
     await until(shows('main version'), 'the main file is still its own tab')
+    assert.equal((await tools()).activeId, mainFile.id, 'the folder opens the configured workspace file during a linked session')
+    assert.equal((await fileTabs()).find(tab => tab.id === mainFile.id).detached, undefined, 'the existing viewer returned to the dock')
+    await action({ type: 'select', id: folder.id })
+    await until(locationEndsWith(' / src'), 'the linked session folder still shows src')
+    await ui(`document.querySelector(${JSON.stringify(folderPanel + ' .workspace-folder-toolbar button')}).click()`)
+    await chooseFolderItem('worktrees')
+    await chooseFolderItem('linked-worktree')
+    await chooseFolderItem('src')
+    await chooseFolderItem('app.ts')
+    await until(shows('worktree version'), 'the folder browser also reuses the nested worktree File tab')
+    assert.equal((await tools()).activeId, fromMainTerminal, 'the folder click finds the tab originally opened from the main terminal')
+    assert.deepEqual((await fileTabs()).filter(tab => tab.file.path.endsWith('app.ts')).map(tab => tab.id), apps.map(tab => tab.id))
+    await action({ type: 'close', id: fromMainTerminal })
+    assert.deepEqual(await open('src/app.ts', { line: 2 }, { tabId: linkedSession }), { ok: true })
+    await until(shows('worktree version'), 'opening from the linked terminal after close uses its worktree root')
+    assert.deepEqual((await fileTabs()).filter(tab => tab.file.path === 'src/app.ts').map(tab => tab.file.root).sort(), [worktree, workspace].sort())
+
+    // A File tab opened under a containing linked worktree can also be matched from the folder browser.
+    const container = join(worktree, 'trees')
+    const inner = join(container, 'inner')
+    await mkdir(container)
+    execFileSync('git', ['worktree', 'add', '--detach', inner], { cwd: workspace, stdio: 'pipe' })
+    await writeFile(join(inner, 'src', 'app.ts'), '// innermost version\n')
+    assert.deepEqual(await open('trees/inner/src/app.ts', null, { tabId: linkedSession }), { ok: true })
+    await until(shows('innermost version'), 'opened from the containing worktree')
+    const innerFileId = (await tools()).activeId
+    assert.equal((await fileTabs()).find(tab => tab.id === innerFileId).file.root, worktree)
+    await action({ type: 'select', id: folder.id })
+    assert.deepEqual(await ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(profileId)}, ${JSON.stringify(folder.id)}, 'worktrees/linked-worktree/trees/inner/src/app.ts')`), { ok: true })
+    await until(shows('innermost version'), 'folder open selects the containing-root tab')
+    assert.equal((await tools()).activeId, innerFileId)
+    assert.equal((await fileTabs()).find(tab => tab.id === innerFileId).file.root, workspace, 'the folder click applies its configured workspace root')
+    await action({ type: 'close', id: innerFileId })
+    execFileSync('git', ['worktree', 'remove', '--force', inner], { cwd: workspace, stdio: 'pipe' })
+    await action({ type: 'select', id: folder.id })
+    if (folder.ownerId) await action({ type: 'promote', id: folder.id })
     await ui(`window.copilotDesktop.unloadTab(${JSON.stringify(linkedSession)})`)
 
     // Leave only the two app.ts tabs for the restart pass.

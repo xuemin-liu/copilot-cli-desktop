@@ -2237,6 +2237,16 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 /* --- File tabs ---------------------------------------------------------- */
 .tool-file-host { display:flex; flex:1; min-height:0; min-width:0; }
 .tool-file-host[hidden] { display:none; }
+.workspace-folder-panel { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; }
+.workspace-folder-panel[hidden] { display:none; }
+.workspace-folder-toolbar { display:flex; align-items:center; gap:8px; padding:8px; border-bottom:1px solid #303640; }
+.workspace-folder-path { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.workspace-folder-message { margin:8px 12px; color:#a9b2c0; }
+.workspace-folder-entries { list-style:none; padding:4px 8px; margin:0; overflow:auto; }
+.workspace-folder-entries button { display:flex; align-items:center; gap:8px; width:100%; text-align:left; padding:6px 8px; border-color:transparent; background:transparent; }
+.workspace-folder-entries button:hover { background:#263b5b; }
+.workspace-folder-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.workspace-folder-kind { color:#a9b2c0; font-size:11px; }
 .file-panel { display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; background:#0d1117; color:#e6edf3; }
 .file-panel-header { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; padding:6px 10px; border-bottom:1px solid #303640; background:#10151e; }
 .file-panel-title { display:flex; flex-direction:column; min-width:120px; flex:1 1 160px; overflow:hidden; }

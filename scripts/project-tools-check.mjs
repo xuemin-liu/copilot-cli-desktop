@@ -41,6 +41,42 @@ if (!process.versions.electron) {
     const action = value => tools.action('p1', value)
     const until = async (test, name) => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { if (await test()) return; await delay(30) } throw new Error(`Timed out: ${name}`) }
     const contents = tab => webContents.fromId(tab.pageId)
+    // Folder tabs belong to the selected dock and cannot be moved into their own windows.
+    currentSession = 's1'
+    await action({ type: 'add', kind: 'folder' })
+    const folderId = state().activeId
+    assert.equal(tools.workspaceFolderOwner('p1', folderId), sessions.get('s1').browserProfileId)
+    await action({ type: 'add', kind: 'new' })
+    await action({ type: 'add', kind: 'folder', replaceId: state().activeId })
+    assert.equal(state().activeId, folderId, 'the owner has one Workspace Folder tab')
+    await assert.rejects(action({ type: 'pop-out', id: folderId }), /cannot open in its own window/)
+    currentSession = 's2'
+    assert.throws(() => tools.workspaceFolderOwner('p1', folderId), /no longer selected/)
+    currentSession = 's1'
+    await action({ type: 'close', id: folderId })
+    assert.throws(() => tools.workspaceFolderOwner('p1', folderId), /no longer selected/)
+    currentSession = null
+    await action({ type: 'add', kind: 'folder' })
+    const sharedFolderId = state().activeId
+    currentSession = 's1'
+    await action({ type: 'select', id: sharedFolderId })
+    currentSession = 's2'
+    await action({ type: 'select', id: sharedFolderId })
+    currentSession = 's1'
+    assert.equal(tools.workspaceFolderOwner('p1', sharedFolderId), sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    currentSession = null
+    await action({ type: 'close', id: sharedFolderId })
+    const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
+    tools.openFile('p1', outerLocation)
+    const savedFileId = state().activeId
+    const innerLocation = { root: join(out, 'worktree', 'trees', 'inner'), path: 'src/app.ts' }
+    tools.openFile('p1', innerLocation, {
+      equivalent: [{ root: out, path: 'worktree/trees/inner/src/app.ts' }, outerLocation],
+    })
+    assert.equal(state().activeId, savedFileId, 'a nested worktree file reuses a tab keyed under a containing worktree')
+    assert.deepEqual(state().tabs.find(tab => tab.id === savedFileId).file, innerLocation, 'reuse uses the latest opener’s viewer root and relative path')
+    assert.equal(state().tabs.filter(tab => tab.kind === 'file').length, 1)
+    await action({ type: 'close', id: savedFileId })
     // Change ownership modes in the same Chromium session without importing private settings or losing cookies.
     const p2 = () => tools.state().projects.find(project => project.profileId === 'p2')
     await tools.action('p2', { type: 'overrides', mode: 'shared' })

@@ -1,6 +1,6 @@
 /** Persistent panel IDs are independent of Chromium page IDs and CLI session IDs. */
 export type TerminalKind = 'local' | 'wsl' | 'ssh'
-export type ToolTabKind = 'new' | 'browser' | 'git' | 'file' | TerminalKind
+export type ToolTabKind = 'new' | 'browser' | 'git' | 'file' | 'folder' | TerminalKind
 /** The file a File tab shows. `root` is the workspace folder or one worktree, chosen by the main process; `path` is under it.
  * `line` and `column` are where the last click pointed, and `jump` counts those clicks so the same line can be shown again. */
 export interface ToolFile { root: string; path: string; line?: number; column?: number; jump?: number }
