@@ -301,11 +301,12 @@ While recording, Copilot cannot activate, scroll or test the recorded pages, and
 Replay, screenshots of each step and script generation are not part of recording.
 
 When the user asks to reproduce recorded actions with a browser test, read the full JSON with `recording <id>`.
-Prefer a selector for the pane or input overlay that receives the click. A recorded `hitSelector` identifies the
-surface under the pointer when it differs from the dispatched target. Before converting such an action to a
-single-position click, verify that the surface under the point is the intended recipient. The browser delivers
-the replayed click to that surface even when the plan keeps the original shared selector. Stop replay at that
-step if the intended recipient cannot be verified.
+Prefer a selector for the pane or input overlay that receives the click. Before replaying any click by position
+on a shared surface, inspect the live frame and verify that the point will hit the intended element. This also
+applies to older recordings and recordings without a `hitSelector`. When present, `hitSelector` is a clue
+about the surface under the recorded pointer. The browser delivers the replayed click to whatever is under
+the point even when the plan keeps the original shared selector. Stop replay at that step if the intended
+recipient cannot be verified.
 
 For a verified click on a shared surface, copy `point.vx` and `point.vy` into the test's `viewportPoint.x` and
 `viewportPoint.y`. Use `frames` to identify the live frame for a recorded frame alias. Inspect the live pane

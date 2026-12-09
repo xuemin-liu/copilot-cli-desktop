@@ -643,18 +643,19 @@ it into a test plan. Actions are in order across pages and frames. Typed text is
 and gap or unsupported entries mark what was not captured. Replay only when the user asks; never repeat a
 destructive operation on your own.
 
-For a position-dependent pointer click, prefer a selector for the actual pane or its input overlay. If the recording
-has a hitSelector for a surface other than the dispatched target, verify the intended recipient before creating a
-single-position click. Even with the original shared selector, the browser will deliver the click to the element
-under the point. Stop replay at that step if the intended recipient cannot be verified.
+For a position-dependent pointer click, prefer a selector for the actual pane or its input overlay. Before
+replaying any click by position on a shared surface, inspect the live frame and verify that the point will hit
+the intended element. Do this for older recordings and when hitSelector is missing. If present, hitSelector
+is a clue about the surface under the recorded pointer. The browser delivers the new click to whatever is
+under the point, even if the plan keeps the original shared selector. Stop replay at that step if the
+intended recipient cannot be verified.
 
-When replaying a click on a verified shared surface, carry point.vx and point.vy into click or doubleClick as
-viewportPoint:{x:vx,y:vy}, even if the recording has a selector, role or label. Use frames to resolve a recorded
-frame alias to the live frame ID. Each fraction must be at least 0 and less than 1. If a fraction is invalid
-(for example, rounded to 1) or the live layout puts a different region there, inspect the actual surface and verify
-a point before replaying that step. Add a waitFor or assert for the intended pane's active state or the resulting
-control becoming visible or enabled before its next click. A delivered click inside a shared element alone does
-not verify the application result.
+When the recorded point is valid for the verified live surface, carry point.vx and point.vy into click or
+doubleClick as viewportPoint:{x:vx,y:vy}. Use frames to resolve a recorded frame alias to the live frame ID.
+Each fraction must be at least 0 and less than 1. When the layout has changed or a fraction is invalid
+(for example, rounded to 1), locate and verify a point in the live frame before replay. Add a waitFor or
+assert for the intended pane's active state or the resulting control becoming visible or enabled before
+its next click. A delivered click inside a shared element alone does not verify the application result.
 `
 
 /** The instructions with the commands for this platform's shell: `sh` and the helper's path outside Windows. */
