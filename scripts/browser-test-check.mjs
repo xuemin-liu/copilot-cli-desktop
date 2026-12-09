@@ -57,6 +57,37 @@ if (!process.versions.electron) {
       if (request.url === '/never-load') { navigationWaiting = true; return }
       if (request.url === '/redirect-target') { response.end('<h1>Changed document</h1><button id="redirect-target" onclick="fetch(\'/write\',{method:\'POST\'})">Unexpected target</button>'); return }
       if (request.url === '/write') { writes++; response.end('written'); return }
+      if (request.url === '/replay-frame') {
+        response.end('<h1>Embedded viewer</h1><iframe style="margin:35px 0 0 70px;width:500px;height:360px" src="/replay-viewer"></iframe>')
+        return
+      }
+      if (request.url === '/replay-viewer') {
+        response.end(`<!doctype html><style>
+          body{margin:0;min-height:200vh}
+          #shared-viewer{position:absolute;inset:0}
+          #viewer-toolbar{position:absolute;left:45%;top:45%;width:10%;height:10%}
+          #upper-pane,#pane-input,#pane-cover{position:absolute;left:60%;top:10%;width:30%;height:25%}
+          #upper-pane{pointer-events:none}
+          #detailed-mpr{position:absolute;left:60%;top:40%}
+          #offscreen-pane{position:absolute;left:60%;top:180vh;width:30%;height:5vh}
+        </style>
+        <div id="shared-viewer">
+          <button id="viewer-toolbar" onclick="this.dataset.clicked='true'">Toolbar</button>
+          <div id="upper-pane" data-active="false"></div>
+          <div id="pane-input"></div><div id="pane-cover" hidden></div>
+          <button id="detailed-mpr" hidden onclick="this.textContent='Opened'">Detailed MPR</button>
+        </div><div id="offscreen-pane">Offscreen</div>
+        <script>
+          const pane = document.querySelector('#upper-pane')
+          const input = document.querySelector('#pane-input')
+          const details = document.querySelector('#detailed-mpr')
+          window.presses = 0
+          document.addEventListener('pointerdown', () => window.presses++)
+          input.addEventListener('click', () => { pane.dataset.active = 'true'; details.hidden = false })
+          input.addEventListener('dblclick', () => { pane.dataset.active = 'double' })
+        </script>`)
+        return
+      }
       if (request.url === '/frame') { response.end(`<input id="field" aria-label="Frame input"><button id="button" onclick="result.textContent=event.isTrusted?'Frame passed':'Untrusted'">Run</button><p id="result"></p>`); return }
       if (request.url === '/frames') { response.end(`<h1>Frames</h1><iframe style="display:block;height:150px" src="/frame"></iframe><iframe style="display:block;height:150px" src="http://localhost:${foreign.address().port}/frame"></iframe>`); return }
       response.end(`<!doctype html><title>Generic test application</title><style>body{font:16px sans-serif}#detail{display:none}.cover{position:fixed;inset:0;z-index:100;background:#fff}#hover-result{display:none}#hover-target:hover + #hover-result{display:block}</style>
@@ -263,12 +294,66 @@ if (!process.versions.electron) {
       assert.ok(!JSON.stringify(result).includes('fixture-private-password')); assert.ok(!JSON.stringify(result).includes('imageBase64'))
       return result
     }
+    const checkRecordedClick = async () => {
+      const click = { selector: '#shared-viewer', viewportPoint: { x: 0.75, y: 0.192 } }
+      const active = (expected = 'true', frame) => step('assert', 'Upper-right pane active', {
+        selector: '#upper-pane', frame, condition: 'attribute', attribute: 'data-active', expected,
+      })
+      await browser.navigate(url + 'replay-viewer')
+      const centered = await execute([
+        step('click', 'Click the shared selector without a point', { selector: click.selector }),
+        step('assert', 'The toolbar received the click', { selector: '#viewer-toolbar', condition: 'attribute', attribute: 'data-clicked', expected: 'true' }),
+        { ...active(), timeoutMs: 300 },
+        step('click', 'Open Detailed MPR after activation', { selector: '#detailed-mpr' }),
+      ])
+      assert.equal(centered.status, 'failed', JSON.stringify(centered))
+      assert.deepEqual(centered.steps.map(item => item.status), ['passed', 'passed', 'failed', 'skipped'])
+      const replay = await execute([
+        step('click', 'Activate the recorded pane', click), active(), visible('#detailed-mpr'),
+        step('click', 'Open Detailed MPR', { selector: '#detailed-mpr' }),
+        step('assert', 'Detailed MPR opened', { selector: '#detailed-mpr', condition: 'text', expected: 'Opened' }),
+      ])
+      assert.equal(replay.status, 'passed', JSON.stringify(replay))
+      assert.equal(replay.steps[0].data.pointer.hit.id, 'pane-input')
+      const overlay = { ...click, selector: '#upper-pane', inputSelector: '#pane-input' }
+      const double = await execute([step('doubleClick', 'Double-click the input overlay', overlay), active('double')])
+      assert.equal(double.status, 'passed', JSON.stringify(double))
+
+      const contents = browser.view.webContents
+      const readPosition = () => contents.executeJavaScript('({ presses: window.presses, scrollY })')
+      await contents.executeJavaScript('document.querySelector("#pane-cover").hidden = false')
+      const beforeCover = await readPosition()
+      const covered = await execute([step('click', 'Reject the cover inside the shared viewer', overlay), active()])
+      assert.equal(covered.status, 'failed')
+      assert.match(covered.steps[0].reason, /covered.*pane-cover/)
+      assert.deepEqual(await readPosition(), beforeCover)
+      await contents.executeJavaScript('window.scrollTo(0, 80)')
+      const beforeMiss = await readPosition()
+      assert.ok(beforeMiss.scrollY > 0)
+      const missed = await execute([step('click', 'Reject a point outside the target', {
+        ...click, selector: '#offscreen-pane',
+      }), active()])
+      assert.equal(missed.status, 'failed')
+      assert.match(missed.steps[0].reason, /Viewport point is outside the target bounds/)
+      assert.deepEqual(await readPosition(), beforeMiss)
+
+      await browser.navigate(url + 'replay-frame')
+      let child
+      await until(async () => {
+        child = (await browserCommand(['frames'])).frames.find(frame => frame.url === url + 'replay-viewer')
+        return child
+      }, 'embedded replay viewer')
+      const framed = await execute([step('click', 'Activate the pane inside an offset frame', { ...click, frame: child.id }), active('true', child.id)])
+      assert.equal(framed.status, 'passed', JSON.stringify(framed))
+      await browser.navigate(url)
+    }
     try {
       browser.setBounds({ x: 0, y: 0, width: 1000, height: 700 }); window.showInactive()
       await browser.open(); await second.open(); await browser.navigate(url)
       assert.equal(browser.snapshot.testing.enabled, true, 'HTTP page is ready without opt-in')
       assert.ok((await browserCommand(['test-targets'])).targets.length > 0, 'test discovery needs no opt-in')
       assert.equal((await execute([visible('#login')])).status, 'passed', 'first test needs no enable action')
+      await checkRecordedClick()
       if (viewerOnly) {
         await checkViewerDrag()
         await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, viewerOverlayMeasurement: true, directSvgInputSurface: true,

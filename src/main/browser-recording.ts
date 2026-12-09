@@ -374,7 +374,7 @@ export interface RecordingExport {
 
 export const RECORDING_NOTES = [
   'Actions are in the order they happened, across pages and frames. time is epoch milliseconds; offsetMs is recording time with pauses excluded.',
-  'Elements are identified first by selector, role, label and row/column position; point coordinates are secondary. rx/ry are fractions of the element box (useful on canvases), vx/vy fractions of the frame viewport. Coordinates inside an embedded frame are relative to that frame.',
+  'Elements are identified by selector, role, label and row/column position. Keep the point for position-dependent actions on a canvas or shared element. rx/ry are fractions of the element box, and vx/vy are fractions of the frame viewport. Coordinates inside an embedded frame are relative to that frame.',
   'Page addresses keep origin and path only; record identifiers and name slugs after a collection word are replaced. A name in a path with no such word, or in a standalone attribute value that matches no identifier pattern, is not detected.',
   'Without "Include page text and typed text", typed text and page text are not recorded: typing is a character count and printable keys outside fields a count. Password and credential fields record neither value nor length.',
   'Control labels (buttons, menu items, checkboxes...) are recorded unless switched off; labels of controls inside rows, cells and list items, and of tabs and tree items, are never recorded by default.',
@@ -486,7 +486,9 @@ export function describeTarget(target: RecordedTarget | undefined, labels = true
 const at = (action: RecordedAction): string => {
   const point = action.point
   if (!point) return ''
-  return point.rx !== undefined && (action.target?.canvas || !action.target?.selector) ? ` at ${percent(point.rx)}, ${percent(point.ry)} of it` : ''
+  if (point.rx !== undefined && (action.target?.canvas || !action.target?.selector)) return ` at ${percent(point.rx)}, ${percent(point.ry)} of it`
+  const pointerClick = (action.type === 'click' || action.type === 'dblclick') && action.detail !== 0
+  return pointerClick && !action.target?.role && !action.target?.label ? ` at ${percent(point.vx)}, ${percent(point.vy)} of the view` : ''
 }
 const withModifiers = (action: RecordedAction, name: string): string => action.modifiers?.length ? `${action.modifiers.join('+')}+${name}` : name
 

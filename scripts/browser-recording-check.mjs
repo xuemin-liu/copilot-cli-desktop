@@ -47,13 +47,19 @@ if (!process.versions.electron) {
       if (path.startsWith('/study/')) {
         response.end(`<!doctype html><title>Study viewer</title><style>body{margin:0;font:14px sans-serif}
           #mpr{position:absolute;left:20px;top:20px;width:400px;height:300px;background:#111}
+          #pane-wrapper,#shared-replay-surface{position:absolute;top:400px;width:200px;height:50px;background:#ddd;user-select:none}
+          #pane-wrapper{left:20px;display:flex} #pane-wrapper>div{width:50%}
+          #shared-replay-surface{left:260px}
           #menu{position:absolute;display:none;background:#eee;border:1px solid #999}
           #menu [role=menuitem]{display:block;width:160px;height:30px;line-height:30px;padding:0 8px}</style>
           <div class="viewport"><canvas id="mpr" width="400" height="300"></canvas></div>
+          <div id="pane-wrapper"><div></div><div data-testid="replay-pane-input"></div></div>
+          <div id="shared-replay-surface"></div>
           <div id="menu" role="menu"><div role="menuitem" data-testid="menu-mpr" tabindex="-1">Open in MPR</div>
             <div role="menuitem" data-testid="menu-3d" tabindex="-1">Open in 3D</div></div>
           <script>
             const menu = document.getElementById('menu')
+            document.querySelector('#pane-wrapper').addEventListener('click', event => { window.paneClickTarget = event.target.id })
             document.getElementById('mpr').addEventListener('contextmenu', event => {
               event.preventDefault(); menu.style.left = event.clientX + 'px'; menu.style.top = event.clientY + 'px'; menu.style.display = 'block'
             })
@@ -149,6 +155,14 @@ if (!process.versions.electron) {
       await until(() => browser.snapshot.activePageId === study.id, 'study page selected')
       await delay(800)
 
+      // Cross the boundary between adjacent children without a drag. Chromium
+      // reports the wrapper but the pointer lands on the identifiable input pane.
+      popup.sendInputEvent({ type: 'mouseDown', ...at(119, 425), button: 'left', clickCount: 1 })
+      await delay(30)
+      popup.sendInputEvent({ type: 'mouseUp', ...at(121, 425), button: 'left', clickCount: 1 })
+      await until(async () => await popup.executeJavaScript('window.paneClickTarget') === 'pane-wrapper', 'click retargeted to the pane wrapper')
+      await click(popup, await center(popup, '#shared-replay-surface'))
+
       // The app's own canvas menu, an item in it, and a drag on the canvas.
       const canvas = await center(popup, '#mpr')
       await click(popup, [canvas[0] - 100, canvas[1] - 50], { button: 'right' })
@@ -242,6 +256,11 @@ if (!process.versions.electron) {
       assert.ok(opened && opened.opener === contents.id, 'the study page is recorded as opened by the worklist')
       assert.ok(actions.indexOf(opened) > actions.indexOf(rows[1]), 'the page opens after the double click')
       assert.ok(actions.some(action => action.type === 'navigate' && action.pageId === study.id && /\/study\/\[id\]\?…$/.test(action.url)), 'study address redacted')
+      const paneClick = actions.find(action => action.type === 'click' && action.target?.selector === '[data-testid="replay-pane-input"]')
+      assert.ok(paneClick && paneClick.target.unique, 'the recording identifies the actual pane input')
+      const sharedClick = actions.find(action => action.type === 'click' && action.target?.selector === '#shared-replay-surface')
+      assert.ok(sharedClick && sharedClick.point.vx > 0 && sharedClick.point.vy > 0, 'a shared surface keeps its frame viewport point')
+      assert.ok(lines.some(line => line.includes('#shared-replay-surface') && line.includes('of the view')))
       const appMenu = actions.find(action => action.type === 'contextmenu' && action.pageId === study.id)
       assert.equal(appMenu?.menu, 'app')
       assert.equal(appMenu.target.canvas, true)

@@ -300,6 +300,14 @@ front, the workspace pages leave the recording; with none left it ends and waits
 While recording, Copilot cannot activate, scroll or test the recorded pages, and **Select element** is unavailable.
 Replay, screenshots of each step and script generation are not part of recording.
 
+When the user asks to reproduce recorded actions with a browser test, read the full JSON with `recording <id>`.
+Prefer a selector for the pane or input overlay that receives the click. If the selector identifies a shared
+container and the click position matters, copy `point.vx` and `point.vy` into the test's `viewportPoint.x` and
+`viewportPoint.y`. Use `frames` to identify the live frame for any recorded frame alias. Inspect the live pane
+and find a verified point if the layout has changed or a recorded fraction is outside the supported range, such
+as a value rounded to 1. After the click, wait for the intended pane to become active or the resulting control
+to become visible or enabled before clicking that control.
+
 ## Sharing between projects
 
 Each project has one browser: its pages are used by every session of that project, and browser
@@ -528,14 +536,23 @@ for identity, visibility, enablement and native hit-testing before input.
 `click`, `doubleClick`, and `hover` accept `point: {x,y}` in the same CSS-pixel
 coordinate system as drag paths. All pointer actions support canvas and SVG.
 `inputSelector` or `inputRef` can explicitly identify a separate interaction
-overlay; click/hover overlays require `point`. Coordinates stay relative to the
-primary target, never the backing-store dimensions. Browser zoom and display
+overlay. Use `point` for coordinates relative to the primary target's CSS box.
+Browser zoom and display
 scaling are reflected in discovery and pointer diagnostics; fractional native
 positions can differ by about one CSS pixel. Input never bypasses a covering
 element or accepts a broad ancestor as an overlay.
 
 ```json
 { "action": "doubleClick", "selector": "#image", "inputSelector": "#overlay", "point": { "x": 140, "y": 70 } }
+```
+
+`click` and `doubleClick` also accept `viewportPoint: {x,y}` in place of `point`.
+Both fractions are in `[0, 1)` and refer to the current CSS viewport of the selected frame.
+The test keeps the current scroll position and requires the point to fall within the target
+and hit the target or the specified input surface.
+
+```json
+{ "action": "click", "selector": "#viewer", "viewportPoint": { "x": 0.75, "y": 0.192 } }
 ```
 
 Pointer actions support `button` (`left`, `middle`, `right`, default `left`). Pointer

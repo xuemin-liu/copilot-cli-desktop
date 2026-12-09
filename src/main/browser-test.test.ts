@@ -36,6 +36,22 @@ test('references, coordinate pointers, modifiers and combined public-state asser
   assert.throws(() => plan([{ ...assertion, all: [{ selector: '#ready', condition: 'visible' }] }]))
 })
 
+test('only clicks accept a viewport point, with a target and an optional input surface', () => {
+  const click = { action: 'click', selector: '#viewer', viewportPoint: { x: 0.75, y: 0.192 } }
+  assert.deepEqual(plan([click, assertion]).steps[0]?.viewportPoint, click.viewportPoint)
+  assert.ok(plan([{ ...click, action: 'doubleClick', inputRef: `${'a'.repeat(32)}-t1` }, assertion]))
+  assert.ok(plan([{ ...click, button: 'right', inputSelector: '#overlay' }, assertion]))
+  for (const x of [-0.001, 1, NaN, Infinity, '0.5', undefined]) {
+    assert.throws(() => plan([{ ...click, viewportPoint: { x, y: 0 } }, assertion]), /viewportPoint/)
+  }
+  assert.throws(() => plan([{ ...click, viewportPoint: { ...click.viewportPoint, z: 0 } }, assertion]), /unsupported field/)
+  assert.throws(() => plan([{ ...click, point: { x: 1, y: 2 } }, assertion]), /one point or viewportPoint/)
+  assert.throws(() => plan([{ ...click, selector: undefined }, assertion]), /selector or targetRef/)
+  for (const action of ['hover', 'drag', 'dragTo', 'wheel', 'assert']) {
+    assert.throws(() => plan([{ ...click, action }, assertion]), /unsupported field/)
+  }
+})
+
 test('stable takes a target, a bounded window and tolerance, and must fit the step timeout; attribute accepts any data-* name', () => {
   const stable = { action: 'waitFor', label: 'Toolbar settled', selector: '#tool', condition: 'stable' }
   assert.ok(plan([stable, assertion]))

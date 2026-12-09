@@ -271,8 +271,7 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
   }
 
   // --- Description --------------------------------------------------------------------------------------------------
-  const describe = (raw: Element): { element: Element; target: Record<string, unknown> } => {
-    const element = actedElement(raw)
+  const describe = (raw: Element, element = actedElement(raw)): { element: Element; target: Record<string, unknown> } => {
     const role = roleOf(element)
     const { row, cell } = containerOf(element)
     const sensitive = isSensitive(element)
@@ -303,6 +302,20 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     else if (element.tagName === 'INPUT' && ['checkbox', 'radio'].includes((element as HTMLInputElement).type)) target.checked = (element as HTMLInputElement).checked
     else if (element.getAttribute('aria-checked') === 'true' || element.getAttribute('aria-checked') === 'false') target.checked = element.getAttribute('aria-checked') === 'true'
     return { element, target }
+  }
+  const describeClick = (event: MouseEvent, raw: Element): ReturnType<typeof describe> => {
+    const description = describe(raw)
+    if (event.detail <= 0 || description.element !== raw || CONTROL.has(roleOf(raw))
+      || ['BODY', 'HTML', 'LABEL', 'CANVAS'].includes(raw.tagName) || isSensitive(raw)) return description
+    // Chromium can report the common ancestor when press and release hit different
+    // children. Only refine to an exposed, identifiable surface within that ancestor.
+    const root = rootOf(raw)
+    const hit = root.elementFromPoint(event.clientX, event.clientY)
+    if (!hit || hit === raw || !raw.contains(hit) || rootOf(hit) !== root || isSensitive(hit)
+      || (hit.tagName !== 'CANVAS' && (!anchor(hit) || actedElement(hit) !== hit || CONTROL.has(roleOf(hit))
+        || hit.tagName === 'LABEL'))) return description
+    const refined = describe(hit, hit)
+    return refined.target.unique === true ? refined : description
   }
   const pointOf = (event: MouseEvent, element: Element): Record<string, number> => {
     const point: Record<string, number> = { x: event.clientX, y: event.clientY, vx: event.clientX / Math.max(1, innerWidth), vy: event.clientY / Math.max(1, innerHeight) }
@@ -414,7 +427,7 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
     if (paused) return
     if (skipClick) { skipClick = false; return }
     const raw = elementOf(event); if (!raw) return
-    const { element, target } = describe(raw)
+    const { element, target } = describeClick(event, raw)
     const now = Date.now()
     if (labelClick && labelClick.element === element && now - labelClick.time < 100 && raw === element) { labelClick = null; return }
     labelClick = raw !== element && raw.closest('label') ? { element, time: now } : null
@@ -426,13 +439,13 @@ export function browserRecorderScript(config: RecorderScriptConfig, classify: Cl
   on<MouseEvent>(window, 'auxclick', event => {
     if (paused || event.button !== 1) return
     const raw = elementOf(event); if (!raw) return
-    const { element, target } = describe(raw)
+    const { element, target } = describeClick(event, raw)
     emit({ type: 'click', time: Date.now(), target, button: 'middle', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
   })
   on<MouseEvent>(window, 'dblclick', event => {
     if (paused) return
     const raw = elementOf(event); if (!raw) return
-    const { element, target } = describe(raw)
+    const { element, target } = describeClick(event, raw)
     emit({ type: 'dblclick', time: Date.now(), target, button: BUTTONS[event.button] ?? 'left', detail: event.detail, modifiers: modifiers(event), point: pointOf(event, element) })
   })
   on<MouseEvent>(window, 'contextmenu', event => {
