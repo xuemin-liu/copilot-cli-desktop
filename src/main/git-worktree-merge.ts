@@ -86,17 +86,22 @@ export async function verifyWorktreeMerges(
       unavailable = STALE_BASE
       throw new Error('GitHub base is stale')
     }
+    const baseChanged = (): never => {
+      results.clear()
+      unavailable = STALE_BASE
+      throw new Error('GitHub base changed during verification')
+    }
     const checkBase = async (): Promise<void> => {
       const updatedRepo = record(await api(root))
       const updatedBranch = record(await api(branchPath))
-      const current = await read(verifyRefArgs(trackingRef))
       if (!sameRepo(updatedRepo, identity) || updatedRepo.default_branch !== branch
-        || updatedBranch.name !== branch || record(updatedBranch.commit).sha !== baseOid
-        || !gitSucceeded(current) || current.stdout.toString('utf8').trim() !== baseOid) {
-        results.clear()
-        unavailable = STALE_BASE
-        throw new Error('GitHub base changed during verification')
+        || updatedBranch.name !== branch || record(updatedBranch.commit).sha !== baseOid) baseChanged()
+      const current = await read(verifyRefArgs(trackingRef))
+      if (current.cancelled || current.timedOut || current.stdoutTruncated
+        || (!gitSucceeded(current) && current.exitCode !== 1)) {
+        throw new Error('The local base ref could not be read')
       }
+      if (current.exitCode === 1 || current.stdout.toString('utf8').trim() !== baseOid) baseChanged()
     }
     for (const candidate of candidates.slice(0, 12)) {
       if (deadline.aborted) break

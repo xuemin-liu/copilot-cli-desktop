@@ -3078,6 +3078,8 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
   let pullOverride: Record<string, unknown> = {}
   let associations: 'normal' | 'full' | 'unavailable' = 'normal'
   let successfulLookupsBeforeFailure: number | undefined
+  let pauseLookup: (() => Promise<void>) | undefined
+  let onTrackingRead: (() => void) | undefined
   let duringConfirm: (() => void) | undefined
   let duringFreshEvidence: (() => void) | undefined
   let lockRemoval = false
@@ -3115,7 +3117,9 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
             stdoutTruncated: false, timedOut: false, cancelled: false, durationMs: 0,
           }
         }
-        return fixture.runner.run(options)
+        const result = await fixture.runner.run(options)
+        if (options.args[0] === 'for-each-ref' && options.args.includes('refs/remotes/origin')) onTrackingRead?.()
+        return result
       } } as GitRunner,
     }),
     liveSessionFolders: () => live,
@@ -3135,6 +3139,9 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
       if (route === `repos/${repository}`) return { ...repoIdentity, default_branch: 'main' }
       if (route === `repos/${repository}/branches/main`) return { name: 'main', commit: { sha: liveBase } }
       if (route === `repos/${repository}/commits/${tip}/pulls?per_page=100`) {
+        const pause = pauseLookup
+        pauseLookup = undefined
+        await pause?.()
         if (associations === 'unavailable') throw new Error('GitHub unavailable')
         if (successfulLookupsBeforeFailure !== undefined && successfulLookupsBeforeFailure-- === 0) throw new Error('Unrelated lookup timed out')
         return associations === 'full' ? Array.from({ length: 100 }, () => pull) : [pull]
@@ -3169,7 +3176,26 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
   const prioritized = await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder)
   assert.equal(prioritized.find(item => item.branch === branch)?.eligibility?.kind, 'github', 'an unrelated timeout does not discard the prioritized proof')
   successfulLookupsBeforeFailure = undefined
-  for (const row of earlierRows) h.fixture.plain(h.project, 'worktree', 'remove', row)
+  for (const row of earlierRows.slice(2)) h.fixture.plain(h.project, 'worktree', 'remove', row)
+  let enteredLookup!: () => void
+  let releaseLookup!: () => void
+  const entered = new Promise<void>(resolve => { enteredLookup = resolve })
+  const held = new Promise<void>(resolve => { releaseLookup = resolve })
+  pauseLookup = async () => { enteredLookup(); await held }
+  const automatic = preview()
+  await entered
+  let trackingReads = 0
+  let twoQueued!: () => void
+  const queued = new Promise<void>(resolve => { twoQueued = resolve })
+  onTrackingRead = () => { if (++trackingReads === 2) twoQueued() }
+  const earlier = h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, earlierRows[1])
+  const latest = h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder)
+  await queued
+  onTrackingRead = undefined
+  releaseLookup()
+  const [, , latestRows] = await Promise.all([automatic, earlier, latest])
+  assert.equal(latestRows.find(item => item.branch === branch)?.eligibility?.kind, 'github', 'the latest selection still gets a turn after both requests wait for a preview')
+  for (const row of earlierRows.slice(0, 2)) h.fixture.plain(h.project, 'worktree', 'remove', row)
   associations = 'unavailable'
   const temporaryFailure = await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder, 'first-check')
   assert.equal(temporaryFailure.find(item => item.branch === branch)?.eligibility?.kind, 'unverified')

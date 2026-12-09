@@ -1242,8 +1242,9 @@ export class GitService {
     if (!preview) return verify()
     const key = JSON.stringify([origin.repository, origin.symbolicBase, [...origin.tracking], candidates])
     let previous = this.worktreePreviews.get(rootKey)
-    if (request && previous?.key !== key && previous?.expires === Infinity) {
+    while (request && previous?.key !== key && previous?.expires === Infinity) {
       await previous.result
+      if (signal.aborted) return new Map()
       previous = this.worktreePreviews.get(rootKey)
     }
     if (previous?.key === key && previous.expires === Infinity) {
