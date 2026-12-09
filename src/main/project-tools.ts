@@ -751,6 +751,11 @@ export class ProjectToolService {
     const foreground = owner === project.ownerId
     if (this.releasing.has(owner ?? '') || (!actor && this.releasing.has(this.foreground(profileId) ?? ''))) throw new Error('Session tools are closing')
     if (action.expectedOwnerId !== undefined && action.expectedOwnerId !== (project.ownerId ?? null)) throw new Error('The active session changed. Try again in its panel.')
+    if (action.type === 'cancel-folder-open') {
+      this.workspaceFolderSelection(profileId, action.id)
+      if (this.folderForeground?.profileId === profileId) this.folderOpenRevision++
+      return this.state()
+    }
     if (action.type === 'add') {
       if (!['new', 'browser', 'git', 'folder', 'sessions'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
       if (action.kind === 'git' && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')

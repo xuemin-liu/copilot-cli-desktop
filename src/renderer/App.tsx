@@ -126,6 +126,15 @@ export function App(): JSX.Element {
     state.profiles.some(profile => profile.id === tab.workspaceProfileId && !profile.general)
   const showChat = (focusComposer = false): void => {
     if (!chatOwnerId) return
+    if (!state.windowSessionId && projectPanel?.visible) {
+      const folder = projectPanel.tabs.find(tab => tab.kind === 'folder' && tab.id === projectPanel.activeId)
+      if (folder) {
+        // Chat lives in the renderer, so the dock's saved selection still points at Folder.
+        void window.copilotDesktop.toolsAction(projectPanel.profileId, {
+          type: 'cancel-folder-open', id: folder.id, expectedOwnerId: projectPanel.ownerId ?? null,
+        }).catch(() => { /* The folder may no longer be selected when this reaches main. */ })
+      }
+    }
     setChatTab(current => ({ ownerId: chatOwnerId, selectedAfter: toolSelection, visible: true,
       focusRequest: (current?.focusRequest ?? 0) + (focusComposer ? 1 : 0) }))
   }
