@@ -6,6 +6,7 @@ import type { NewSessionOptions } from '../main/session-name.js'
 import type { ReviewerEntry } from '../main/reviewer-settings.js'
 import type { ReviewTier, TieredReviewSettings } from '../main/tiered-review-settings.js'
 import type { SessionCli, SessionCliChoice } from '../main/session-cli.js'
+import type { DesktopSessionQuery, DesktopSessionsPage } from '../main/desktop-session-catalog.js'
 import type { PrWorkflowSkillName, SkillInsertDecision } from '../main/bundled-skills.js'
 import type { CliModelOption } from '../main/cli-model-catalog.js'
 import type { CredentialName } from '../main/secure-credentials.js'
@@ -134,6 +135,9 @@ export interface CopilotDesktopBridge {
   onSettingsShortcutRequest(listener: () => void): () => void
   listSessionHistory(): Promise<SessionHistoryEntry[]>
   openSessionHistory(sessionId: string): Promise<DesktopState>
+  listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
+  openDesktopSession(id: string): Promise<DesktopState>
+  saveSessionSummary(id: string, summary: string): Promise<void>
   onSessionHistoryRequest(listener: () => void): () => void
   /** The View menu picked a sidebar grouping or order. */
   onSidebarViewRequest(listener: (change: Partial<SidebarView>) => void): () => void

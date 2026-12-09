@@ -30,6 +30,7 @@ export interface NewTabInput {
   permissionWarning: string | null
   remote: boolean
   lastSessionId?: string | null
+  catalogId?: string
   lastActivityAt?: number
   sideChat?: true
   sideParentTabId?: string
@@ -100,6 +101,7 @@ function newTab(state: TabsState, input: NewTabInput, status: SessionLifecycleSt
     ...(input.browserProfileId ? { browserProfileId: input.browserProfileId } : {}),
     workspaceProfileId: input.workspaceProfileId,
     lastSessionId: input.lastSessionId ?? null,
+    ...(input.catalogId ? { catalogId: input.catalogId } : {}),
     status,
     processId: null,
     cliVersion: input.cliVersion,

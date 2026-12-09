@@ -30,6 +30,8 @@ export type SessionLifecycleStatus =
 export interface RestoredTab {
   title: string
   lastSessionId: string | null
+  catalogId?: string
+  lastActivityAt?: number
   /** The CLI the tab runs when it is not Copilot; `lastSessionId` is then that CLI's own session id. */
   cli?: OtherCli
   /** For a non-Copilot tab: the permission/model settings snapshotted from the profile when the tab was created, so a
@@ -91,6 +93,7 @@ export interface WorkspaceProfile {
 export interface DesktopSessionTab {
   id: string
   title: string
+  catalogId?: string
   /** Set when the tab runs another CLI (Claude Code, Codex CLI) instead of Copilot: a terminal for it in the project
    * folder, without the desktop's Copilot features (permission presets, meetings as a tab, tasks). Claude Code and Codex
    * tabs can fork a side chat. Saved. */

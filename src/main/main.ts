@@ -152,7 +152,7 @@ import {
   type CopilotProviderConfig,
 } from './provider-config.js'
 import { PtySession, type PtySessionExit } from './pty-session.js'
-import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
+import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityConversationInFolder, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
 import { createOtherCliCache } from './agent-cli-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
@@ -215,6 +215,12 @@ import {
 import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
 import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
+import {
+  catalogNativeKey, isCatalogTab, normalizeCatalogId, normalizeSessionSummary, pageDesktopSessions,
+  readDesktopSessionArchive, readDesktopSessionQuery, recordDesktopSessionClose,
+  type ClosedDesktopSession, type DesktopSessionRow, type DesktopSessionsPage,
+} from './desktop-session-catalog.js'
+import { readRestoredTabs } from './desktop-config.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
 import { listStoredSessions, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
@@ -2285,6 +2291,7 @@ function writeProfileTabsIntoConfig(): void {
         return {
           title: tab.title,
           lastSessionId: tab.lastSessionId,
+          ...(!tab.sideChat ? { catalogId: desktopCatalogId(tab), lastActivityAt: tab.lastActivityAt } : {}),
           ...(tab.cli ? { cli: tab.cli } : {}),
           ...(tab.cli && tab.otherCliConfig && Object.keys(tab.otherCliConfig).length > 0 ? { otherCliConfig: tab.otherCliConfig } : {}),
           ...(tab.launchWorktree !== undefined ? { launchWorktree: tab.launchWorktree } : {}),
@@ -9276,7 +9283,7 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
   })
 }
 
-async function closeSessionTab(tabId: string): Promise<DesktopState> {
+async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true } = {}): Promise<DesktopState> {
   cancelHeldInput(tabId)
   // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
   // Share the queue with restartSessionTab: closing a tab while its restart
@@ -9334,6 +9341,9 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
       }
       // Read before the tab is dropped: its worktree is cleaned up once it is gone.
       const closing = tabsState.tabs.find((tab) => tab.id === tabId)
+      const catalogClose = !options.failedCatalogResume && closing && isCatalogTab(closing, knownReviewerSessionIds)
+        ? closedCatalogSession(closing, managed?.session.lastSessionId ?? closing.lastSessionId, managed?.session.sessionCwd)
+        : null
       const reportBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
       try {
         const profileId = tabsState.tabs.find(tab => tab.id === tabId)?.browserProfileId
@@ -9351,6 +9361,13 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
       try { await removeBrowserLaunch(app.getPath('userData'), launchId, tabId) }
       catch (error) { reportBrowserError(`Failed to remove browser helper for ${tabId}: ${String(error)}`) }
       tabsState = closeTab(tabsState, tabId)
+      if (catalogClose) {
+        try {
+          const archive = desktopSessionArchive()
+          recordDesktopSessionClose(archive, catalogClose)
+          desktopConfig.sessionArchive = archive
+        } catch (error) { void writeAppLog(`Could not record the closed session: ${String(error)}`).catch(() => {}) }
+      }
       if (focusedPeekTabId === tabId) focusedPeekTabId = null
       if (closing?.tempReviewer) {
         const seat = tempReviewers.group(closing.tempReviewer.groupId)?.requiredSeats.get(closing.tempReviewer.seatId)
@@ -9389,7 +9406,7 @@ async function closeSessionTab(tabId: string): Promise<DesktopState> {
       broadcastState()
       refreshMenus()
       if (closing?.reviewer) void sweepReviewerAreas().catch(() => {})
-      if (closing) cleanUpSessionWorktree(closing)
+      if (closing && !options.failedCatalogResume) cleanUpSessionWorktree(closing)
       return snapshot()
     } finally { finishTools() }
   })
@@ -9465,7 +9482,7 @@ function cleanUpSessionWorktree(tab: DesktopSessionTab): void {
   })
 }
 
-async function restartSessionTab(tabId: string): Promise<DesktopState> {
+async function restartSessionTab(tabId: string, catalogResume?: { id: string; cwd: string; workspacePath: string }): Promise<DesktopState> {
   // Admission check: a shutdown already underway shouldn't accept a new
   // restart even if the per-tab queue is currently free — checked again
   // below, once this restart's turn actually comes up, in case a shutdown
@@ -9528,7 +9545,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
         setFolderMissing(tabId, problem)
         throw new SessionFolderMissingError(problem)
       }
-      const cwd = sideFolder?.cwd ?? linked?.root ?? savedProfile.path
+      const cwd = catalogResume?.cwd ?? sideFolder?.cwd ?? linked?.root ?? savedProfile.path
       // Build the permission/model args from the tab's own saved snapshot (never the profile's current settings) and
       // check them against the resolved binary BEFORE stopping the live process, so a saved value this installation
       // cannot apply leaves the session running and names the fields the user can clear.
@@ -9568,7 +9585,14 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       // Codex ids are only ever read from its store. Claude Code and Antigravity store a conversation with its first prompt.
       let stored: boolean
       let forkFrom: string | undefined
-      if (sideCli === 'claude') {
+      if (catalogResume) {
+        try {
+          if (sessionId !== catalogResume.id) throw new Error('The saved conversation changed.')
+          await requireCatalogFolder(savedProfile, catalogResume.workspacePath, cwd, tab.launchWorktreePath)
+          await requireCatalogConversation(cli, catalogResume.id, cwd, otherCliEnvironment(cli, resolution, false))
+        } catch (error) { return failStopped(error) }
+        stored = true
+      } else if (sideCli === 'claude') {
         // A Claude Code side chat that was never used forks again into the same id, or starts empty under it again when it
         // was opened empty (with no source); once stored, it resumes it. Its session must have run here: forking into an id
         // that is stored elsewhere would not be a resume.
@@ -9719,6 +9743,7 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       setFolderMissing(tabId, problem)
       throw new SessionFolderMissingError(problem)
     }
+    if (catalogResume) plan.cwd = catalogResume.cwd
     // Copilot resumes in the folder it last ran the session in while that folder exists: after a repair, move it to the
     // chosen folder for good. The move stays pending until Copilot's own record shows the chosen folder, and a Copilot
     // that cannot move a session is refused while the recorded folder exists elsewhere.
@@ -9775,6 +9800,11 @@ async function restartSessionTab(tabId: string): Promise<DesktopState> {
       if (finalProblem) {
         setFolderMissing(tabId, finalProblem)
         throw new SessionFolderMissingError(finalProblem)
+      }
+      if (catalogResume) {
+        if (resumeSessionId !== catalogResume.id) throw new Error('The saved conversation is no longer available.')
+        await requireCatalogFolder(savedProfile, catalogResume.workspacePath, catalogResume.cwd, tab.launchWorktreePath)
+        await requireCatalogConversation('copilot', catalogResume.id, catalogResume.cwd, { ...process.env, ...plan.env })
       }
       if (movePending && resumeSessionId) moveDecision = await decideMove(resumeSessionId)
     } catch (error) {
@@ -9940,6 +9970,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
       browserProfileId: selectBrowserProfileId(candidate.browserProfileId, tabsState.tabs.map(tab => tab.browserProfileId)),
       workspaceProfileId: profile.id,
       lastSessionId: candidate.lastSessionId,
+      ...(!candidate.sideChat ? { catalogId: desktopCatalogId(candidate), ...(candidate.lastActivityAt ? { lastActivityAt: candidate.lastActivityAt } : {}) } : {}),
       sessionPermissionPreset: null,
       sessionPermissionMode: null,
       permissionWarning: sideCli ? otherCliSideChatWarning(sideCli) : null,
@@ -9969,6 +10000,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
     browserProfileId: selectBrowserProfileId(candidate.browserProfileId, tabsState.tabs.map(tab => tab.browserProfileId)),
     workspaceProfileId: profile.id,
     lastSessionId: candidate.lastSessionId,
+    ...(!candidate.sideChat ? { catalogId: desktopCatalogId(candidate), ...(candidate.lastActivityAt ? { lastActivityAt: candidate.lastActivityAt } : {}) } : {}),
     sessionPermissionPreset,
     sessionPermissionMode: candidate.sideChat ? null : candidate.sessionPermissionMode ?? null,
     permissionWarning: candidate.sideChat ? SIDE_CHAT_PERMISSION_WARNING : permissionCompatibilityWarning(sessionPermissionPreset, copilotCapabilities),
@@ -10220,6 +10252,218 @@ function startDormantTab(tabId: string): Promise<void> {
 const sessionCatalogCache: SessionCatalogCache = new Map()
 
 const sameOrInside = isSameOrInside
+
+function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
+  return tab.catalogId ??= randomUUID()
+}
+
+function desktopSessionArchive() {
+  return readDesktopSessionArchive(desktopConfig.sessionArchive, readRestoredTabs)
+}
+
+function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, processCwd?: string | null): ClosedDesktopSession | null {
+  if (sessionId && knownReviewerSessionIds.has(sessionId)) return null
+  const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
+  if (!profile) return null
+  const worktree = [tab.launchWorktreePath, tab.worktree?.path].find(path => path && isAbsolute(path))
+  const knownCwd = [worktree, tab.sessionCwd, processCwd].find(path => path && isAbsolute(path))
+  const cwd = tab.launchWorktree && (!knownCwd || samePath(knownCwd, profile.path)) ? null : knownCwd ?? profile.path
+  const savedWorktree = worktree ?? (tab.launchWorktree ? cwd : null)
+  return {
+    id: desktopCatalogId(tab), workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath: profile.path, cwd,
+    closedAt: Date.now(),
+    tab: {
+      title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
+      ...(tab.cli ? { cli: tab.cli } : {}),
+      ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
+      ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
+      ...(tab.sessionPermissionMode ? { sessionPermissionMode: tab.sessionPermissionMode } : {}),
+      ...(savedWorktree ? { launchWorktreePath: savedWorktree } : {}),
+      launchWorktree: false,
+      ...(tab.privateOverrides ? { privateOverrides: true } : {}),
+      ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
+    },
+  }
+}
+
+type OpenCatalogSession = { id: string; profile: WorkspaceProfile } & (
+  { kind: 'live'; tab: DesktopSessionTab } | { kind: 'saved'; tab: RestoredTab }
+)
+
+function coldCatalogTabs(profile: WorkspaceProfile): RestoredTab[] {
+  return unrestoredProfileTabs.get(profile.id) ?? (profilesWithSessionTabs.has(profile.id) ? [] : profile.tabs)
+}
+
+function openCatalogSessions(): OpenCatalogSession[] {
+  const rows: OpenCatalogSession[] = []
+  for (const profile of desktopConfig.profiles) {
+    for (const tab of tabsState.tabs) {
+      if (tab.workspaceProfileId === profile.id && isCatalogTab(tab, knownReviewerSessionIds)) {
+        rows.push({ id: desktopCatalogId(tab), kind: 'live', profile, tab })
+      }
+    }
+    for (const tab of coldCatalogTabs(profile)) {
+      if (!tab.sideChat && !(tab.lastSessionId && knownReviewerSessionIds.has(tab.lastSessionId))) {
+        rows.push({ id: desktopCatalogId(tab), kind: 'saved', profile, tab })
+      }
+    }
+  }
+  return rows
+}
+
+function catalogWorkspace(row: ClosedDesktopSession): WorkspaceProfile | undefined {
+  return desktopConfig.profiles.find(profile => profile.id === row.workspaceId && samePath(profile.path, row.workspacePath))
+}
+
+function listDesktopSessions(filter: unknown): DesktopSessionsPage {
+  const query = readDesktopSessionQuery(filter)
+  let archiveError: string | null = null
+  let archive = readDesktopSessionArchive(undefined, readRestoredTabs)
+  try { archive = desktopSessionArchive() }
+  catch (error) { archiveError = error instanceof Error ? error.message : String(error) }
+  const allOpen = openCatalogSessions()
+  const openIds = new Set(allOpen.map(row => row.id))
+  const openNative = new Set(allOpen.map(row => catalogNativeKey(row.tab)).filter(key => key !== null))
+  const closedByNative = new Map(archive.closed.map(row => [catalogNativeKey(row.tab), row.id]))
+  const rows: DesktopSessionRow[] = allOpen.map(({ id, profile, tab, kind }) => {
+    const native = catalogNativeKey(tab)
+    const archivedId = native ? closedByNative.get(native) : undefined
+    return { id, title: tab.title, workspaceId: profile.id, workspaceName: profile.name, cli: tab.cli ?? 'copilot',
+      status: kind === 'live' ? tab.status : 'dormant', lastActivityAt: tab.lastActivityAt ?? null, closedAt: null,
+      summary: archive.summaries[id] ?? (archivedId ? archive.summaries[archivedId] : undefined) ?? '', openBlocked: null }
+  })
+  for (const row of archive.closed) {
+    const native = catalogNativeKey(row.tab)
+    if (openIds.has(row.id) || (native && openNative.has(native))
+      || (row.tab.lastSessionId && knownReviewerSessionIds.has(row.tab.lastSessionId))) continue
+    const profile = catalogWorkspace(row)
+    rows.push({ id: row.id, title: row.tab.title, workspaceId: row.workspaceId, workspaceName: profile?.name ?? row.workspaceName,
+      cli: row.tab.cli ?? 'copilot', status: 'closed', lastActivityAt: row.tab.lastActivityAt ?? null, closedAt: row.closedAt,
+      summary: archive.summaries[row.id] ?? '', openBlocked: !profile ? 'Original workspace is unavailable.'
+        : !isForkSessionId(row.tab.lastSessionId) ? 'Desktop has no saved conversation ID.'
+          : !row.cwd ? 'The original working folder is unknown.' : null })
+  }
+  return pageDesktopSessions(rows, query, archiveError)
+}
+
+async function saveDesktopSessionSummary(id: string, input: unknown): Promise<void> {
+  const summary = normalizeSessionSummary(input)
+  let previous: unknown
+  let updated: ReturnType<typeof desktopSessionArchive> | undefined
+  await persistConfig(() => {
+    if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
+    const archive = desktopSessionArchive()
+    if (!openCatalogSessions().some(row => row.id === id) && !archive.closed.some(row => row.id === id)) {
+      throw new Error('That session is no longer in the list.')
+    }
+    previous = desktopConfig.sessionArchive
+    // An empty value also overrides a summary from a previous Desktop tab of the same native conversation.
+    archive.summaries[id] = summary
+    desktopConfig.sessionArchive = updated = archive
+  }, () => {
+    if (desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
+  })
+}
+
+async function openExistingCatalogSession(entry: OpenCatalogSession): Promise<DesktopState> {
+  if (entry.kind === 'live') return activateSessionTab(entry.tab.id)
+  await pendingProfileRestores.get(entry.profile.id)
+  const current = openCatalogSessions().find(row => row.id === entry.id)
+  if (!current) throw new Error('That session is no longer in the list.')
+  if (current.kind === 'live') return activateSessionTab(current.tab.id)
+  if (isAmbiguousUnboundReviewerTabForProfile(current.profile.path, current.tab, copilotSessionRoot(process.env))) {
+    throw new Error('This saved tab may be a legacy reviewer session.')
+  }
+  if (regularTabCount(tabsState) >= MAX_MAX_SESSION_TABS) throw new Error('Close a session tab to open this saved session.')
+  const remaining = coldCatalogTabs(current.profile).filter(tab => tab !== current.tab)
+  const tabId = addDormantSessionTab(current.profile, current.tab, false)
+  if (remaining.length) unrestoredProfileTabs.set(current.profile.id, remaining)
+  else unrestoredProfileTabs.delete(current.profile.id)
+  persistProfileTabs()
+  return activateSessionTab(tabId)
+}
+
+async function requireCatalogConversation(cli: SessionCli, id: string, cwd: string, env = process.env): Promise<void> {
+  if (!isForkSessionId(id)) throw new Error('Desktop has no saved conversation ID.')
+  if (cli === 'antigravity') {
+    if (await antigravityConversationInFolder(id, cwd, env)) return
+  } else {
+    let recorded: string | null | undefined
+    if (cli === 'claude') recorded = await claudeSessionCwd(id, env)
+    else if (cli === 'codex') recorded = await codexSessionCwd(id, env)
+    else {
+      const root = copilotSessionRoot(env)
+      const firstRecord = await readSessionStart(join(root, id, 'events.jsonl'))
+      if (firstRecord) recorded = await storedSessionCwd(root, id)
+    }
+    if (recorded && isAbsolute(recorded) && (samePath(recorded, cwd) || await sameFolderOnDisk(recorded, cwd))) return
+  }
+  throw new Error(`${sessionCliLabel(cli)} has no readable copy of this conversation in its original folder.`)
+}
+
+const pendingCatalogOpens = new Map<string, Promise<DesktopState>>()
+
+async function requireCatalogFolder(profile: WorkspaceProfile, workspacePath: string, cwd: string, worktreePath?: string): Promise<void> {
+  if (!desktopConfig.profiles.includes(profile) || !samePath(profile.path, workspacePath)) throw new Error('The original workspace is unavailable.')
+  const linked = worktreePath ? await resolveLinkedWorktree(workspacePath, worktreePath).catch(() => null) : null
+  if (worktreePath && !linked) throw new Error('The original Git worktree is unavailable.')
+  const root = linked?.root ?? workspacePath
+  const [realRoot, realCwd] = await Promise.all([realPathNative(root).catch(() => null), realPathNative(cwd).catch(() => null)])
+  if (!realRoot || !realCwd || !await sessionFolderChecks.isDirectory(realCwd)) throw new Error('The original working folder is unavailable.')
+  if (!isSameOrInside(realCwd, realRoot)) throw new Error('The original working folder is outside this workspace.')
+}
+
+function openDesktopCatalogSession(id: string): Promise<DesktopState> {
+  const current = openCatalogSessions().find(row => row.id === id)
+  const closed = current ? undefined : desktopSessionArchive().closed.find(row => row.id === id)
+  if (!current && !closed) throw new Error('That session is no longer in the list.')
+  const key = catalogNativeKey((current?.tab ?? closed!.tab)) ?? id
+  const pending = pendingCatalogOpens.get(key)
+  if (pending) return pending
+  const operation = (current ? openExistingCatalogSession(current) : resumeClosedCatalogSession(closed!))
+    .finally(() => pendingCatalogOpens.delete(key))
+  pendingCatalogOpens.set(key, operation)
+  return operation
+}
+
+async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<DesktopState> {
+  if (shuttingDown()) throw new Error('Desktop is closing.')
+  const id = row.tab.lastSessionId
+  if (!isForkSessionId(id) || knownReviewerSessionIds.has(id)) throw new Error('Desktop has no saved conversation ID.')
+  const native = catalogNativeKey(row.tab)
+  const opened = () => openCatalogSessions().find(entry => entry.id === row.id || catalogNativeKey(entry.tab) === native)
+  const existing = opened()
+  if (existing) return openExistingCatalogSession(existing)
+  const profile = catalogWorkspace(row)
+  if (!profile) throw new Error('The original workspace is unavailable.')
+  const cwd = row.cwd
+  if (!cwd) throw new Error('The original working folder is unknown.')
+  await requireCatalogFolder(profile, row.workspacePath, cwd, row.tab.launchWorktreePath)
+  const cli = row.tab.cli ?? 'copilot'
+  if (cli === 'copilot') {
+    if (!isCopilotResolved()) throw new Error('Copilot CLI is unavailable.')
+  } else {
+    const resolution = await otherCliLaunchResolution(cli)
+    if (resolution.version === null) throw new Error(resolution.error ?? `${sessionCliLabel(cli)} is unavailable.`)
+  }
+  await requireCatalogConversation(cli, id, cwd)
+  await pendingProfileRestores.get(profile.id)
+  const nowOpen = opened()
+  if (nowOpen) return openExistingCatalogSession(nowOpen)
+  if (shuttingDown() || catalogWorkspace(row) !== profile) throw new Error('The original workspace is unavailable.')
+  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) {
+    throw new Error(`Close a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open.`)
+  }
+  const remaining = coldCatalogTabs(profile)
+  const tabId = addDormantSessionTab(profile, { ...row.tab, catalogId: row.id }, false)
+  if (remaining.length) unrestoredProfileTabs.set(profile.id, remaining)
+  try { await restartSessionTab(tabId, { id, cwd, workspacePath: row.workspacePath }) }
+  catch (error) {
+    await closeSessionTab(tabId, { failedCatalogResume: true })
+    throw error
+  }
+  return activateSessionTab(tabId)
+}
 
 /** The open project a stored session belongs to: one whose folder holds where it ran, or whose repository it ran in a
  * linked worktree of (then it resumes in that worktree). */
@@ -12025,6 +12269,23 @@ ipcMain.handle('desktop:close-tab', (event, tabId: unknown) => {
 ipcMain.handle('desktop:list-session-history', (event) => {
   assertTrustedIpcSender(event)
   return listSessionHistory()
+})
+ipcMain.handle('desktop:list-desktop-sessions', (event, filter: unknown) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
+  return listDesktopSessions(filter)
+})
+ipcMain.handle('desktop:open-desktop-session', (event, rawId: unknown) => {
+  assertTrustedIpcSender(event)
+  const id = normalizeCatalogId(rawId)
+  if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
+  return openDesktopCatalogSession(id)
+})
+ipcMain.handle('desktop:save-session-summary', (event, rawId: unknown, summary: unknown) => {
+  assertTrustedIpcSender(event)
+  const id = normalizeCatalogId(rawId)
+  if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
+  return saveDesktopSessionSummary(id, summary)
 })
 ipcMain.handle('desktop:open-session-history', (event, sessionId: unknown) => {
   assertTrustedIpcSender(event)

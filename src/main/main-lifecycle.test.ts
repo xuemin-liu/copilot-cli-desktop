@@ -23,6 +23,7 @@ import type { CliQuotasState } from './cli-quota-types.js'
 import type { AgentCliResolution } from './agent-cli.js'
 import type { CodexUpdateState } from './codex-npm-update.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
+import type { DesktopSessionsPage } from './desktop-session-catalog.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -3953,6 +3954,82 @@ test('a stored session is listed in History by its prompts and reopens in its pr
   assert.ok(sameFolderText(otherProfile.path, elsewhere), otherProfile.path)
   assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, elsewhere), harness.spawns.at(-1)!.cwd)
   await assert.rejects(async () => harness.request('desktop:open-session-history', 'not-a-session'), /Invalid session id/)
+}))
+
+test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async (filter = {}) => await harness.request('desktop:list-desktop-sessions', { ...query, ...filter }) as DesktopSessionsPage
+  const [original] = (await list()).rows
+  assert.ok(original)
+  assert.equal(original.title, 'Login recovery')
+  assert.equal(original.status, 'running')
+  const tab = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!
+  await harness.request('desktop:save-session-summary', original.id, 'Follow up on refresh tokens')
+  await harness.request('desktop:close-tab', tab.id)
+  await harness.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles[0]!.tabs.length, 0)
+  const search = { text: 'refresh login', cli: 'copilot', workspaceId: profile.id, status: 'closed' }
+  const [closed] = (await list(search)).rows
+  assert.equal(closed?.id, original.id)
+  assert.equal(closed?.summary, 'Follow up on refresh tokens')
+  assert.ok(closed?.closedAt)
+  assert.deepEqual((await list({ status: 'open' })).rows, [])
+
+  const before = harness.spawns.length
+  await assert.rejects(harness.request('desktop:open-desktop-session', original.id), /no readable copy/)
+  assert.equal(harness.spawns.length, before)
+  assert.equal((await list()).rows[0]?.status, 'closed')
+  const store = join(directory, 'session-state', SOURCE)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'events.jsonl'), JSON.stringify({
+    type: 'session.start', data: { startTime: new Date().toISOString(), context: { cwd: directory } },
+  }) + '\n')
+  const reopen = () => harness.request('desktop:open-desktop-session', original.id) as Promise<DesktopState>
+  const [first, second] = await Promise.all([reopen(), reopen()])
+  assert.equal(first.activeTabId, second.activeTabId)
+  assert.equal(harness.spawns.length, before + 1)
+  assert.ok(harness.spawns.at(-1)!.args.includes(`--resume=${SOURCE}`))
+  assert.deepEqual((await list()).rows.map(row => [row.id, row.status, row.summary]), [
+    [original.id, 'running', 'Follow up on refresh tokens'],
+  ])
+  await harness.flushConfig()
+  const reopened = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(reopened.profiles[0]!.tabs[0]?.catalogId, original.id)
+}))
+
+test('Desktop lists and opens an individual cold session from another workspace without Copilot', async () => fixture(async (harness, directory) => {
+  const primary = createWorkspaceProfile(directory)
+  const folder = join(directory, 'another-workspace')
+  await mkdir(folder)
+  const secondary = createWorkspaceProfile(folder)
+  secondary.tabs = [
+    { title: 'Codex design', lastSessionId: SOURCE, cli: 'codex' },
+    { title: 'Claude tests', lastSessionId: FORK, cli: 'claude' },
+    { title: 'Antigravity docs', lastSessionId: null, cli: 'antigravity' },
+    { title: 'Private side chat', lastSessionId: null, cli: 'codex', sideChat: true },
+  ]
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [primary, secondary], activeProfileId: primary.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.setUnresolvedCopilot()
+  harness.createTestWindow()
+  const query = { text: '', workspaceId: secondary.id, cli: null, status: 'open', offset: 0 }
+  const list = async () => await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage
+  const rows = (await list()).rows
+  assert.deepEqual(rows.map(row => row.cli).sort(), ['antigravity', 'claude', 'codex'])
+  const codex = rows.find(row => row.cli === 'codex')!
+  await harness.request('desktop:save-session-summary', codex.id, 'Compare the two APIs')
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles.find(profile => profile.id === secondary.id)?.tabs[0]?.catalogId, codex.id)
+  const state = await harness.request('desktop:open-desktop-session', codex.id) as DesktopState
+  assert.equal(state.activeProfileId, secondary.id)
+  assert.equal(state.tabs.find(tab => tab.id === state.activeTabId)?.lastSessionId, SOURCE)
+  assert.equal(state.tabs.length, 1, 'the other cold tabs stay unhydrated')
+  assert.deepEqual((await list()).rows.map(row => row.id).sort(), rows.map(row => row.id).sort())
+  assert.equal((await list()).rows.find(row => row.id === codex.id)?.summary, 'Compare the two APIs')
 }))
 
 test('opening a History session in a project startup has not listed yet keeps that project\'s saved tabs', async (t) => fixture(async (harness, directory) => {

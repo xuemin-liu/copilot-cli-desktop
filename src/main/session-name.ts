@@ -1,6 +1,7 @@
 import { isOtherCli, type OtherCli } from './session-cli.js'
 
 export const MAX_SESSION_TITLE_CHARS = 120
+export const MAX_SESSION_SUMMARY = 280
 const MAX_SLUG_CHARS = 24
 
 /** The name typed for a new session; empty means the default, the project's name. */

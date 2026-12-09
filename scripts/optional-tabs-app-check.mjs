@@ -1,6 +1,7 @@
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -33,7 +34,13 @@ if (!process.versions.electron) {
     execFileSync('git', ['add', 'a.txt'], { cwd: workspace, stdio: 'pipe' })
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const p1 = createWorkspaceProfile(workspace), p2 = createWorkspaceProfile(directory)
+    const sessionsOnly = process.argv.includes('--sessions-only')
+    const sessionArchive = sessionsOnly ? { version: 1, summaries: {}, closed: [{
+      id: randomUUID(), workspaceId: p2.id, workspaceName: p2.name, workspacePath: p2.path,
+      cwd: p2.path, tab: { title: 'Claude workspace fixture', cli: 'claude', lastSessionId: null }, closedAt: Date.now(),
+    }] } : undefined
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,
+      ...(sessionArchive ? { sessionArchive } : {}),
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     const server = createServer((request, response) => { response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`) })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -57,6 +64,29 @@ if (!process.versions.electron) {
     await until('document.querySelector(".session-pane")', 'initial CLI tab')
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const current = async () => (await state()).projects.find(project => project.profileId === p1.id)
+    if (sessionsOnly) {
+      await click('.session-tools-toggle')
+      await until('document.querySelector(".tool-launcher")', 'Sessions launcher')
+      await ui('[...document.querySelectorAll(".tool-launcher-types button")].find(button => button.innerText.startsWith("Sessions")).click()')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 2', 'open and archived sessions from two workspaces')
+      const active = (await ui('window.copilotDesktop.getState()')).tabs[0]
+      assert.ok(active)
+      assert.equal((await current()).tabs.find(tab => tab.kind === 'sessions').ownerId, undefined)
+      const openRow = '.desktop-sessions-results li:first-child'
+      await click(`${openRow} .desktop-session-edit`)
+      await type(`${openRow} textarea`, 'Revisit desktop fixtures')
+      await click(`${openRow} button[type=submit]`)
+      await until(`document.querySelector('${openRow} .desktop-session-summary')?.textContent === 'Revisit desktop fixtures'`, 'saved summary')
+      await ui(`window.copilotDesktop.closeTab(${JSON.stringify(active.id)})`)
+      await until('document.querySelector(".empty-state > .session-tools-toggle")', 'dock toggle works with no open sessions')
+      if (!await ui('Boolean(document.querySelector(".desktop-sessions-panel"))')) await click('.empty-state > .session-tools-toggle')
+      await until(`document.querySelector('.desktop-sessions-results li .desktop-session-summary')?.textContent === 'Revisit desktop fixtures' && [...document.querySelectorAll('.desktop-session-details')].every(detail => !detail.innerText.includes('Open'))`, 'closed session keeps the summary')
+      await type('[aria-label="Search sessions"]', 'desktop fixtures')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'search by summary')
+      console.log('Sessions dock real app check passed.')
+      server.close(); app.quit()
+      return
+    }
     if (!process.argv.includes('--terminal-only')) {
     await until('document.querySelector(".session-tools-toggle")?.innerText.includes("New tab")', 'empty optional panel')
     assert.equal((await current()).tabs.length, 0)
