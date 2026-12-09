@@ -8,8 +8,10 @@
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import fileSystem from 'node:fs/promises'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -368,6 +370,34 @@ class AgyStub {
       await until('the Chat-only dock to reopen', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)`))
 
       const toolsAction = action => ui(`window.copilotDesktop.toolsAction(${JSON.stringify(project.id)}, ${JSON.stringify(action)})`)
+      const folderId = await toolsAction({ type: 'add', kind: 'folder' }).then(state => state.projects.find(entry => entry.profileId === project.id).activeId)
+      await until('the workspace folder to list its files', () => ui(`Boolean(document.querySelector('.workspace-folder-panel:not([hidden]) [title="service.ts"]'))`))
+      const originalRealpath = fileSystem.realpath
+      let entered, resume
+      const started = new Promise(done => { entered = done })
+      const pause = new Promise(done => { resume = done })
+      fileSystem.realpath = async (path, ...args) => {
+        if (path === repo) {
+          fileSystem.realpath = originalRealpath
+          syncBuiltinESMExports()
+          entered()
+          await pause
+        }
+        return originalRealpath(path, ...args)
+      }
+      syncBuiltinESMExports()
+      const opening = ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(project.id)}, ${JSON.stringify(folderId)}, 'service.ts')`)
+      try {
+        await Promise.race([started, opening.then(result => { throw new Error(`Folder open completed before the fixture paused it: ${JSON.stringify(result)}`) })])
+        await openChat(ui)
+      } finally {
+        fileSystem.realpath = originalRealpath
+        syncBuiltinESMExports()
+        resume()
+      }
+      assert.deepEqual(await opening, { ok: false, reason: 'canceled' }, 'choosing Chat cancels an open from the selected folder')
+      assert.equal(await ui(`document.querySelector(${JSON.stringify(chatTab)}).getAttribute('aria-selected')`), 'true')
+      await toolsAction({ type: 'close', id: folderId })
       const toolsProject = await toolsAction({ type: 'add', kind: 'browser' }).then(state => state.projects.find(entry => entry.profileId === project.id))
       const browser = toolsProject.tabs.find(tab => tab.id === toolsProject.activeId)
       const browserTab = `[role="tab"][data-tab-id="${browser.id}"]`

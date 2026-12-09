@@ -57,16 +57,18 @@ if (!process.versions.electron) {
     currentSession = 's1'
     await action({ type: 'add', kind: 'folder' })
     const folderId = state().activeId
-    assert.equal(tools.workspaceFolderOwner('p1', folderId), sessions.get('s1').browserProfileId)
+    const firstSelection = tools.workspaceFolderSelection('p1', folderId)
+    assert.equal(firstSelection.owner, sessions.get('s1').browserProfileId)
     await action({ type: 'add', kind: 'new' })
     await action({ type: 'add', kind: 'folder', replaceId: state().activeId })
     assert.equal(state().activeId, folderId, 'the owner has one Workspace Folder tab')
+    assert.notEqual(tools.workspaceFolderSelection('p1', folderId).selectionRevision, firstSelection.selectionRevision)
     await assert.rejects(action({ type: 'pop-out', id: folderId }), /cannot open in its own window/)
     currentSession = 's2'
-    assert.throws(() => tools.workspaceFolderOwner('p1', folderId), /no longer selected/)
+    assert.throws(() => tools.workspaceFolderSelection('p1', folderId), /no longer selected/)
     currentSession = 's1'
     await action({ type: 'close', id: folderId })
-    assert.throws(() => tools.workspaceFolderOwner('p1', folderId), /no longer selected/)
+    assert.throws(() => tools.workspaceFolderSelection('p1', folderId), /no longer selected/)
     currentSession = null
     await action({ type: 'add', kind: 'folder' })
     const sharedFolderId = state().activeId
@@ -75,18 +77,28 @@ if (!process.versions.electron) {
     currentSession = 's2'
     await action({ type: 'select', id: sharedFolderId })
     currentSession = 's1'
-    assert.equal(tools.workspaceFolderOwner('p1', sharedFolderId), sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    assert.equal(tools.workspaceFolderSelection('p1', sharedFolderId).owner, sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
+    tools.openFile('p1', outerLocation, { dock: true, originFolderId: sharedFolderId })
+    const savedFileId = state().activeId
+    const savedFile = () => state().tabs.find(tab => tab.id === savedFileId)
+    assert.equal(savedFile().originFolderId, sharedFolderId)
+    await action({ type: 'add', kind: 'folder' })
+    const ownedFolderId = state().activeId
+    assert.notEqual(ownedFolderId, sharedFolderId)
+    tools.openFile('p1', outerLocation, { dock: true, originFolderId: ownedFolderId })
+    assert.equal(state().activeId, savedFileId)
+    assert.equal(savedFile().originFolderId, ownedFolderId, 'the newest folder opener is the return target on the same File tab')
+    await action({ type: 'close', id: ownedFolderId })
     currentSession = null
     await action({ type: 'close', id: sharedFolderId })
-    const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
-    tools.openFile('p1', outerLocation)
-    const savedFileId = state().activeId
     const innerLocation = { root: join(out, 'worktree', 'trees', 'inner'), path: 'src/app.ts' }
     tools.openFile('p1', innerLocation, {
       equivalent: [{ root: out, path: 'worktree/trees/inner/src/app.ts' }, outerLocation],
     })
     assert.equal(state().activeId, savedFileId, 'a nested worktree file reuses a tab keyed under a containing worktree')
-    assert.deepEqual(state().tabs.find(tab => tab.id === savedFileId).file, innerLocation, 'reuse uses the latest opener’s viewer root and relative path')
+    assert.deepEqual(savedFile().file, innerLocation, 'reuse uses the latest opener’s viewer root and relative path')
+    assert.equal(savedFile().originFolderId, undefined, 'a non-folder open clears the previous return target')
     assert.equal(state().tabs.filter(tab => tab.kind === 'file').length, 1)
     await action({ type: 'close', id: savedFileId })
     // Change ownership modes in the same Chromium session without importing private settings or losing cookies.

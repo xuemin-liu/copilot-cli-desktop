@@ -13362,13 +13362,14 @@ function workspaceFolderContext(event: IpcMainInvokeEvent, profileId: unknown, t
   }
   const root = desktopConfig.profiles.find(profile => profile.id === profileId)?.path
   if (!isWorkspaceFolderRoot(root)) throw new Error('The workspace folder is unavailable.')
-  return { profileId, tabId, root, owner: projectTools().workspaceFolderOwner(profileId, tabId) }
+  return { profileId, tabId, root, ...projectTools().workspaceFolderSelection(profileId, tabId) }
 }
 
-function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>): boolean {
+function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>, checkSelection = false): boolean {
   try {
     const current = workspaceFolderContext(event, context.profileId, context.tabId)
     return current.root === context.root && current.owner === context.owner
+      && (!checkSelection || (current.selectionRevision === context.selectionRevision && current.openRevision === context.openRevision))
   } catch { return false }
 }
 
@@ -13409,12 +13410,12 @@ async function equivalentFileLocations(root: string, file: ToolFile, realWorkspa
 ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown): Promise<WorkspaceFolderOpenResult> => {
   const context = workspaceFolderContext(event, profileId, tabId)
   const file = await workspaceFolderEntry(context.root, relative, 'file')
-  if (!workspaceFolderContextCurrent(event, context)) return { ok: false, reason: 'canceled' }
+  if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
   if (!file.ok) return file
   const location = { root: hostPath.resolve(context.root), path: file.canonical }
   const equivalent = await equivalentFileLocations(context.root, location, file.realRoot)
-  if (!workspaceFolderContextCurrent(event, context)) return { ok: false, reason: 'canceled' }
-  const opened = showFileInPanel(context.profileId, location, { dock: true, equivalent })
+  if (!workspaceFolderContextCurrent(event, context, true)) return { ok: false, reason: 'canceled' }
+  const opened = showFileInPanel(context.profileId, location, { dock: true, equivalent, originFolderId: context.tabId })
   return opened.ok ? { ok: true } : opened
 })
 

@@ -128,6 +128,8 @@ export interface ToolTab {
   localCwd?: string
   terminal?: TerminalConfig
   file?: ToolFile
+  /** The current File tab's live folder opener. This is never saved to the workspace manifest. */
+  originFolderId?: string
 }
 export interface PanelLayout { activeId: string | null; visible: boolean }
 export interface ProjectTools extends PanelLayout {
@@ -146,6 +148,7 @@ export interface ToolsState { projects: ProjectTools[]; connections: BrowserConn
 export type ToolsAction = { expectedOwnerId?: string | null } & (
   | { type: 'add'; kind: ToolTabKind; replaceId?: string; url?: string; terminal?: TerminalConfig }
   | { type: 'select' | 'close' | 'promote' | 'return'; id: string }
+  | { type: 'cancel-folder-open'; id: string }
   | { type: 'pop-out'; id: string; atCursor?: boolean }
   | { type: 'visible'; visible: boolean }
   | { type: 'width'; width: number }

@@ -116,6 +116,9 @@ export class ProjectToolService {
   private stopping = false
   private shownProject: string | null = null
   private shownSessionLive = false
+  /** A file lookup must stay canceled even if the user returns to the same visible folder. */
+  private folderForeground: { profileId: string | null; sessionId: string | null } | undefined
+  private folderOpenRevision = 0
   private readonly initializedPartitions = new Set<string>()
   readonly profileRecoveryRequired: boolean = false
   constructor(private readonly options: Options) {
@@ -335,6 +338,7 @@ export class ProjectToolService {
       if (wasActive) { project.activeId = tab.id; project.visible = true }
       throw error
     }
+    delete tab.originFolderId
   }
   /** Put a detached tool tab back in its panel. `select` shows it there, when its panel is the one on screen. */
   private dockTool(project: PanelProject, tab: ToolTab, select: boolean): void {
@@ -413,6 +417,7 @@ export class ProjectToolService {
     return changed
   }
   refreshConnections(): void {
+    this.refreshFolderForeground()
     // A workspace page belongs to whichever session is in front: a recording loses it as soon as that changes. One left
     // with no page ends and waits for its owner's review, instead of holding the project's browser for a session not in front.
     for (const [profileId, group] of this.groups) {
@@ -613,6 +618,7 @@ export class ProjectToolService {
   showProject(profileId: string | null, initialWidth?: number): void {
     if (this.shownProject !== profileId) for (const project of this.projects.values()) project.broadcast = false
     this.shownProject = profileId
+    this.refreshFolderForeground()
     for (const [id, group] of this.groups) if (id !== profileId) group.browser.setBounds(null)
     if (!profileId) return
     const project = this.project(profileId, initialWidth)
@@ -745,6 +751,11 @@ export class ProjectToolService {
     const foreground = owner === project.ownerId
     if (this.releasing.has(owner ?? '') || (!actor && this.releasing.has(this.foreground(profileId) ?? ''))) throw new Error('Session tools are closing')
     if (action.expectedOwnerId !== undefined && action.expectedOwnerId !== (project.ownerId ?? null)) throw new Error('The active session changed. Try again in its panel.')
+    if (action.type === 'cancel-folder-open') {
+      this.workspaceFolderSelection(profileId, action.id)
+      if (this.folderForeground?.profileId === profileId) this.folderOpenRevision++
+      return this.state()
+    }
     if (action.type === 'add') {
       if (!['new', 'browser', 'git', 'folder', 'sessions'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
       if (action.kind === 'git' && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')
@@ -785,7 +796,9 @@ export class ProjectToolService {
       if (isTerminalKind(tab.kind)) { this.save(); await this.startTerminal(profileId, tab.id) }
     } else if (action.type === 'visible') {
       if (!action.visible) project.broadcast = false
-      project.visible = action.visible && panelTabs(project).length > 0
+      const visible = action.visible && panelTabs(project).length > 0
+      if (visible !== project.visible && this.folderForeground?.profileId === profileId) this.folderOpenRevision++
+      project.visible = visible
       const selected = project.tabs.find(tab => tab.id === project.activeId)
       if (project.visible && selected) this.ensurePage(project, selected)
       if (!project.visible) this.groups.get(profileId)?.browser.setBounds(null)
@@ -884,8 +897,17 @@ export class ProjectToolService {
     const owner = profileId ? this.renderWindow(profileId, id) : this.options.owner()
     if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:file-changed', id)
   })
-  /** The foreground owner of a selected folder tab, checked again after disk requests. */
-  workspaceFolderOwner(profileId: string, id: string): string | undefined {
+  private refreshFolderForeground(): void {
+    const profileId = this.options.currentProject ? this.options.currentProject() : this.shownProject
+    const sessionId = this.options.currentSession()
+    if (this.folderForeground?.profileId !== profileId || this.folderForeground.sessionId !== sessionId) {
+      this.folderForeground = { profileId, sessionId }
+      this.folderOpenRevision++
+    }
+  }
+  /** The foreground selection of a folder tab, checked again after disk requests. */
+  workspaceFolderSelection(profileId: string, id: string): { owner: string | undefined; selectionRevision: number | undefined; openRevision: number } {
+    this.refreshFolderForeground()
     const project = this.projects.get(profileId)
     if (project && !this.stopping) this.switchPanel(project)
     const owner = this.foreground(profileId)
@@ -894,7 +916,7 @@ export class ProjectToolService {
       || project.ownerId !== owner || !tab || tab.detached || !this.canAccess(tab, owner, profileId)) {
       throw new Error('This workspace folder tab is no longer selected.')
     }
-    return owner
+    return { owner, selectionRevision: project.selectionRevision, openRevision: this.folderOpenRevision }
   }
   /** The file behind a File tab, for the read, watch and reveal requests of its panel. */
   fileTab(profileId: string, id: string): ToolFile {
@@ -917,7 +939,7 @@ export class ProjectToolService {
    * Show a file in the panel: its open tab when it has one, otherwise a new workspace tab. `file.root` comes from the main
    * process, never from a renderer. A new location moves an open tab to that line.
    */
-  openFile(profileId: string, file: ToolFile, options: { dock?: boolean; equivalent?: readonly ToolFile[] } = {}): ToolsState & { windowed?: boolean } {
+  openFile(profileId: string, file: ToolFile, options: { dock?: boolean; equivalent?: readonly ToolFile[]; originFolderId?: string } = {}): ToolsState & { windowed?: boolean } {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
     const path = normalizeRelativePath(file.path)
@@ -947,6 +969,8 @@ export class ProjectToolService {
       else delete shown.column
       shown.jump = (shown.jump ?? 0) + 1
     }
+    if (options.originFolderId) tab.originFolderId = options.originFolderId
+    else delete tab.originFolderId
     // Folder clicks keep the file in the dock, including when the existing viewer was detached.
     if (this.detachedTool(tab)) {
       if (options.dock) this.dockTool(project, tab, false)

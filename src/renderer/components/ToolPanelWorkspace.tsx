@@ -125,6 +125,19 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
     else if (tabState.activeTabId) closeTab(tabState.activeTabId)
   }
   const root = useRef<HTMLElement>(null)
+  const returnFolder = useRef<{ id: string; ownerId: string | undefined; selectionRevision: number | undefined } | null>(null)
+  useEffect(() => {
+    const request = returnFolder.current
+    if (!request) return
+    if (!shown || project.ownerId !== request.ownerId) { returnFolder.current = null; return }
+    if (project.selectionRevision === request.selectionRevision) return
+    returnFolder.current = null
+    if (selected?.id === request.id) root.current?.querySelector<HTMLButtonElement>(`[data-tab-id="${CSS.escape(request.id)}"]`)?.focus()
+  }, [shown, selected?.id, project.ownerId, project.selectionRevision])
+  const backToFolder = (id: string): void => {
+    returnFolder.current = { id, ownerId: project.ownerId, selectionRevision: project.selectionRevision }
+    action({ type: 'select', id, expectedOwnerId: project.ownerId ?? null })
+  }
   const shortcut = useRef(toolShortcut)
   shortcut.current = toolShortcut
   // The same keys as a menu accelerator: they act here only while the focus is in these tools.
@@ -204,9 +217,14 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
           onClose={() => { if (view.tabId) action({ type: 'close', id: view.tabId }) }} />
       </div>
     })}
-    {project.tabs.filter(tab => tab.kind === 'file' && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-file-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
-      <FilePanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} onClose={() => action({ type: 'close', id: tab.id })} />
-    </div>)}
+    {project.tabs.filter(tab => tab.kind === 'file' && !tab.detached).map(tab => {
+      const active = shown && selected?.id === tab.id
+      const folder = active && strip.find(entry => entry.id === tab.originFolderId && entry.kind === 'folder' && !entry.detached)
+      return <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-file-host" hidden={!active} role="tabpanel">
+        <FilePanel profileId={project.profileId} tab={tab} active={active} onClose={() => action({ type: 'close', id: tab.id })}
+          {...(folder ? { onBackToFolder: () => backToFolder(folder.id) } : {})} />
+      </div>
+    })}
     {project.tabs.filter(tab => tab.kind === 'folder').map(tab => <WorkspaceFolderPanel key={`${tab.id}:${profile?.path ?? ''}`} profileId={project.profileId} tabId={tab.id}
       workspaceName={profile?.name ?? 'Workspace'} ownerId={project.ownerId} active={shown && selected?.id === tab.id} />)}
     {project.tabs.filter(tab => tab.kind === 'sessions').map(tab => <DesktopSessionsPanel key={tab.id} tabId={tab.id}
