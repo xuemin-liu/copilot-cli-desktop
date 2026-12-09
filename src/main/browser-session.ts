@@ -643,12 +643,13 @@ it into a test plan. Actions are in order across pages and frames. Typed text is
 and gap or unsupported entries mark what was not captured. Replay only when the user asks; never repeat a
 destructive operation on your own.
 
-For a position-dependent pointer click, prefer a selector for the actual pane or its input overlay. When the selector
-identifies a shared surface, carry the recording's point.vx and point.vy into click or doubleClick as
-viewportPoint:{x:vx,y:vy}, even if the recording has a selector, role or label. If hitSelector differs from the
-recorded target, inspect it as a clue to the surface under the pointer. A new click on that surface may send events
-to an element that did not receive the original click, so check the intended action before clicking it.
-Use frames to resolve a recorded
+For a position-dependent pointer click, prefer a selector for the actual pane or its input overlay. If the recording
+has a hitSelector for a surface other than the dispatched target, verify the intended recipient before creating a
+single-position click. Even with the original shared selector, the browser will deliver the click to the element
+under the point. Stop replay at that step if the intended recipient cannot be verified.
+
+When replaying a click on a verified shared surface, carry point.vx and point.vy into click or doubleClick as
+viewportPoint:{x:vx,y:vy}, even if the recording has a selector, role or label. Use frames to resolve a recorded
 frame alias to the live frame ID. Each fraction must be at least 0 and less than 1. If a fraction is invalid
 (for example, rounded to 1) or the live layout puts a different region there, inspect the actual surface and verify
 a point before replaying that step. Add a waitFor or assert for the intended pane's active state or the resulting
