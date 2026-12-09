@@ -71,6 +71,8 @@ interface PageState {
   installed: Map<string, string | null>
   /** This recorder's Runtime holds, by session (see RecorderTransport.runtime). */
   runtime: Map<string, RuntimeRelease>
+  /** The page's own reinstall after its debugger came back, while it runs. */
+  resuming: Promise<boolean> | null
   /** The install in progress on each session: an attempt the debugger outlived (it detached, and the recorder may have
    * installed again on the new connection) touches none of these maps. */
   attempts: Map<string, symbol>
@@ -137,14 +139,22 @@ export class BrowserRecorder {
    * is noted as unsupported; a page at the start rejects, so a recording never starts with nothing in it. */
   async enroll(pageId: number, page: RecordingPage, announce: boolean): Promise<void> {
     if (this.finished || this.ended.has(pageId) || this.pages.has(pageId)) return
-    const state: PageState = { generation: ++this.generations, mainFrameId: null, installed: new Map(), runtime: new Map(), attempts: new Map(), contexts: new Map(), held: [], heldTimer: null, gapSince: null }
+    const state: PageState = { generation: ++this.generations, mainFrameId: null, installed: new Map(), runtime: new Map(), resuming: null, attempts: new Map(), contexts: new Map(), held: [], heldTimer: null, gapSince: null }
     this.pages.set(pageId, state)
     this.log.addPage(page)
     // A new page starts blank: its first navigation carries its address.
     if (announce) this.log.add({ type: 'page-open', time: Date.now(), pageId, ...(page.opener !== null ? { opener: page.opener } : {}), kind: page.kind })
     try {
       await this.transport.attach(pageId)
-      await this.install(pageId, undefined)
+      let installed = await this.install(pageId, undefined)
+      // The debugger disconnected mid-install. A starting page counts only once a reconnect has installed the recorder
+      // again, so Record never reports success with nothing capturing; a page opened later resumes when it reconnects.
+      if (!installed && !announce && !this.finished && this.pages.get(pageId) === state) {
+        // A reinstall that already finished left the page installed, with no attempt in progress.
+        const ready = (): boolean => state.installed.has('') && !state.attempts.has('')
+        if (!ready()) installed = (await state.resuming?.catch(() => false)) ?? false
+        if (!installed && !ready()) throw new Error("the browser's debugger disconnected before capture started")
+      }
       for (const sessionId of this.transport.sessions(pageId)) await this.install(pageId, sessionId).catch(() => {})
     } catch (error) {
       if (this.pages.get(pageId) === state) this.note(pageId, 'unsupported', `Page ${pageId} could not be recorded: ${errorText(error)}`)
@@ -284,8 +294,11 @@ export class BrowserRecorder {
     if (!state || this.finished) return
     if (!sessionId && state.gapSince !== null) {
       state.gapSince = null
-      void this.install(pageId, undefined).then(installed => { if (installed) this.note(pageId, 'gap', `Capture on page ${pageId} resumed.`) })
+      const resuming = this.install(pageId, undefined)
+      state.resuming = resuming
+      void resuming.then(installed => { if (installed) this.note(pageId, 'gap', `Capture on page ${pageId} resumed.`) })
         .catch(error => this.note(pageId, 'unsupported', `Page ${pageId} could not be recorded again: ${errorText(error)}`))
+        .finally(() => { if (state.resuming === resuming) state.resuming = null })
       return
     }
     if (sessionId) void this.install(pageId, sessionId).catch(error => this.note(pageId, 'unsupported', `A frame on page ${pageId} could not be recorded: ${errorText(error)}`))

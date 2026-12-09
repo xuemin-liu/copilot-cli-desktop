@@ -16,6 +16,10 @@ test('recording addresses keep origin and route words, and drop queries, fragmen
   assert.equal(recordingUrl('https://pacs.example/patients/jane-testpatient'), 'https://pacs.example/patients/[slug]')
   assert.equal(recordingUrl('https://pacs.example/studies/12345678/john-smith/series'), 'https://pacs.example/studies/[id]/[slug]/series')
   assert.equal(recordingUrl('https://pacs.example/viewer/mpr'), 'https://pacs.example/viewer/mpr')
+  // A dotted UID after a prefix in the same segment, however short its parts.
+  assert.equal(recordingUrl('https://pacs.example/viewer/study-1.2.840.1.5/mpr'), 'https://pacs.example/viewer/[id]/mpr')
+  assert.equal(recordingUrl('https://pacs.example/uid1.2.840.1'), 'https://pacs.example/[id]')
+  assert.ok(identifierLike('series_1.2.3'))
   assert.equal(recordingUrl('https://user:secret@pacs.example/a'), 'https://pacs.example/a')
   assert.equal(recordingUrl('about:blank'), 'about:blank')
   assert.equal(recordingUrl('data:text/html,<b>Jane</b>'), 'data:')

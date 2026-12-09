@@ -4,8 +4,9 @@
  * recorder both test `id`, `name`, `autocomplete` and `type` against this, and treat `data-private` the same way. */
 export const SENSITIVE_ELEMENT_SOURCE = String.raw`password|passwd|credential|secret|token|csrf|xsrf|api[-_]?key|cookie|one-time-code|\bcc-`
 
-/** A token that looks like a record identifier: 5+ digits, a UUID, 8+ hex characters, or letters mixed with 4+ digits. */
-export const IDENTIFIER_TOKEN_SOURCE = String.raw`^(?:.*\d{5,}.*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=.*\d)[0-9a-f]{8,}|(?=(?:[^\d]*\d){4})(?=.*[a-z])[a-z0-9]+|\d+(?:\.\d+){2,})$`
+/** A token that looks like a record identifier: 5+ digits, a UUID, 8+ hex characters, letters mixed with 4+ digits, or
+ * a dotted identifier anywhere in it (a DICOM UID such as 1.2.840.1.5, however short its parts, even after a prefix). */
+export const IDENTIFIER_TOKEN_SOURCE = String.raw`^(?:.*\d{5,}.*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=.*\d)[0-9a-f]{8,}|(?=(?:[^\d]*\d){4})(?=.*[a-z])[a-z0-9]+|.*\d+(?:\.\d+){2,}.*)$`
 
 /** Path words after which a slug-like segment is taken to name a person. */
 export const COLLECTION_WORDS = ['patient', 'patients', 'person', 'persons', 'people', 'user', 'users', 'member', 'members', 'profile', 'profiles',

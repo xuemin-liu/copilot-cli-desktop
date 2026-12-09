@@ -114,3 +114,26 @@ test('an install interrupted by a reconnect leaves the reinstall on the new conn
   await recorder.stop()
   assert.deepEqual(events, ['release 1', 'release 2'])
 })
+
+test('Record fails when the only page debugger disconnects mid-install and has not come back', async () => {
+  let failBinding: (error: Error) => void = () => {}
+  const released: number[] = []
+  let holds = 0
+  const transport: RecorderTransport = {
+    attach: async () => {},
+    sessions: () => [],
+    runtime: async () => { const hold = ++holds; return async () => { released.push(hold) } },
+    send: async (_pageId, method) => {
+      if (method === 'Runtime.addBinding') return new Promise((_resolve, reject) => { failBinding = reject })
+      return {}
+    },
+  }
+  const recorder = new BrowserRecorder(transport, { includeText: false, labels: true })
+  const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
+  await new Promise(resolve => setImmediate(resolve))
+  recorder.detached(1)
+  failBinding(new Error('Session closed'))
+  await assert.rejects(starting, /cannot be recorded: the browser's debugger disconnected before capture started/)
+  assert.equal(recorder.active, false)
+  assert.deepEqual(released, [1])
+})
