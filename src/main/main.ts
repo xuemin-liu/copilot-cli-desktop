@@ -10280,21 +10280,24 @@ async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | 
   if (!profile) return null
   const workspacePath = profile.path
   let worktree = [tab.launchWorktreePath, tab.worktree?.path].find(path => path && isAbsolute(path))
-  let reportedCwd = [processCwd, tab.sessionCwd].find(path =>
+  // Copilot can update the saved cwd after its initial session.start record. Resume reads the same value.
+  let storedCwd = !tab.cli && isForkSessionId(sessionId)
+    ? await storedSessionCwd(copilotRoot, sessionId).catch(() => null) : null
+  if (storedCwd && !isAbsolute(storedCwd)) storedCwd = null
+  if (storedCwd && worktree && !isSameOrInside(storedCwd, worktree)) {
+    const [realCwd, realWorktree] = await Promise.all([realPathNative(storedCwd).catch(() => null), realPathNative(worktree).catch(() => null)])
+    if (!realCwd || !realWorktree || !isSameOrInside(realCwd, realWorktree)) storedCwd = null
+  }
+  const reportedCwd = storedCwd ?? [processCwd, tab.sessionCwd].find(path =>
     path && isAbsolute(path) && (!worktree || isSameOrInside(path, worktree)))
-  if (tab.launchWorktree && !worktree) {
+  if (tab.launchWorktree && !worktree && reportedCwd && !samePath(reportedCwd, workspacePath)) {
     // The final ID scan can win before the PTY has reported the folder or attached a worktree to the tab.
-    if (!tab.cli && (!reportedCwd || samePath(reportedCwd, workspacePath)) && isForkSessionId(sessionId)) {
-      reportedCwd = await storedSessionCwd(copilotRoot, sessionId).catch(() => null)
-    }
-    if (reportedCwd && isAbsolute(reportedCwd) && !samePath(reportedCwd, workspacePath)) {
-      const realCwd = await realPathNative(reportedCwd).catch(() => null)
-      if (realCwd) {
-        const linked = await resolveLinkedWorktree(workspacePath, realCwd).catch(() => null)
-        const containing = linked ? [] : await listLinkedWorktrees(workspacePath, { max: Number.POSITIVE_INFINITY }).catch(() => [])
-        worktree = linked?.root ?? containing.filter(entry => isSameOrInside(realCwd, entry.root))
-          .sort((a, b) => b.root.length - a.root.length)[0]?.root
-      }
+    const realCwd = await realPathNative(reportedCwd).catch(() => null)
+    if (realCwd) {
+      const linked = await resolveLinkedWorktree(workspacePath, realCwd).catch(() => null)
+      const containing = linked ? [] : await listLinkedWorktrees(workspacePath, { max: Number.POSITIVE_INFINITY }).catch(() => [])
+      worktree = linked?.root ?? containing.filter(entry => isSameOrInside(realCwd, entry.root))
+        .sort((a, b) => b.root.length - a.root.length)[0]?.root
     }
   }
   const cwd = tab.launchWorktree && !worktree ? null : reportedCwd ?? worktree ?? workspacePath

@@ -4090,15 +4090,20 @@ test('Desktop resumes a closed session in its recorded subfolder within a linked
   assert.ok(id)
   const store = join(directory, 'session-state', id)
   await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'workspace.yaml'), `cwd: ${cwd}\n`)
   await writeFile(join(store, 'events.jsonl'), JSON.stringify({
-    type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd } },
+    type: 'session.start', data: { sessionId: id, startTime: new Date().toISOString(), context: { cwd: worktree } },
   }) + '\n')
   await waitFor(async () => (await harness.request('desktop:get-state') as DesktopState).tabs.find(tab => tab.id === active.id)?.sessionCwd,
-    value => value != null && sameFolderText(value, cwd), 'the CLI records the package folder')
+    value => value != null && sameFolderText(value, worktree), 'the tab reports the original worktree root')
   await harness.request('desktop:close-tab', active.id)
   const query = { text: '', workspaceId: null, cli: null, status: 'closed', offset: 0 }
   const [row] = (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
   assert.ok(row)
+  await harness.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  const [archived] = (saved.sessionArchive as { closed: ClosedDesktopSession[] }).closed
+  assert.ok(sameFolderText(archived?.cwd ?? '', cwd))
   await harness.request('desktop:open-desktop-session', row.id)
   assert.ok(harness.spawns.at(-1)!.args.includes(`--resume=${id}`))
   assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, cwd))
