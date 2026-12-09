@@ -112,6 +112,8 @@ if (!process.versions.electron) {
       await pointerClick(more)
       await until(controlsOpen, 'More opens via pointer')
       const openControls = `${dockedPanel} .browser-controls:not([hidden])`
+      // More controls scroll when the window is short: bring Browser settings into view as a user would.
+      await ui(`document.querySelector(${JSON.stringify(`${openControls} .browser-settings summary`)}).scrollIntoView({ block: 'nearest' })`)
       await pointerClick(`${openControls} .browser-settings summary`)
       await until(`Boolean(document.querySelector(${JSON.stringify(`${openControls} .browser-settings[open] select`)}))`, 'Browser settings stays accessible')
       const resized = Date.now() + 5000

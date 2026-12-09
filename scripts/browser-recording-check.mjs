@@ -1,0 +1,314 @@
+// Workflow recording: real input in the session browser is recorded by element, across pages and frames, without PHI or secrets.
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const artifacts = resolve('test-results/browser-recording')
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+const until = async (read, name) => {
+  const end = Date.now() + 15000
+  while (Date.now() < end) { const value = await read(); if (value) return value; await delay(100) }
+  throw new Error(`Timed out: ${name}`)
+}
+if (!process.versions.electron) {
+  await mkdir(artifacts, { recursive: true })
+  await writeFile(join(artifacts, 'result.json'), '{"passed":false}')
+  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
+  const timer = setTimeout(() => child.kill(), 120000)
+  try {
+    const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
+    assert.equal(code, 0)
+    assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
+  } finally { clearTimeout(timer) }
+} else {
+  const { app, BrowserWindow, clipboard, webContents } = await import('electron')
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+  app.setPath('userData', join(artifacts, `profile-${Date.now()}`))
+  void run().catch(error => { console.error(error); app.exit(1) })
+  async function run() {
+    await app.whenReady()
+    const { BrowserDebug } = await import('../dist/src/main/browser-debug.js')
+    const { timelineLines } = await import('../dist/src/main/browser-recording.js')
+    let port = 0
+    // Synthetic patient data only: "Testpatient" must never reach the recording by default.
+    const site = createServer((request, response) => {
+      response.setHeader('content-type', 'text/html')
+      const path = new URL(request.url, 'http://x').pathname
+      if (path === '/frame') {
+        response.end(`<!doctype html><style>body{margin:0}button{position:absolute;left:10px;top:10px;width:150px;height:40px}</style>
+          <button id="frame-action" data-testid="frame-action">Frame action</button>`)
+        return
+      }
+      if (path.startsWith('/study/')) {
+        response.end(`<!doctype html><title>Study viewer</title><style>body{margin:0;font:14px sans-serif}
+          #mpr{position:absolute;left:20px;top:20px;width:400px;height:300px;background:#111}
+          #menu{position:absolute;display:none;background:#eee;border:1px solid #999}
+          #menu [role=menuitem]{display:block;width:160px;height:30px;line-height:30px;padding:0 8px}</style>
+          <div class="viewport"><canvas id="mpr" width="400" height="300"></canvas></div>
+          <div id="menu" role="menu"><div role="menuitem" data-testid="menu-mpr" tabindex="-1">Open in MPR</div>
+            <div role="menuitem" data-testid="menu-3d" tabindex="-1">Open in 3D</div></div>
+          <script>
+            const menu = document.getElementById('menu')
+            document.getElementById('mpr').addEventListener('contextmenu', event => {
+              event.preventDefault(); menu.style.left = event.clientX + 'px'; menu.style.top = event.clientY + 'px'; menu.style.display = 'block'
+            })
+            menu.addEventListener('click', () => { menu.style.display = 'none'; window.opened = true })
+          </script>`)
+        return
+      }
+      response.end(`<!doctype html><title>Worklist</title><style>body{margin:0;font:14px sans-serif}
+        #refresh{position:absolute;left:20px;top:10px;width:140px;height:30px}
+        table{position:absolute;left:20px;top:50px;border-collapse:collapse} td{height:28px;padding:0 8px;border:1px solid #ccc}
+        #pw{position:absolute;left:20px;top:200px;width:200px;height:26px}
+        #search{position:absolute;left:260px;top:200px;width:200px;height:26px}
+        #editor{position:absolute;left:20px;top:240px;width:440px;height:40px;border:1px solid #999}
+        iframe{position:absolute;top:300px;width:200px;height:70px;border:0}</style>
+        <button id="refresh">Refresh list</button>
+        <table id="worklist" aria-label="Worklist"><tbody>
+          <tr><td>Jane Testpatient</td><td>MRN 7654321</td><td>CT Head</td></tr>
+          <tr><td>John Testpatient</td><td>MRN 7654322</td><td>MR Knee</td></tr>
+          <tr ondblclick="window.open('/study/1.2.840.113619.2.55?patient=Ann%20Testpatient', '_blank')"><td>Ann Testpatient</td><td>MRN 7654323</td><td>CT Chest</td></tr>
+        </tbody></table>
+        <input id="pw" type="password" autocomplete="current-password" aria-label="Password">
+        <label>Search <input id="search" type="search"></label>
+        <div id="editor" role="textbox" contenteditable="true" aria-label="Report"></div>
+        <select id="exp" autocomplete="cc-exp-month" style="position:absolute;left:500px;top:200px"><option>01</option><option>02</option><option>03</option></select>
+        <select id="view" aria-label="Layout" style="position:absolute;left:600px;top:200px"><option>1x1</option><option>2x2</option></select>
+        <input id="when" type="date" aria-label="Study date" style="position:absolute;left:500px;top:240px">
+        <input id="share" type="checkbox" data-private aria-label="Share record" style="position:absolute;left:700px;top:240px">
+        <input id="grid" type="checkbox" aria-label="Show grid" style="position:absolute;left:740px;top:240px">
+        <iframe id="same" src="/frame" style="left:20px"></iframe>
+        <iframe id="cross" src="http://localhost:${port}/frame" style="left:260px"></iframe>`)
+    })
+    await new Promise(resolve => site.listen(0, resolve))
+    port = site.address().port
+    const window = new BrowserWindow({ show: false, width: 1000, height: 800 })
+    await window.loadURL('data:text/html,<title>Recording host</title>')
+    let nativeMenu = null
+    const browser = new BrowserDebug(window, join(artifacts, `settings-${Date.now()}.json`), {
+      endpointPath: join(artifacts, 'control.json'), showMenu: menu => { nativeMenu = menu } })
+    try {
+      browser.setBounds({ x: 0, y: 0, width: 900, height: 700 }); window.showInactive()
+      await browser.open(); await browser.navigate(`http://127.0.0.1:${port}/`)
+      const contents = browser.view.webContents
+      const loaded = async target => until(async () => !target.isLoading() && await target.executeJavaScript('document.readyState') === 'complete', 'page loaded')
+      await loaded(contents)
+      await until(() => contents.mainFrame.framesInSubtree.length >= 3, 'frames loaded')
+      await delay(500)
+      const zoom = window.webContents.getZoomFactor()
+      const at = (x, y) => ({ x: Math.round(x * zoom), y: Math.round(y * zoom) })
+      const center = async (target, selector) => target.executeJavaScript(`(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2] })()`)
+      const click = async (target, [x, y], { button = 'left', count = 1 } = {}) => {
+        for (let detail = 1; detail <= count; detail++) {
+          target.sendInputEvent({ type: 'mouseDown', ...at(x, y), button, clickCount: detail }); await delay(30)
+          target.sendInputEvent({ type: 'mouseUp', ...at(x, y), button, clickCount: detail }); await delay(60)
+        }
+        await delay(150)
+      }
+      const type = async (target, text) => {
+        for (const char of text) {
+          target.sendInputEvent({ type: 'keyDown', keyCode: char }); target.sendInputEvent({ type: 'char', keyCode: char }); target.sendInputEvent({ type: 'keyUp', keyCode: char })
+          await delay(20)
+        }
+      }
+      const key = async (target, keyCode, modifiers = []) => {
+        target.sendInputEvent({ type: 'keyDown', keyCode, modifiers }); target.sendInputEvent({ type: 'keyUp', keyCode, modifiers }); await delay(80)
+      }
+
+      // The first synthetic input to an inactive window can be spent on activation: warm up before recording.
+      await click(contents, [700, 20])
+      const recording = await browser.startRecording({ owner: 's1', eligible: () => true, includeText: false, labels: true })
+      await assert.rejects(browser.pickElement(), /recording/i, 'the picker is refused while recording')
+      await assert.rejects(browser.startRecording({ owner: 's2', eligible: () => true, includeText: false, labels: true }), /Another session/)
+      await delay(300)
+
+      // A standalone named button, then rows of the worklist: a single click selects, a double click opens the study.
+      await click(contents, await center(contents, '#refresh'))
+      await click(contents, await center(contents, '#worklist tr:nth-of-type(2)'))
+      await click(contents, await center(contents, '#worklist tr:nth-of-type(3)'), { count: 2 })
+      const study = await until(() => browser.snapshot.pages.find(page => page.url.includes('/study/')), 'study page opened')
+      const popup = webContents.fromId(study.id)
+      await loaded(popup)
+      browser.action(`select-page:${study.id}`)
+      await until(() => browser.snapshot.activePageId === study.id, 'study page selected')
+      await delay(800)
+
+      // The app's own canvas menu, an item in it, and a drag on the canvas.
+      const canvas = await center(popup, '#mpr')
+      await click(popup, [canvas[0] - 100, canvas[1] - 50], { button: 'right' })
+      await until(() => popup.executeJavaScript("getComputedStyle(document.getElementById('menu')).display === 'block'"), 'app menu shown')
+      await click(popup, await center(popup, '[data-testid="menu-mpr"]'))
+      assert.equal(await popup.executeJavaScript('window.opened === true'), true)
+      popup.sendInputEvent({ type: 'mouseDown', ...at(canvas[0] - 80, canvas[1]), button: 'left', clickCount: 1 })
+      for (let step = 1; step <= 6; step++) { popup.sendInputEvent({ type: 'mouseMove', ...at(canvas[0] - 80 + step * 25, canvas[1] + step * 10), button: 'left', modifiers: ['leftButtonDown'] }); await delay(40) }
+      popup.sendInputEvent({ type: 'mouseUp', ...at(canvas[0] + 70, canvas[1] + 60), button: 'left', clickCount: 1 })
+      await delay(200)
+
+      // Back to the worklist: a native right-click menu, a password, a search field, an editor, paste and keys.
+      browser.action(`select-page:${contents.id}`)
+      await until(() => browser.snapshot.activePageId === contents.id, 'worklist selected')
+      await delay(300)
+      await click(contents, [700, 150], { button: 'right' })
+      await until(() => nativeMenu, 'native menu shown')
+      nativeMenu.items.find(item => item.label && item.enabled)?.click()
+      await delay(200)
+      await click(contents, await center(contents, '#pw'))
+      await type(contents, 'hunter2secret')
+      // Option/AltGr-style characters in a protected field are typing, never keys.
+      await key(contents, '2', ['alt'])
+      await click(contents, await center(contents, '#search'))
+      await type(contents, 'Testpatient')
+      await key(contents, 'Enter')
+      await click(contents, await center(contents, '#editor'))
+      clipboard.writeText('Pasted Testpatient note')
+      contents.paste(); await delay(200)
+      await click(contents, await center(contents, '#search'))
+      await click(contents, await center(contents, '#editor'))
+      await type(contents, 'abc')
+      await key(contents, 'z', ['control'])
+
+      // A protected select records that it changed, not to what; an ordinary one keeps its choice.
+      await contents.executeJavaScript("document.getElementById('exp').focus()", true); await key(contents, 'Down')
+      await contents.executeJavaScript("document.getElementById('view').focus()", true); await key(contents, 'Down')
+      // A date field is a value change, not typing.
+      await contents.executeJavaScript("document.getElementById('when').focus()", true); await type(contents, '01022024'); await delay(300)
+
+      // A protected checkbox records the click, not whether it is now checked; an ordinary one keeps its state.
+      await click(contents, await center(contents, '#share'))
+      await click(contents, await center(contents, '#grid'))
+
+      // Paused input is not recorded.
+      await browser.pauseRecording('s1')
+      assert.equal(browser.activeRecording.log.status, 'paused')
+      await click(contents, await center(contents, '#refresh'))
+      await browser.resumeRecording('s1')
+
+      // A same-process frame and an out-of-process one (localhost is another site than 127.0.0.1).
+      await click(contents, [20 + 85, 300 + 35])
+      // sendInputEvent goes to the main frame's widget only; CDP input is routed into out-of-process frames like a real click.
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await contents.debugger.sendCommand('Input.dispatchMouseEvent', { type, x: 260 + 85, y: 300 + 35, button: 'left', clickCount: 1 })
+      }
+      await delay(300)
+      assert.ok(contents.mainFrame.framesInSubtree.some(frame => frame.url.startsWith('http://localhost:')), 'cross-site frame present')
+
+      // The debugger disconnects: a gap, then capture resumes on the reloaded page.
+      contents.debugger.detach()
+      await delay(200)
+      contents.reload(); await loaded(contents)
+      // Input before the recorder is installed again falls inside the gap: wait for capture to resume.
+      await until(() => recording.actions().some(action => action.type === 'gap' && /resumed/.test(action.reason ?? '')), 'capture resumed')
+      await delay(300)
+      await click(contents, await center(contents, '#refresh'))
+
+      const log = await browser.stopRecording('s1')
+      assert.equal(log, recording)
+      assert.equal(browser.activeRecording, null)
+      const exported = log.export(Date.now())
+      const json = JSON.stringify(exported)
+      const lines = timelineLines(exported)
+      await writeFile(join(artifacts, 'recording.json'), JSON.stringify(exported, null, 2))
+      await writeFile(join(artifacts, 'timeline.txt'), lines.join('\n'))
+      const actions = exported.actions
+
+      // No synthetic PHI, typed text, secrets or record identifiers.
+      for (const secret of ['Testpatient', 'hunter2', 'Pasted', '7654321', '113619', 'patient=']) assert.ok(!json.includes(secret), `recording must not contain ${secret}`)
+
+      // Elements, not just coordinates.
+      const refresh = actions.filter(action => action.type === 'click' && action.target?.label === 'Refresh list')
+      assert.equal(refresh.length, 2, `the paused click is excluded: ${lines.join('\n')}`)
+      const rows = actions.filter(action => action.target?.row !== undefined)
+      assert.deepEqual(rows.map(action => [action.type, action.target.role, action.target.row, action.target.column]), [['click', 'cell', 2, 2], ['dblclick', 'cell', 3, 2]], 'single then double click on worklist cells')
+      assert.equal(rows[1].target.rows, 3)
+      assert.ok(rows[1].target.selector.startsWith('#worklist > tbody > tr:nth-of-type(3)'))
+      assert.ok(!('label' in rows[1].target), 'a worklist row carries no label')
+      const opened = actions.find(action => action.type === 'page-open' && action.pageId === study.id)
+      assert.ok(opened && opened.opener === contents.id, 'the study page is recorded as opened by the worklist')
+      assert.ok(actions.indexOf(opened) > actions.indexOf(rows[1]), 'the page opens after the double click')
+      assert.ok(actions.some(action => action.type === 'navigate' && action.pageId === study.id && /\/study\/\[id\]\?…$/.test(action.url)), 'study address redacted')
+      const appMenu = actions.find(action => action.type === 'contextmenu' && action.pageId === study.id)
+      assert.equal(appMenu?.menu, 'app')
+      assert.equal(appMenu.target.canvas, true)
+      assert.ok(appMenu.point.rx > 0 && appMenu.point.rx < 1, 'canvas point as a fraction of the element')
+      const item = actions.find(action => action.type === 'click' && action.target?.label === 'Open in MPR')
+      assert.ok(item && item.target.role === 'menuitem' && item.target.selector.includes('menu-mpr'), 'the app menu item is named')
+      const drag = actions.find(action => action.type === 'drag' && action.pageId === study.id)
+      assert.ok(drag && drag.target.canvas && drag.path.length >= 3, 'the canvas drag keeps its path')
+      assert.ok(actions.some(action => action.type === 'page-select' && action.pageId === study.id))
+      assert.ok(actions.some(action => action.type === 'contextmenu' && action.pageId === contents.id && action.menu === 'native'), 'native menu classified')
+      assert.ok(actions.some(action => action.type === 'native-menu'), 'the native menu choice is recorded')
+      const password = actions.filter(action => action.target?.sensitive)
+      assert.ok(password.length > 0 && password.every(action => action.chars === undefined && action.target.label === undefined), 'password: no value, length or label')
+      assert.ok(!actions.some(action => (action.type === 'key' || action.type === 'keys') && action.target?.sensitive && !['Enter', 'Tab', 'Escape'].includes(action.code)), 'only leaving or submitting is recorded in a protected field')
+      const selects = actions.filter(action => action.type === 'change' && action.target?.tag === 'select')
+      assert.ok(selects.some(action => action.target.sensitive && !('selectedIndex' in action)), `protected select records no choice: ${lines.join('\n')}`)
+      assert.ok(selects.some(action => action.target.label === 'Layout' && action.selectedIndex === 1), 'an ordinary select keeps its choice')
+      assert.ok(!actions.some(action => ['type', 'keys'].includes(action.type) && action.target?.label === 'Study date'), 'a date field is not typing')
+      const share = actions.find(action => action.type === 'click' && action.target?.tag === 'input' && action.target.sensitive && action.target.role === 'checkbox')
+      assert.ok(share && !('checked' in share.target), 'a protected checkbox records no checked state')
+      assert.ok(actions.some(action => action.type === 'click' && action.target?.label === 'Show grid' && action.target.checked === true), 'an ordinary checkbox keeps its state')
+      const search = actions.find(action => (action.type === 'type' || action.type === 'keys') && action.target?.label === 'Search')
+      assert.ok(search && search.chars === 11 && search.text === undefined, 'typing is a character count')
+      assert.ok(actions.some(action => action.type === 'key' && action.code === 'Enter'))
+      assert.ok(actions.some(action => action.type === 'key' && action.code === 'KeyZ' && action.modifiers?.includes('Control')), 'shortcut recorded')
+      assert.ok(actions.some(action => action.type === 'paste' && action.target?.role === 'textbox'), 'paste into the editor')
+      const editor = actions.filter(action => action.type === 'type' && action.target?.label === 'Report')
+      assert.ok(editor.length >= 1 && editor.at(-1).pasted === true, 'later typing into a pasted field is marked')
+      const frames = actions.filter(action => action.type === 'click' && action.target?.selector?.includes('frame-action'))
+      assert.equal(frames.length, 2, `both frames recorded: ${lines.join('\n')}`)
+      assert.ok(frames.every(action => /^frame \d+$/.test(action.frame) && action.frameUrl?.endsWith('/frame')))
+      assert.ok(frames.some(action => action.frameUrl.startsWith('http://localhost:')), 'the out-of-process frame is recorded')
+      assert.ok(exported.gaps.some(gap => /interrupted/.test(gap.reason)) && exported.gaps.some(gap => /resumed/.test(gap.reason)), 'detach and re-attach noted')
+      assert.ok(actions.indexOf(refresh[1]) > actions.findIndex(action => action.type === 'gap' && /resumed/.test(action.reason)), 'recorded again after re-attach')
+      assert.deepEqual(actions.map(action => action.seq), actions.map((_action, index) => index + 1))
+
+      // Labels can be removed from everything at review.
+      const stripped = JSON.stringify(log.export(Date.now(), { labels: false }))
+      for (const label of ['Refresh list', 'Open in MPR', 'Search', 'Report']) assert.ok(!stripped.includes(label), `stripped of ${label}`)
+      assert.ok(!timelineLines(log.export(Date.now(), { labels: false }), false).join('\n').includes('Refresh list'))
+
+      // A discarded recording tears down asynchronously: a replacement started meanwhile, even on a new debugger
+      // connection, keeps capturing after the old teardown releases Runtime and the page navigates.
+      const reader = browser.reader
+      const transport = reader.recorderTransport.bind(reader)
+      let release; const held = new Promise(resolve => { release = resolve })
+      let slow = true
+      reader.recorderTransport = () => {
+        const base = transport()
+        if (!slow) return base
+        slow = false
+        return { ...base, runtime: async (id, session) => { const release = await base.runtime(id, session); return async () => { await held; return release() } } }
+      }
+      const old = await browser.startRecording({ owner: 's1', eligible: () => true, includeText: false, labels: true })
+      await delay(300)
+      const discarding = browser.discardRecording('s1')
+      await until(() => browser.activeRecording === null, 'old recording detached')
+      // The debugger also disconnects while the old teardown waits: the replacement attaches a new connection.
+      contents.debugger.detach()
+      await delay(200)
+      const replacement = await browser.startRecording({ owner: 's2', eligible: () => true, includeText: false, labels: true })
+      await delay(300)
+      release(); await discarding
+      assert.equal(old.status, 'stopped')
+      reader.recorderTransport = transport
+      contents.reload(); await loaded(contents)
+      await delay(500)
+      await click(contents, await center(contents, '#refresh'))
+      await until(() => replacement.actions().some(action => action.type === 'click' && action.target?.label === 'Refresh list'), 'the replacement records after the old teardown and a navigation')
+      await browser.stopRecording('s2')
+
+      // The recorder runs in its own isolated world: the page's scripts never saw its binding.
+      assert.equal(await contents.executeJavaScript("Object.keys(globalThis).some(name => name.startsWith('__cdr'))"), false, 'nothing in the page world')
+      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, actions: actions.length }))
+      console.log(`browser recording check passed: ${actions.length} actions`)
+    } finally {
+      browser.dispose(); window.destroy(); site.close()
+    }
+    app.exit(0)
+  }
+}

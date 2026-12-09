@@ -59,6 +59,7 @@
     "desktop-control:check": "npm run build && node scripts/desktop-control-check.mjs",
     "browser-certificate:check": "npm run build && node scripts/browser-certificate-check.mjs && node scripts/electron-side-chat-check.mjs --browser-certificate",
     "browser-discovery:check": "npm run build && node scripts/browser-discovery-check.mjs",
+    "recording:check": "npm run build && node scripts/browser-recording-check.mjs",
     "browser-state:check": "npm run build && node scripts/browser-state-check.mjs && node scripts/browser-state-check.mjs --force-device-scale-factor=1.25",
     "browser-viewer:check": "npm run build && node scripts/browser-viewer-check.mjs --force-device-scale-factor=1 && node scripts/browser-viewer-check.mjs --force-device-scale-factor=1.25",
     "browser-viewport:check": "npm run build && node scripts/browser-viewport-feasibility-check.mjs --force-device-scale-factor=1 && node scripts/browser-viewport-feasibility-check.mjs --force-device-scale-factor=1.25",

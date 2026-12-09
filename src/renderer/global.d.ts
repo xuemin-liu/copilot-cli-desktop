@@ -74,6 +74,15 @@ export interface CopilotDesktopBridge {
   browserFindStop(tabId: string): Promise<BrowserDebugState>
   onBrowserShortcut(listener: (tabId: string, name: 'find' | 'find-close') => void): () => void
   browserExport(tabId: string, kind: 'console' | 'network'): Promise<void>
+  browserRecordStart(tabId: string, options: { includeText: boolean; labels: boolean }): Promise<import('../main/browser-recording.js').RecordingSummary>
+  browserRecordPause(tabId: string, pause: boolean): Promise<void>
+  browserRecordStop(tabId: string): Promise<import('../main/browser-recording.js').RecordingSummary>
+  browserRecordReview(tabId: string, id: string, labels: boolean): Promise<{ recording: import('../main/browser-recording.js').RecordingExport; lines: string[] }>
+  browserRecordRename(tabId: string, id: string, name: string): Promise<void>
+  browserRecordPrompt(tabId: string, id: string, target: string, labels: boolean): Promise<string>
+  browserRecordShare(tabId: string, id: string, target: string, labels: boolean): Promise<void>
+  browserRecordSave(tabId: string, id: string, labels: boolean): Promise<boolean>
+  browserRecordClose(tabId: string, id: string, discard: boolean): Promise<void>
   browserBounds(tabId: string, bounds: BrowserBounds | null): Promise<void>
   gitOpen(profileId: string): Promise<GitProjectView>
   gitClose(profileId: string): Promise<void>

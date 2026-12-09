@@ -11682,7 +11682,57 @@ ipcMain.handle('desktop:browser-show-main', async (event, tabId: unknown) => {
 })
 
 ipcMain.handle('desktop:browser-open', (event, tabId: unknown) => browserForSender(event, tabId).snapshot)
-ipcMain.handle('desktop:browser-state', (event, tabId: unknown) => browserForSender(event, tabId).snapshot)
+ipcMain.handle('desktop:browser-state', (event, tabId: unknown) => {
+  const state = browserForSender(event, tabId).snapshot
+  // Only the panel's own session's recording; never part of what a CLI reads.
+  try { state.recording = projectTools().recordingState(tabId as string) } catch { /* The tab is closing. */ }
+  return state
+})
+/** A recording request from a Browser tab of the main window: the tab, once checked. */
+function recordingTab(event: IpcMainInvokeEvent, tabId: unknown): string {
+  browserForSender(event, tabId)
+  return tabId as string
+}
+const recordingId = (value: unknown): string => {
+  if (typeof value !== 'string' || !/^r[1-9]\d{0,5}$/.test(value)) throw new Error('Invalid recording')
+  return value
+}
+const recordingFlag = (value: unknown): boolean => {
+  if (typeof value !== 'boolean') throw new Error('Invalid recording request')
+  return value
+}
+ipcMain.handle('desktop:browser-record-start', (event, tabId: unknown, options: unknown) => {
+  const id = recordingTab(event, tabId)
+  const { includeText, labels } = (options ?? {}) as { includeText?: unknown; labels?: unknown }
+  return projectTools().startRecording(id, { includeText: recordingFlag(includeText), labels: recordingFlag(labels) })
+})
+ipcMain.handle('desktop:browser-record-pause', (event, tabId: unknown, pause: unknown) => projectTools().pauseRecording(recordingTab(event, tabId), recordingFlag(pause)))
+ipcMain.handle('desktop:browser-record-stop', (event, tabId: unknown) => projectTools().stopRecording(recordingTab(event, tabId)))
+ipcMain.handle('desktop:browser-record-review', (event, tabId: unknown, id: unknown, labels: unknown) =>
+  projectTools().reviewRecording(recordingTab(event, tabId), recordingId(id), recordingFlag(labels)))
+ipcMain.handle('desktop:browser-record-rename', (event, tabId: unknown, id: unknown, name: unknown) => {
+  if (typeof name !== 'string' || name.length > 500) throw new Error('Invalid recording name')
+  projectTools().renameRecording(recordingTab(event, tabId), recordingId(id), name)
+})
+// Add to prompt: the target session is checked before the text is inserted, and again before its CLI may read the recording.
+ipcMain.handle('desktop:browser-record-prompt', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) =>
+  projectTools().recordingPromptFor(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels)))
+ipcMain.handle('desktop:browser-record-share', (event, tabId: unknown, id: unknown, target: unknown, labels: unknown) => {
+  projectTools().shareRecording(recordingTab(event, tabId), recordingId(id), target, recordingFlag(labels))
+})
+ipcMain.handle('desktop:browser-record-save', async (event, tabId: unknown, id: unknown, labels: unknown) => {
+  const { name, json } = projectTools().recordingJson(recordingTab(event, tabId), recordingId(id), recordingFlag(labels))
+  const owner = BrowserWindow.fromWebContents(event.sender)
+  if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
+  const file = name.replace(/[^\w .-]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80) || 'browser-recording'
+  const result = await dialog.showSaveDialog(owner, { title: 'Save browser recording', defaultPath: `${file}.json`, filters: [{ name: 'Browser recording', extensions: ['json'] }] })
+  if (result.canceled || !result.filePath) return false
+  await writeFileAtomic(result.filePath, json)
+  return true
+})
+ipcMain.handle('desktop:browser-record-close', (event, tabId: unknown, id: unknown, discard: unknown) => {
+  projectTools().closeRecordingReview(recordingTab(event, tabId), recordingId(id), recordingFlag(discard))
+})
 ipcMain.handle('desktop:browser-navigate', (event, tabId: unknown, url: unknown) => {
   const browser = browserForSender(event, tabId)
   if (typeof url !== 'string' || url.length > 8192) throw new Error('Invalid browser URL')

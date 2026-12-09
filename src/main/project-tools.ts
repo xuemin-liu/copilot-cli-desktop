@@ -6,7 +6,10 @@ import { basename, isAbsolute, join } from 'node:path'
 import type { BrowserWindow } from 'electron'
 import { BrowserDebug } from './browser-debug.js'
 import type { BrowserCursor } from './browser-reader.js'
-import type { BrowserBounds } from './browser-debug-types.js'
+import type { BrowserBounds, BrowserRecordingState } from './browser-debug-types.js'
+import { RecordingRegistry, WORKSPACE_RECORDING_OWNER } from './browser-recordings.js'
+import { recordingPrompt, timelineLines, type RecordingExport, type RecordingSummary } from './browser-recording.js'
+import { validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { browserProfilePaths, normalizeBrowserProfileId, SHARED_BROWSER_PROFILE_ID } from './browser-profile.js'
 import { writeFileAtomic } from './atomic-file.js'
 import { prepareProjectDevtoolsSettings, completeProjectDevtoolsSharing } from './browser-devtools-settings.js'
@@ -73,6 +76,8 @@ interface Options {
 export class ProjectToolService {
   private readonly projects = new Map<string, PanelProject>()
   private readonly groups = new Map<string, Group>()
+  /** Stopped workflow recordings, per project and owner. They outlive the project's browser pages. */
+  private readonly recordings = new RecordingRegistry()
   private readonly bridges = new Map<string, Bridge>()
   private readonly terminalServices = new Map<string, MyTerminalServices>()
   private readonly removedProjects = new Set<string>()
@@ -400,6 +405,12 @@ export class ProjectToolService {
     return changed
   }
   refreshConnections(): void {
+    // A workspace page belongs to whichever session is in front: a recording loses it as soon as that changes. One left
+    // with no page ends and waits for its owner's review, instead of holding the project's browser for a session not in front.
+    for (const [profileId, group] of this.groups) {
+      const ended = group.browser.sweepRecording()
+      if (ended) void group.browser.discardRecording(ended).then(log => { if (log) this.recordings.add(profileId, ended, log) }).catch(this.options.error)
+    }
     const project = this.shownProject ? this.projects.get(this.shownProject) : undefined
     const id = this.options.currentSession()
     const live = Boolean(id && liveSession(this.options.session(id)?.status))
@@ -522,6 +533,8 @@ export class ProjectToolService {
     } else tab.pageId = group.browser.createPage()
     tab.resource = `tool:${tab.id}`
     group.browser.selectUiPage(tab.pageId)
+    // A new page creation selects already, so selectUiPage may not record it: enroll it before its first navigation.
+    group.browser.followRecording(tab.pageId)
     if (tab.url) void group.browser.navigatePage(tab.pageId, tab.url).catch(this.options.error)
   }
   private async returnBrowserToPanel(profileId: string, pageId: number): Promise<void> {
@@ -570,7 +583,13 @@ export class ProjectToolService {
     const activeIndex = visible.findIndex(tab => tab.id === project.activeId)
     const moved = activeIndex >= 0 && visible[activeIndex]!.detached === true
     if (moved) project.activeId = dockedNeighbor(visible, activeIndex, project.activeId!)
-    if (!pages.length) { this.groups.delete(profileId); this.focusPages.delete(profileId); void group.browser.dispose().catch(this.options.error) }
+    if (!pages.length) {
+      this.groups.delete(profileId); this.focusPages.delete(profileId)
+      // The last page closed: what was recorded so far stays for review.
+      const recording = group.browser.activeRecording
+      if (recording) this.recordings.add(profileId, recording.owner, recording.log)
+      void group.browser.dispose().catch(this.options.error)
+    }
     else {
       const selected = project.tabs.find(tab => tab.id === project.activeId)
       if (selected?.pageId !== undefined) group.browser.selectUiPage(selected.pageId)
@@ -592,6 +611,104 @@ export class ProjectToolService {
     this.restoreSelected(project)
     this.save()
   }
+  // --- Workflow recordings ------------------------------------------------------------------------------------------
+
+  /** Who a browser tab's recording belongs to: the tab's session, or for a workspace tab the session in front (or, with
+   * none, the workspace itself, whose recordings can be saved but not shared). */
+  private recordingOwner(id: string): { browser: BrowserDebug; profileId: string; owner: string; eligible: (pageId: number) => boolean } {
+    const { browser, tab, project } = this.resource(id)
+    const profileId = project.profileId
+    const owner = tab.ownerId ?? this.foreground(profileId) ?? WORKSPACE_RECORDING_OWNER
+    const eligible = (pageId: number): boolean => {
+      const page = this.projects.get(profileId)?.tabs.find(entry => entry.pageId === pageId)
+      if (!page) return false
+      return owner === WORKSPACE_RECORDING_OWNER ? !page.ownerId && !this.foreground(profileId) : this.canAccess(page, owner, profileId)
+    }
+    return { browser, profileId, owner, eligible }
+  }
+  /** The recording state a browser tab's panel shows: only its own owner's. */
+  recordingState(id: string): BrowserRecordingState {
+    const { browser, profileId, owner } = this.recordingOwner(id)
+    const now = Date.now()
+    const active = browser.activeRecording
+    return { active: active && active.owner === owner ? active.log.summary(now) : null, busy: Boolean(active && active.owner !== owner),
+      review: this.recordings.pending(profileId, owner)?.summary(now) ?? null, canShare: owner !== WORKSPACE_RECORDING_OWNER }
+  }
+  async startRecording(id: string, options: { includeText: boolean; labels: boolean }): Promise<RecordingSummary> {
+    const { browser, owner, eligible } = this.recordingOwner(id)
+    const log = await browser.startRecording({ owner, eligible, ...options })
+    return log.summary(Date.now())
+  }
+  async pauseRecording(id: string, pause: boolean): Promise<void> {
+    const { browser, owner } = this.recordingOwner(id)
+    if (pause) await browser.pauseRecording(owner); else await browser.resumeRecording(owner)
+  }
+  async stopRecording(id: string): Promise<RecordingSummary> {
+    const { browser, profileId, owner } = this.recordingOwner(id)
+    const log = await browser.stopRecording(owner)
+    this.recordings.add(profileId, owner, log)
+    return log.summary(Date.now())
+  }
+  /** The recording as the review panel shows it, with or without element labels. */
+  reviewRecording(id: string, recordingId: string, labels: boolean): { recording: RecordingExport; lines: string[] } {
+    const { profileId, owner } = this.recordingOwner(id)
+    const recording = this.recordings.get(profileId, owner, recordingId).export(Date.now(), { labels })
+    return { recording, lines: timelineLines(recording, labels) }
+  }
+  renameRecording(id: string, recordingId: string, name: string): void {
+    const { profileId, owner } = this.recordingOwner(id)
+    this.recordings.get(profileId, owner, recordingId).name = name.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 120) || 'Recording'
+  }
+  /** Checks that `target` is the recording owner's own live session before anything is put in its prompt box, and
+   * returns the text to put there. */
+  recordingPromptFor(id: string, recordingId: string, target: unknown, labels: boolean): string {
+    const { profileId, owner } = this.recordingOwner(id)
+    this.checkShareTarget(profileId, owner, target)
+    return recordingPrompt(this.recordings.get(profileId, owner, recordingId).export(Date.now(), { labels }), labels)
+  }
+  /** After the prompt text was inserted into that session: its CLI may now read the recording. */
+  shareRecording(id: string, recordingId: string, target: unknown, labels: boolean): void {
+    const { profileId, owner } = this.recordingOwner(id)
+    this.checkShareTarget(profileId, owner, target)
+    this.recordings.share(profileId, owner, recordingId, labels)
+  }
+  private checkShareTarget(profileId: string, owner: string, target: unknown): void {
+    if (owner === WORKSPACE_RECORDING_OWNER) throw new Error('No session owns this recording. Save it as JSON instead.')
+    const session = typeof target === 'string' ? this.options.session(target) : undefined
+    if (!session || typeof target !== 'string' || this.ownerFor(target, profileId) !== owner || !this.bridgeAllowed(session) || !liveSession(session.status)) {
+      throw new Error('The recording can only be added to the prompt of the running session it was recorded for. Switch to that session and try again.')
+    }
+  }
+  /** The recording's JSON, for Save JSON. */
+  recordingJson(id: string, recordingId: string, labels: boolean): { name: string; json: string } {
+    const { profileId, owner } = this.recordingOwner(id)
+    const log = this.recordings.get(profileId, owner, recordingId)
+    return { name: log.name, json: JSON.stringify(log.export(Date.now(), { labels }), null, 2) }
+  }
+  closeRecordingReview(id: string, recordingId: string, discard: boolean): void {
+    const { profileId, owner } = this.recordingOwner(id)
+    if (discard) this.recordings.remove(profileId, owner, recordingId); else this.recordings.reviewed(profileId, owner, recordingId)
+  }
+  /** `recordings` and `recording <id>` for a session's CLI: only that session's recordings the user added to its prompt. */
+  private serveRecordings(request: IncomingMessage, response: ServerResponse, sessionId: string, profileId: string, port: number): void {
+    const send = (status: number, body: unknown): void => {
+      response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      response.end(JSON.stringify(body))
+    }
+    const url = new URL(request.url ?? '/', `http://127.0.0.1:${port}`)
+    const command = url.pathname.slice(6)
+    const args = url.searchParams.getAll('arg')
+    if (request.method !== 'GET') { send(405, { message: 'Incorrect browser read method' }); return }
+    try { validateBrowserReadCommand(command, args) } catch (error) { send(400, { message: error instanceof Error ? error.message : 'Invalid browser read arguments' }); return }
+    const owner = this.ownerFor(sessionId, profileId)
+    if (!owner) { send(409, { message: 'Browser recordings belong to a live session in its owning project.' }); return }
+    const now = Date.now()
+    try {
+      if (command === 'recordings') send(200, { recordings: this.recordings.shared(profileId, owner, now), timestamp: new Date(now).toISOString() })
+      else send(200, this.recordings.sharedExport(profileId, owner, args[0]!, now))
+    } catch (error) { send(404, { message: error instanceof Error ? error.message : 'Recording not found' }) }
+  }
+
   resource(id: string): { browser: BrowserDebug; tab: ToolTab; project: ProjectTools } {
     if (!id.startsWith('tool:')) throw new Error('Browser page closed')
     for (const project of this.projects.values()) {
@@ -645,8 +762,9 @@ export class ProjectToolService {
           tab.title = this.terminalTitle(action.kind, tab.terminal)
         }
         if (action.url) { tab.url = parseBrowserAddress(action.url).href }
-        this.ensurePage(project, tab)
+        // Listed before its page exists: a running recording decides from the tab list whether the page is its owner's.
         project.tabs.push(tab)
+        try { this.ensurePage(project, tab) } catch (error) { project.tabs.splice(project.tabs.indexOf(tab), 1); throw error }
       }
       if (action.replaceId && project.tabs.find(entry => entry.id === action.replaceId)?.kind === 'new') removeToolTab(project, action.replaceId)
       if (windowed) { /* Shown in its own window. */ }
@@ -1075,6 +1193,8 @@ export class ProjectToolService {
       if (!liveSession(session?.status)) { fail(409, 'CLI session is not running; resume it to use the browser.'); return }
       const group = this.groups.get(profileId), revision = bridge.revision
       if (!bridge.connected) { fail(409, 'Browser control requires a live session in its owning project.'); return }
+      // Recordings the user added to this session's prompt stay readable after the project's last browser page closes.
+      if (/^\/read\/recordings?(?:\?|$)/.test(request.url ?? '')) { this.serveRecordings(request, response, sessionId, profileId, port); return }
       if (!group) { fail(409, 'No browser pages open. Add a Browser tab, then run tabs and select a page ID.'); return }
       const allowsPage = (id: number): boolean => {
         const tab = this.projects.get(profileId)?.tabs.find(tab => tab.pageId === id)
@@ -1118,9 +1238,17 @@ export class ProjectToolService {
     const profileId = session.workspaceProfileId, owner = this.ownerFor(sessionId, profileId)
     const project = this.projects.get(profileId)
     if (!owner) return () => {}
+    // The session's recordings go with it, once nothing can cancel the close: a running one ends without what its pages
+    // still buffer. Before that (a page asking whether to leave), the recording keeps running and shared ids keep resolving.
+    const dropRecordings = async (): Promise<void> => {
+      const running = await this.groups.get(profileId)?.browser.discardRecording(owner)
+      // An unloaded session comes back with its conversation, so what its prompt named stays readable; a closed one is gone.
+      if (unload) { if (running) this.recordings.add(profileId, owner, running) }
+      else this.recordings.dropOwner(profileId, owner)
+    }
     this.releasing.add(owner)
     const finish = (): void => { this.releasing.delete(owner); this.refreshConnections() }
-    if (!project) return finish
+    if (!project) { await dropRecordings(); return finish }
     try {
       // A kept Git tab comes back with what its window holds when it closes, including an edit not yet sent (the frame close
       // does the same). Not while a Git write runs: the window that clears a committed message must see the write finish.
@@ -1145,6 +1273,8 @@ export class ProjectToolService {
         // A write can start meanwhile: check again right before the windows close.
         refuseWhileWriting()
       }
+      // Nothing can refuse the release from here on. The kept windows close in this same turn as the last Git check, so
+      // no write can start between them; the recordings, which await the browser, go last.
       for (const tab of [...project.tabs].filter(tab => tab.ownerId === owner)) {
         // The session's tab windows close with it; a kept tab is docked again for when the session comes back.
         if (this.detachedTool(tab)) { this.options.windows?.close(tab.id); delete tab.detached }
@@ -1168,6 +1298,7 @@ export class ProjectToolService {
           project.broadcast = false
         }
       }
+      await dropRecordings()
       return finish
     } catch (error) {
       finish(); throw error
@@ -1191,6 +1322,7 @@ export class ProjectToolService {
     for (const tab of this.projects.get(id)?.tabs ?? []) { this.fileWatchers.unwatch(tab.id); this.options.windows?.close(tab.id); this.gitDrafts.delete(tab.id) }
     this.projects.delete(id)
     this.removedProjects.add(id)
+    this.recordings.dropProject(id)
     for (const [key, child] of this.splits) if (child.profileId === id) this.splits.delete(key)
     for (const [key, lifecycle] of this.terminalLifecycles) if (lifecycle.profileId === id) {
       lifecycle.retry.dispose(); this.terminalLifecycles.delete(key)
