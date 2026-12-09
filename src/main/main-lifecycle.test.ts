@@ -4104,6 +4104,48 @@ test('Desktop resumes a closed session in its recorded subfolder within a linked
   assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, cwd))
 }))
 
+test('Desktop archives and resumes a Copilot worktree first discovered during close', async () => fixture(async (harness, directory) => {
+  const { profile, capabilities } = configure(harness, directory)
+  harness.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [profile], activeProfileId: profile.id,
+    worktreeCleanup: 'keep' }, capabilities)
+  harness.createTestWindow()
+  const state = await harness.request('desktop:create-tab', 'new', profile.id, 'Late worktree', { worktree: true }) as DesktopState
+  const active = state.tabs.find(tab => tab.id === state.activeTabId)!
+  const name = harness.spawns.at(-1)!.args.find(argument => argument.startsWith('--worktree='))!.slice('--worktree='.length)
+  const worktree = await linkedWorktree(directory, name, name)
+  const cwd = join(worktree, 'package')
+  const sessionId = randomUUID()
+  const store = join(directory, 'session-state', sessionId)
+  await mkdir(cwd)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'workspace.yaml'), `cwd: ${cwd}\n`)
+  assert.equal(active.lastSessionId, null)
+  assert.ok(!active.sessionCwd)
+  let stopping!: () => void
+  let resume!: () => void
+  const stopStarted = new Promise<void>(resolve => { stopping = resolve })
+  const wait = new Promise<void>(resolve => { resume = resolve })
+  harness.blockSessionStop(active.id, wait, stopping)
+  const closed = harness.request('desktop:close-tab', active.id)
+  try {
+    await stopStarted
+    writeFileSync(join(store, 'events.jsonl'), JSON.stringify({
+      type: 'session.start', data: { sessionId, startTime: new Date().toISOString(), context: { cwd: worktree } },
+    }) + '\n')
+  } finally { resume() }
+  await closed
+  await harness.flushConfig()
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  const [row] = (saved.sessionArchive as { closed: ClosedDesktopSession[] }).closed
+  assert.ok(row)
+  assert.equal(row.tab.lastSessionId, sessionId)
+  assert.ok(sameFolderText(row.cwd ?? '', cwd))
+  assert.ok(sameFolderText(row.tab.launchWorktreePath ?? '', worktree))
+  await harness.request('desktop:open-desktop-session', row.id)
+  assert.ok(harness.spawns.at(-1)!.args.includes(`--resume=${sessionId}`))
+  assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, cwd))
+}))
+
 test('opening a History session in a project startup has not listed yet keeps that project\'s saved tabs', async (t) => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   const secondPath = `${directory}-second`; await mkdir(secondPath)

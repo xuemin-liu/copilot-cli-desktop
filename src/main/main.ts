@@ -9329,6 +9329,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
           cliQuotaService?.noteRegularTabExited(closingBeforeStop.cli ?? 'copilot', tabId)
         }
       }
+      const copilotRoot = sessionNameRoots.get(tabId) ?? copilotSessionRoot(process.env)
       forgetSessionName(tabId)
       terminalSizes.delete(tabId)
       forgetMeetingSession(tabId)
@@ -9342,7 +9343,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       // Read before the tab is dropped: its worktree is cleaned up once it is gone.
       const closing = tabsState.tabs.find((tab) => tab.id === tabId)
       const catalogClose = !options.failedCatalogResume && closing && isCatalogTab(closing, knownReviewerSessionIds)
-        ? closedCatalogSession(closing, managed?.session.lastSessionId ?? closing.lastSessionId, managed?.session.sessionCwd)
+        ? await closedCatalogSession(closing, managed?.session.lastSessionId ?? closing.lastSessionId, managed?.session.sessionCwd, copilotRoot)
         : null
       const reportBrowserError = (message: string): void => { void writeAppLog(message).catch(() => {}) }
       try {
@@ -10272,18 +10273,33 @@ function editDesktopSessionArchive(): DesktopSessionArchive {
   return { ...archive, summaries: { ...archive.summaries } }
 }
 
-function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, processCwd?: string | null): ClosedDesktopSession | null {
+async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, processCwd: string | null | undefined,
+  copilotRoot: string): Promise<ClosedDesktopSession | null> {
   if (sessionId && knownReviewerSessionIds.has(sessionId)) return null
   const profile = desktopConfig.profiles.find(entry => entry.id === tab.workspaceProfileId)
   if (!profile) return null
-  const worktree = [tab.launchWorktreePath, tab.worktree?.path].find(path => path && isAbsolute(path))
-  const reportedCwd = [processCwd, tab.sessionCwd].find(path =>
+  const workspacePath = profile.path
+  let worktree = [tab.launchWorktreePath, tab.worktree?.path].find(path => path && isAbsolute(path))
+  let reportedCwd = [processCwd, tab.sessionCwd].find(path =>
     path && isAbsolute(path) && (!worktree || isSameOrInside(path, worktree)))
-  const knownCwd = reportedCwd ?? worktree
-  const cwd = tab.launchWorktree && (!knownCwd || samePath(knownCwd, profile.path)) ? null : knownCwd ?? profile.path
-  const savedWorktree = worktree ?? (tab.launchWorktree ? cwd : null)
+  if (tab.launchWorktree && !worktree) {
+    // The final ID scan can win before the PTY has reported the folder or attached a worktree to the tab.
+    if (!tab.cli && (!reportedCwd || samePath(reportedCwd, workspacePath)) && isForkSessionId(sessionId)) {
+      reportedCwd = await storedSessionCwd(copilotRoot, sessionId).catch(() => null)
+    }
+    if (reportedCwd && isAbsolute(reportedCwd) && !samePath(reportedCwd, workspacePath)) {
+      const realCwd = await realPathNative(reportedCwd).catch(() => null)
+      if (realCwd) {
+        const linked = await resolveLinkedWorktree(workspacePath, realCwd).catch(() => null)
+        const containing = linked ? [] : await listLinkedWorktrees(workspacePath, { max: Number.POSITIVE_INFINITY }).catch(() => [])
+        worktree = linked?.root ?? containing.filter(entry => isSameOrInside(realCwd, entry.root))
+          .sort((a, b) => b.root.length - a.root.length)[0]?.root
+      }
+    }
+  }
+  const cwd = tab.launchWorktree && !worktree ? null : reportedCwd ?? worktree ?? workspacePath
   return {
-    id: desktopCatalogId(tab), workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath: profile.path, cwd,
+    id: desktopCatalogId(tab), workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath, cwd,
     closedAt: Date.now(),
     tab: {
       title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
@@ -10291,7 +10307,7 @@ function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | null, 
       ...(tab.otherCliConfig ? { otherCliConfig: tab.otherCliConfig } : {}),
       ...(tab.sessionPermissionPreset ? { sessionPermissionPreset: tab.sessionPermissionPreset } : {}),
       ...(tab.sessionPermissionMode ? { sessionPermissionMode: tab.sessionPermissionMode } : {}),
-      ...(savedWorktree ? { launchWorktreePath: savedWorktree } : {}),
+      ...(worktree ? { launchWorktreePath: worktree } : {}),
       launchWorktree: false,
       ...(tab.privateOverrides ? { privateOverrides: true } : {}),
       ...(tab.autoTitle !== undefined ? { autoTitle: tab.autoTitle } : {}),
