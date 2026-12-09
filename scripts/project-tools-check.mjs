@@ -41,6 +41,21 @@ if (!process.versions.electron) {
     const action = value => tools.action('p1', value)
     const until = async (test, name) => { const deadline = Date.now() + 15_000; while (Date.now() < deadline) { if (await test()) return; await delay(30) } throw new Error(`Timed out: ${name}`) }
     const contents = tab => webContents.fromId(tab.pageId)
+    // Folder tabs belong to the selected dock and cannot be moved into their own windows.
+    currentSession = 's1'
+    await action({ type: 'add', kind: 'folder' })
+    const folderId = state().activeId
+    assert.equal(tools.workspaceFolderOwner('p1', folderId), sessions.get('s1').browserProfileId)
+    await action({ type: 'add', kind: 'new' })
+    await action({ type: 'add', kind: 'folder', replaceId: state().activeId })
+    assert.equal(state().activeId, folderId, 'the owner has one Workspace Folder tab')
+    await assert.rejects(action({ type: 'pop-out', id: folderId }), /cannot open in its own window/)
+    currentSession = 's2'
+    assert.throws(() => tools.workspaceFolderOwner('p1', folderId), /no longer selected/)
+    currentSession = 's1'
+    await action({ type: 'close', id: folderId })
+    assert.throws(() => tools.workspaceFolderOwner('p1', folderId), /no longer selected/)
+    currentSession = null
     // Change ownership modes in the same Chromium session without importing private settings or losing cookies.
     const p2 = () => tools.state().projects.find(project => project.profileId === 'p2')
     await tools.action('p2', { type: 'overrides', mode: 'shared' })

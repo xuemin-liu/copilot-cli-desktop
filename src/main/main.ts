@@ -28,7 +28,7 @@ import { WorkflowStore, WorkflowTaskLimitError } from './workflow-store.js'
 import { WorkflowDeliveries, WorkflowDeliveryRejected } from './workflow-deliveries.js'
 import { writeFileAtomic } from './atomic-file.js'
 import { resolveConfigRecovery, type ConfigRecoveryOutcome, type RecoveryOperations } from './config-recovery.js'
-import { access, appendFile, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
+import { access, appendFile, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { SessionLogs } from './session-logs.js'
 import { createGeneralWorkspaceFolder, GENERAL_WORKSPACES_FOLDER } from './general-workspace.js'
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
@@ -128,6 +128,7 @@ import {
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { isLocalFilesystemPath, isPathWithinRoot, isSessionTabId, parseSafeHttpUrl } from './external-targets.js'
 import { fileOpenable, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
+import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
 import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
@@ -13050,6 +13051,62 @@ function assertFileTabSender(event: IpcMainInvokeEvent, profileId: unknown, tool
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
   if (!projectTools().rendersTab(profileId, toolTabId, event.sender.id)) throw new Error('This file tab is shown in another window')
 }
+function showFileInPanel(profileId: string, file: ToolFile, destination?: 'dock'): OpenFileResult & { windowed?: boolean } {
+  try {
+    const { windowed } = projectTools().openFile(profileId, file, destination)
+    return windowed ? { ok: true, windowed } : { ok: true }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('files are already open')) return { ok: false, reason: 'limit', message: error.message }
+    throw error
+  }
+}
+
+function workspaceFolderContext(event: IpcMainInvokeEvent, profileId: unknown, tabId: unknown) {
+  assertMainWindowSender(event)
+  if (typeof profileId !== 'string' || profileId !== desktopConfig.activeProfileId || typeof tabId !== 'string') {
+    throw new Error('This workspace folder tab is no longer selected.')
+  }
+  const root = desktopConfig.profiles.find(profile => profile.id === profileId)?.path
+  if (!isWorkspaceFolderRoot(root)) throw new Error('The workspace folder is unavailable.')
+  return { profileId, tabId, root, owner: projectTools().workspaceFolderOwner(profileId, tabId) }
+}
+
+function assertWorkspaceFolderContext(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>): void {
+  const current = workspaceFolderContext(event, context.profileId, context.tabId)
+  if (current.root !== context.root || current.owner !== context.owner) throw new Error('The workspace folder changed. Try again in its panel.')
+}
+
+ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown) => {
+  const context = workspaceFolderContext(event, profileId, tabId)
+  const listing = await listWorkspaceFolder(context.root, relative)
+  assertWorkspaceFolderContext(event, context)
+  return listing
+})
+
+/** A linked worktree inside the browser root has its own File tab identity, as it does for terminal links. */
+async function workspaceFolderFileLocation(root: string, file: { absolute: string; realRoot: string; canonical: string }): Promise<ToolFile> {
+  for (let folder = hostPath.dirname(file.absolute); folder !== file.realRoot && isPathWithinRoot(file.realRoot, folder); folder = hostPath.dirname(folder)) {
+    const marker = await lstat(hostPath.join(folder, '.git')).catch(() => null)
+    if (!marker?.isFile()) continue
+    const worktree = await resolveProjectWorktree(root, folder).catch(() => null)
+    if (!worktree) continue
+    const located = locateInRoots([worktree.root], file.absolute)
+    if (located?.path) return located
+  }
+  return { root: hostPath.resolve(root), path: file.canonical }
+}
+
+ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown): Promise<OpenFileResult> => {
+  const context = workspaceFolderContext(event, profileId, tabId)
+  const file = await workspaceFolderEntry(context.root, relative, 'file')
+  assertWorkspaceFolderContext(event, context)
+  if (!file.ok) return file
+  const located = await workspaceFolderFileLocation(context.root, file)
+  assertWorkspaceFolderContext(event, context)
+  const opened = showFileInPanel(context.profileId, located, 'dock')
+  return opened.ok ? { ok: true } : opened
+})
+
 /**
  * Open a clicked path in a File tab. `source` says where the click was: a session terminal (relative paths start at the
  * session's folder), a File tab (a link in a Markdown file, relative to that file) or a Git panel repository folder.
@@ -13119,15 +13176,10 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     // Opened in the workspace's panel: its workspace, and the session owning the tab the link was in, come forward first.
     await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
   }
-  let windowed = false
-  try {
-    // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
-    windowed = projectTools().openFile(profile.id, { root: located.root, path: resolved.canonical, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) }).windowed === true
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('files are already open')) return { ok: false, reason: 'limit', message: error.message }
-    throw error
-  }
-  if (fromToolWindow && !windowed && mainWindow && !mainWindow.isDestroyed()) {
+  // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
+  const opened = showFileInPanel(profile.id, { root: located.root, path: resolved.canonical, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) })
+  if (!opened.ok) return opened
+  if (fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.show(); mainWindow.focus()
   }

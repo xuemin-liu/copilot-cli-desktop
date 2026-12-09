@@ -10,6 +10,7 @@ import { ProjectDock } from './ProjectDock.js'
 import { BrowserPanel } from './BrowserPanel.js'
 import { GitPanel } from './GitPanel.js'
 import { FilePanel } from './FilePanel.js'
+import { WorkspaceFolderPanel } from './WorkspaceFolderPanel.js'
 import { isShortcutModifier, isWindows } from '../platform.js'
 import { tabShortcutOwner } from '../tab-shortcuts.js'
 import { ToolTerminalPanel } from './ToolTerminalPanel.js'
@@ -24,6 +25,7 @@ import { SESSION_CHAT_TOOL_ID } from './SessionChatPanel.js'
 /** Adding another tool requires an adapter here, not a permanent slot in the layout. */
 export const TOOL_TYPES: readonly { kind: Exclude<ToolTabKind, 'new' | 'file'>; label: string; description: string }[] = [
   { kind: 'browser', label: 'Browser', description: 'Open a web page in a new tab' },
+  { kind: 'folder', label: 'Workspace Folder', description: 'Browse this workspace and open files in tabs' },
   { kind: 'git', label: 'Git', description: 'Changes, commits, branches and worktrees' },
   { kind: 'local', label: 'Local terminal', description: 'Open a shell in the session or workspace folder' },
   ...(isWindows ? [{ kind: 'wsl' as const, label: 'WSL terminal', description: 'Open a Linux shell in Windows Subsystem for Linux' }] : []),
@@ -174,7 +176,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       <button type="button" onClick={() => action({ type: 'add', kind: 'new' })}>New tab</button>
     </div>}
     {project.tabs.filter(tab => tab.kind === 'new').map(tab => <ToolLauncher key={tab.id} tabId={tab.id}
-      profileId={project.profileId} general={Boolean(profile?.general)} recent={tools.recent ?? []}
+      profileId={project.profileId} folder={profile?.path} general={Boolean(profile?.general)} recent={tools.recent ?? []}
       shown={shown && selected?.id === tab.id} action={action} />)}
     {selected?.kind === 'browser' && !selected.resource && <button type="button" onClick={() => action({ type: 'select', id: selected.id })}>Open browser page</button>}
     {project.tabs.filter(tab => tab.kind === 'browser' && tab.resource).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-browser-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
@@ -203,6 +205,8 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
     {project.tabs.filter(tab => tab.kind === 'file' && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-file-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <FilePanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} onClose={() => action({ type: 'close', id: tab.id })} />
     </div>)}
+    {project.tabs.filter(tab => tab.kind === 'folder').map(tab => <WorkspaceFolderPanel key={`${tab.id}:${profile?.path ?? ''}`} profileId={project.profileId} tabId={tab.id}
+      workspaceName={profile?.name ?? 'Workspace'} active={shown && selected?.id === tab.id} />)}
     {project.tabs.filter(tab => isTerminalKind(tab.kind) && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-terminal-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <ToolTerminalPanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} promptTargetId={prompt?.id ?? null} />
     </div>)}
@@ -210,8 +214,8 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
   </aside>
 }
 
-function ToolLauncher({ tabId, profileId, general, recent, shown, action }: {
-  tabId: string; profileId: string; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
+function ToolLauncher({ tabId, profileId, folder, general, recent, shown, action }: {
+  tabId: string; profileId: string; folder: string | undefined; general: boolean; recent: string[]; shown: boolean; action(value: ToolsAction): void
 }): JSX.Element | null {
   const terminalProject = useMemo(() => projectTerminal(profileId), [profileId])
   const [distros, setDistros] = useState<string[]>([])
@@ -225,14 +229,16 @@ function ToolLauncher({ tabId, profileId, general, recent, shown, action }: {
   }, [terminalProject, shown, connection])
   const [host, setHost] = useState(''), [username, setUsername] = useState(''), [port, setPort] = useState(''), [identityFile, setIdentityFile] = useState(''), [distro, setDistro] = useState('')
   if (!shown) return null
+  const hasLocalFolder = Boolean(folder && (isWindows ? /^[A-Za-z]:[\\/]/.test(folder) : folder.startsWith('/')))
   return <div id={`tool-content-${tabId}`} role="tabpanel" className="tool-launcher">
     <h2>New tab</h2>
     <form onSubmit={event => { event.preventDefault(); action({ type: 'add', kind: 'browser', replaceId: tabId, ...(address.trim() ? { url: address.trim() } : {}) }); setAddress('') }}>
       <input aria-label="New browser URL" placeholder="localhost:3000 or example.com" value={address} onChange={event => setAddress(event.target.value)} />
       <button type="submit">Open browser</button>
     </form>
-    <div className="tool-launcher-types">{TOOL_TYPES.map(type => <button type="button" key={type.kind} disabled={type.kind === 'git' && general}
-      title={type.kind === 'git' && general ? 'Git requires a project folder' : type.description}
+    <div className="tool-launcher-types">{TOOL_TYPES.map(type => <button type="button" key={type.kind}
+      disabled={(type.kind === 'git' && general) || (type.kind === 'folder' && !hasLocalFolder)}
+      title={type.kind === 'git' && general ? 'Git requires a project folder' : type.kind === 'folder' && !hasLocalFolder ? 'Workspace Folder requires a local workspace folder' : type.description}
       onClick={() => {
         if (type.kind === 'ssh' || type.kind === 'wsl') setConnection(type.kind)
         else action({ type: 'add', kind: type.kind, replaceId: tabId })

@@ -19,6 +19,7 @@ import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OWNER_DETACHED_MESSAGE, validGitHandoff, type GitHandoff, dockedNeighbor, isTerminalKind, removeToolTab, panelTabs, type PanelLayout, type BrowserConnection, type ProjectTools, type ToolsAction, type ToolsState, type ToolTab, type TerminalConfig, type ToolFile } from './tool-tabs.js'
 import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
+import { isWorkspaceFolderRoot } from './workspace-folder.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
@@ -157,6 +158,10 @@ export class ProjectToolService {
             if (path && typeof root === 'string' && root.length <= 4_096 && isAbsolute(root) && !ownerId
               && tabs.filter(tab => tab.kind === 'file').length < FILE_TAB_LIMIT) tabs.push({ id: entry.id, kind: 'file', title: basename(path), file: { root, path } })
           }
+          if (entry.kind === 'folder' && isWorkspaceFolderRoot(options.project(candidate.profileId)?.path)
+            && !tabs.some(tab => tab.kind === 'folder' && tab.ownerId === (ownerId ?? undefined))) {
+            tabs.push({ id: entry.id, kind: 'folder', title: 'Folder' })
+          }
           const tab = tabs[count]
           if (!tab) continue
           seenIds.add(tab.id)
@@ -165,7 +170,7 @@ export class ProjectToolService {
           if (typeof entry.label === 'string') tab.label = entry.label.trim().slice(0, 128)
           if (typeof entry.color === 'string' && /^#[0-9a-f]{6}$/i.test(entry.color)) tab.color = entry.color
           const windowBounds = readToolWindowBounds(entry.windowBounds)
-          if (windowBounds) tab.windowBounds = windowBounds
+          if (windowBounds && tab.kind !== 'folder') tab.windowBounds = windowBounds
         }
         const layouts: Record<string, PanelLayout> = Object.create(null)
         for (const [key, value] of Object.entries(candidate.layouts ?? {})) {
@@ -222,7 +227,7 @@ export class ProjectToolService {
   }
   /** A Git, File or terminal tab shown in its own window (a browser page in its own window is the browser's own). */
   private detachedTool(tab: ToolTab | undefined): boolean {
-    return Boolean(tab?.detached && tab.kind !== 'browser' && tab.kind !== 'new')
+    return Boolean(tab?.detached && tab.kind !== 'browser' && tab.kind !== 'new' && tab.kind !== 'folder')
   }
   /** The tab a terminal pane belongs to: a split pane is part of the tab it split. */
   rootTabId(profileId: string, id: string): string {
@@ -738,19 +743,22 @@ export class ProjectToolService {
     if (this.releasing.has(owner ?? '') || (!actor && this.releasing.has(this.foreground(profileId) ?? ''))) throw new Error('Session tools are closing')
     if (action.expectedOwnerId !== undefined && action.expectedOwnerId !== (project.ownerId ?? null)) throw new Error('The active session changed. Try again in its panel.')
     if (action.type === 'add') {
-      if (!['new', 'browser', 'git'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
+      if (!['new', 'browser', 'git', 'folder'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
       if (action.kind === 'git' && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')
+      if (action.kind === 'folder' && !isWorkspaceFolderRoot(this.options.project(profileId)?.path)) throw new Error('Workspace Folder requires a local workspace folder')
       const replacing = action.replaceId ? project.tabs.find(tab => tab.id === action.replaceId && tab.kind === 'new' && this.canAccess(tab, owner, profileId)) : undefined
       if (action.replaceId && !replacing) throw new Error('Launcher is no longer available')
       const currentId = actor ? actor.sessionId : this.options.currentSession()
       const session = currentId ? this.options.session(currentId) : undefined
       const workspaceOnly = !actor && session && ['dormant', 'completed', 'crashed'].includes(session.status)
       const newOwner = replacing ? replacing.ownerId : (workspaceOnly ? undefined : owner)
-      let tab = action.kind === 'git' ? project.tabs.find(tab => tab.kind === 'git' && tab.ownerId === newOwner) : undefined
+      let tab = action.kind === 'git' || action.kind === 'folder'
+        ? project.tabs.find(tab => tab.kind === action.kind && tab.ownerId === newOwner) : undefined
       // The Git tab is in its own window: bring that forward instead of showing an empty panel.
       const windowed = tab !== undefined && this.detachedTool(tab) && this.options.windows?.focus(tab.id) === true
       if (!tab) {
-        tab = { id: randomUUID(), ownerId: newOwner, kind: action.kind, title: action.kind === 'new' ? 'New tab' : action.kind === 'git' ? 'Git' : 'Browser' }
+        const title = action.kind === 'folder' ? 'Folder' : action.kind === 'new' ? 'New tab' : action.kind === 'git' ? 'Git' : 'Browser'
+        tab = { id: randomUUID(), ownerId: newOwner, kind: action.kind, title }
         if (action.kind === 'git' && newOwner) tab.gitSelectionKey = tab.id
         if (isTerminalKind(action.kind)) {
           if (action.kind === 'local') {
@@ -793,6 +801,9 @@ export class ProjectToolService {
       const tab = project.tabs.find(tab => tab.id === action.id); if (!tab || !this.canAccess(tab, owner, profileId)) throw new Error('Tab is unavailable in this panel')
       if (action.type === 'promote') {
         if (!tab.ownerId) throw new Error('Tab already belongs to the workspace')
+        if (tab.kind === 'folder' && project.tabs.some(entry => entry.kind === 'folder' && !entry.ownerId)) {
+          throw new Error('The workspace already has a Workspace Folder tab')
+        }
         delete tab.ownerId
         for (const child of this.splits.values()) if (child.parentId === tab.id) delete child.tab.ownerId
         project.broadcast = false
@@ -830,7 +841,7 @@ export class ProjectToolService {
         this.gitDrafts.delete(tab.id)
         removeToolTab(project, tab.id)
       } else if (!tab.resource && (action.type === 'pop-out' || action.type === 'return')) {
-        if (tab.kind === 'new' || tab.kind === 'browser') throw new Error('This tab cannot open in its own window')
+        if (tab.kind === 'new' || tab.kind === 'browser' || tab.kind === 'folder') throw new Error('This tab cannot open in its own window')
         if (action.type === 'pop-out') this.popOutTool(project, tab, action.atCursor === true)
         else {
           if (tab.kind === 'git' && this.detachedTool(tab) && this.options.gitBusy?.(profileId)) throw new Error(GIT_BUSY_MESSAGE)
@@ -869,6 +880,17 @@ export class ProjectToolService {
     const owner = profileId ? this.renderWindow(profileId, id) : this.options.owner()
     if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:file-changed', id)
   })
+  /** The foreground owner of a selected folder tab, checked again after disk requests. */
+  workspaceFolderOwner(profileId: string, id: string): string | undefined {
+    const project = this.projects.get(profileId)
+    const owner = this.foreground(profileId)
+    const tab = project?.tabs.find(tab => tab.id === id && tab.kind === 'folder')
+    if (this.stopping || this.releasing.has(owner ?? '') || !project?.visible || project.activeId !== id
+      || project.ownerId !== owner || !tab || tab.detached || !this.canAccess(tab, owner, profileId)) {
+      throw new Error('This workspace folder tab is no longer selected.')
+    }
+    return owner
+  }
   /** The file behind a File tab, for the read, watch and reveal requests of its panel. */
   fileTab(profileId: string, id: string): ToolFile {
     const file = this.projects.get(profileId)?.tabs.find(tab => tab.id === id && tab.kind === 'file')?.file
@@ -890,7 +912,7 @@ export class ProjectToolService {
    * Show a file in the panel: its open tab when it has one, otherwise a new workspace tab. `file.root` comes from the main
    * process, never from a renderer. A new location moves an open tab to that line.
    */
-  openFile(profileId: string, file: ToolFile): ToolsState & { windowed?: boolean } {
+  openFile(profileId: string, file: ToolFile, destination: 'existing' | 'dock' = 'existing'): ToolsState & { windowed?: boolean } {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
     const path = normalizeRelativePath(file.path)
@@ -909,8 +931,11 @@ export class ProjectToolService {
       else delete shown.column
       shown.jump = (shown.jump ?? 0) + 1
     }
-    // A file open in its own window moves to the new line there.
-    if (this.detachedTool(tab) && this.options.windows?.focus(tab.id)) { this.save(); return { ...this.state(), windowed: true } }
+    // Folder clicks keep the file in the dock, including when the existing viewer was detached.
+    if (this.detachedTool(tab)) {
+      if (destination === 'dock') this.dockTool(project, tab, false)
+      else if (this.options.windows?.focus(tab.id)) { this.save(); return { ...this.state(), windowed: true } }
+    }
     this.showDockedTab(project, tab)
     this.groups.get(profileId)?.browser.setBounds(null)
     this.save()
