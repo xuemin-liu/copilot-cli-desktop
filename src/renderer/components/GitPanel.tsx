@@ -824,7 +824,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const [branchReload, setBranchReload] = useState(0)
   // Worktrees of the selected repository (read-only), shown under the branches.
   const [worktrees, setWorktrees] = useState<{ repoId: string; items: GitWorktreeView[] } | null>(null)
-  const [worktreePriority, setWorktreePriority] = useState<{ repoId: string; path: string } | null>(null)
+  const [worktreePriority, setWorktreePriority] = useState<{ repoId: string; path: string; request: string } | null>(null)
   const [worktreeError, setWorktreeError] = useState<RepoError | null>(null)
   // The session worktree the panel last followed, so a manual choice afterwards is kept until the session changes.
   const followedWorktree = useRef<string | null>(null)
@@ -1053,7 +1053,8 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   useEffect(() => {
     if (tab !== 'branches' || !repo || repo.state !== 'ready') return
     let stale = false
-    window.copilotDesktop.gitWorktrees(profileId, repo.id, worktreePriority?.repoId === repo.id ? worktreePriority.path : undefined)
+    const priority = worktreePriority?.repoId === repo.id ? worktreePriority : null
+    window.copilotDesktop.gitWorktrees(profileId, repo.id, priority?.path, priority?.request)
       .then(items => { if (!stale && requests.readSucceeded()) { setWorktrees({ repoId: repo.id, items }); setWorktreeError(null) } })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
@@ -1694,7 +1695,8 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                     onNewNameChange={value => setBranchDrafts(current => ({ ...current, [branchDraftKey]: value }))}
                     onCreate={() => changeBranch('create', newBranch.trim())} onSwitch={name => changeBranch('switch', name)} />
                   <GitWorktreeList feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
-                    locked={writesLocked} onRemove={removeWorktree} onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path })} />
+                    locked={writesLocked} onRemove={removeWorktree}
+                    onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path, request: crypto.randomUUID() })} />
                 </>
               )}
 

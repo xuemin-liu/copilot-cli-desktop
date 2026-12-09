@@ -99,7 +99,7 @@ export interface CopilotDesktopBridge {
   gitAmend(profileId: string, repoId: string, message: string, generation: number, approvedHooksHash: string | null, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitDiscard(profileId: string, repoId: string, entryIds: string[], generation: number): Promise<GitOperationResult>
   gitBranches(profileId: string, repoId: string): Promise<GitBranchView[]>
-  gitWorktrees(profileId: string, repoId: string, priorityPath?: string): Promise<GitWorktreeView[]>
+  gitWorktrees(profileId: string, repoId: string, priorityPath?: string, request?: string): Promise<GitWorktreeView[]>
   gitWorktreeRemove(profileId: string, repoId: string, path: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitBranch(profileId: string, repoId: string, action: 'create' | 'switch', name: string, expected: { branch: string | null; headOid: string }): Promise<GitOperationResult>
   gitCancel(profileId: string, repoId: string): Promise<void>

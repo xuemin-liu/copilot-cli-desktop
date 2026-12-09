@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
@@ -85,7 +85,7 @@ export interface GitServiceOptions {
 }
 
 type WorktreeLocalCheck = { identity: string } | { reason: string; code: GitOperationResult['reason']; unverified?: true }
-type WorktreePreview = { key: string; expires: number; result: Promise<Map<string, WorktreeMergeResult>> }
+type WorktreePreview = { key: string; request: string | undefined; expires: number; result: Promise<Map<string, WorktreeMergeResult>> }
 const WORKTREE_PREVIEW_TTL_MS = 20_000
 
 /** A caller used an id or generation that no longer matches the repository's current state. */
@@ -1171,7 +1171,7 @@ export class GitService {
   }
 
   /** Every worktree of the repository, read-only, with the one this repository entry is marked `current`. */
-  async getWorktrees(subscriberId: number, profileId: string, repoId: string, priorityPath?: string): Promise<GitWorktreeView[]> {
+  async getWorktrees(subscriberId: number, profileId: string, repoId: string, priorityPath?: string, priorityRequest?: string): Promise<GitWorktreeView[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
     const runtime = await this.getRuntime()
@@ -1192,7 +1192,8 @@ export class GitService {
       }
       else view.eligibility = { kind: 'blocked', reason: 'Its commit is not merged into the default branch.' }
     }
-    const proofs = await this.worktreeMergeResults(runtime, root, candidates, signal, true, priorityPath !== undefined)
+    const request = priorityPath === undefined ? undefined : priorityRequest ?? randomUUID()
+    const proofs = await this.worktreeMergeResults(runtime, root, candidates, signal, true, request)
     for (const view of views) {
       if (view.eligibility || !view.branch || !view.head) continue
       const result = proofs?.get(worktreeMergeKey({ branch: view.branch, head: view.head }))
@@ -1226,7 +1227,7 @@ export class GitService {
   }
 
   private async worktreeMergeResults(
-    runtime: GitRuntime, root: string, candidates: readonly WorktreeMergeCandidate[], signal: AbortSignal, preview: boolean, prioritized = false,
+    runtime: GitRuntime, root: string, candidates: readonly WorktreeMergeCandidate[], signal: AbortSignal, preview: boolean, request?: string,
   ): Promise<Map<string, WorktreeMergeResult> | null> {
     if (candidates.length === 0) return null
     const rootKey = repoTrustKey(root)
@@ -1239,13 +1240,17 @@ export class GitService {
     if (!api) return new Map()
     const verify = () => verifyWorktreeMerges(runtime.runner, root, origin, candidates, api, signal)
     if (!preview) return verify()
-    const key = JSON.stringify([origin.repository, origin.symbolicBase, [...origin.tracking], candidates, prioritized])
+    const key = JSON.stringify([origin.repository, origin.symbolicBase, [...origin.tracking], candidates])
     let previous = this.worktreePreviews.get(rootKey)
-    if (prioritized && previous?.key !== key && previous?.expires === Infinity) {
+    if (request && previous?.key !== key && previous?.expires === Infinity) {
       await previous.result
       previous = this.worktreePreviews.get(rootKey)
     }
-    if (previous?.key === key && previous.expires > Date.now()) return previous.result
+    if (previous?.key === key && previous.expires === Infinity) {
+      if (request) previous.request = request
+      return previous.result
+    }
+    if (previous?.key === key && previous.request === request && previous.expires > Date.now()) return previous.result
     // A change in the row set must not start overlapping subprocesses for the same repository.
     if (previous?.expires === Infinity) return new Map()
     if (!previous && this.worktreePreviews.size >= 32) {
@@ -1253,7 +1258,7 @@ export class GitService {
       if (!expired) return new Map()
       this.worktreePreviews.delete(expired[0])
     }
-    const entry: WorktreePreview = { key, expires: Infinity, result: verify().finally(() => {
+    const entry: WorktreePreview = { key, request, expires: Infinity, result: verify().finally(() => {
       if (signal.aborted && this.worktreePreviews.get(rootKey) === entry) this.worktreePreviews.delete(rootKey)
       else entry.expires = Date.now() + WORKTREE_PREVIEW_TTL_MS
     }) }

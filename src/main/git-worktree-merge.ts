@@ -86,6 +86,18 @@ export async function verifyWorktreeMerges(
       unavailable = STALE_BASE
       throw new Error('GitHub base is stale')
     }
+    const checkBase = async (): Promise<void> => {
+      const updatedRepo = record(await api(root))
+      const updatedBranch = record(await api(branchPath))
+      const current = await read(verifyRefArgs(trackingRef))
+      if (!sameRepo(updatedRepo, identity) || updatedRepo.default_branch !== branch
+        || updatedBranch.name !== branch || record(updatedBranch.commit).sha !== baseOid
+        || !gitSucceeded(current) || current.stdout.toString('utf8').trim() !== baseOid) {
+        results.clear()
+        unavailable = STALE_BASE
+        throw new Error('GitHub base changed during verification')
+      }
+    }
     for (const candidate of candidates.slice(0, 12)) {
       if (deadline.aborted) break
       const key = worktreeMergeKey(candidate)
@@ -118,27 +130,15 @@ export async function verifyWorktreeMerges(
         results.set(key, { reason: 'Could not verify removal because the PR merge was reverted on the default branch.' })
         continue
       }
+      // Complete the proof before starting another candidate. An unrelated timeout
+      // must not discard evidence that was already checked against the base.
+      await checkBase()
       results.set(key, { proof: { repository: origin.repository, trackingRef, baseOid, pull: {
         number, url: `https://github.com/${origin.repository}/pull/${number}`, baseBranch: branch, mergeOid,
       } } })
     }
-    if ([...results.values()].some(result => 'proof' in result)) {
-      const updatedRepo = record(await api(root))
-      const updatedBranch = record(await api(branchPath))
-      if (!sameRepo(updatedRepo, identity) || updatedRepo.default_branch !== branch
-        || updatedBranch.name !== branch || record(updatedBranch.commit).sha !== baseOid) {
-        unavailable = STALE_BASE
-        throw new Error('GitHub base changed during verification')
-      }
-    }
-    const current = await read(verifyRefArgs(trackingRef))
-    if (!gitSucceeded(current) || current.stdout.toString('utf8').trim() !== baseOid) {
-      results.clear()
-      unavailable = STALE_BASE
-    }
   } catch {
-    // GitHub/CLI/network errors are not evidence. Stop the batch instead of retrying every candidate.
-    results.clear()
+    // Stop the batch on a failed read. Unfinished candidates have no evidence.
   }
   for (const candidate of candidates) {
     const key = worktreeMergeKey(candidate)
