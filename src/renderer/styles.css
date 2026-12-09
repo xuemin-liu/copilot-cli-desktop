@@ -1929,6 +1929,8 @@ button:disabled {
 .git-worktree-branch { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-worktree-path, .git-worktree-flags { grid-column: 1 / -1; color: #929baa; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .git-worktree-flags { color: #aab1bd; }
+.git-worktree-eligibility { grid-column: 1 / -1; color: #aab1bd; font-size: 11px; overflow-wrap: anywhere; }
+.git-worktree-pr { margin-inline-start: 6px; padding: 1px 4px; font-size: inherit; }
 .git-worktree-remove { grid-column: 2; grid-row: 1; justify-self: end; padding: 2px 8px; font-size: 11px; }
 .git-branch-track, .git-branch-subject { color: #929baa; font-size: 11px; overflow-wrap: anywhere; }
 

@@ -112,8 +112,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   gitAmend: (profileId, repoId, message, generation, approvedHooksHash, expected) => ipcRenderer.invoke('desktop:git-amend', profileId, repoId, message, generation, approvedHooksHash ?? null, expected),
   gitDiscard: (profileId, repoId, entryIds, generation) => ipcRenderer.invoke('desktop:git-discard', profileId, repoId, entryIds, generation),
   gitBranches: (profileId, repoId) => ipcRenderer.invoke('desktop:git-branches', profileId, repoId),
-  gitWorktrees: (profileId, repoId) => ipcRenderer.invoke('desktop:git-worktrees', profileId, repoId),
-  gitWorktreeRemove: (profileId, repoId, path) => ipcRenderer.invoke('desktop:git-worktree-remove', profileId, repoId, path),
+  gitWorktrees: (profileId, repoId, priorityPath, request) => ipcRenderer.invoke('desktop:git-worktrees', profileId, repoId, priorityPath, request),
+  gitWorktreeRemove: (profileId, repoId, path, expected) => ipcRenderer.invoke('desktop:git-worktree-remove', profileId, repoId, path, expected),
   gitBranch: (profileId, repoId, action, name, expected) => ipcRenderer.invoke('desktop:git-branch', profileId, repoId, action, name, expected),
   gitCancel: (profileId, repoId) => ipcRenderer.invoke('desktop:git-cancel', profileId, repoId),
   onGitProgress: (listener) => {

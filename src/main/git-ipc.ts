@@ -191,10 +191,12 @@ export function registerGitIpc(deps: GitIpcDeps): void {
   })
   handle('desktop:git-branches', (service, event, profileId: unknown, repoId: unknown) =>
     service.getBranches(event.sender.id, profileIdArg(profileId), repoIdArg(repoId)))
-  handle('desktop:git-worktrees', (service, event, profileId: unknown, repoId: unknown) =>
-    service.getWorktrees(event.sender.id, profileIdArg(profileId), repoIdArg(repoId)))
-  handle('desktop:git-worktree-remove', (service, event, profileId: unknown, repoId: unknown, path: unknown) =>
-    service.removeWorktree(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), worktreePathArg(path)))
+  handle('desktop:git-worktrees', (service, event, profileId: unknown, repoId: unknown, priorityPath: unknown, request: unknown) => {
+    if (request !== undefined && (typeof request !== 'string' || !/^[0-9a-f-]{36}$/.test(request))) throw new Error('Invalid worktree check request')
+    return service.getWorktrees(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), priorityPath === undefined ? undefined : worktreePathArg(priorityPath), request)
+  })
+  handle('desktop:git-worktree-remove', (service, event, profileId: unknown, repoId: unknown, path: unknown, expected: unknown) =>
+    service.removeWorktree(event.sender.id, profileIdArg(profileId), repoIdArg(repoId), worktreePathArg(path), expectedHeadArg(expected)))
   handle('desktop:git-branch', (service, event, profileId: unknown, repoId: unknown, action: unknown, name: unknown, expected: unknown) => {
     if (action !== 'create' && action !== 'switch') throw new Error('Invalid operation')
     const args = [event.sender.id, profileIdArg(profileId), repoIdArg(repoId), branchNameArg(name), expectedHeadArg(expected)] as const

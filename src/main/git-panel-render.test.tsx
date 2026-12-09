@@ -514,6 +514,24 @@ test('Remove is offered only for a merged, unlocked, unused worktree that is not
   assert.doesNotMatch(renderToStaticMarkup(<GitWorktreeList worktrees={[main, base]} error={null} sessions={sessions} />), /git-worktree-remove/, 'without a handler nothing is offered')
 })
 
+test('worktree rows show GitHub merge evidence and refuse unverified removal', () => {
+  const checkout: GitWorktreeView = {
+    path: 'D:\\one.worktrees\\topic', head: 'b'.repeat(40), branch: 'topic', detached: false, bare: false,
+    locked: null, prunable: null, main: false, current: false, merged: false,
+    eligibility: { kind: 'github', reason: 'Eligible. The exact checkout is verified by a merged PR.',
+      pull: { number: 21, url: 'https://github.com/fixture/worktrees/pull/21', baseBranch: 'main', mergeOid: 'c'.repeat(40) } },
+  }
+  const unknown: GitWorktreeView = { ...checkout, path: 'D:\\one.worktrees\\other', branch: 'other',
+    eligibility: { kind: 'unverified', reason: 'Could not verify the current default branch. Fetch origin, then check again.', canCheckGithub: true } }
+  assert.equal(removeBlocker(checkout, []), null)
+  assert.match(removeBlocker(unknown, []) ?? '', /Fetch origin/)
+  const html = renderToStaticMarkup(<GitWorktreeList worktrees={[checkout, unknown]} error={null} sessions={[]} onRemove={() => undefined} onCheckGithub={() => undefined} />)
+  assert.match(html, /verified by a merged PR/)
+  assert.match(html, /PR #21 into main/)
+  assert.match(html, /disabled="" aria-label="Remove worktree other"/)
+  assert.match(html, /Check GitHub/)
+})
+
 const resolveBar = (overrides: Partial<GitResolveBarProps> = {}): string => renderToStaticMarkup(
   <GitResolveBar situation="diverged" branch="main" upstream="origin/main" folder="D:\one" target={{ title: 'Fix login' }} outside={false} blocker={null} onResolve={() => undefined} {...overrides} />)
 

@@ -320,6 +320,26 @@ const WORKTREE_GIT_DIR = /^(.+)[\\/]\.git[\\/]worktrees[\\/]([^\\/]+)$/
  * that `<repo>` is one of ours. Anything else is not a worktree the app will show.
  */
 export async function inspectSessionWorktree(cwd: string, accept: (mainRoot: string) => boolean): Promise<SessionWorktree | null> {
+  return inspectLinkedWorktree(cwd, async gitDir => {
+    const place = WORKTREE_GIT_DIR.exec(gitDir)
+    if (!place?.[1]) return null
+    const mainRoot = await realPathNative(place[1]).catch(() => null)
+    return mainRoot && isLocalFilesystemPath(mainRoot) && accept(mainRoot)
+      ? { mainRoot, commonDir: hostPath.join(mainRoot, '.git') } : null
+  })
+}
+
+/** Inspect a worktree already listed by a known repository, including a separate Git directory. */
+export async function inspectRegisteredWorktree(cwd: string, repository: string): Promise<SessionWorktree | null> {
+  const files = await repoConfigFiles(repository)
+  if (!files) return null
+  const commonDir = await realPathNative(hostPath.dirname(files.local)).catch(() => null)
+  if (!commonDir || !isLocalFilesystemPath(commonDir)) return null
+  return inspectLinkedWorktree(cwd, async gitDir => sameFolder(hostPath.dirname(gitDir), hostPath.join(commonDir, 'worktrees'))
+    ? { mainRoot: repository, commonDir } : null)
+}
+
+async function inspectLinkedWorktree(cwd: string, expected: (gitDir: string) => Promise<{ mainRoot: string; commonDir: string } | null>): Promise<SessionWorktree | null> {
   if (typeof cwd !== 'string' || cwd.length === 0 || cwd.length > 4_096 || !isLocalFilesystemPath(cwd)) return null
   let root: string
   try { root = await realPathNative(cwd) } catch { return null }
@@ -336,11 +356,8 @@ export async function inspectSessionWorktree(cwd: string, accept: (mainRoot: str
   let gitDir: string
   try { gitDir = await realPathNative(named) } catch { return null }
   if (!isLocalFilesystemPath(gitDir)) return null
-  const place = WORKTREE_GIT_DIR.exec(gitDir)
-  if (!place?.[1] || !place[2]) return null
-  let mainRoot: string
-  try { mainRoot = await realPathNative(place[1]) } catch { return null }
-  if (!isLocalFilesystemPath(mainRoot) || !accept(mainRoot)) return null
+  const owner = await expected(gitDir)
+  if (!owner) return null
   // Where the git directory sits says nothing about which repository git will read: `commondir` does. It must be the
   // accepted repository's own .git, and the backpointer must name this folder's .git file, or the folder is not a
   // worktree of that repository and is not shown at all.
@@ -350,7 +367,7 @@ export async function inspectSessionWorktree(cwd: string, accept: (mainRoot: str
   if (!commonNamed) return null
   let commonDir: string
   try { commonDir = await realPathNative(commonNamed) } catch { return null }
-  if (!sameFolder(commonDir, hostPath.join(mainRoot, '.git'))) return null
+  if (!sameFolder(commonDir, owner.commonDir)) return null
   const back = await readPointerFile(hostPath.join(gitDir, 'gitdir'), GIT_POINTER_MAX_BYTES)
   if (back.kind !== 'text') return null
   const backNamed = localAbsolute(gitDir, back.text)
@@ -358,7 +375,7 @@ export async function inspectSessionWorktree(cwd: string, accept: (mainRoot: str
   let backTarget: string
   try { backTarget = await realPathNative(backNamed) } catch { return null }
   if (!sameFolder(backTarget, entry)) return null
-  return { root, mainRoot, name: place[2], branch: await readWorktreeBranch(gitDir), issue: await pointerIssue(gitDir), gitDir }
+  return { root, mainRoot: owner.mainRoot, name: hostPath.basename(gitDir), branch: await readWorktreeBranch(gitDir), issue: await pointerIssue(gitDir), gitDir }
 }
 
 /** More linked worktrees than the start-in list shows; the rest are not offered there (a saved choice is still honored). */

@@ -292,14 +292,21 @@ folder. Then:
   worktree of a listed repository; a removed worktree drops out at the next refresh.
 - The **Branches** tab ends with the repository's worktrees (`git worktree list`): branch, folder, and
   whether one is the main worktree, detached, locked or prunable, and which session uses it.
-- **Remove** on a worktree whose branch is merged into the default branch (`origin/HEAD`, else a local `main`
-  or `master`). It is refused, with the reason, for the main worktree, the worktree shown in the panel, a
-  locked or prunable one, an unmerged one, one a running session uses, and whenever any running session in
-  the project has not yet reported where it runs (it might be this one). A native window confirms first and
-  says plainly that **files Git ignores in that folder (build output, `node_modules`, local `.env` files) are
-  deleted too**; the branch is kept. Git is never forced: a worktree with uncommitted changes is refused by
-  Git itself and nothing is deleted. Every check runs again before each attempt, because the window can stay
-  open. Nothing in the panel creates worktrees.
+- **Remove** requires a clean, unused linked worktree with a verified merge. The row shows why it is eligible
+  or what blocks it. An ordinary merge is verified by ancestry against the default branch (`origin/HEAD`,
+  else a local `main` or `master`). The confirmation for this path warns that ignored files, such as build
+  output, `node_modules` and local `.env` files, will also be deleted.
+- For a named checkout whose original commit is outside the default branch's ancestry, the panel can verify a
+  merged PR on its GitHub origin. The PR must match the checkout's exact tip and branch, belong to the same
+  GitHub repository, and have landed in the verified default branch. The row links the PR and its target branch.
+  Use **Check GitHub** to prioritize a row the automatic lookup could not verify.
+  This path requires GitHub CLI access and a current origin tracking ref. Fetch origin and check again if the
+  tracking ref is stale. Missing or conflicting evidence, an explicit revert of the merge, and untracked or
+  ignored files block this path. For a verified PR, move any local files you want to keep before checking again.
+- The main worktree, the worktree shown in the panel, locked or prunable worktrees, and worktrees in use are
+  blocked. An unknown session folder can also block removal. The confirmation is explicit in both cases.
+  The panel rechecks the checkout and its files after confirmation, and Git removal is never forced.
+  Removing the worktree keeps its branch and saved session history.
 - Closing the tab of a session the desktop started in a new worktree removes that worktree as
   **Settings → General → When a worktree session closes** says. By default: without asking when it has no
   uncommitted changes (files Git ignores do not count, and are deleted with it), deleting its `desktop-*` branch

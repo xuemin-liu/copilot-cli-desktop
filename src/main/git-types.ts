@@ -203,6 +203,19 @@ export interface GitBranchView {
 }
 
 /** One entry of `git worktree list`, as the Branches tab shows it. Paths use the platform's separators. */
+export interface GitWorktreePull {
+  number: number
+  url: string
+  baseBranch: string
+  mergeOid: string
+}
+
+export type GitWorktreeEligibility =
+  | { kind: 'ancestry'; reason: string }
+  | { kind: 'github'; reason: string; pull: GitWorktreePull }
+  | { kind: 'blocked'; reason: string; pull?: GitWorktreePull }
+  | { kind: 'unverified'; reason: string; canCheckGithub?: true }
+
 export interface GitWorktreeView {
   path: string
   head: string | null
@@ -220,6 +233,7 @@ export interface GitWorktreeView {
   /** Its commit is reachable from the repository's default branch; null when there is no default branch to compare with, or
    * for the main worktree. */
   merged: boolean | null
+  eligibility?: GitWorktreeEligibility
 }
 
 /** What the person is asked before something that rewrites files; shown by the main process in a native window. */

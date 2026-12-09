@@ -1015,6 +1015,7 @@ function gitServiceInstance(): GitService | null {
       return executable ? { executable, runner: new GitRunner({ gitPath: executable.path, hooksDirectory: join(app.getPath('userData'), 'git-no-hooks') }) } : null
     },
     trustStore: gitTrustStore(),
+    worktreeGithubApi: (signal) => githubCliApi(app.getPath('userData'), signal),
     resolveProject: (profileId) => desktopConfig.profiles.find((profile) => profile.id === profileId)?.path ?? null,
     onProgress: (subscriberId, profileId, event) => {
       shellWindowByContentsId(subscriberId)?.webContents.send('desktop:git-progress', { profileId, event })
