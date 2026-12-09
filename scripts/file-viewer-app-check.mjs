@@ -772,12 +772,16 @@ if (!process.versions.electron) {
     assert.deepEqual(await open('../outside/secret.txt', null, { profileId, folder: workspace }), { ok: false, reason: 'outside-workspace' })
 
     // --- Two worktrees hold different versions of the same relative path: two tabs. ---
+    assert.deepEqual(await open('worktrees/linked-worktree/src/app.ts'), { ok: true })
+    await until(shows('worktree version'), 'a main workspace terminal link can open the nested worktree file')
+    const fromMainTerminal = (await tools()).activeId
     const linkedSession = await ui(`window.copilotDesktop.createTab('new',${JSON.stringify(profileId)},'Worktree session', {worktreePath:${JSON.stringify(worktree)}}).then(state => state.activeTabId)`)
     assert.deepEqual(await open('src/app.ts', { line: 2 }, { tabId: linkedSession }), { ok: true })
     await until(shows('worktree version'), 'the worktree file')
     const apps = (await fileTabs()).filter(tab => tab.file.path === 'src/app.ts')
     assert.equal(apps.length, 2, 'same relative path, two roots, two tabs')
     assert.deepEqual(apps.map(tab => tab.file.root).sort(), [worktree, workspace].sort())
+    assert.equal(apps.find(tab => tab.file.root === worktree).id, fromMainTerminal, 'the terminal links share the nested worktree File tab')
     const mainFile = apps.find(tab => tab.file.root === workspace)
     await action({ type: 'pop-out', id: mainFile.id })
     assert.equal((await fileTabs()).find(tab => tab.id === mainFile.id).detached, true)
@@ -795,6 +799,7 @@ if (!process.versions.electron) {
     await chooseFolderItem('src')
     await chooseFolderItem('app.ts')
     await until(shows('worktree version'), 'the folder browser also reuses the nested worktree File tab')
+    assert.equal((await tools()).activeId, fromMainTerminal, 'the folder click finds the tab originally opened from the main terminal')
     assert.deepEqual((await fileTabs()).filter(tab => tab.file.path.endsWith('app.ts')).map(tab => tab.id), apps.map(tab => tab.id))
     await action({ type: 'select', id: folder.id })
     if (folder.ownerId) await action({ type: 'promote', id: folder.id })

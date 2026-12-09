@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -60,4 +60,17 @@ test('bounds the number of entries scanned and reports truncation', async t => {
   const listing = await listWorkspaceFolder(root, '')
   assert.equal(listing.entries.length, WORKSPACE_FOLDER_SCAN_LIMIT)
   assert.equal(listing.truncated, true)
+})
+
+test('refuses to enumerate a directory that replaced the checked folder before it was opened', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-folder-replaced-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const folder = join(root, 'folder')
+  await mkdir(folder)
+  await mkdir(join(root, 'replacement'))
+  await writeFile(join(root, 'replacement', 'replacement.txt'), '')
+  await assert.rejects(listWorkspaceFolder(root, 'folder', async () => {
+    await rename(folder, join(root, 'original'))
+    await rename(join(root, 'replacement'), folder)
+  }), /folder changed while being read/)
 })

@@ -56,6 +56,23 @@ if (!process.versions.electron) {
     await action({ type: 'close', id: folderId })
     assert.throws(() => tools.workspaceFolderOwner('p1', folderId), /no longer selected/)
     currentSession = null
+    await action({ type: 'add', kind: 'folder' })
+    const sharedFolderId = state().activeId
+    currentSession = 's1'
+    await action({ type: 'select', id: sharedFolderId })
+    currentSession = 's2'
+    await action({ type: 'select', id: sharedFolderId })
+    currentSession = 's1'
+    assert.equal(tools.workspaceFolderOwner('p1', sharedFolderId), sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
+    currentSession = null
+    await action({ type: 'close', id: sharedFolderId })
+    const outerLocation = { root: out, path: 'worktree/src/app.ts' }
+    tools.openFile('p1', outerLocation)
+    const savedFileId = state().activeId
+    tools.openFile('p1', { root: join(out, 'worktree'), path: 'src/app.ts' }, { alternate: outerLocation })
+    assert.equal(state().activeId, savedFileId, 'a nested worktree file reuses a tab previously keyed under the outer root')
+    assert.equal(state().tabs.filter(tab => tab.kind === 'file').length, 1)
+    await action({ type: 'close', id: savedFileId })
     // Change ownership modes in the same Chromium session without importing private settings or losing cookies.
     const p2 = () => tools.state().projects.find(project => project.profileId === 'p2')
     await tools.action('p2', { type: 'overrides', mode: 'shared' })

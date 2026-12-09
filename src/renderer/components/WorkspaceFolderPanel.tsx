@@ -3,42 +3,55 @@ import type { JSX } from 'react'
 import type { WorkspaceFolderListing } from '../../main/workspace-folder.js'
 import { errorMessage } from '../errors.js'
 
-interface Props { profileId: string; tabId: string; workspaceName: string; active: boolean }
+interface Props { profileId: string; tabId: string; workspaceName: string; ownerId: string | undefined; active: boolean }
 interface View { directory: string }
-type DirectoryResult = { view: View; listing: WorkspaceFolderListing } | { view: View; error: string }
+type DirectoryResult = { view: View; ownerId: Props['ownerId'] } & ({ listing: WorkspaceFolderListing } | { error: string })
 
-export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, active }: Props): JSX.Element {
+export function WorkspaceFolderPanel({ profileId, tabId, workspaceName, ownerId, active }: Props): JSX.Element {
   const [view, setView] = useState<View>({ directory: '' })
   const [result, setResult] = useState<DirectoryResult | null>(null)
   const [opening, setOpening] = useState(false)
   const [openError, setOpenError] = useState<string | null>(null)
   const pathDisplay = useRef<HTMLDivElement>(null)
+  const pendingOpen = useRef<symbol | null>(null)
   const { directory } = view
+  useEffect(() => {
+    pendingOpen.current = null
+    setOpening(false)
+    setOpenError(null)
+  }, [active, ownerId])
   useEffect(() => {
     if (!active) return
     let canceled = false
     void window.copilotDesktop.listWorkspaceFolder(profileId, tabId, directory).then(
-      listing => { if (!canceled) setResult({ view, listing }) },
-      error => { if (!canceled) setResult({ view, error: errorMessage(error) }) },
+      listing => { if (!canceled && listing) setResult({ view, ownerId, listing }) },
+      error => { if (!canceled) setResult({ view, ownerId, error: errorMessage(error) }) },
     )
     return () => { canceled = true }
-  }, [active, directory, profileId, tabId, view])
+  }, [active, directory, ownerId, profileId, tabId, view])
 
-  const current = result?.view === view ? result : null
+  const current = result?.view === view && result.ownerId === ownerId ? result : null
   const browse = (path: string): void => {
     pathDisplay.current?.focus()
     setOpenError(null)
     setView({ directory: path })
   }
   const openFile = async (path: string): Promise<void> => {
+    const request = Symbol()
+    pendingOpen.current = request
     setOpening(true)
     setOpenError(null)
     try {
       const opened = await window.copilotDesktop.openWorkspaceFolderFile(profileId, tabId, path)
-      if (!opened.ok) setOpenError(opened.message ?? (opened.reason === 'outside-workspace'
+      if (pendingOpen.current === request && !opened.ok && opened.reason !== 'canceled') setOpenError(opened.message ?? (opened.reason === 'outside-workspace'
         ? 'This file is outside the workspace or linked.' : 'This file is unavailable.'))
-    } catch (error) { setOpenError(errorMessage(error)) }
-    finally { setOpening(false) }
+    } catch (error) { if (pendingOpen.current === request) setOpenError(errorMessage(error)) }
+    finally {
+      if (pendingOpen.current === request) {
+        pendingOpen.current = null
+        setOpening(false)
+      }
+    }
   }
 
   const pathLabel = directory ? `${workspaceName} / ${directory}` : workspaceName

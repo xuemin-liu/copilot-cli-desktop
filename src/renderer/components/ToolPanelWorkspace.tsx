@@ -206,7 +206,7 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       <FilePanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} onClose={() => action({ type: 'close', id: tab.id })} />
     </div>)}
     {project.tabs.filter(tab => tab.kind === 'folder').map(tab => <WorkspaceFolderPanel key={`${tab.id}:${profile?.path ?? ''}`} profileId={project.profileId} tabId={tab.id}
-      workspaceName={profile?.name ?? 'Workspace'} active={shown && selected?.id === tab.id} />)}
+      workspaceName={profile?.name ?? 'Workspace'} ownerId={project.ownerId} active={shown && selected?.id === tab.id} />)}
     {project.tabs.filter(tab => isTerminalKind(tab.kind) && !tab.detached).map(tab => <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-terminal-host" hidden={!shown || selected?.id !== tab.id} role="tabpanel">
       <ToolTerminalPanel profileId={project.profileId} tab={tab} active={shown && selected?.id === tab.id} promptTargetId={prompt?.id ?? null} />
     </div>)}

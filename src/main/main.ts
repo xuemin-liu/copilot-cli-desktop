@@ -127,8 +127,8 @@ import {
 } from './copilot-resources.js'
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { isLocalFilesystemPath, isPathWithinRoot, isSessionTabId, parseSafeHttpUrl } from './external-targets.js'
-import { fileOpenable, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
-import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry } from './workspace-folder.js'
+import { fileOpenable, isInsideFolder, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
+import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry, type WorkspaceFolderOpenResult } from './workspace-folder.js'
 import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
 import { spawnNodePty } from './node-pty-backend.js'
 import { GitService } from './git-service.js'
@@ -13051,9 +13051,9 @@ function assertFileTabSender(event: IpcMainInvokeEvent, profileId: unknown, tool
   if (typeof profileId !== 'string' || typeof toolTabId !== 'string') throw new Error('Invalid file tab')
   if (!projectTools().rendersTab(profileId, toolTabId, event.sender.id)) throw new Error('This file tab is shown in another window')
 }
-function showFileInPanel(profileId: string, file: ToolFile, destination?: 'dock'): OpenFileResult & { windowed?: boolean } {
+function showFileInPanel(profileId: string, file: ToolFile, options?: Parameters<ProjectToolService['openFile']>[2]): OpenFileResult & { windowed?: boolean } {
   try {
-    const { windowed } = projectTools().openFile(profileId, file, destination)
+    const { windowed } = projectTools().openFile(profileId, file, options)
     return windowed ? { ok: true, windowed } : { ok: true }
   } catch (error) {
     if (error instanceof Error && error.message.includes('files are already open')) return { ok: false, reason: 'limit', message: error.message }
@@ -13071,39 +13071,52 @@ function workspaceFolderContext(event: IpcMainInvokeEvent, profileId: unknown, t
   return { profileId, tabId, root, owner: projectTools().workspaceFolderOwner(profileId, tabId) }
 }
 
-function assertWorkspaceFolderContext(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>): void {
-  const current = workspaceFolderContext(event, context.profileId, context.tabId)
-  if (current.root !== context.root || current.owner !== context.owner) throw new Error('The workspace folder changed. Try again in its panel.')
+function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: ReturnType<typeof workspaceFolderContext>): boolean {
+  try {
+    const current = workspaceFolderContext(event, context.profileId, context.tabId)
+    return current.root === context.root && current.owner === context.owner
+  } catch { return false }
 }
 
 ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown, tabId: unknown, relative: unknown) => {
   const context = workspaceFolderContext(event, profileId, tabId)
-  const listing = await listWorkspaceFolder(context.root, relative)
-  assertWorkspaceFolderContext(event, context)
-  return listing
+  try {
+    const listing = await listWorkspaceFolder(context.root, relative)
+    return workspaceFolderContextCurrent(event, context) ? listing : null
+  } catch (error) {
+    if (workspaceFolderContextCurrent(event, context)) throw error
+    return null
+  }
 })
 
-/** A linked worktree inside the browser root has its own File tab identity, as it does for terminal links. */
-async function workspaceFolderFileLocation(root: string, file: { absolute: string; realRoot: string; canonical: string }): Promise<ToolFile> {
-  for (let folder = hostPath.dirname(file.absolute); folder !== file.realRoot && isPathWithinRoot(file.realRoot, folder); folder = hostPath.dirname(folder)) {
+/** A nested linked worktree gives the same file its own File tab identity across all opening paths. */
+async function filePanelLocation(root: string, file: ToolFile, realWorkspace?: string): Promise<{ file: ToolFile; alternate?: ToolFile }> {
+  const realRoot = realWorkspace ?? await realpath(root).catch(() => null)
+  if (!realRoot) return { file }
+  const realFileRoot = hostPath.resolve(root) === file.root ? realRoot : await realpath(file.root).catch(() => null)
+  if (!realFileRoot) return { file }
+  const absolute = hostPath.join(realFileRoot, file.path)
+  const outer = locateInRoots([realRoot], absolute)
+  if (!outer?.path || (realFileRoot !== realRoot && !await isInsideFolder(absolute, realRoot))) return { file }
+  for (let folder = hostPath.dirname(absolute); folder !== realRoot && isPathWithinRoot(realRoot, folder); folder = hostPath.dirname(folder)) {
     const marker = await lstat(hostPath.join(folder, '.git')).catch(() => null)
     if (!marker?.isFile()) continue
     const worktree = await resolveProjectWorktree(root, folder).catch(() => null)
     if (!worktree) continue
-    const located = locateInRoots([worktree.root], file.absolute)
-    if (located?.path) return located
+    const located = locateInRoots([worktree.root], absolute)
+    if (located?.path) return { file: located, alternate: { root: hostPath.resolve(root), path: outer.path } }
   }
-  return { root: hostPath.resolve(root), path: file.canonical }
+  return { file }
 }
 
-ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown): Promise<OpenFileResult> => {
+ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown): Promise<WorkspaceFolderOpenResult> => {
   const context = workspaceFolderContext(event, profileId, tabId)
   const file = await workspaceFolderEntry(context.root, relative, 'file')
-  assertWorkspaceFolderContext(event, context)
+  if (!workspaceFolderContextCurrent(event, context)) return { ok: false, reason: 'canceled' }
   if (!file.ok) return file
-  const located = await workspaceFolderFileLocation(context.root, file)
-  assertWorkspaceFolderContext(event, context)
-  const opened = showFileInPanel(context.profileId, located, 'dock')
+  const located = await filePanelLocation(context.root, { root: hostPath.resolve(context.root), path: file.canonical }, file.realRoot)
+  if (!workspaceFolderContextCurrent(event, context)) return { ok: false, reason: 'canceled' }
+  const opened = showFileInPanel(context.profileId, located.file, { dock: true, alternate: located.alternate })
   return opened.ok ? { ok: true } : opened
 })
 
@@ -13165,8 +13178,10 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   const info = await Promise.race([stat(resolved.absolute).catch(() => null), new Promise<null>(done => { setTimeout(() => done(null), 3_000).unref() })])
   if (!info) return { ok: false, reason: 'missing' }
   const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null | undefined
+  const destination = info.isFile() && where?.reveal !== true
+    ? await filePanelLocation(profile.path, { root: located.root, path: resolved.canonical }) : null
   const fromToolWindow = from.tabId === undefined ? toolWindows.forSender(event.sender) : undefined
-  if (!info.isFile() || where?.reveal === true || (!fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
+  if (!destination || (!fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
     shell.showItemInFolder(resolved.absolute)
     return { ok: true, revealed: true }
   }
@@ -13177,7 +13192,7 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
   }
   // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
-  const opened = showFileInPanel(profile.id, { root: located.root, path: resolved.canonical, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) })
+  const opened = showFileInPanel(profile.id, { ...destination.file, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) }, { alternate: destination.alternate })
   if (!opened.ok) return opened
   if (fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore()
