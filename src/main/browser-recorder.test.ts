@@ -152,20 +152,21 @@ function blockedInstall() {
   }
 }
 
-function frameSetup(reconnects: ReturnType<typeof blockedInstall>[] = []) {
+function recorderSetup(reconnects: ReturnType<typeof blockedInstall>[] = [], initialRoot?: ReturnType<typeof blockedInstall>) {
   const frame = blockedInstall()
+  const installs = [initialRoot, ...reconnects]
   const released: number[] = []
   let holds = 0
   let rootInstalls = 0
   const transport: RecorderTransport = {
     attach: async () => {},
-    sessions: pageId => pageId === 1 ? ['frame'] : [],
+    sessions: pageId => pageId === 1 && !initialRoot ? ['frame'] : [],
     runtime: async () => { const hold = ++holds; return async () => { released.push(hold) } },
     send: async (pageId, method, _params, sessionId) => {
       if (sessionId === 'frame' && method === 'Runtime.addBinding') return frame.send()
       if (method === 'Page.addScriptToEvaluateOnNewDocument') {
-        const reconnect = pageId === 1 && !sessionId ? reconnects[rootInstalls++ - 1] : undefined
-        return reconnect ? reconnect.send() : { identifier: 'script' }
+        const blocked = pageId === 1 && !sessionId ? installs[rootInstalls++] : undefined
+        return blocked ? blocked.send() : { identifier: 'script' }
       }
       return {}
     },
@@ -181,7 +182,7 @@ async function assertStartupPending(starting: Promise<void>): Promise<void> {
 }
 
 test('Record fails when the page debugger disconnects while its frames are set up and has not come back', async () => {
-  const { frame, recorder } = frameSetup()
+  const { frame, recorder } = recorderSetup()
   const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
   await frame.entered
   recorder.detached(1)
@@ -192,7 +193,7 @@ test('Record fails when the page debugger disconnects while its frames are set u
 
 test('Record waits for the root to be reinstalled after a disconnect during frame setup', async () => {
   const reconnect = blockedInstall()
-  const { frame, recorder, released } = frameSetup([reconnect])
+  const { frame, recorder, released } = recorderSetup([reconnect])
   const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
   await frame.entered
   recorder.detached(1)
@@ -208,30 +209,34 @@ test('Record waits for the root to be reinstalled after a disconnect during fram
   assert.deepEqual(released, [2, 3], 'stopping also releases the reconnected root hold')
 })
 
-test('Record waits for a newer reconnect when the first reconnect is interrupted', async () => {
-  const first = blockedInstall()
-  const second = blockedInstall()
-  const { frame, recorder } = frameSetup([first, second])
-  const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
-  await frame.entered
-  recorder.detached(1)
-  recorder.attached(1)
-  await first.entered
-  frame.disconnect()
-  await assertStartupPending(starting)
-  recorder.detached(1)
-  recorder.attached(1)
-  await second.entered
-  first.disconnect()
-  await assertStartupPending(starting)
-  second.complete('current root')
-  await starting
-  assert.equal(recorder.active, true)
-  await recorder.discard()
-})
+for (const setup of ['root', 'frame']) {
+  test(`Record waits for a newer reconnect after an interruption during ${setup} setup`, async () => {
+    const first = blockedInstall()
+    const second = blockedInstall()
+    const initialRoot = setup === 'root' ? blockedInstall() : undefined
+    const { frame, recorder } = recorderSetup([first, second], initialRoot)
+    const interrupted = initialRoot ?? frame
+    const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
+    await interrupted.entered
+    recorder.detached(1)
+    recorder.attached(1)
+    await first.entered
+    interrupted.disconnect()
+    await assertStartupPending(starting)
+    recorder.detached(1)
+    recorder.attached(1)
+    await second.entered
+    first.disconnect()
+    await assertStartupPending(starting)
+    second.complete('current root')
+    await starting
+    assert.equal(recorder.active, true)
+    await recorder.discard()
+  })
+}
 
 test('Record succeeds when another page is still capturing after a disconnect during frame setup', async () => {
-  const { frame, recorder } = frameSetup()
+  const { frame, recorder } = recorderSetup()
   const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }, { id: 2, opener: null, kind: 'tab' }])
   await frame.entered
   recorder.detached(1)
@@ -243,7 +248,7 @@ test('Record succeeds when another page is still capturing after a disconnect du
 })
 
 test('Discard during frame setup leaves startup cancellation to the caller', async () => {
-  const { frame, recorder } = frameSetup()
+  const { frame, recorder } = recorderSetup()
   const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
   await frame.entered
   await recorder.discard()
@@ -253,11 +258,28 @@ test('Discard during frame setup leaves startup cancellation to the caller', asy
 })
 
 test('Record reports the page becoming unavailable when it closes during frame setup', async () => {
-  const { frame, recorder } = frameSetup()
+  const { frame, recorder } = recorderSetup()
   const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
   await frame.entered
   recorder.closed(1)
   frame.disconnect()
+  await assert.rejects(starting, /No browser page remained available/)
+  assert.equal(recorder.active, false)
+})
+
+test('Record reports the page becoming unavailable when it closes during a root reconnect', async () => {
+  const initialRoot = blockedInstall()
+  const reconnect = blockedInstall()
+  const { recorder } = recorderSetup([reconnect], initialRoot)
+  const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
+  await initialRoot.entered
+  recorder.detached(1)
+  recorder.attached(1)
+  await reconnect.entered
+  initialRoot.disconnect()
+  await assertStartupPending(starting)
+  recorder.closed(1)
+  reconnect.disconnect()
   await assert.rejects(starting, /No browser page remained available/)
   assert.equal(recorder.active, false)
 })

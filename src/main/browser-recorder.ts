@@ -137,7 +137,7 @@ export class BrowserRecorder {
       await this.discard()
       throw new Error(failure ? `This browser page cannot be recorded: ${errorText(failure.reason)}` : 'Open a browser page to record.')
     }
-    // A debugger may have disconnected during frame setup. An in-flight reconnect can also be superseded while we wait.
+    // A debugger may have disconnected during root or frame setup. A reconnect can also be superseded while we wait.
     const awaited = new Set<Promise<boolean>>()
     while (!this.finished) {
       const states = [...this.pages.values()]
@@ -155,8 +155,8 @@ export class BrowserRecorder {
     }
   }
 
-  /** Adds a page to the recording and installs the recorder in it and its frames. A later page that cannot be recorded
-   * is noted as unsupported; a page at the start rejects, so a recording never starts with nothing in it. */
+  /** Adds a page to the recording and installs the recorder in it and its frames. Report installation errors as
+   * unsupported and propagate them during startup. Leave interrupted installations enrolled for reconnect handling. */
   async enroll(pageId: number, page: RecordingPage, announce: boolean): Promise<void> {
     if (this.finished || this.ended.has(pageId) || this.pages.has(pageId)) return
     const state: PageState = { generation: ++this.generations, mainFrameId: null, installed: new Map(), runtime: new Map(), resuming: null, attempts: new Map(), contexts: new Map(), held: [], heldTimer: null, gapSince: null }
@@ -166,13 +166,7 @@ export class BrowserRecorder {
     if (announce) this.log.add({ type: 'page-open', time: Date.now(), pageId, ...(page.opener !== null ? { opener: page.opener } : {}), kind: page.kind })
     try {
       await this.transport.attach(pageId)
-      let installed = await this.install(pageId, undefined)
-      // The debugger disconnected mid-install. A starting page counts only once a reconnect has installed the recorder
-      // again, so Record never reports success with nothing capturing; a page opened later resumes when it reconnects.
-      if (!installed && !announce && !this.finished && this.pages.get(pageId) === state) {
-        if (!rootInstalled(state)) installed = (await state.resuming?.catch(() => false)) ?? false
-        if (!installed && !rootInstalled(state)) throw new Error("the browser's debugger disconnected before capture started")
-      }
+      await this.install(pageId, undefined)
       for (const sessionId of this.transport.sessions(pageId)) await this.install(pageId, sessionId).catch(() => {})
     } catch (error) {
       if (this.pages.get(pageId) === state) this.note(pageId, 'unsupported', `Page ${pageId} could not be recorded: ${errorText(error)}`)
