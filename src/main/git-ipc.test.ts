@@ -249,10 +249,10 @@ test('branch changes carry the branch name and the head the person saw, and noth
   const seen = { branch: 'main', headOid: OID }
   call('desktop:git-branches', sender(), PROFILE, 'repo-1')
   call('desktop:git-worktrees', sender(), PROFILE, 'repo-1')
-  call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', 'D:\\one.worktrees\\done')
+  call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', 'D:\\one.worktrees\\done', seen)
   call('desktop:git-branch', sender(), PROFILE, 'repo-1', 'create', 'feature/x', seen)
   call('desktop:git-branch', sender(), PROFILE, 'repo-1', 'switch', 'other', { branch: null, headOid: 'b'.repeat(64) })
-  assert.deepEqual(calls, [['getBranches', 1, PROFILE, 'repo-1'], ['getWorktrees', 1, PROFILE, 'repo-1'], ['removeWorktree', 1, PROFILE, 'repo-1', 'D:\\one.worktrees\\done'], ['createBranch', 1, PROFILE, 'repo-1', 'feature/x', seen], ['switchBranch', 1, PROFILE, 'repo-1', 'other', { branch: null, headOid: 'b'.repeat(64) }]])
+  assert.deepEqual(calls, [['getBranches', 1, PROFILE, 'repo-1'], ['getWorktrees', 1, PROFILE, 'repo-1'], ['removeWorktree', 1, PROFILE, 'repo-1', 'D:\\one.worktrees\\done', seen], ['createBranch', 1, PROFILE, 'repo-1', 'feature/x', seen], ['switchBranch', 1, PROFILE, 'repo-1', 'other', { branch: null, headOid: 'b'.repeat(64) }]])
   calls.length = 0
   for (const bad of ['delete', 'force', '', 5, null, undefined]) assert.throws(() => call('desktop:git-branch', sender(), PROFILE, 'repo-1', bad, 'x', seen), /Invalid operation/, String(bad))
   for (const bad of ['', '-f', '--force', 'a\0b', 'a\nb', 'x'.repeat(256), 5, null, undefined]) {
@@ -264,6 +264,7 @@ test('branch changes carry the branch name and the head the person saw, and noth
   assert.throws(() => call('desktop:git-branches', sender(), PROFILE, 'repo-0'), /Invalid repository/)
   assert.throws(() => call('desktop:git-worktrees', sender(), PROFILE, 'repo-0'), /Invalid repository/)
   for (const bad of ['', 'x'.repeat(5_000), 'D:\\a\u0000b', 'D:\\a\nb', 7, null]) assert.throws(() => call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', bad), /Invalid worktree/)
+  assert.throws(() => call('desktop:git-worktree-remove', sender(), PROFILE, 'repo-1', 'D:\\one.worktrees\\done', { branch: 'task', headOid: 'bad' }), /Invalid commit/)
   assert.equal(calls.length, 0, 'nothing reached the service')
 })
 

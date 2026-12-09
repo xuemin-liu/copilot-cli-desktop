@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
-import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, unstageArgs, upstreamConfigArgs, upstreamRefArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs } from './git-commands.js'
+import { branchListArgs, commitArgs, commitOid, commitDiffTreeArgs, configGetArgs, headMessageArgs, headParentsArgs, headTreesArgs, publishedRefsArgs, createBranchArgs, diffArgs, fastForwardArgs, fetchArgs, fetchRefspecsArgs, headRefArgs, logArgs, pushArgs, refFormatArgs, remoteListArgs, remoteUrlArgs, restoreArgs, stageArgs, stagedRawArgs, statusArgs, switchArgs, unstageArgs, upstreamConfigArgs, upstreamRefArgs, worktreeListArgs, defaultBranchRefArgs, isAncestorArgs, verifyRefArgs, worktreeRemoveArgs, worktreeStatusArgs } from './git-commands.js'
 import { branchNameProblem, describeSwitchFailure } from './git-branch.js'
 import { DiscardRefused, checkSnapshotable, checkTrashable, pruneSnapshots, saveSnapshot, stampFiles } from './git-discard.js'
 import type { Snapshot } from './git-discard.js'
@@ -11,7 +11,7 @@ import { inspectCommitHooks, inspectHooks, PUSH_HOOKS } from './git-hooks.js'
 import type { HooksInventory } from './git-hooks.js'
 import { discoverRepos, inspectGitEntry, inspectSessionWorktree, sameFolder } from './git-discovery.js'
 import type { DiscoveredRepo } from './git-discovery.js'
-import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees } from './git-parse.js'
+import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees, splitNul } from './git-parse.js'
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
 import { gitSucceeded } from './git-runner.js'
 import type { GitExecutable, GitRunOptions, GitRunResult, GitRunner } from './git-runner.js'
@@ -27,7 +27,10 @@ import type {
 import { ALLOWED_PROTOCOLS, checkFetchRefspecs, checkRemoteUrl, describeSyncFailure } from './git-sync.js'
 import type { SyncOperation } from './git-sync.js'
 import { realPathNative } from './real-path.js'
-import { TRASH_NAME } from './host-path.js'
+import { isSameOrInside, TRASH_NAME } from './host-path.js'
+import { UNVERIFIED_WORKTREE_MERGE, verifyWorktreeMerges, worktreeMergeKey, worktreeMergeOrigin } from './git-worktree-merge.js'
+import type { WorktreeMergeCandidate, WorktreeMergeProof, WorktreeMergeResult } from './git-worktree-merge.js'
+import type { GithubApi } from './workflow-github.js'
 
 export interface GitRuntime {
   runner: GitRunner
@@ -61,6 +64,8 @@ export interface GitServiceOptions {
    * it, and while any live session's folder is unknown or cannot be resolved, because it might be that one. The
    * profile id is the one asking; a session in another profile can run in the same folder, so it is not a filter. */
   liveSessionFolders?(profileId: string): ReadonlyArray<string | null>
+  /** Read-only GitHub API in the app's neutral working directory. */
+  worktreeGithubApi?(signal: AbortSignal): Promise<GithubApi>
   /** Ask the person in a native window. Without it, anything that needs a confirmation is refused. */
   confirm?(profileId: string, request: GitConfirmRequest, subscriberId?: number): Promise<boolean>
   /** A folder the app owns, where a copy of each tracked file is saved before its changes are discarded. Without it none can be. */
@@ -78,6 +83,10 @@ export interface GitServiceOptions {
   fallbackMs?: number
   concurrency?: number
 }
+
+type WorktreeLocalCheck = { identity: string } | { reason: string; code: GitOperationResult['reason']; unverified?: true }
+type WorktreePreview = { key: string; expires: number; result: Promise<Map<string, WorktreeMergeResult>> }
+const WORKTREE_PREVIEW_TTL_MS = 20_000
 
 /** A caller used an id or generation that no longer matches the repository's current state. */
 export class GitStaleError extends Error {
@@ -224,6 +233,7 @@ export class GitService {
   private readonly opening = new Map<string, symbol>()
   /** Writes in flight. They outlive a closed panel (the user asked for them) but not the app. */
   private readonly writeControllers = new Set<AbortController>()
+  private readonly worktreePreviews = new Map<string, WorktreePreview>()
   private nextRepoNumber = 1
   private paused = false
   private disposed = false
@@ -1167,16 +1177,39 @@ export class GitService {
     const runtime = await this.getRuntime()
     if (!runtime || repo.state !== 'ready') throw new Error('This repository is not available')
     await this.requireGate(project, repo, runtime)
-    return this.readWorktrees(runtime, repo.discovered.root, project.abort.signal)
+    const root = repo.discovered.root
+    const signal = project.abort.signal
+    const views = await this.readWorktreeViews(runtime, root, signal)
+    const candidates: WorktreeMergeCandidate[] = []
+    for (const view of views) {
+      const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, view.merged !== true, signal)
+      if ('reason' in local) view.eligibility = { kind: local.unverified ? 'unverified' : 'blocked', reason: local.reason }
+      else if (view.merged === true) view.eligibility = { kind: 'ancestry', reason: 'Eligible. The checkout is merged into the default branch.' }
+      else if (view.branch && view.head) candidates.push({ branch: view.branch, head: view.head })
+      else view.eligibility = { kind: 'blocked', reason: 'Its commit is not merged into the default branch.' }
+    }
+    const proofs = await this.worktreeMergeResults(runtime, root, candidates, signal, true)
+    for (const view of views) {
+      if (view.eligibility || !view.branch || !view.head) continue
+      const result = proofs?.get(worktreeMergeKey({ branch: view.branch, head: view.head }))
+      if (result && 'proof' in result) {
+        const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, true, signal)
+        view.eligibility = 'reason' in local ? { kind: local.unverified ? 'unverified' : 'blocked', reason: local.reason }
+          : { kind: 'github', reason: 'Eligible. The exact checkout is verified by a merged PR.', pull: result.proof.pull }
+      } else if (proofs) view.eligibility = { kind: 'unverified', reason: result?.reason ?? UNVERIFIED_WORKTREE_MERGE }
+      else view.eligibility = { kind: 'blocked', reason: 'Its branch is not merged into the default branch.' }
+    }
+    return views
   }
 
-  private async readWorktrees(runtime: GitRuntime, root: string, signal: AbortSignal): Promise<GitWorktreeView[]> {
+  private async readWorktreeViews(runtime: GitRuntime, root: string, signal: AbortSignal, path?: string): Promise<GitWorktreeView[]> {
     const result = await runtime.runner.run({ cwd: root, args: worktreeListArgs(), signal, timeoutMs: 15_000 })
     if (!gitSucceeded(result)) throw new Error(describeFailure(result, 'git worktree list', root))
     const entries = parseWorktrees(result.stdout.toString('utf8'))
     const base = await this.defaultBranchRef(runtime, root, signal)
     const views: GitWorktreeView[] = []
     for (const [index, entry] of entries.entries()) {
+      if (path !== undefined && !sameFolder(entry.path, path)) continue
       let merged: boolean | null = null
       if (index > 0 && base && entry.head) {
         const check = await runtime.runner.run({ cwd: root, args: isAncestorArgs(entry.head, base), signal, timeoutMs: 15_000 })
@@ -1185,6 +1218,100 @@ export class GitService {
       views.push({ ...entry, main: index === 0, current: sameFolder(entry.path, root), merged })
     }
     return views
+  }
+
+  private async worktreeMergeResults(
+    runtime: GitRuntime, root: string, candidates: readonly WorktreeMergeCandidate[], signal: AbortSignal, preview: boolean,
+  ): Promise<Map<string, WorktreeMergeResult> | null> {
+    if (candidates.length === 0) return null
+    const rootKey = repoTrustKey(root)
+    // A refusal based on fresh evidence must not leave an eligible cached preview.
+    if (!preview) this.worktreePreviews.delete(rootKey)
+    const origin = await worktreeMergeOrigin(runtime.runner, root, signal)
+    if (!origin) return null
+    if (origin === 'unverified') return new Map()
+    const api = this.options.worktreeGithubApi
+    if (!api) return new Map()
+    const verify = () => verifyWorktreeMerges(runtime.runner, root, origin, candidates, api, signal)
+    if (!preview) return verify()
+    const key = JSON.stringify([origin.repository, origin.symbolicBase, [...origin.tracking], candidates])
+    const previous = this.worktreePreviews.get(rootKey)
+    if (previous?.key === key && previous.expires > Date.now()) return previous.result
+    // A change in the row set must not start overlapping subprocesses for the same repository.
+    if (previous?.expires === Infinity) return new Map()
+    if (!previous && this.worktreePreviews.size >= 32) {
+      const expired = [...this.worktreePreviews].find(([, entry]) => entry.expires !== Infinity)
+      if (!expired) return new Map()
+      this.worktreePreviews.delete(expired[0])
+    }
+    const entry: WorktreePreview = { key, expires: Infinity, result: verify().finally(() => { entry.expires = Date.now() + WORKTREE_PREVIEW_TTL_MS }) }
+    this.worktreePreviews.set(rootKey, entry)
+    return entry.result
+  }
+
+  private async worktreeLocalCheck(profileId: string, runtime: GitRuntime, repo: RepoRuntime, view: GitWorktreeView,
+    protectIgnored: boolean, signal: AbortSignal): Promise<WorktreeLocalCheck> {
+    const blocked = (reason: string, code: GitOperationResult['reason'] = 'failed'): WorktreeLocalCheck => ({ reason, code })
+    const unknown = (reason: string): WorktreeLocalCheck => ({ reason: `Could not verify this worktree. ${reason}`, code: 'failed', unverified: true })
+    if (view.main) return blocked('The main worktree is the repository itself and cannot be removed here.')
+    if (view.current) return blocked('This worktree is the one shown in the panel. Choose its repository first, then remove it.')
+    if (view.bare) return blocked('This worktree is bare.')
+    if (view.locked !== null) return blocked(`This worktree is locked${view.locked === 'locked' ? '' : `: ${view.locked}`}. Unlock it from a terminal if you mean to remove it.`)
+    if (view.prunable !== null) return blocked(`Git already considers this worktree prunable (${view.prunable}). Run git worktree prune from a terminal.`)
+    if (!view.head) return unknown('The checkout has no verified tip.')
+    const main = repo.discovered.worktreeOf ?? repo.discovered.root
+    try {
+      const entry = await inspectSessionWorktree(view.path, root => sameFolder(root, main))
+      if (!entry || entry.issue || entry.branch !== view.branch) return unknown('Its linked checkout identity changed.')
+      const scan = await scanRepoConfig(runtime.runner, entry.root, signal, this.options.trustStore)
+      if (scan.items.length > 0 && !(await this.options.trustStore.isTrusted(entry.root, scan.hash))) {
+        return unknown('Its Git settings need review.')
+      }
+      const stamps = await Promise.all([entry.root, entry.gitDir, join(entry.root, '.git')].map(path => lstat(path, { bigint: true })))
+      const identity = JSON.stringify([entry.root, entry.gitDir, ...stamps.map(stat => `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`)])
+      const where = { cwd: entry.root, signal }
+      const actual = await runtime.runner.run({ ...where, args: ['rev-parse', '--show-toplevel', '--absolute-git-dir'] })
+      const [actualRoot, actualGitDir] = actual.stdout.toString('utf8').trimEnd().split(/\r?\n/)
+      if (!gitSucceeded(actual) || !actualRoot || !actualGitDir
+        || !sameFolder(await realPathNative(actualRoot), entry.root) || !sameFolder(await realPathNative(actualGitDir), entry.gitDir)) {
+        return unknown('Git does not resolve to the selected linked checkout.')
+      }
+      if (protectIgnored) {
+        const index = await runtime.runner.run({ ...where, args: ['ls-files', '-v', '--stage', '-z'] })
+        if (!gitSucceeded(index) || splitNul(index.stdout.toString('utf8')).some(line =>
+          !/^[A-Z] [0-7]{6} [0-9a-f]{40,64} [0-3]\t/.test(line) || line.startsWith('S ') || line.slice(2, 8) === '160000')) {
+          return unknown('The index contains unchecked paths or could not be read completely.')
+        }
+      }
+      const result = await runtime.runner.run({ ...where, args: worktreeStatusArgs(protectIgnored) })
+      if (!gitSucceeded(result)) return unknown('Local files could not be checked completely.')
+      const status = parseStatusV2(result.stdout.toString('utf8'))
+      if (status.malformed || status.truncated || status.lossyPaths || status.branch.oid !== view.head || status.branch.head !== view.branch) {
+        return unknown('Local files or the current checkout tip could not be checked completely.')
+      }
+      if (status.totalEntries > 0) {
+        const paths = status.entries.slice(0, 3).map(item => redactDiagnosticText(item.path).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 80)).join(', ')
+        const ignored = status.entries.some(item => item.kind === 'ignored')
+        return blocked(`The worktree has ${ignored ? 'ignored files or local changes' : 'uncommitted changes'}${paths ? ` (${paths})` : ''}.`, 'local-changes')
+      }
+      const liveSet = (): Array<string | null> => [...(this.options.liveSessionFolders?.(profileId) ?? [])]
+      let folders = liveSet()
+      for (let round = 0; ; round += 1) {
+        for (const folder of folders) {
+          if (folder === null) return blocked('A session has not reported where it runs yet; it might be this worktree. Wait for it, or close it, then try again.', 'agent-working')
+          const real = await realPathNative(folder).catch(() => null)
+          if (real === null) return blocked('A session’s folder cannot be checked, so the worktree is not removed. Close that session, then try again.', 'agent-working')
+          if (isSameOrInside(real, entry.root)) return blocked('A session is running in this worktree. Close it first.', 'agent-working')
+        }
+        const again = liveSet()
+        if (folders.length === again.length && folders.every((folder, index) => folder === again[index])) break
+        if (round >= 4) return blocked('Sessions kept starting or moving while the worktree was being checked. Try again when they settle.', 'agent-working')
+        folders = again
+      }
+      return { identity }
+    } catch {
+      return unknown('Its checkout identity or local state could not be read.')
+    }
   }
 
   /** The ref a worktree's branch must be merged into before the worktree can be removed: `origin/HEAD` when known, else a
@@ -1201,11 +1328,10 @@ export class GitService {
 
   /**
    * Remove a linked worktree of the repository. Fail closed: refused unless the worktree is listed, is not the main worktree
-   * or the one shown, is neither locked nor prunable, its commit is merged into the default branch, and no live session of the
-   * project runs in it or in an unknown folder. Confirmed in a native window that says ignored files go too; never `--force`,
-   * so git refuses a worktree with changes. Every check runs again before each attempt, because the window can stay open.
+   * or the one shown, and has local ancestry or verified GitHub evidence. A clean checkout and explicit native confirmation
+   * are required. Check the target again after confirmation before invoking non-forced Git removal.
    */
-  removeWorktree(subscriberId: number, profileId: string, repoId: string, path: string): Promise<GitOperationResult> {
+  removeWorktree(subscriberId: number, profileId: string, repoId: string, path: string, expected?: GitCommitHead): Promise<GitOperationResult> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
     if (typeof path !== 'string' || path.length === 0 || path.length > 4_096 || path.includes('\0')) throw new Error('Invalid worktree')
@@ -1217,58 +1343,71 @@ export class GitService {
       const root = repo.discovered.root
       const refused = (reason: GitOperationResult['reason'], text: string): GitOperationResult =>
         this.outcome({ ok: false, reason, message: text, status: repo.statusView })
-      const check = async (): Promise<GitWorktreeView> => {
-        const target = (await this.readWorktrees(runtime, root, signal)).find(entry => sameFolder(entry.path, path))
-        if (!target) throw new WriteRefused(refused('failed', 'That worktree is no longer listed. Refresh and try again.'))
-        if (target.main) throw new WriteRefused(refused('failed', 'The main worktree is the repository itself and cannot be removed here.'))
-        if (target.current) throw new WriteRefused(refused('failed', 'This worktree is the one shown in the panel. Choose its repository first, then remove it.'))
-        if (target.locked !== null) throw new WriteRefused(refused('failed', `This worktree is locked${target.locked === 'locked' ? '' : `: ${target.locked}`}. Unlock it from a terminal if you mean to remove it.`))
-        if (target.prunable !== null) throw new WriteRefused(refused('failed', `Git already considers this worktree prunable (${target.prunable}). Run \`git worktree prune\` from a terminal.`))
-        if (target.merged !== true) throw new WriteRefused(refused('failed', target.merged === null ? 'There is no default branch to check this worktree\'s branch against, so it is not removed.' : `The branch "${target.branch ?? target.head?.slice(0, 7) ?? '?'}" is not merged into the default branch, so removing the worktree could lose work.`))
-        // Physical folders, not spellings: a session can reach the worktree through a junction, a link or a short name.
-        let targetReal: string
-        try { targetReal = await realPathNative(target.path) } catch { throw new WriteRefused(refused('failed', 'The worktree folder could not be resolved, so it is not removed.')) }
-        // Resolving folders takes real time, during which a session can start or report where it runs. The set is read
-        // again after the reads and must be unchanged; otherwise the new set is checked, a bounded number of times.
-        const liveSet = (): Array<string | null> => [...(this.options.liveSessionFolders?.(profileId) ?? [])]
-        const sameSet = (left: Array<string | null>, right: Array<string | null>): boolean =>
-          left.length === right.length && left.every((entry, index) => entry === right[index])
-        let folders = liveSet()
-        for (let round = 0; ; round += 1) {
-          for (const folder of folders) {
-            if (folder === null) throw new WriteRefused(refused('agent-working', 'A session has not reported where it runs yet; it might be this worktree. Wait for it, or close it, then try again.'))
-            let real: string
-            try { real = await realPathNative(folder) } catch { throw new WriteRefused(refused('agent-working', 'A session\'s folder cannot be checked, so the worktree is not removed. Close that session, then try again.')) }
-            if (sameFolder(real, targetReal)) throw new WriteRefused(refused('agent-working', 'A session is running in this worktree. Close it first.'))
-          }
-          const again = liveSet()
-          if (sameSet(again, folders)) break
-          if (round >= 4) throw new WriteRefused(refused('agent-working', 'Sessions kept starting or moving while the worktree was being checked. Try again when they settle.'))
-          folders = again
-        }
-        return target
+      interface CheckedWorktree { view: GitWorktreeView; identity: string; proof: WorktreeMergeProof | null }
+      const changed = (): never => { throw new WriteRefused(refused('failed', 'The worktree changed after it was checked. Refresh and try again.')) }
+      const checkLocal = async (previous?: CheckedWorktree): Promise<CheckedWorktree> => {
+        const [view] = await this.readWorktreeViews(runtime, root, signal, path)
+        if (!view) throw new WriteRefused(refused('failed', 'That worktree is no longer listed. Refresh and try again.'))
+        if (expected && (view.head !== expected.headOid || view.branch !== expected.branch)) changed()
+        if (previous && (view.head !== previous.view.head || view.branch !== previous.view.branch || view.merged !== previous.view.merged)) changed()
+        const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, view.merged !== true, signal)
+        if ('reason' in local) throw new WriteRefused(refused(local.code, local.reason))
+        if (previous && local.identity !== previous.identity) changed()
+        return { view, identity: local.identity, proof: null }
       }
-      let target: GitWorktreeView
-      try { target = await check() } catch (error) { if (error instanceof WriteRefused) return error.result; throw error }
+      const checkProof = async (checked: CheckedWorktree): Promise<CheckedWorktree> => {
+        const { view } = checked
+        if (view.merged === true) return checked
+        if (!view.branch || !view.head) throw new WriteRefused(refused('failed', 'Its commit is not merged into the default branch.'))
+        const candidate = { branch: view.branch, head: view.head }
+        const proofs = await this.worktreeMergeResults(runtime, root, [candidate], signal, false)
+        const match = proofs?.get(worktreeMergeKey(candidate))
+        if (!proofs) throw new WriteRefused(refused('failed', 'Its branch is not merged into the default branch.'))
+        if (!match || 'reason' in match) throw new WriteRefused(refused('failed', match?.reason ?? UNVERIFIED_WORKTREE_MERGE))
+        const { proof } = match
+        if (checked.proof && (checked.proof.pull.number !== proof.pull.number
+          || checked.proof.pull.mergeOid !== proof.pull.mergeOid || checked.proof.repository !== proof.repository
+          || checked.proof.trackingRef !== proof.trackingRef)) changed()
+        await this.requireGate(project, repo, runtime, signal)
+        const currentOrigin = await worktreeMergeOrigin(runtime.runner, root, signal)
+        if (!currentOrigin || currentOrigin === 'unverified' || currentOrigin.repository !== proof.repository
+          || (currentOrigin.symbolicBase !== null && currentOrigin.symbolicBase !== proof.trackingRef)
+          || currentOrigin.tracking.get(proof.trackingRef) !== proof.baseOid) changed()
+        // The forge check can take seconds. Check the checkout, use, and files again after it completes.
+        return { ...await checkLocal(checked), proof }
+      }
+      let checked: CheckedWorktree
+      try { checked = await checkProof(await checkLocal()) } catch (error) { if (error instanceof WriteRefused) return error.result; throw error }
+      const target = checked.view
       if (!this.options.confirm) return refused('failed', 'Removing a worktree needs a confirmation window, which is not available.')
       const label = target.branch ?? target.path.split(/[\\/]/).filter(Boolean).at(-1) ?? target.path
       const confirmed = await this.options.confirm(profileId, {
         title: `Remove worktree "${label}"?`,
-        detail: `${target.path} will be deleted, including files Git ignores there (build output, node_modules, local .env files).\n\n`
-          + `Its branch${target.branch ? ` "${target.branch}"` : ''} is merged and is kept. If the worktree has uncommitted changes, Git refuses and nothing is deleted.`,
+        detail: checked.proof
+          ? `${target.path} will be deleted. GitHub PR #${checked.proof.pull.number} into ${checked.proof.pull.baseBranch} verifies this exact checkout.\n\n`
+            + 'Removal requires a clean worktree with no untracked or ignored files. The branch and saved session history are kept.'
+          : `${target.path} will be deleted, including files Git ignores there (build output, node_modules, local .env files).\n\n`
+            + `Its branch${target.branch ? ` "${target.branch}"` : ''} is merged and is kept. If the worktree has uncommitted changes, Git refuses and nothing is deleted.`,
         confirmLabel: 'Remove worktree', danger: true,
       }, subscriberId)
       if (!confirmed) return this.outcome({ ok: false, reason: 'cancelled', message: 'Not removed.', status: repo.statusView })
       const emit = this.emitter(subscriberId, profileId, repoId, 'worktree-remove')
       let result: GitRunResult
       try {
-        result = await this.runWithLockWait(runtime, {
+        const command: GitRunOptions = {
           cwd: root, kind: 'write', disableHooks: true, args: worktreeRemoveArgs(target.path), signal, timeoutMs: 120_000, onOutput: emit,
-        }, async () => {
-          // The window can stay open for a long time: before every attempt the worktree must still pass every check.
+        }
+        if (checked.proof) {
           await this.requireGate(project, repo, runtime, signal)
-          await check()
-        })
+          await checkProof(checked)
+          // A lock wait would age the live GitHub proof. Leave the checkout for a fresh manual attempt.
+          result = await runtime.runner.run(command)
+        } else {
+          result = await this.runWithLockWait(runtime, command, async () => {
+            await this.requireGate(project, repo, runtime, signal)
+            await checkLocal(checked)
+          })
+        }
       } catch (error) {
         if (error instanceof WriteRefused) return error.result
         throw error
@@ -1799,6 +1938,7 @@ export class GitService {
     }
     this.subscriptions.clear()
     this.opening.clear()
+    this.worktreePreviews.clear()
     await Promise.allSettled(pending)
   }
 }

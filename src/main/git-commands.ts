@@ -239,6 +239,11 @@ export function worktreeListArgs(): string[] {
   return ['worktree', 'list', '--porcelain']
 }
 
+export function worktreeStatusArgs(includeIgnored: boolean): string[] {
+  return ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all', '--ignore-submodules=none',
+    ...(includeIgnored ? ['--ignored=matching'] : [])]
+}
+
 /** Where `origin/HEAD` points, as a full ref, when the remote's default branch is known. */
 export function defaultBranchRefArgs(): string[] {
   return ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD']

@@ -2999,12 +2999,13 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   assert.match(asked[0]!.title, /Remove worktree "desktop-done-aaaaaa"\?/)
   assert.match(asked[0]!.detail, /files Git ignores there/)
   assert.match(asked[0]!.detail, /branch "desktop-done-aaaaaa" is merged and is kept/)
-  // Dirty: git itself refuses, and the panel never forces.
+  // Dirty: the preview and the removal check refuse before asking.
   answer = true
   const refusedDirty = await remove(dirty)
   assert.equal(refusedDirty.ok, false)
   assert.equal(refusedDirty.reason, 'local-changes', refusedDirty.message)
   assert.ok(existsSync(join(dirty, 'untracked.txt')), 'nothing was deleted')
+  assert.equal(asked.length, 1)
   assert.ok(h.runs.every(run => !(run.args[0] === 'worktree' && run.args[1] === 'remove' && run.args.includes('--force'))), 'never forced')
   // A session starts in the worktree after the window was answered: the attempt is refused and nothing is deleted.
   const racer = new GitService({
@@ -3037,6 +3038,186 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   assert.ok(!existsSync(done))
   assert.deepEqual((await h.service.getWorktrees(SUBSCRIBER, PROFILE, main.id)).map(entry => entry.branch), ['main', 'desktop-dirty-dddddd', 'desktop-locked-cccccc', 'desktop-wip-bbbbbb'])
   assert.ok((await h.service.getBranches(SUBSCRIBER, PROFILE, main.id)).some(branch => branch.name === 'desktop-done-aaaaaa'), 'the branch is kept')
+})
+
+shardedTest('squash worktree removal requires exact GitHub proof and a still-clean, unused checkout', { skip }, async t => {
+  const repository = 'fixture/worktrees'
+  const repoIdentity = { id: 43, full_name: repository }
+  const branch = 'topic/verified'
+  let folder = '', tip = '', baseOid = '', mergeOid = '', liveBase = ''
+  let live: Array<string | null> = []
+  let pullOverride: Record<string, unknown> = {}
+  let associations: 'normal' | 'full' | 'unavailable' = 'normal'
+  let duringConfirm: (() => void) | undefined
+  let duringFreshEvidence: (() => void) | undefined
+  let lockRemoval = false
+  let confirmationCount = 0
+  let requested = 0
+  const removeArgs: Array<readonly string[]> = []
+  let fixture: GitFixture
+  const h = await harness(t, (f, root) => {
+    fixture = f
+    folder = join(realpathSync.native(f.root), 'linked-checkout')
+    f.plain(root, 'init', '-q')
+    writeFileSync(join(root, '.gitignore'), '.env\nnode_modules/\n')
+    writeFileSync(join(root, 'tracked.txt'), 'original\n')
+    f.plain(root, 'add', '.')
+    f.plain(root, 'commit', '-qm', 'initial')
+    f.plain(root, 'remote', 'add', 'origin', `https://github.com/${repository}.git`)
+    f.plain(root, 'worktree', 'add', '-qb', branch, folder)
+    for (const [content, label] of [['intermediate', 'first'], ['finished', 'second']]) {
+      writeFileSync(join(folder, 'tracked.txt'), content + '\n')
+      f.plain(folder, 'commit', '-qam', label!)
+    }
+    tip = f.plain(folder, 'rev-parse', 'HEAD').trim()
+    f.plain(root, 'merge', '--squash', branch)
+    f.plain(root, 'commit', '-qm', 'squashed topic')
+    mergeOid = baseOid = liveBase = f.plain(root, 'rev-parse', 'HEAD').trim()
+    f.plain(root, 'update-ref', 'refs/remotes/origin/main', baseOid)
+  }, {
+    getRuntime: async () => ({
+      executable: fixture.git,
+      runner: { run: async (options: GitRunOptions) => {
+        if (options.args[0] === 'worktree' && options.args[1] === 'remove') {
+          removeArgs.push(options.args)
+          if (lockRemoval) return {
+            exitCode: 128, stdout: Buffer.alloc(0), stderr: "fatal: Unable to create 'index.lock': File exists.",
+            stdoutTruncated: false, timedOut: false, cancelled: false, durationMs: 0,
+          }
+        }
+        return fixture.runner.run(options)
+      } } as GitRunner,
+    }),
+    liveSessionFolders: () => live,
+    confirm: async (_profile, request) => {
+      confirmationCount++
+      assert.match(request.detail, /PR #21 into main/)
+      assert.match(request.detail, /no untracked or ignored files/)
+      duringConfirm?.()
+      return true
+    },
+    worktreeGithubApi: async () => async route => {
+      requested++
+      const pull = {
+        number: 21, state: 'closed', merged: true, merged_at: '2025-01-01T00:00:00Z', merge_commit_sha: mergeOid,
+        base: { ref: 'main', repo: repoIdentity }, head: { ref: branch, sha: tip, repo: repoIdentity },
+      }
+      if (route === `repos/${repository}`) return { ...repoIdentity, default_branch: 'main' }
+      if (route === `repos/${repository}/branches/main`) return { name: 'main', commit: { sha: liveBase } }
+      if (route === `repos/${repository}/commits/${tip}/pulls?per_page=100`) {
+        if (associations === 'unavailable') throw new Error('GitHub unavailable')
+        return associations === 'full' ? Array.from({ length: 100 }, () => pull) : [pull]
+      }
+      if (route === `repos/${repository}/pulls/21`) {
+        if (confirmationCount > 0 && duringFreshEvidence) {
+          const action = duringFreshEvidence
+          duringFreshEvidence = undefined
+          await Promise.resolve()
+          action()
+        }
+        return { ...pull, ...pullOverride }
+      }
+      throw new Error(`Unexpected GitHub route: ${route}`)
+    },
+  })
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  const expected = { branch, headOid: tip }
+  const remove = () => h.service.removeWorktree(SUBSCRIBER, PROFILE, repo.id, folder, expected)
+  const preview = async () => (await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id)).find(view => view.branch === branch)!
+  const [first, second] = await Promise.all([preview(), preview()])
+  assert.equal(first.merged, false, 'the original head is outside the default branch ancestry after the squash')
+  assert.equal(first.eligibility?.kind, 'github')
+  assert.deepEqual(first, second)
+  assert.equal(requested, 6, 'two simultaneous previews coalesce into one repo, tip and PR lookup')
+  await preview()
+  assert.equal(requested, 6, 'an ordinary refresh reuses the preview proof')
+
+  const blocked = async (pattern: RegExp) => {
+    const result = await remove()
+    assert.equal(result.ok, false, result.message)
+    assert.match(result.message, pattern)
+    assert.ok(existsSync(folder), 'a refused removal leaves the checkout in place')
+  }
+  for (const evidence of [
+    { head: { ref: branch, sha: mergeOid, repo: repoIdentity } },
+    { head: { ref: branch, sha: tip, repo: { id: 88, full_name: 'fork/worktrees' } } },
+    { base: { ref: 'another-branch', repo: repoIdentity } },
+    { merge_commit_sha: tip },
+  ]) {
+    pullOverride = evidence
+    await blocked(/Could not verify/)
+  }
+  pullOverride = {}
+  for (const state of ['full', 'unavailable'] as const) {
+    associations = state
+    await blocked(/Could not verify/)
+  }
+  associations = 'normal'
+  liveBase = tip
+  await blocked(/Fetch origin/)
+  assert.equal((await preview()).eligibility?.kind, 'unverified', 'a fresh refusal invalidates cached preview evidence')
+  liveBase = baseOid
+
+  const beforeLocalRefusals = requested
+  live = [null]
+  await blocked(/has not reported/)
+  mkdirSync(join(folder, 'nested'))
+  live = [join(folder, 'nested')]
+  await blocked(/running in this worktree/)
+  live = []
+  for (const path of ['.env', 'untracked.txt', 'tracked.txt']) {
+    writeFileSync(join(folder, path), 'local changes\n')
+    await blocked(/ignored files|uncommitted changes/)
+    if (path === 'tracked.txt') h.fixture.plain(folder, 'restore', '--', path)
+    else rmSync(join(folder, path))
+  }
+  h.fixture.plain(folder, 'update-index', '--assume-unchanged', 'tracked.txt')
+  writeFileSync(join(folder, 'tracked.txt'), 'hidden local edit\n')
+  await blocked(/unchecked paths/)
+  h.fixture.plain(folder, 'update-index', '--no-assume-unchanged', 'tracked.txt')
+  h.fixture.plain(folder, 'restore', '--', 'tracked.txt')
+  h.fixture.plain(h.project, 'config', 'extensions.worktreeConfig', 'true')
+  h.fixture.plain(folder, 'config', '--worktree', 'core.fsmonitor', 'must-not-run')
+  await blocked(/Git settings need review/)
+  h.fixture.plain(folder, 'config', '--worktree', '--unset', 'core.fsmonitor')
+  assert.equal(requested, beforeLocalRefusals, 'local blockers do not query GitHub')
+  writeFileSync(join(folder, 'later.txt'), 'new work\n')
+  h.fixture.plain(folder, 'add', 'later.txt')
+  h.fixture.plain(folder, 'commit', '-qm', 'later local commit')
+  await blocked(/changed after it was checked/)
+  h.fixture.plain(folder, 'reset', '--keep', tip)
+
+  h.fixture.plain(h.project, 'revert', '--no-edit', mergeOid)
+  liveBase = h.fixture.plain(h.project, 'rev-parse', 'HEAD').trim()
+  h.fixture.plain(h.project, 'update-ref', 'refs/remotes/origin/main', liveBase)
+  await blocked(/reverted/)
+  h.fixture.plain(h.project, 'reset', '--keep', baseOid)
+  liveBase = baseOid
+  h.fixture.plain(h.project, 'update-ref', 'refs/remotes/origin/main', liveBase)
+
+  duringConfirm = () => { duringFreshEvidence = () => writeFileSync(join(folder, '.env'), 'late ignored contents') }
+  await blocked(/ignored files/)
+  rmSync(join(folder, '.env'))
+  duringConfirm = () => { duringFreshEvidence = () => { live = [folder] } }
+  await blocked(/running in this worktree/)
+  live = []
+  duringConfirm = () => {
+    h.fixture.plain(h.project, 'worktree', 'remove', folder)
+    h.fixture.plain(h.project, 'worktree', 'add', '-q', folder, branch)
+  }
+  await blocked(/changed after it was checked/)
+  duringConfirm = undefined
+  lockRemoval = true
+  const locked = await remove()
+  assert.equal(locked.ok, false)
+  assert.equal(removeArgs.length, 1, 'a GitHub-backed removal does not retry an index lock')
+  assert.ok(existsSync(folder))
+  lockRemoval = false
+  const removed = await remove()
+  assert.equal(removed.ok, true, removed.message)
+  assert.ok(!existsSync(folder))
+  assert.ok(removeArgs.every(args => !args.includes('--force')))
+  assert.equal(h.fixture.plain(h.project, 'rev-parse', `refs/heads/${branch}`).trim(), tip)
 })
 
 shardedTest('rescan and trust wait for an in-flight refresh to finish instead of joining a pre-mutation refresh', { skip }, async (t) => {

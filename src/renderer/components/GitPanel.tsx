@@ -1190,6 +1190,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
         setPullFailure({ profileId, relativePath: owner.key, branch: seenBranch.branch, headOid: seenBranch.headOid, reason: result.reason, output: result.output })
       }
       const output = readableOutput(result.output).trimEnd()
+      if (kind === 'worktree' && result.reason !== 'cancelled') setBranchReload(count => count + 1)
       if (result.ok) {
         updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
@@ -1199,7 +1200,6 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
             ? current : { ...current, [owner.key]: '' })
           setAmendRepoId(current => current === owner.id ? null : current)
         }
-        if (kind === 'worktree') setBranchReload(count => count + 1)
       } else if (result.reason === 'cancelled' && (kind === 'discard' || kind === 'branch' || kind === 'worktree')) {
         updateFeedback(owner.id, { area, notice: result.message, output })
       } else if (result.reason === 'hooks-need-approval' && result.hooksHash && options.attempt) {
@@ -1246,10 +1246,12 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
     })
   }
 
-  // The service checks that the worktree is merged, unused and unlocked, then asks in a native window; nothing here decides.
-  const removeWorktree = (path: string): void => {
-    if (!repo) return
-    runWrite('worktree', { id: repo.id, key: repo.relativePath }, () => window.copilotDesktop.gitWorktreeRemove(profileId, repo.id, path))
+  // The service verifies the preview's checkout again before confirming and before removing it.
+  const removeWorktree = (worktree: GitWorktreeView): void => {
+    if (!repo || !worktree.head) return
+    const expected = { branch: worktree.branch, headOid: worktree.head }
+    runWrite('worktree', { id: repo.id, key: repo.relativePath }, () =>
+      window.copilotDesktop.gitWorktreeRemove(profileId, repo.id, worktree.path, expected))
   }
 
   // The native window in main lists the files and asks; nothing here decides for the person.

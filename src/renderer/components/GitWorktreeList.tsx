@@ -1,6 +1,6 @@
-import type { JSX, ReactNode } from 'react'
+import { useState, type JSX, type ReactNode } from 'react'
 import { formatReviewText } from '../../main/git-review-format.js'
-import type { GitWorktreeView } from '../../main/git-types.js'
+import type { GitWorktreePull, GitWorktreeView } from '../../main/git-types.js'
 
 export interface WorktreeSession {
   /** Canonical worktree folder the session runs in. */
@@ -17,10 +17,22 @@ export interface GitWorktreeListProps {
   sessions: readonly WorktreeSession[]
   /** A write is running: nothing can be removed. */
   locked?: boolean
-  onRemove?(path: string): void
+  onRemove?(worktree: GitWorktreeView): void
 }
 
 const samePath = (left: string, right: string): boolean => left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
+
+function WorktreePullLink({ pull }: { pull: GitWorktreePull }): JSX.Element {
+  const [failed, setFailed] = useState(false)
+  const openPull = () => {
+    setFailed(false)
+    void window.copilotDesktop.openExternalUrl(pull.url).catch(() => setFailed(true))
+  }
+  return <>
+    <button type="button" className="git-worktree-pr" onClick={openPull} title={pull.url}>PR #{pull.number} into {formatReviewText(pull.baseBranch)}</button>
+    {failed && <span role="status"> Could not open the pull request.</span>}
+  </>
+}
 
 /** What is notable about a worktree, in the order a reader needs it. */
 export function worktreeFlags(worktree: GitWorktreeView, sessions: readonly WorktreeSession[]): string[] {
@@ -39,10 +51,15 @@ export function worktreeFlags(worktree: GitWorktreeView, sessions: readonly Work
 export function removeBlocker(worktree: GitWorktreeView, sessions: readonly WorktreeSession[]): string | null {
   if (worktree.main) return 'The main worktree is the repository itself.'
   if (worktree.current) return 'This is the worktree shown in the panel. Choose its repository first.'
+  if (worktree.bare) return 'This worktree is bare.'
   if (worktree.locked !== null) return 'It is locked.'
   if (worktree.prunable !== null) return 'Git already considers it prunable; run git worktree prune from a terminal.'
-  if (worktree.merged === null) return 'There is no default branch to check its branch against.'
-  if (!worktree.merged) return 'Its branch is not merged into the default branch.'
+  if (worktree.eligibility?.kind === 'blocked' || worktree.eligibility?.kind === 'unverified') return worktree.eligibility.reason
+  if (!worktree.eligibility) {
+    if (worktree.merged === null) return 'There is no default branch to check its branch against.'
+    if (!worktree.merged) return 'Its branch is not merged into the default branch.'
+  }
+  if (!worktree.head) return 'Its checkout tip could not be verified.'
   const using = sessions.filter(session => samePath(session.path, worktree.path)).map(session => session.title)
   if (using.length > 0) return `It is used by ${using.join(', ')}.`
   return null
@@ -67,11 +84,17 @@ export function GitWorktreeList({ worktrees, error, feedback, sessions, locked =
               {worktree.current && <span className="git-branch-badge">shown</span>}
               <span className="git-worktree-path" title={worktree.path}>{formatReviewText(worktree.path)}</span>
               {worktreeFlags(worktree, sessions).length > 0 && <span className="git-worktree-flags">{worktreeFlags(worktree, sessions).map(formatReviewText).join(' · ')}</span>}
+              {!worktree.main && worktree.eligibility && <span className="git-worktree-eligibility">
+                {formatReviewText(worktree.eligibility.reason)}
+                {worktree.eligibility.kind === 'github' && <WorktreePullLink pull={worktree.eligibility.pull} />}
+              </span>}
               {onRemove && !worktree.main && (() => {
                 const blocker = removeBlocker(worktree, sessions)
                 return <button type="button" className="git-worktree-remove" disabled={locked || blocker !== null} aria-label={`Remove worktree ${worktree.branch ?? worktree.path}`}
-                  title={blocker ?? 'Delete this worktree\'s folder, including files Git ignores there. Its branch is kept. You will be asked to confirm, and Git refuses if it has uncommitted changes.'}
-                  onClick={() => onRemove(worktree.path)}>Remove</button>
+                  title={blocker ?? (worktree.eligibility?.kind === 'github'
+                    ? 'Remove the clean worktree after confirmation. Its branch and saved session history are kept.'
+                    : 'Delete this worktree\'s folder, including files Git ignores there. Its branch is kept. You will be asked to confirm, and Git refuses if it has uncommitted changes.')}
+                  onClick={() => onRemove(worktree)}>Remove</button>
               })()}
             </li>
           ))}
