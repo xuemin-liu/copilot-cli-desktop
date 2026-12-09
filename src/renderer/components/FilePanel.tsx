@@ -296,7 +296,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     if (found.length) registry.set('file-find', new Highlight(...found))
     setMatch({ index: 0, count: found.length })
     return () => { registry.delete('file-find'); registry.delete('file-find-current') }
-  }, [active, finding, query, content, richView, pdfRevision])
+  }, [active, finding, query, content, richView, pdfRevision, fileLocation])
   useEffect(() => {
     if (!pdfRevision || pdfProblem) return
     const timer = setTimeout(() => pdfView.current?.find(finding ? query : ''), 150)

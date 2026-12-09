@@ -785,12 +785,18 @@ if (!process.versions.electron) {
     assert.deepEqual(await open('src/workspace-image.md', null, { tabId: linkedSession }), { ok: true })
     await until(missingPicture, 'a worktree-terminal open uses its narrower image root')
     const markdownTabId = (await tools()).activeId
+    await click('Find')
+    await ui(`(() => { const input = document.querySelector(${JSON.stringify(`${panel} .file-find input`)}); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Workspace image'); input.dispatchEvent(new Event('input', { bubbles: true })); })()`)
+    const liveMatch = `(() => { const range = CSS.highlights.get('file-find-current')?.values().next().value; return range && document.querySelector(${JSON.stringify(`${panel} .file-markdown`)})?.contains(range.startContainer); })()`
+    await until(liveMatch, 'Find highlights the title before reopening the Markdown tab')
     assert.deepEqual(await open('worktrees/linked-worktree/src/workspace-image.md'), { ok: true })
     await until(markdownImage, 'reopening from the workspace loads the image in the existing Markdown tab')
     assert.equal((await tools()).activeId, markdownTabId)
+    await until(liveMatch, 'Find highlights the title in the refreshed workspace preview')
     assert.deepEqual(await open('src/workspace-image.md', null, { tabId: linkedSession }), { ok: true })
     await until(missingPicture, 'reopening from the worktree drops the now-outside image from the same tab')
     assert.equal((await tools()).activeId, markdownTabId)
+    await until(liveMatch, 'Find highlights the title in the refreshed worktree preview')
     await action({ type: 'close', id: markdownTabId })
     assert.deepEqual(await open('src/app.ts', { line: 2 }, { tabId: linkedSession }), { ok: true })
     await until(shows('worktree version'), 'the worktree file')
