@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { RuntimeHolds } from './browser-recorder.js'
+import { BrowserRecorder, RuntimeHolds, type RecorderTransport } from './browser-recorder.js'
 
 const recorded = (): { sent: string[]; holds: RuntimeHolds } => {
   const sent: string[] = []
@@ -78,4 +78,39 @@ test('a failed enable from before a reconnect does not end the new connection\'s
   assert.equal(holds.count(undefined), 1)
   await replacement()
   assert.deepEqual(sent, ['Runtime.enable', 'Runtime.enable', 'Runtime.disable'])
+})
+
+test('an install interrupted by a reconnect leaves the reinstall on the new connection alone', async () => {
+  const events: string[] = []
+  let holds = 0
+  let failFirstBinding: (error: Error) => void = () => {}
+  let bindings = 0
+  const transport: RecorderTransport = {
+    attach: async () => {},
+    sessions: () => [],
+    runtime: async () => { const hold = ++holds; return async () => { events.push(`release ${hold}`) } },
+    send: async (_pageId, method) => {
+      if (method === 'Runtime.addBinding' && ++bindings === 1) return new Promise((_resolve, reject) => { failFirstBinding = reject })
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: `script ${bindings}` }
+      return {}
+    },
+  }
+  const recorder = new BrowserRecorder(transport, { includeText: false, labels: true })
+  const starting = recorder.start([{ id: 1, opener: null, kind: 'tab' }])
+  await new Promise(resolve => setImmediate(resolve))
+  // The debugger disconnects mid-install and comes back: the recorder installs again on the new connection.
+  recorder.detached(1)
+  recorder.attached(1)
+  await new Promise(resolve => setImmediate(resolve))
+  // The first attempt then fails: it releases its own hold only, and is not reported.
+  failFirstBinding(new Error('Session closed'))
+  await starting
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(events, ['release 1'])
+  const notes = recorder.log.export(Date.now()).actions.map(action => `${action.type} ${action.reason ?? ''}`)
+  assert.ok(notes.some(note => /resumed/.test(note)), notes.join('; '))
+  assert.ok(!notes.some(note => /could not be recorded/.test(note)), notes.join('; '))
+  // Stopping releases the reinstall's hold.
+  await recorder.stop()
+  assert.deepEqual(events, ['release 1', 'release 2'])
 })

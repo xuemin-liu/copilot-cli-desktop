@@ -34,6 +34,9 @@ test('selector values are skipped when a word is an identifier or follows a coll
     assert.ok(!safe(value), value)
   // A standalone value matching no pattern stays usable outside data containers (a documented limit).
   assert.ok(safe('row-testpatient-jane'))
+  // A dotted UID is an identifier however short its parts, alone or run on from a prefix.
+  for (const value of ['study-1.2.840.1.5', '1.2.3.4', 'uid1.2.840.1', 'series_1.2.3:open']) assert.ok(!safe(value), value)
+  assert.ok(safe('menu.open'), 'dots between words are fine')
 })
 
 test('sensitive element attributes include credentials, one-time codes and payment fields', () => {

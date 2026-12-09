@@ -55,6 +55,9 @@ export function recordingUrl(value: string): string {
  * Self-contained: the recorder's isolated world runs this function's source with the two pattern arguments. */
 export function selectorValueSafe(value: string, identifierSource: string, collectionWords: readonly string[]): boolean {
   if (!value || value.length > 80) return false
+  // A dotted identifier (a DICOM UID such as 1.2.840.113619) is one identifier however short its parts, even run on
+  // from a prefix (uid1.2.840.1): look for one before the value is split into words at its dots.
+  if (/\d+(?:\.\d+){2,}/.test(value)) return false
   const identifierToken = new RegExp(identifierSource, 'i')
   const words = value.split(/[-_.:/\s]+/).filter(Boolean)
   for (let index = 0; index < words.length; index++) {

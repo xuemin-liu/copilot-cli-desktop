@@ -71,6 +71,9 @@ interface PageState {
   installed: Map<string, string | null>
   /** This recorder's Runtime holds, by session (see RecorderTransport.runtime). */
   runtime: Map<string, RuntimeRelease>
+  /** The install in progress on each session: an attempt the debugger outlived (it detached, and the recorder may have
+   * installed again on the new connection) touches none of these maps. */
+  attempts: Map<string, symbol>
   contexts: Map<string, WorldContext>
   held: { params: Params; sessionId: string | undefined; at: number }[]
   heldTimer: ReturnType<typeof setTimeout> | null
@@ -134,7 +137,7 @@ export class BrowserRecorder {
    * is noted as unsupported; a page at the start rejects, so a recording never starts with nothing in it. */
   async enroll(pageId: number, page: RecordingPage, announce: boolean): Promise<void> {
     if (this.finished || this.ended.has(pageId) || this.pages.has(pageId)) return
-    const state: PageState = { generation: ++this.generations, mainFrameId: null, installed: new Map(), runtime: new Map(), contexts: new Map(), held: [], heldTimer: null, gapSince: null }
+    const state: PageState = { generation: ++this.generations, mainFrameId: null, installed: new Map(), runtime: new Map(), attempts: new Map(), contexts: new Map(), held: [], heldTimer: null, gapSince: null }
     this.pages.set(pageId, state)
     this.log.addPage(page)
     // A new page starts blank: its first navigation carries its address.
@@ -150,25 +153,43 @@ export class BrowserRecorder {
   }
 
   /** Installs the recorder in one session: the binding exists before the script runs, and the world's contexts are reported. */
-  private async install(pageId: number, sessionId: string | undefined): Promise<void> {
+  /** Installs the recorder in a page or frame session; false when there was nothing to do or its connection went away. */
+  private async install(pageId: number, sessionId: string | undefined): Promise<boolean> {
     const state = this.pages.get(pageId)
     const key = sessionKey(sessionId)
-    if (!state || this.finished || state.installed.has(key)) return
+    if (!state || this.finished || state.installed.has(key)) return false
     state.installed.set(key, null)
+    const attempt = Symbol('install')
+    state.attempts.set(key, attempt)
+    const current = (): boolean => state.attempts.get(key) === attempt
+    let release: RuntimeRelease | undefined
     try {
-      state.runtime.set(key, await this.transport.runtime(pageId, sessionId))
+      release = await this.transport.runtime(pageId, sessionId)
+      // The connection this attempt began on is gone: its hold went with it.
+      if (!current()) { await release(); return false }
+      state.runtime.set(key, release)
       await this.transport.send(pageId, 'Runtime.addBinding', { name: this.binding, executionContextName: this.world }, sessionId)
       if (!sessionId) {
         const tree = await this.transport.send(pageId, 'Page.getFrameTree', {}).catch(() => null)
         state.mainFrameId = typeof tree?.frameTree?.frame?.id === 'string' ? tree.frameTree.frame.id : null
       }
       const result = await this.transport.send(pageId, 'Page.addScriptToEvaluateOnNewDocument', { source: this.source(state.generation), worldName: this.world, runImmediately: true }, sessionId)
-      if (this.pages.get(pageId) !== state || this.finished) { await this.uninstall(pageId, state, sessionId, typeof result.identifier === 'string' ? result.identifier : null); return }
+      if (!current()) { await release(); return false }
+      state.attempts.delete(key)
+      if (this.pages.get(pageId) !== state || this.finished) { await this.uninstall(pageId, state, sessionId, typeof result.identifier === 'string' ? result.identifier : null); return false }
       state.installed.set(key, typeof result.identifier === 'string' ? result.identifier : null)
+      return true
     } catch (error) {
-      if (state.installed.get(key) === null) state.installed.delete(key)
-      await this.releaseRuntime(state, key)
-      throw error
+      // Only this attempt's own state and hold: a reinstall on a new connection keeps its own.
+      const own = current()
+      if (own) {
+        state.attempts.delete(key)
+        if (state.installed.get(key) === null) state.installed.delete(key)
+        if (state.runtime.get(key) === release) state.runtime.delete(key)
+      }
+      await release?.().catch(() => null)
+      if (own) throw error
+      return false
     }
   }
 
@@ -263,7 +284,7 @@ export class BrowserRecorder {
     if (!state || this.finished) return
     if (!sessionId && state.gapSince !== null) {
       state.gapSince = null
-      void this.install(pageId, undefined).then(() => this.note(pageId, 'gap', `Capture on page ${pageId} resumed.`))
+      void this.install(pageId, undefined).then(installed => { if (installed) this.note(pageId, 'gap', `Capture on page ${pageId} resumed.`) })
         .catch(error => this.note(pageId, 'unsupported', `Page ${pageId} could not be recorded again: ${errorText(error)}`))
       return
     }
@@ -276,7 +297,7 @@ export class BrowserRecorder {
     if (!state || this.finished || state.gapSince !== null) return
     state.gapSince = Date.now()
     // The reader's Runtime holds for this debugger connection are gone with it.
-    state.installed.clear(); state.runtime.clear(); state.contexts.clear()
+    state.installed.clear(); state.runtime.clear(); state.attempts.clear(); state.contexts.clear()
     this.note(pageId, 'gap', `Capture on page ${pageId} was interrupted: the browser's debugger disconnected.`)
   }
 
@@ -285,6 +306,7 @@ export class BrowserRecorder {
     if (!state) return
     state.installed.delete(sessionKey(sessionId))
     state.runtime.delete(sessionKey(sessionId))
+    state.attempts.delete(sessionKey(sessionId))
     for (const [key, context] of state.contexts) if (context.sessionId === sessionId) state.contexts.delete(key)
   }
 
