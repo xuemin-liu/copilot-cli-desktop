@@ -51,10 +51,10 @@ const GONE = {
   directory: 'This is a folder, not a file.',
 } as const
 
-interface Props { profileId: string; tab: ToolTab; active: boolean; onClose(): void }
+interface Props { profileId: string; tab: ToolTab; active: boolean; onClose(): void; onBackToFolder?(): void }
 
 /** Shows one file in the right panel: rendered Markdown, colored code, a picture, or a card for anything else. */
-export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Element {
+export function FilePanel({ profileId, tab, active, onClose, onBackToFolder }: Props): JSX.Element {
   const [view, setView] = useState<Exclude<FileViewResult, { status: 'busy' | 'unchanged' }> | null>(null)
   const [failure, setFailure] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -359,6 +359,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
         <span>{path}{file ? ` · ${formatFileSize(file.size)}` : ''}{pdf && pdfPage ? ` · page ${pdfPage.current} of ${pdfPage.total}` : ''}</span>
       </div>
       <div className="file-panel-actions">
+        {onBackToFolder && <button type="button" onClick={onBackToFolder}>Back to folder</button>}
         {text && text.kind !== 'text' && !renderProblem && !emailProblem && <button type="button" aria-pressed={source} title={source ? 'Show the rendered view' : 'Show the text of the file'} onClick={() => setSource(value => !value)}>{source ? text.kind === 'csv' ? 'Table' : 'Rendered' : 'Source'}</button>}
         {showCode && <button type="button" aria-pressed={wrap} title="Wrap long lines" onClick={() => setWrap(value => !value)}>Wrap</button>}
         {file?.kind === 'image' && <button type="button" aria-pressed={actualSize} title={actualSize ? 'Fit the picture to the panel' : 'Show the picture at its own size'} onClick={() => setActualSize(value => !value)}>{actualSize ? 'Fit' : 'Actual size'}</button>}

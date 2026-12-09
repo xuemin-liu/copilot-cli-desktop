@@ -335,6 +335,7 @@ export class ProjectToolService {
       if (wasActive) { project.activeId = tab.id; project.visible = true }
       throw error
     }
+    delete tab.originFolderId
   }
   /** Put a detached tool tab back in its panel. `select` shows it there, when its panel is the one on screen. */
   private dockTool(project: PanelProject, tab: ToolTab, select: boolean): void {
@@ -884,8 +885,8 @@ export class ProjectToolService {
     const owner = profileId ? this.renderWindow(profileId, id) : this.options.owner()
     if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:file-changed', id)
   })
-  /** The foreground owner of a selected folder tab, checked again after disk requests. */
-  workspaceFolderOwner(profileId: string, id: string): string | undefined {
+  /** The foreground selection of a folder tab, checked again after disk requests. */
+  workspaceFolderSelection(profileId: string, id: string): { owner: string | undefined; selectionRevision: number | undefined } {
     const project = this.projects.get(profileId)
     if (project && !this.stopping) this.switchPanel(project)
     const owner = this.foreground(profileId)
@@ -894,7 +895,7 @@ export class ProjectToolService {
       || project.ownerId !== owner || !tab || tab.detached || !this.canAccess(tab, owner, profileId)) {
       throw new Error('This workspace folder tab is no longer selected.')
     }
-    return owner
+    return { owner, selectionRevision: project.selectionRevision }
   }
   /** The file behind a File tab, for the read, watch and reveal requests of its panel. */
   fileTab(profileId: string, id: string): ToolFile {
@@ -917,7 +918,7 @@ export class ProjectToolService {
    * Show a file in the panel: its open tab when it has one, otherwise a new workspace tab. `file.root` comes from the main
    * process, never from a renderer. A new location moves an open tab to that line.
    */
-  openFile(profileId: string, file: ToolFile, options: { dock?: boolean; equivalent?: readonly ToolFile[] } = {}): ToolsState & { windowed?: boolean } {
+  openFile(profileId: string, file: ToolFile, options: { dock?: boolean; equivalent?: readonly ToolFile[]; originFolderId?: string } = {}): ToolsState & { windowed?: boolean } {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
     const path = normalizeRelativePath(file.path)
@@ -947,6 +948,8 @@ export class ProjectToolService {
       else delete shown.column
       shown.jump = (shown.jump ?? 0) + 1
     }
+    if (options.originFolderId) tab.originFolderId = options.originFolderId
+    else delete tab.originFolderId
     // Folder clicks keep the file in the dock, including when the existing viewer was detached.
     if (this.detachedTool(tab)) {
       if (options.dock) this.dockTool(project, tab, false)
