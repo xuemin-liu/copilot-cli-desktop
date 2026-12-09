@@ -824,6 +824,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   const [branchReload, setBranchReload] = useState(0)
   // Worktrees of the selected repository (read-only), shown under the branches.
   const [worktrees, setWorktrees] = useState<{ repoId: string; items: GitWorktreeView[] } | null>(null)
+  const [worktreePriority, setWorktreePriority] = useState<{ repoId: string; path: string } | null>(null)
   const [worktreeError, setWorktreeError] = useState<RepoError | null>(null)
   // The session worktree the panel last followed, so a manual choice afterwards is kept until the session changes.
   const followedWorktree = useRef<string | null>(null)
@@ -1052,11 +1053,11 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
   useEffect(() => {
     if (tab !== 'branches' || !repo || repo.state !== 'ready') return
     let stale = false
-    window.copilotDesktop.gitWorktrees(profileId, repo.id)
+    window.copilotDesktop.gitWorktrees(profileId, repo.id, worktreePriority?.repoId === repo.id ? worktreePriority.path : undefined)
       .then(items => { if (!stale && requests.readSucceeded()) { setWorktrees({ repoId: repo.id, items }); setWorktreeError(null) } })
       .catch((cause: unknown) => { if (!stale && !requests.reportError(cause)) setWorktreeError({ repoId: repo.id, message: errorMessage(cause) }) })
     return () => { stale = true }
-  }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, requests]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [profileId, tab, repo?.id, repo?.state, repo?.headOid, repo?.branch, branchReload, view, worktreePriority, requests]) // eslint-disable-line react-hooks/exhaustive-deps
   const interruptAction = (relativePath: string): void => { setInterruptedAction({ profileId, relativePath }) }
   const reportActionError = (cause: unknown, owner: { id: string; key: string }, area: FeedbackArea): void => {
     const handled = requests.reportError(cause)
@@ -1192,6 +1193,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
       const output = readableOutput(result.output).trimEnd()
       if (kind === 'worktree' && result.reason !== 'cancelled') setBranchReload(count => count + 1)
       if (result.ok) {
+        if (kind === 'fetch' || kind === 'pull') setBranchReload(count => count + 1)
         updateFeedback(owner.id, { area, notice: result.message, warning: result.warning, output })
         // The draft that was committed belongs to the repository that committed it, whichever one is on screen now.
         if (kind === 'commit') {
@@ -1692,7 +1694,7 @@ export function GitPanel({ profileId, folder, selectionKey = profileId, promptTa
                     onNewNameChange={value => setBranchDrafts(current => ({ ...current, [branchDraftKey]: value }))}
                     onCreate={() => changeBranch('create', newBranch.trim())} onSwitch={name => changeBranch('switch', name)} />
                   <GitWorktreeList feedback={feedbackAt('worktree')} worktrees={worktrees && worktrees.repoId === repo.id ? worktrees.items : null} error={worktreeError?.repoId === repoId ? worktreeError.message : null} sessions={worktreeSessions}
-                    locked={writesLocked} onRemove={removeWorktree} />
+                    locked={writesLocked} onRemove={removeWorktree} onCheckGithub={path => setWorktreePriority({ repoId: repo.id, path })} />
                 </>
               )}
 

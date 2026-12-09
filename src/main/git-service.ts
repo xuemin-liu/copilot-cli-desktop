@@ -9,7 +9,7 @@ import type { Snapshot } from './git-discard.js'
 import type { ProjectActivity } from './git-branch.js'
 import { inspectCommitHooks, inspectHooks, PUSH_HOOKS } from './git-hooks.js'
 import type { HooksInventory } from './git-hooks.js'
-import { discoverRepos, inspectGitEntry, inspectSessionWorktree, sameFolder } from './git-discovery.js'
+import { discoverRepos, inspectGitEntry, inspectRegisteredWorktree, inspectSessionWorktree, sameFolder } from './git-discovery.js'
 import type { DiscoveredRepo } from './git-discovery.js'
 import { boundText, countStatusEntries, groupStatusEntries, parseBranches, parseLog, parseNumstat, parsePublishedRefs, parseStagedRaw, parseStatusV2, parseWorktrees, splitNul } from './git-parse.js'
 import type { GitStatus, GitStatusEntry } from './git-parse.js'
@@ -1171,7 +1171,7 @@ export class GitService {
   }
 
   /** Every worktree of the repository, read-only, with the one this repository entry is marked `current`. */
-  async getWorktrees(subscriberId: number, profileId: string, repoId: string): Promise<GitWorktreeView[]> {
+  async getWorktrees(subscriberId: number, profileId: string, repoId: string, priorityPath?: string): Promise<GitWorktreeView[]> {
     const project = this.projectFor(subscriberId, profileId)
     const repo = this.repoFor(project, repoId)
     const runtime = await this.getRuntime()
@@ -1182,21 +1182,26 @@ export class GitService {
     const views = await this.readWorktreeViews(runtime, root, signal)
     const candidates: WorktreeMergeCandidate[] = []
     for (const view of views) {
-      const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, view.merged !== true, signal)
+      const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, false, signal)
       if ('reason' in local) view.eligibility = { kind: local.unverified ? 'unverified' : 'blocked', reason: local.reason }
       else if (view.merged === true) view.eligibility = { kind: 'ancestry', reason: 'Eligible. The checkout is merged into the default branch.' }
-      else if (view.branch && view.head) candidates.push({ branch: view.branch, head: view.head })
+      else if (view.branch && view.head) {
+        const candidate = { branch: view.branch, head: view.head }
+        if (priorityPath && sameFolder(priorityPath, view.path)) candidates.unshift(candidate)
+        else candidates.push(candidate)
+      }
       else view.eligibility = { kind: 'blocked', reason: 'Its commit is not merged into the default branch.' }
     }
-    const proofs = await this.worktreeMergeResults(runtime, root, candidates, signal, true)
+    const proofs = await this.worktreeMergeResults(runtime, root, candidates, signal, true, priorityPath !== undefined)
     for (const view of views) {
       if (view.eligibility || !view.branch || !view.head) continue
       const result = proofs?.get(worktreeMergeKey({ branch: view.branch, head: view.head }))
       if (result && 'proof' in result) {
         const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, true, signal)
-        view.eligibility = 'reason' in local ? { kind: local.unverified ? 'unverified' : 'blocked', reason: local.reason }
-          : { kind: 'github', reason: 'Eligible. The exact checkout is verified by a merged PR.', pull: result.proof.pull }
-      } else if (proofs) view.eligibility = { kind: 'unverified', reason: result?.reason ?? UNVERIFIED_WORKTREE_MERGE }
+        if ('reason' in local) view.eligibility = local.unverified ? { kind: 'unverified', reason: local.reason }
+          : { kind: 'blocked', reason: local.reason, pull: result.proof.pull }
+        else view.eligibility = { kind: 'github', reason: 'Eligible. The exact checkout is verified by a merged PR.', pull: result.proof.pull }
+      } else if (proofs) view.eligibility = { kind: 'unverified', reason: result?.reason ?? UNVERIFIED_WORKTREE_MERGE, canCheckGithub: true }
       else view.eligibility = { kind: 'blocked', reason: 'Its branch is not merged into the default branch.' }
     }
     return views
@@ -1221,7 +1226,7 @@ export class GitService {
   }
 
   private async worktreeMergeResults(
-    runtime: GitRuntime, root: string, candidates: readonly WorktreeMergeCandidate[], signal: AbortSignal, preview: boolean,
+    runtime: GitRuntime, root: string, candidates: readonly WorktreeMergeCandidate[], signal: AbortSignal, preview: boolean, prioritized = false,
   ): Promise<Map<string, WorktreeMergeResult> | null> {
     if (candidates.length === 0) return null
     const rootKey = repoTrustKey(root)
@@ -1234,8 +1239,12 @@ export class GitService {
     if (!api) return new Map()
     const verify = () => verifyWorktreeMerges(runtime.runner, root, origin, candidates, api, signal)
     if (!preview) return verify()
-    const key = JSON.stringify([origin.repository, origin.symbolicBase, [...origin.tracking], candidates])
-    const previous = this.worktreePreviews.get(rootKey)
+    const key = JSON.stringify([origin.repository, origin.symbolicBase, [...origin.tracking], candidates, prioritized])
+    let previous = this.worktreePreviews.get(rootKey)
+    if (prioritized && previous?.key !== key && previous?.expires === Infinity) {
+      await previous.result
+      previous = this.worktreePreviews.get(rootKey)
+    }
     if (previous?.key === key && previous.expires > Date.now()) return previous.result
     // A change in the row set must not start overlapping subprocesses for the same repository.
     if (previous?.expires === Infinity) return new Map()
@@ -1244,7 +1253,10 @@ export class GitService {
       if (!expired) return new Map()
       this.worktreePreviews.delete(expired[0])
     }
-    const entry: WorktreePreview = { key, expires: Infinity, result: verify().finally(() => { entry.expires = Date.now() + WORKTREE_PREVIEW_TTL_MS }) }
+    const entry: WorktreePreview = { key, expires: Infinity, result: verify().finally(() => {
+      if (signal.aborted && this.worktreePreviews.get(rootKey) === entry) this.worktreePreviews.delete(rootKey)
+      else entry.expires = Date.now() + WORKTREE_PREVIEW_TTL_MS
+    }) }
     this.worktreePreviews.set(rootKey, entry)
     return entry.result
   }
@@ -1259,12 +1271,18 @@ export class GitService {
     if (view.locked !== null) return blocked(`This worktree is locked${view.locked === 'locked' ? '' : `: ${view.locked}`}. Unlock it from a terminal if you mean to remove it.`)
     if (view.prunable !== null) return blocked(`Git already considers this worktree prunable (${view.prunable}). Run git worktree prune from a terminal.`)
     if (!view.head) return unknown('The checkout has no verified tip.')
-    const main = repo.discovered.worktreeOf ?? repo.discovered.root
     try {
-      const entry = await inspectSessionWorktree(view.path, root => sameFolder(root, main))
+      const entry = await inspectRegisteredWorktree(view.path, repo.discovered.root)
       if (!entry || entry.issue || entry.branch !== view.branch) return unknown('Its linked checkout identity changed.')
-      const scan = await scanRepoConfig(runtime.runner, entry.root, signal, this.options.trustStore)
-      if (scan.items.length > 0 && !(await this.options.trustStore.isTrusted(entry.root, scan.hash))) {
+      const trust = this.options.trustStore
+      const selectedRoot = repo.discovered.root
+      const scan = await scanRepoConfig(runtime.runner, entry.root, signal, {
+        areIncludesApproved: async (path, ownHash) => await trust.areIncludesApproved(path, ownHash)
+          || (repo.scan?.ownHash === ownHash && await trust.areIncludesApproved(selectedRoot, ownHash)),
+      })
+      // Trust can be shared only for the same effective config of the same registered repository.
+      if (scan.items.length > 0 && !(await trust.isTrusted(entry.root, scan.hash))
+        && !(repo.scan?.hash === scan.hash && await trust.isTrusted(selectedRoot, scan.hash))) {
         return unknown('Its Git settings need review.')
       }
       const stamps = await Promise.all([entry.root, entry.gitDir, join(entry.root, '.git')].map(path => lstat(path, { bigint: true })))
@@ -1345,12 +1363,14 @@ export class GitService {
         this.outcome({ ok: false, reason, message: text, status: repo.statusView })
       interface CheckedWorktree { view: GitWorktreeView; identity: string; proof: WorktreeMergeProof | null }
       const changed = (): never => { throw new WriteRefused(refused('failed', 'The worktree changed after it was checked. Refresh and try again.')) }
-      const checkLocal = async (previous?: CheckedWorktree): Promise<CheckedWorktree> => {
-        const [view] = await this.readWorktreeViews(runtime, root, signal, path)
+      const checkLocal = async (previous?: CheckedWorktree, protectIgnored = false): Promise<CheckedWorktree> => {
+        const matches = await this.readWorktreeViews(runtime, root, signal, path)
+        const [view] = matches
         if (!view) throw new WriteRefused(refused('failed', 'That worktree is no longer listed. Refresh and try again.'))
+        if (matches.length !== 1) changed()
         if (expected && (view.head !== expected.headOid || view.branch !== expected.branch)) changed()
         if (previous && (view.head !== previous.view.head || view.branch !== previous.view.branch || view.merged !== previous.view.merged)) changed()
-        const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, view.merged !== true, signal)
+        const local = await this.worktreeLocalCheck(profileId, runtime, repo, view, protectIgnored, signal)
         if ('reason' in local) throw new WriteRefused(refused(local.code, local.reason))
         if (previous && local.identity !== previous.identity) changed()
         return { view, identity: local.identity, proof: null }
@@ -1374,7 +1394,7 @@ export class GitService {
           || (currentOrigin.symbolicBase !== null && currentOrigin.symbolicBase !== proof.trackingRef)
           || currentOrigin.tracking.get(proof.trackingRef) !== proof.baseOid) changed()
         // The forge check can take seconds. Check the checkout, use, and files again after it completes.
-        return { ...await checkLocal(checked), proof }
+        return { ...await checkLocal(checked, true), proof }
       }
       let checked: CheckedWorktree
       try { checked = await checkProof(await checkLocal()) } catch (error) { if (error instanceof WriteRefused) return error.result; throw error }

@@ -213,7 +213,8 @@ export interface GitWorktreePull {
 export type GitWorktreeEligibility =
   | { kind: 'ancestry'; reason: string }
   | { kind: 'github'; reason: string; pull: GitWorktreePull }
-  | { kind: 'blocked' | 'unverified'; reason: string }
+  | { kind: 'blocked'; reason: string; pull?: GitWorktreePull }
+  | { kind: 'unverified'; reason: string; canCheckGithub?: true }
 
 export interface GitWorktreeView {
   path: string

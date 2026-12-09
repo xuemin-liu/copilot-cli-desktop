@@ -522,13 +522,14 @@ test('worktree rows show GitHub merge evidence and refuse unverified removal', (
       pull: { number: 21, url: 'https://github.com/fixture/worktrees/pull/21', baseBranch: 'main', mergeOid: 'c'.repeat(40) } },
   }
   const unknown: GitWorktreeView = { ...checkout, path: 'D:\\one.worktrees\\other', branch: 'other',
-    eligibility: { kind: 'unverified', reason: 'Could not verify the current default branch. Fetch origin, then check again.' } }
+    eligibility: { kind: 'unverified', reason: 'Could not verify the current default branch. Fetch origin, then check again.', canCheckGithub: true } }
   assert.equal(removeBlocker(checkout, []), null)
   assert.match(removeBlocker(unknown, []) ?? '', /Fetch origin/)
-  const html = renderToStaticMarkup(<GitWorktreeList worktrees={[checkout, unknown]} error={null} sessions={[]} onRemove={() => undefined} />)
+  const html = renderToStaticMarkup(<GitWorktreeList worktrees={[checkout, unknown]} error={null} sessions={[]} onRemove={() => undefined} onCheckGithub={() => undefined} />)
   assert.match(html, /verified by a merged PR/)
   assert.match(html, /PR #21 into main/)
   assert.match(html, /disabled="" aria-label="Remove worktree other"/)
+  assert.match(html, /Check GitHub/)
 })
 
 const resolveBar = (overrides: Partial<GitResolveBarProps> = {}): string => renderToStaticMarkup(

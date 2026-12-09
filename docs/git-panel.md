@@ -299,9 +299,10 @@ folder. Then:
 - For a named checkout whose original commit is outside the default branch's ancestry, the panel can verify a
   merged PR on its GitHub origin. The PR must match the checkout's exact tip and branch, belong to the same
   GitHub repository, and have landed in the verified default branch. The row links the PR and its target branch.
+  Use **Check GitHub** to prioritize a row the automatic lookup could not verify.
   This path requires GitHub CLI access and a current origin tracking ref. Fetch origin and check again if the
   tracking ref is stale. Missing or conflicting evidence, an explicit revert of the merge, and untracked or
-  ignored files block this path. Move or remove the local files before checking again.
+  ignored files block this path. For a verified PR, move any local files you want to keep before checking again.
 - The main worktree, the worktree shown in the panel, locked or prunable worktrees, and worktrees in use are
   blocked. An unknown session folder can also block removal. The confirmation is explicit in both cases.
   The panel rechecks the checkout and its files after confirmation, and Git removal is never forced.

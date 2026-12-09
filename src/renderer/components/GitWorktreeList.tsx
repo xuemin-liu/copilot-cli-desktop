@@ -18,6 +18,7 @@ export interface GitWorktreeListProps {
   /** A write is running: nothing can be removed. */
   locked?: boolean
   onRemove?(worktree: GitWorktreeView): void
+  onCheckGithub?(path: string): void
 }
 
 const samePath = (left: string, right: string): boolean => left.replace(/[\\/]+$/, '').toLowerCase() === right.replace(/[\\/]+$/, '').toLowerCase()
@@ -66,7 +67,7 @@ export function removeBlocker(worktree: GitWorktreeView, sessions: readonly Work
 }
 
 /** The repository's worktrees: where each is, what it has checked out, which session uses it, and Remove for a merged, unused one. */
-export function GitWorktreeList({ worktrees, error, feedback, sessions, locked = false, onRemove }: GitWorktreeListProps): JSX.Element {
+export function GitWorktreeList({ worktrees, error, feedback, sessions, locked = false, onRemove, onCheckGithub }: GitWorktreeListProps): JSX.Element {
   return (
     <section className="git-worktrees" aria-label="Worktrees">
       <h3 className="git-section-title">Worktrees</h3>
@@ -86,7 +87,9 @@ export function GitWorktreeList({ worktrees, error, feedback, sessions, locked =
               {worktreeFlags(worktree, sessions).length > 0 && <span className="git-worktree-flags">{worktreeFlags(worktree, sessions).map(formatReviewText).join(' · ')}</span>}
               {!worktree.main && worktree.eligibility && <span className="git-worktree-eligibility">
                 {formatReviewText(worktree.eligibility.reason)}
-                {worktree.eligibility.kind === 'github' && <WorktreePullLink pull={worktree.eligibility.pull} />}
+                {'pull' in worktree.eligibility && worktree.eligibility.pull && <WorktreePullLink pull={worktree.eligibility.pull} />}
+                {worktree.eligibility.kind === 'unverified' && worktree.eligibility.canCheckGithub && onCheckGithub
+                  && <button type="button" className="git-worktree-pr" disabled={locked} onClick={() => onCheckGithub(worktree.path)}>Check GitHub</button>}
               </span>}
               {onRemove && !worktree.main && (() => {
                 const blocker = removeBlocker(worktree, sessions)

@@ -2944,6 +2944,7 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   const h = await harness(t, (f, project) => {
     f.plain(project, 'init', '-q')
     writeFileSync(join(project, 'a.txt'), 'one\n')
+    writeFileSync(join(project, '.gitignore'), '.env\n')
     f.plain(project, 'add', '.')
     f.plain(project, 'commit', '-q', '-m', 'init')
   }, { liveSessionFolders: () => liveFn(), confirm: async (_profile, request) => { asked.push(request); return answer } })
@@ -2955,6 +2956,7 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   writeFileSync(join(wip, 'w.txt'), 'work\n')
   h.fixture.plain(wip, 'add', '.')
   h.fixture.plain(wip, 'commit', '-q', '-m', 'unmerged work')
+  writeFileSync(join(wip, '.env'), 'do not delete')
   const locked = add('desktop-locked-cccccc')
   h.fixture.plain(h.project, 'worktree', 'lock', locked)
   const dirty = add('desktop-dirty-dddddd')
@@ -2964,6 +2966,7 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   const list = await h.service.getWorktrees(SUBSCRIBER, PROFILE, main.id)
   // Git lists the main worktree first, then the linked ones by path.
   assert.deepEqual(list.map(entry => [entry.branch, entry.merged, entry.locked !== null]), [['main', null, false], ['desktop-dirty-dddddd', true, false], ['desktop-done-aaaaaa', true, false], ['desktop-locked-cccccc', true, true], ['desktop-wip-bbbbbb', false, false]])
+  assert.match(list.find(entry => entry.branch === 'desktop-wip-bbbbbb')?.eligibility?.reason ?? '', /not merged/)
   const remove = (path: string) => h.service.removeWorktree(SUBSCRIBER, PROFILE, main.id, path)
   // Refusals, each leaving the folder in place and asking nothing.
   for (const [path, pattern] of [[realpathSync.native(h.project), /main worktree/], [wip, /not merged/], [locked, /locked/], [join(trees, 'never-existed'), /no longer listed/]] as const) {
@@ -3038,6 +3041,32 @@ shardedTest('a merged, unused worktree is removed after confirmation; everything
   assert.ok(!existsSync(done))
   assert.deepEqual((await h.service.getWorktrees(SUBSCRIBER, PROFILE, main.id)).map(entry => entry.branch), ['main', 'desktop-dirty-dddddd', 'desktop-locked-cccccc', 'desktop-wip-bbbbbb'])
   assert.ok((await h.service.getBranches(SUBSCRIBER, PROFILE, main.id)).some(branch => branch.name === 'desktop-done-aaaaaa'), 'the branch is kept')
+})
+
+shardedTest('ancestry removal recognizes a separate common Git directory from another linked checkout', { skip }, async t => {
+  let selected = '', current = '', target = ''
+  const h = await harness(t, (f, root) => {
+    selected = root
+    current = join(realpathSync.native(f.root), 'current')
+    target = join(realpathSync.native(f.root), 'target')
+    f.plain(root, 'init', '-q', '--separate-git-dir', join(f.root, 'git-storage'))
+    writeFileSync(join(root, 'tracked.txt'), 'tracked\n')
+    f.plain(root, 'add', '.')
+    f.plain(root, 'commit', '-qm', 'initial')
+    f.plain(root, 'config', 'core.sshCommand', 'ssh -o BatchMode=yes')
+    f.plain(root, 'worktree', 'add', '--detach', '-q', current)
+    f.plain(root, 'worktree', 'add', '--detach', '-q', target)
+  }, { resolveProject: () => selected, confirm: async () => true })
+  selected = current
+  const repo = repoAt(await h.service.subscribe(SUBSCRIBER, PROFILE), '.')!
+  assert.equal(repo.state, 'needs-review')
+  await h.service.trust(SUBSCRIBER, PROFILE, repo.id, repo.configHash!)
+  const view = (await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id)).find(worktree => worktree.path === target)!
+  assert.equal(view.eligibility?.kind, 'ancestry', view.eligibility?.reason ?? '')
+  const removed = await h.service.removeWorktree(SUBSCRIBER, PROFILE, repo.id, target, { branch: null, headOid: view.head })
+  assert.equal(removed.ok, true, removed.message)
+  assert.ok(existsSync(current))
+  assert.ok(!existsSync(target))
 })
 
 shardedTest('squash worktree removal requires exact GitHub proof and a still-clean, unused checkout', { skip }, async t => {
@@ -3131,6 +3160,12 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
   assert.equal(requested, 6, 'two simultaneous previews coalesce into one repo, tip and PR lookup')
   await preview()
   assert.equal(requested, 6, 'an ordinary refresh reuses the preview proof')
+  const earlierRows = Array.from({ length: 12 }, (_, index) => join(realpathSync.native(h.fixture.root), `first-${index}`))
+  for (const [index, row] of earlierRows.entries()) h.fixture.plain(h.project, 'worktree', 'add', '-qb', `other-${index}`, row, tip)
+  assert.equal((await preview()).eligibility?.kind, 'unverified', 'the worktree beyond the automatic lookup limit is not guessed')
+  const prioritized = await h.service.getWorktrees(SUBSCRIBER, PROFILE, repo.id, folder)
+  assert.equal(prioritized.find(item => item.branch === branch)?.eligibility?.kind, 'github', 'Check GitHub gives the requested row priority')
+  for (const row of earlierRows) h.fixture.plain(h.project, 'worktree', 'remove', row)
 
   const blocked = async (pattern: RegExp) => {
     const result = await remove()
@@ -3165,22 +3200,25 @@ shardedTest('squash worktree removal requires exact GitHub proof and a still-cle
   live = [join(folder, 'nested')]
   await blocked(/running in this worktree/)
   live = []
-  for (const path of ['.env', 'untracked.txt', 'tracked.txt']) {
+  for (const path of ['untracked.txt', 'tracked.txt']) {
     writeFileSync(join(folder, path), 'local changes\n')
     await blocked(/ignored files|uncommitted changes/)
     if (path === 'tracked.txt') h.fixture.plain(folder, 'restore', '--', path)
     else rmSync(join(folder, path))
   }
-  h.fixture.plain(folder, 'update-index', '--assume-unchanged', 'tracked.txt')
-  writeFileSync(join(folder, 'tracked.txt'), 'hidden local edit\n')
-  await blocked(/unchecked paths/)
-  h.fixture.plain(folder, 'update-index', '--no-assume-unchanged', 'tracked.txt')
-  h.fixture.plain(folder, 'restore', '--', 'tracked.txt')
   h.fixture.plain(h.project, 'config', 'extensions.worktreeConfig', 'true')
   h.fixture.plain(folder, 'config', '--worktree', 'core.fsmonitor', 'must-not-run')
   await blocked(/Git settings need review/)
   h.fixture.plain(folder, 'config', '--worktree', '--unset', 'core.fsmonitor')
   assert.equal(requested, beforeLocalRefusals, 'local blockers do not query GitHub')
+  h.fixture.plain(folder, 'update-index', '--assume-unchanged', 'tracked.txt')
+  writeFileSync(join(folder, 'tracked.txt'), 'hidden local edit\n')
+  await blocked(/unchecked paths/)
+  h.fixture.plain(folder, 'update-index', '--no-assume-unchanged', 'tracked.txt')
+  h.fixture.plain(folder, 'restore', '--', 'tracked.txt')
+  writeFileSync(join(folder, '.env'), 'local ignored contents')
+  await blocked(/ignored files/)
+  rmSync(join(folder, '.env'))
   writeFileSync(join(folder, 'later.txt'), 'new work\n')
   h.fixture.plain(folder, 'add', 'later.txt')
   h.fixture.plain(folder, 'commit', '-qm', 'later local commit')
