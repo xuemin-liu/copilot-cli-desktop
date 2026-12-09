@@ -913,16 +913,19 @@ export class ProjectToolService {
    * Show a file in the panel: its open tab when it has one, otherwise a new workspace tab. `file.root` comes from the main
    * process, never from a renderer. A new location moves an open tab to that line.
    */
-  openFile(profileId: string, file: ToolFile, options: { dock?: boolean; alternate?: ToolFile | undefined } = {}): ToolsState & { windowed?: boolean } {
+  openFile(profileId: string, file: ToolFile, options: { dock?: boolean; equivalent?: readonly ToolFile[] } = {}): ToolsState & { windowed?: boolean } {
     if (this.stopping) throw new Error('App is closing')
     const project = this.project(profileId)
     const path = normalizeRelativePath(file.path)
     if (!path || !isAbsolute(file.root)) throw new Error('Invalid file path')
     const key = fileTabKey(file.root, path)
     const find = (key: string): ToolTab | undefined => project.tabs.find(entry => entry.kind === 'file' && entry.file && fileTabKey(entry.file.root, entry.file.path) === key)
-    // A nested worktree can have a previously saved tab keyed under the outer workspace.
-    const alternate = options.alternate
-    let tab = find(key) ?? (alternate && find(fileTabKey(alternate.root, alternate.path)))
+    // A verified containing root can name the same file. Keep the existing viewer's root for its relative assets.
+    let tab = find(key)
+    for (const equivalent of options.equivalent ?? []) {
+      if (tab) break
+      tab = find(fileTabKey(equivalent.root, equivalent.path))
+    }
     if (!tab) {
       if (project.tabs.filter(entry => entry.kind === 'file').length >= FILE_TAB_LIMIT) throw new Error(`${FILE_TAB_LIMIT} files are already open in this workspace. Close a file tab first.`)
       tab = { id: randomUUID(), kind: 'file', title: basename(path), file: { root: file.root, path } }

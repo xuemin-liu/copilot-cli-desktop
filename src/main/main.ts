@@ -13089,24 +13089,27 @@ ipcMain.handle('desktop:workspace-folder-list', async (event, profileId: unknown
   }
 })
 
-/** A nested linked worktree gives the same file its own File tab identity across all opening paths. */
-async function filePanelLocation(root: string, file: ToolFile, realWorkspace?: string): Promise<{ file: ToolFile; alternate?: ToolFile }> {
+/** A workspace and its containing linked worktrees can all provide a valid root for one file. */
+async function equivalentFileLocations(root: string, file: ToolFile, realWorkspace?: string): Promise<ToolFile[]> {
+  if (!isWorkspaceFolderRoot(root)) return []
   const realRoot = realWorkspace ?? await realpath(root).catch(() => null)
-  if (!realRoot) return { file }
+  if (!isWorkspaceFolderRoot(realRoot)) return []
   const realFileRoot = hostPath.resolve(root) === file.root ? realRoot : await realpath(file.root).catch(() => null)
-  if (!realFileRoot) return { file }
+  if (!realFileRoot) return []
   const absolute = hostPath.join(realFileRoot, file.path)
   const outer = locateInRoots([realRoot], absolute)
-  if (!outer?.path || (realFileRoot !== realRoot && !await isInsideFolder(absolute, realRoot))) return { file }
+  if (!outer?.path || (realFileRoot !== realRoot && !await isInsideFolder(absolute, realRoot))) return []
+  const equivalent: ToolFile[] = []
   for (let folder = hostPath.dirname(absolute); folder !== realRoot && isPathWithinRoot(realRoot, folder); folder = hostPath.dirname(folder)) {
     const marker = await lstat(hostPath.join(folder, '.git')).catch(() => null)
     if (!marker?.isFile()) continue
     const worktree = await resolveProjectWorktree(root, folder).catch(() => null)
     if (!worktree) continue
     const located = locateInRoots([worktree.root], absolute)
-    if (located?.path) return { file: located, alternate: { root: hostPath.resolve(root), path: outer.path } }
+    if (located?.path) equivalent.push(located)
   }
-  return { file }
+  if (equivalent.length) equivalent.push({ root: hostPath.resolve(root), path: outer.path })
+  return equivalent
 }
 
 ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown, tabId: unknown, relative: unknown): Promise<WorkspaceFolderOpenResult> => {
@@ -13114,9 +13117,10 @@ ipcMain.handle('desktop:workspace-folder-open', async (event, profileId: unknown
   const file = await workspaceFolderEntry(context.root, relative, 'file')
   if (!workspaceFolderContextCurrent(event, context)) return { ok: false, reason: 'canceled' }
   if (!file.ok) return file
-  const located = await filePanelLocation(context.root, { root: hostPath.resolve(context.root), path: file.canonical }, file.realRoot)
+  const location = { root: hostPath.resolve(context.root), path: file.canonical }
+  const equivalent = await equivalentFileLocations(context.root, location, file.realRoot)
   if (!workspaceFolderContextCurrent(event, context)) return { ok: false, reason: 'canceled' }
-  const opened = showFileInPanel(context.profileId, located.file, { dock: true, alternate: located.alternate })
+  const opened = showFileInPanel(context.profileId, location, { dock: true, equivalent })
   return opened.ok ? { ok: true } : opened
 })
 
@@ -13178,10 +13182,10 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   const info = await Promise.race([stat(resolved.absolute).catch(() => null), new Promise<null>(done => { setTimeout(() => done(null), 3_000).unref() })])
   if (!info) return { ok: false, reason: 'missing' }
   const where = location as { line?: unknown; column?: unknown; reveal?: unknown } | null | undefined
-  const destination = info.isFile() && where?.reveal !== true
-    ? await filePanelLocation(profile.path, { root: located.root, path: resolved.canonical }) : null
+  const file = { root: located.root, path: resolved.canonical }
+  const equivalent = info.isFile() && where?.reveal !== true ? await equivalentFileLocations(profile.path, file) : []
   const fromToolWindow = from.tabId === undefined ? toolWindows.forSender(event.sender) : undefined
-  if (!destination || (!fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
+  if (!info.isFile() || where?.reveal === true || (!fromToolWindow && (event.sender !== mainWindow?.webContents || profile.id !== desktopConfig.activeProfileId))) {
     shell.showItemInFolder(resolved.absolute)
     return { ok: true, revealed: true }
   }
@@ -13192,7 +13196,7 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
     await activateToolProject(profile.id, projectTools().detachedTab(fromToolWindow.profileId, fromToolWindow.tabId)?.ownerId)
   }
   // The tab is kept under the file system's own spelling of the path, so another spelling finds the same tab.
-  const opened = showFileInPanel(profile.id, { ...destination.file, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) }, { alternate: destination.alternate })
+  const opened = showFileInPanel(profile.id, { ...file, ...(line === undefined ? {} : { line, ...(column === undefined ? {} : { column }) }) }, { equivalent })
   if (!opened.ok) return opened
   if (fromToolWindow && !opened.windowed && mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore()

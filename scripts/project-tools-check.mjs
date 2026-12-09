@@ -66,11 +66,14 @@ if (!process.versions.electron) {
     assert.equal(tools.workspaceFolderOwner('p1', sharedFolderId), sessions.get('s1').browserProfileId, 'a folder request reconciles its selected shared pane before App refreshes tools state')
     currentSession = null
     await action({ type: 'close', id: sharedFolderId })
-    const outerLocation = { root: out, path: 'worktree/src/app.ts' }
+    const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
     tools.openFile('p1', outerLocation)
     const savedFileId = state().activeId
-    tools.openFile('p1', { root: join(out, 'worktree'), path: 'src/app.ts' }, { alternate: outerLocation })
-    assert.equal(state().activeId, savedFileId, 'a nested worktree file reuses a tab previously keyed under the outer root')
+    tools.openFile('p1', { root: join(out, 'worktree', 'trees', 'inner'), path: 'src/app.ts' }, {
+      equivalent: [{ root: out, path: 'worktree/trees/inner/src/app.ts' }, outerLocation],
+    })
+    assert.equal(state().activeId, savedFileId, 'a nested worktree file reuses a tab keyed under a containing worktree')
+    assert.deepEqual(state().tabs.find(tab => tab.id === savedFileId).file, outerLocation, 'reuse keeps the original viewer root and relative path')
     assert.equal(state().tabs.filter(tab => tab.kind === 'file').length, 1)
     await action({ type: 'close', id: savedFileId })
     // Change ownership modes in the same Chromium session without importing private settings or losing cookies.
