@@ -13369,7 +13369,7 @@ function workspaceFolderContextCurrent(event: IpcMainInvokeEvent, context: Retur
   try {
     const current = workspaceFolderContext(event, context.profileId, context.tabId)
     return current.root === context.root && current.owner === context.owner
-      && (!checkSelection || current.selectionRevision === context.selectionRevision)
+      && (!checkSelection || (current.selectionRevision === context.selectionRevision && current.openRevision === context.openRevision))
   } catch { return false }
 }
 

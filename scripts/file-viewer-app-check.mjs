@@ -79,7 +79,8 @@ if (!process.versions.electron) {
       await writeFile(join(worktree, 'src', 'app.ts'), '// worktree version\nexport const where = "worktree"\n')
       const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import(built('desktop-config.js'))
       const profile = createWorkspaceProfile(workspace)
-      await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id,
+      const alternateProfile = { ...createWorkspaceProfile(outside), manualSessionStart: true }
+      await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, alternateProfile], activeProfileId: profile.id,
         closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     }
     await import(built('main.js'))
@@ -112,6 +113,8 @@ if (!process.versions.electron) {
     const tools = async () => (await ui('window.copilotDesktop.toolsState()')).projects.find(project => project.profileId === profileId)
     const fileTabs = async () => (await tools()).tabs.filter(tab => tab.kind === 'file')
     const action = value => ui(`window.copilotDesktop.toolsAction(${JSON.stringify(profileId)}, ${JSON.stringify(value)})`)
+    const activateSession = id => ui(`window.copilotDesktop.activateTab(${JSON.stringify(id)})`)
+    const activateWorkspace = id => ui(`window.copilotDesktop.activateProfile(${JSON.stringify(id)})`)
     const folderPanel = '.workspace-folder-panel:not([hidden])'
     const folderPath = folderPanel + ' .workspace-folder-path'
     const backToFolder = `[...document.querySelectorAll(${JSON.stringify(panel + ' .file-panel-actions button')})].find(button => button.textContent === 'Back to folder')`
@@ -140,6 +143,35 @@ if (!process.versions.electron) {
       return folderTab
     }
     const locationEndsWith = suffix => `document.querySelector(${JSON.stringify(folderPath)})?.title.endsWith(${JSON.stringify(suffix)})`
+    const verifyDelayedOpenCanceled = async (folder, changeSelection, label) => {
+      await until(folderItem('app.ts'), 'src is ready for another open')
+      const originalRealpath = fileSystem.realpath
+      let beginOpen, resumeOpen
+      const openStarted = new Promise(done => { beginOpen = done })
+      const pauseOpen = new Promise(done => { resumeOpen = done })
+      fileSystem.realpath = async (path, ...args) => {
+        if (path === workspace) {
+          fileSystem.realpath = originalRealpath
+          syncBuiltinESMExports()
+          beginOpen()
+          await pauseOpen
+        }
+        return originalRealpath(path, ...args)
+      }
+      syncBuiltinESMExports()
+      const staleOpen = ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(profileId)}, ${JSON.stringify(folder.id)}, 'src/app.ts')`)
+      try {
+        await Promise.race([openStarted, staleOpen.then(result => { throw new Error(`Folder open completed before the fixture paused it: ${JSON.stringify(result)}`) })])
+        await changeSelection()
+      } finally {
+        fileSystem.realpath = originalRealpath
+        syncBuiltinESMExports()
+        resumeOpen()
+      }
+      assert.deepEqual(await staleOpen, { ok: false, reason: 'canceled' }, label)
+      assert.equal((await tools()).activeId, folder.id)
+      await until(locationEndsWith(' / src'), 'the newer folder selection is shown')
+    }
     await until('document.querySelector(".session-pane")', 'initial session tab')
 
     if (pass === '2') {
@@ -227,34 +259,20 @@ if (!process.versions.electron) {
     assert.deepEqual((await fileTabs()).map(tab => tab.id), [firstFileId])
     await click('Back to folder')
     await until(locationEndsWith(' / src'), 'returns again to src')
-    await until(folderItem('app.ts'), 'src is ready for another open')
-    const originalRealpath = fileSystem.realpath
-    let beginOpen, resumeOpen
-    const openStarted = new Promise(done => { beginOpen = done })
-    const pauseOpen = new Promise(done => { resumeOpen = done })
-    fileSystem.realpath = async (path, ...args) => {
-      if (path === workspace) {
-        fileSystem.realpath = originalRealpath
-        syncBuiltinESMExports()
-        beginOpen()
-        await pauseOpen
-      }
-      return originalRealpath(path, ...args)
-    }
-    syncBuiltinESMExports()
-    const staleOpen = ui(`window.copilotDesktop.openWorkspaceFolderFile(${JSON.stringify(profileId)}, ${JSON.stringify(firstFolder.id)}, 'src/app.ts')`)
-    try {
-      await Promise.race([openStarted, staleOpen.then(result => { throw new Error(`Folder open completed before the fixture paused it: ${JSON.stringify(result)}`) })])
+    await verifyDelayedOpenCanceled(firstFolder, async () => {
       await action({ type: 'select', id: firstFileId })
       await action({ type: 'select', id: firstFolder.id })
-    } finally {
-      fileSystem.realpath = originalRealpath
-      syncBuiltinESMExports()
-      resumeOpen()
-    }
-    assert.deepEqual(await staleOpen, { ok: false, reason: 'canceled' }, 'an open from an earlier folder selection cannot take over')
-    assert.equal((await tools()).activeId, firstFolder.id)
-    await until(locationEndsWith(' / src'), 'the newer folder selection is shown')
+    }, 'an open from an earlier folder selection cannot take over')
+    await verifyDelayedOpenCanceled(firstFolder, async () => {
+      await action({ type: 'visible', visible: false })
+      await until(`!document.querySelector(${JSON.stringify(folderPanel)})`, 'the dock is hidden')
+      await action({ type: 'visible', visible: true })
+    }, 'hiding and showing the dock cancels an earlier file open')
+    const alternateProfileId = (await ui('window.copilotDesktop.getState()')).profiles.find(profile => profile.path === outside).id
+    await verifyDelayedOpenCanceled(firstFolder, async () => {
+      assert.equal((await activateWorkspace(alternateProfileId)).activeProfileId, alternateProfileId)
+      assert.equal((await activateWorkspace(profileId)).activeProfileId, profileId)
+    }, 'leaving and returning to the workspace cancels an earlier file open')
     await goUp()
     await chooseFolderItem('folder with spaces')
     await chooseFolderItem('notes.txt')
@@ -905,15 +923,19 @@ if (!process.versions.electron) {
     assert.equal((await tools()).activeId, mainFile.id, 'the folder opens the configured workspace file during a linked session')
     assert.equal((await fileTabs()).find(tab => tab.id === mainFile.id).detached, undefined, 'the existing viewer returned to the dock')
     assert.equal((await fileTabs()).find(tab => tab.id === mainFile.id).originFolderId, folder.id)
-    await ui(`window.copilotDesktop.activateTab(${JSON.stringify(session)})`)
+    await activateSession(session)
     await action({ type: 'select', id: mainFile.id })
     await until(`!document.querySelector('[data-tab-id="${folder.id}"]') && document.querySelector('[data-tab-id="${mainFile.id}"]')?.ariaSelected === 'true'`, 'only the shared folder is available to the other session')
     assert.equal(await ui(`Boolean(${backToFolder})`), false, 'a different owner cannot return to a private folder')
-    await ui(`window.copilotDesktop.activateTab(${JSON.stringify(linkedSession)})`)
+    await activateSession(linkedSession)
     await until(backToFolder, 'the original linked session can return to its folder')
     await click('Back to folder')
     await until(locationEndsWith(' / src'), 'the linked session folder still shows src')
     assert.equal((await tools()).activeId, folder.id, 'Back selects the exact source even with another folder in the strip')
+    await verifyDelayedOpenCanceled(folder, async () => {
+      assert.equal((await activateSession(session)).activeTabId, session)
+      assert.equal((await activateSession(linkedSession)).activeTabId, linkedSession)
+    }, 'leaving and returning to the owning session cancels an earlier file open')
     await goUp()
     await chooseFolderItem('worktrees')
     await chooseFolderItem('linked-worktree')

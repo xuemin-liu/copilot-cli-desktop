@@ -116,6 +116,9 @@ export class ProjectToolService {
   private stopping = false
   private shownProject: string | null = null
   private shownSessionLive = false
+  /** A file lookup must stay canceled even if the user returns to the same visible folder. */
+  private folderForeground: { profileId: string | null; sessionId: string | null } | undefined
+  private folderOpenRevision = 0
   private readonly initializedPartitions = new Set<string>()
   readonly profileRecoveryRequired: boolean = false
   constructor(private readonly options: Options) {
@@ -414,6 +417,7 @@ export class ProjectToolService {
     return changed
   }
   refreshConnections(): void {
+    this.refreshFolderForeground()
     // A workspace page belongs to whichever session is in front: a recording loses it as soon as that changes. One left
     // with no page ends and waits for its owner's review, instead of holding the project's browser for a session not in front.
     for (const [profileId, group] of this.groups) {
@@ -614,6 +618,7 @@ export class ProjectToolService {
   showProject(profileId: string | null, initialWidth?: number): void {
     if (this.shownProject !== profileId) for (const project of this.projects.values()) project.broadcast = false
     this.shownProject = profileId
+    this.refreshFolderForeground()
     for (const [id, group] of this.groups) if (id !== profileId) group.browser.setBounds(null)
     if (!profileId) return
     const project = this.project(profileId, initialWidth)
@@ -786,7 +791,9 @@ export class ProjectToolService {
       if (isTerminalKind(tab.kind)) { this.save(); await this.startTerminal(profileId, tab.id) }
     } else if (action.type === 'visible') {
       if (!action.visible) project.broadcast = false
-      project.visible = action.visible && panelTabs(project).length > 0
+      const visible = action.visible && panelTabs(project).length > 0
+      if (visible !== project.visible && this.folderForeground?.profileId === profileId) this.folderOpenRevision++
+      project.visible = visible
       const selected = project.tabs.find(tab => tab.id === project.activeId)
       if (project.visible && selected) this.ensurePage(project, selected)
       if (!project.visible) this.groups.get(profileId)?.browser.setBounds(null)
@@ -885,8 +892,17 @@ export class ProjectToolService {
     const owner = profileId ? this.renderWindow(profileId, id) : this.options.owner()
     if (owner && !owner.isDestroyed()) owner.webContents.send('desktop:file-changed', id)
   })
+  private refreshFolderForeground(): void {
+    const profileId = this.options.currentProject ? this.options.currentProject() : this.shownProject
+    const sessionId = this.options.currentSession()
+    if (this.folderForeground?.profileId !== profileId || this.folderForeground.sessionId !== sessionId) {
+      this.folderForeground = { profileId, sessionId }
+      this.folderOpenRevision++
+    }
+  }
   /** The foreground selection of a folder tab, checked again after disk requests. */
-  workspaceFolderSelection(profileId: string, id: string): { owner: string | undefined; selectionRevision: number | undefined } {
+  workspaceFolderSelection(profileId: string, id: string): { owner: string | undefined; selectionRevision: number | undefined; openRevision: number } {
+    this.refreshFolderForeground()
     const project = this.projects.get(profileId)
     if (project && !this.stopping) this.switchPanel(project)
     const owner = this.foreground(profileId)
@@ -895,7 +911,7 @@ export class ProjectToolService {
       || project.ownerId !== owner || !tab || tab.detached || !this.canAccess(tab, owner, profileId)) {
       throw new Error('This workspace folder tab is no longer selected.')
     }
-    return { owner, selectionRevision: project.selectionRevision }
+    return { owner, selectionRevision: project.selectionRevision, openRevision: this.folderOpenRevision }
   }
   /** The file behind a File tab, for the read, watch and reveal requests of its panel. */
   fileTab(profileId: string, id: string): ToolFile {
