@@ -303,7 +303,10 @@ Replay, screenshots of each step and script generation are not part of recording
 When the user asks to reproduce recorded actions with a browser test, read the full JSON with `recording <id>`.
 Prefer a selector for the pane or input overlay that receives the click. If the selector identifies a shared
 container and the click position matters, copy `point.vx` and `point.vy` into the test's `viewportPoint.x` and
-`viewportPoint.y`. Use `frames` to identify the live frame for any recorded frame alias. Inspect the live pane
+`viewportPoint.y`. A recorded `hitSelector` identifies the surface under the pointer when it differs from the
+dispatched target. Inspect it before choosing a replay target, because a click on that surface could go to an
+element that did not receive the recorded click. Use `frames` to identify the live frame for any recorded frame alias.
+Inspect the live pane
 and find a verified point if the layout has changed or a recorded fraction is outside the supported range, such
 as a value rounded to 1. After the click, wait for the intended pane to become active or the resulting control
 to become visible or enabled before clicking that control.
@@ -536,9 +539,9 @@ for identity, visibility, enablement and native hit-testing before input.
 `click`, `doubleClick`, and `hover` accept `point: {x,y}` in the same CSS-pixel
 coordinate system as drag paths. All pointer actions support canvas and SVG.
 `inputSelector` or `inputRef` can explicitly identify a separate interaction
-overlay. Use `point` for coordinates relative to the primary target's CSS box.
-Browser zoom and display
-scaling are reflected in discovery and pointer diagnostics; fractional native
+overlay. Using one with a click, double-click, hover, or wheel requires an explicit
+coordinate. Use `point` for coordinates relative to the primary target's CSS box.
+Browser zoom and display scaling are reflected in discovery and pointer diagnostics. Fractional native
 positions can differ by about one CSS pixel. Input never bypasses a covering
 element or accepts a broad ancestor as an overlay.
 

@@ -645,7 +645,10 @@ destructive operation on your own.
 
 For a position-dependent pointer click, prefer a selector for the actual pane or its input overlay. When the selector
 identifies a shared surface, carry the recording's point.vx and point.vy into click or doubleClick as
-viewportPoint:{x:vx,y:vy}, even if the recording has a selector, role or label. Use frames to resolve a recorded
+viewportPoint:{x:vx,y:vy}, even if the recording has a selector, role or label. If hitSelector differs from the
+recorded target, inspect it as a clue to the surface under the pointer. A new click on that surface may send events
+to an element that did not receive the original click, so check the intended action before clicking it.
+Use frames to resolve a recorded
 frame alias to the live frame ID. Each fraction must be at least 0 and less than 1. If a fraction is invalid
 (for example, rounded to 1) or the live layout puts a different region there, inspect the actual surface and verify
 a point before replaying that step. Add a waitFor or assert for the intended pane's active state or the resulting
