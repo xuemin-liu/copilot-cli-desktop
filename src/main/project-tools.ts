@@ -920,7 +920,7 @@ export class ProjectToolService {
     if (!path || !isAbsolute(file.root)) throw new Error('Invalid file path')
     const key = fileTabKey(file.root, path)
     const find = (key: string): ToolTab | undefined => project.tabs.find(entry => entry.kind === 'file' && entry.file && fileTabKey(entry.file.root, entry.file.path) === key)
-    // A verified containing root can name the same file. Keep the existing viewer's root for its relative assets.
+    // A verified containing root can name the same file without requiring another tab.
     let tab = find(key)
     for (const equivalent of options.equivalent ?? []) {
       if (tab) break
@@ -930,6 +930,11 @@ export class ProjectToolService {
       if (project.tabs.filter(entry => entry.kind === 'file').length >= FILE_TAB_LIMIT) throw new Error(`${FILE_TAB_LIMIT} files are already open in this workspace. Close a file tab first.`)
       tab = { id: randomUUID(), kind: 'file', title: basename(path), file: { root: file.root, path } }
       project.tabs.push(tab)
+    }
+    if (tab.file && (tab.file.root !== file.root || tab.file.path !== path)) {
+      // The latest opener's verified root governs relative assets. Keep the tab ID and give in-flight reads a stable snapshot.
+      tab.file = { ...tab.file, root: file.root, path }
+      this.fileWatchers.unwatch(tab.id)
     }
     const shown = tab.file!
     if (file.line !== undefined) {

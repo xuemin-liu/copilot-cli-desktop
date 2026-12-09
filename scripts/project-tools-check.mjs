@@ -69,11 +69,12 @@ if (!process.versions.electron) {
     const outerLocation = { root: join(out, 'worktree'), path: 'trees/inner/src/app.ts' }
     tools.openFile('p1', outerLocation)
     const savedFileId = state().activeId
-    tools.openFile('p1', { root: join(out, 'worktree', 'trees', 'inner'), path: 'src/app.ts' }, {
+    const innerLocation = { root: join(out, 'worktree', 'trees', 'inner'), path: 'src/app.ts' }
+    tools.openFile('p1', innerLocation, {
       equivalent: [{ root: out, path: 'worktree/trees/inner/src/app.ts' }, outerLocation],
     })
     assert.equal(state().activeId, savedFileId, 'a nested worktree file reuses a tab keyed under a containing worktree')
-    assert.deepEqual(state().tabs.find(tab => tab.id === savedFileId).file, outerLocation, 'reuse keeps the original viewer root and relative path')
+    assert.deepEqual(state().tabs.find(tab => tab.id === savedFileId).file, innerLocation, 'reuse uses the latest opener’s viewer root and relative path')
     assert.equal(state().tabs.filter(tab => tab.kind === 'file').length, 1)
     await action({ type: 'close', id: savedFileId })
     // Change ownership modes in the same Chromium session without importing private settings or losing cookies.

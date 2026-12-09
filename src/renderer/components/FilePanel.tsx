@@ -85,24 +85,27 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
   const pdfBox = useRef<HTMLDivElement>(null)
   const pdfView = useRef<PdfHandle | null>(null)
   const jumped = useRef(0)
+  const fileLocation = JSON.stringify([tab.file?.root, tab.file?.path])
+  const lastReadLocation = useRef<string | null>(null)
 
   const load = useCallback(async (force: boolean): Promise<void> => {
     clearTimeout(retryRead.current)
     const current = ++request.current
     try {
-      const result = await window.copilotDesktop.fileRead(profileId, tab.id, force ? null : shown.current)
+      const result = await window.copilotDesktop.fileRead(profileId, tab.id, force || lastReadLocation.current !== fileLocation ? null : shown.current)
       // A read that finishes after a newer one started would put old content back.
       if (current !== request.current || result.status === 'unchanged') return
       if (result.status === 'busy') {
         retryRead.current = setTimeout(() => { if (current === request.current) void load(force) }, 250)
         return
       }
+      lastReadLocation.current = fileLocation
       shown.current = result.status === 'ok' ? result.revision : null
       if (result.status === 'ok' && (result.kind === 'pdf' || result.kind === 'docx' || result.kind === 'xlsx')) { pdfBytes.current = result.bytes; setPdfRead(count => count + 1); setView({ ...result, bytes: NO_BYTES }) }
       else { pdfBytes.current = null; setView(result) }
       setFailure(null)
     } catch (error) { if (current === request.current) setFailure(errorMessage(error)) }
-  }, [profileId, tab.id])
+  }, [profileId, tab.id, fileLocation])
 
   // Read when shown, and again every time the tab is shown: nothing watches the file while it is hidden.
   useEffect(() => {
@@ -262,7 +265,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     }
     for (let reader = 0; reader < MARKDOWN_PICTURE_READS; reader++) next()
     return () => { current = false }
-  }, [markdownHtml, profileId, tab.id])
+  }, [markdownHtml, profileId, tab.id, fileLocation])
 
   // Scroll once for each click. A refresh after an edit keeps the mark but leaves the view where it is.
   useEffect(() => {
@@ -404,7 +407,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     </div>}
     {binary && office && !('problem' in office) && (markdownHtml === null
       ? <div className="file-panel-status" role="status">Opening…</div>
-      : <div className={`file-markdown ${sheets ? 'file-table-view' : 'file-document'}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
+      : <div key={fileLocation} className={`file-markdown ${sheets ? 'file-table-view' : 'file-document'}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
     {pdf && pdfProblem && <div className="file-card">
       <strong>{pdf.name}</strong>
       <p>{PDF_PROBLEM[pdfProblem]}</p>
@@ -419,7 +422,7 @@ export function FilePanel({ profileId, tab, active, onClose }: Props): JSX.Eleme
     </div>}
     {text && rendered && (markdownHtml === null
       ? <div className="file-panel-status" role="status">Opening…</div>
-      : <div className={`file-markdown${text.kind === 'csv' ? ' file-table-view' : text.kind === 'notebook' ? ' file-notebook' : ''}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
+      : <div key={fileLocation} className={`file-markdown${text.kind === 'csv' ? ' file-table-view' : text.kind === 'notebook' ? ' file-notebook' : ''}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
     {emailPreview && <FileEmail email={emailPreview} viewer={viewer} openAttachment={openAttachment} />}
     {showCode && <div className={`file-code${wrap ? ' file-code-wrap' : ''}`} tabIndex={0} ref={body} role="region" aria-label={`Contents of ${tab.title}`}
       dangerouslySetInnerHTML={{ __html: codeHtml }} />}
