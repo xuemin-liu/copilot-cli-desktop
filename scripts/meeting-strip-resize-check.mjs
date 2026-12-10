@@ -181,6 +181,7 @@ if (!process.versions.electron) {
       assert.ok(opened.details.right <= opened.column.right, `details stay inside the session column (${opened.details.right} <= ${opened.column.right})`)
       assert.match(opened.details.text, /Stop meeting/)
       assert.match(opened.details.text, /Stop reviewers/)
+      assert.equal(await ui(`document.querySelector('.meeting-strip-details').contains(document.activeElement)`), true, 'opening moves the keyboard into the details')
       await shot('02-details')
       window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
@@ -237,7 +238,17 @@ if (!process.versions.electron) {
       assert.equal(narrow.height, 30)
       assert.equal(await sizeChanges(), 0, 'more meetings than fit do not resize the terminal')
       await shot('03-narrow')
-      done.push('narrow window: +N, height unchanged')
+      // +N lists the rest; choosing one replaces the list under the focused button, and the keyboard stays in the details.
+      await ui(`(chip => { chip.focus(); chip.click() })([...document.querySelectorAll('.meeting-strip-chips .meeting-strip-chip')].find(chip => chip.textContent.startsWith('+')))`)
+      await until(async () => (await strip()).details, 'the +N list open')
+      await ui(`document.querySelector('.meeting-strip-details .meeting-strip-chip').click()`)
+      await until(async () => /Stop meeting/.test((await strip()).details?.text ?? ''), 'the chosen meeting\'s details')
+      assert.equal(await ui(`document.querySelector('.meeting-strip-details').contains(document.activeElement)`), true, 'focus is not left on the page body')
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+      await until(async () => !(await strip()).details, 'Escape closes details opened from +N')
+      assert.equal(await ui(`document.activeElement?.textContent?.startsWith('+') ?? false`), true, 'focus goes back to +N')
+      done.push('narrow window: +N, height unchanged, keyboard follows the chosen item')
 
       // 8. Takeover: the tools panel fills a narrow window. Details show in flow under the strip and the browser keeps a
       // non-zero viewport; flipping back to side by side closes them. Compared with the same flip with details closed.
@@ -268,7 +279,23 @@ if (!process.versions.electron) {
       assert.equal(openFlip, closedFlip, `details add no resizes to a takeover flip (${openFlip} vs ${closedFlip})`)
       done.push('takeover: in-flow details, no extra resizes')
 
-      // 9. Clearing the history releases the strip at once: the one resize the person chose.
+      // 9. A click in the docked browser lands in its own native view, not in this page: the details still close.
+      await set({ dockOpen: false, meetings: [meeting('K7QF')], groups: [] })
+      await ui(`(chip => { chip.focus(); chip.click() })(document.querySelector('.meeting-strip-chips .meeting-strip-chip'))`)
+      await until(async () => (await strip()).details, 'details open before the browser click')
+      const { WebContentsView } = await import('electron')
+      const browserView = new WebContentsView()
+      window.contentView.addChildView(browserView)
+      browserView.setBounds({ x: 900, y: 100, width: 300, height: 300 })
+      await browserView.webContents.loadURL('data:text/html,<button>page</button>')
+      browserView.webContents.focus()
+      await until(async () => !(await strip()).details, 'focus moving to the browser view closes the details')
+      window.contentView.removeChildView(browserView)
+      browserView.webContents.close()
+      window.webContents.focus()
+      done.push('a click in the docked browser closes the details')
+
+      // 10. Clearing the history releases the strip at once: the one resize the person chose.
       await set({ meetings: [meeting('ZZZZ', { stage: 'closed', outcome: 'agreed' })], groups: [] })
       await sizeChanges()
       await ui(`document.querySelector('.meeting-strip-history').click()`)

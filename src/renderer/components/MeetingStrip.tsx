@@ -545,7 +545,8 @@ export function MeetingStrip({
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       const focused = document.activeElement
-      if (!focused || !(detailsRef.current?.contains(focused) || stripRef.current?.contains(focused))) return
+      const lost = !focused || focused === document.body
+      if (!lost && !(detailsRef.current?.contains(focused) || stripRef.current?.contains(focused))) return
       event.preventDefault()
       const anchor = anchorOf(openKey)
       setOpenKey(null)
@@ -556,13 +557,27 @@ export function MeetingStrip({
       if (target && (detailsRef.current?.contains(target) || stripRef.current?.contains(target))) return
       setOpenKey(null)
     }
+    // A click in the docked browser lands in its own view and never reaches this document; the window losing focus
+    // to it (or to another app) is what tells of it.
+    const onBlur = (): void => setOpenKey(null)
     document.addEventListener('keydown', onKey)
     document.addEventListener('pointerdown', onPointer, true)
+    window.addEventListener('blur', onBlur)
     return () => {
       document.removeEventListener('keydown', onKey)
       document.removeEventListener('pointerdown', onPointer, true)
+      window.removeEventListener('blur', onBlur)
     }
   }, [openKey])
+
+  // Opening the details, or choosing an item from +N (which replaces the list under the focused button), moves the
+  // keyboard into them: they are portaled to the end of the page, so Tab from the chip would never reach them.
+  const shown = openKey !== null && (dock.takeover || placement !== null)
+  useEffect(() => {
+    if (!shown) return
+    const panel = detailsRef.current
+    if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true })
+  }, [shown, openKey])
 
   if (!mounted) return null
 
@@ -654,9 +669,9 @@ export function MeetingStrip({
   const overflowAttention = attentionCount(overflow)
   const toggle = (key: string): void => setOpenKey((current) => current === key ? null : key)
   const panel = details && (dock.takeover
-    ? <div ref={detailsRef} className="meeting-strip-details meeting-strip-details-inflow" role="dialog" aria-label="Meeting details">{details}</div>
+    ? <div ref={detailsRef} className="meeting-strip-details meeting-strip-details-inflow" role="dialog" aria-label="Meeting details" tabIndex={-1}>{details}</div>
     : placement && createPortal(
-      <div ref={detailsRef} className="meeting-strip-details" role="dialog" aria-label="Meeting details" style={placement}>{details}</div>,
+      <div ref={detailsRef} className="meeting-strip-details" role="dialog" aria-label="Meeting details" tabIndex={-1} style={placement}>{details}</div>,
       document.body,
     ))
 

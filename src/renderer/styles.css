@@ -2074,6 +2074,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .meeting-strip-empty { color: #6f7b8c; white-space: nowrap; }
 .meeting-strip-measure { position: absolute; top: 0; left: 0; display: flex; gap: 6px; visibility: hidden; pointer-events: none; white-space: nowrap; }
 .meeting-strip-details { z-index: 60; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; overflow: auto; border: 1px solid #2b4560; border-radius: 8px; background: #0f1722; color: #dbe7f3; font-size: 12px; box-shadow: 0 10px 28px rgba(0, 0, 0, .45); }
+.meeting-strip-details:focus:not(:focus-visible) { outline: none; }
 .meeting-strip-details-inflow { flex: none; max-height: 40vh; margin: 4px 8px; }
 .meeting-strip-section { display: flex; flex-direction: column; gap: 6px; }
 /* The bar rules size these along a row; stacked in a section they keep their own height. */
