@@ -688,14 +688,17 @@ export function MeetingStrip({
   // A failed action is told on the chip until it is dismissed, ahead of any other reason (a paused meeting whose
   // "Allow 3 more rounds" failed still says the action failed).
   const chipAttention = (item: StripItem): string | null => errors[item.key] ? 'action failed' : stripAttention(item, now)
-  // A refused "Clear all" is told only with a history that still lists what it was about, not on another tab's.
-  const listError = errors[HISTORY_KEY] && (errorAboutRef.current[HISTORY_KEY] ?? []).some((key) => history.some((item) => item.key === key))
-    ? errors[HISTORY_KEY] : undefined
+  // Each "Clear all" has its own error, about the entries of that request: one on another tab's history neither clears
+  // nor replaces it, and it is told only with a history that still lists what it was about.
+  const listKey = `${HISTORY_KEY}:${history.map((item) => item.key).join('|')}`
+  const listErrorKeys = Object.keys(errors).filter((key) => key.startsWith(`${HISTORY_KEY}:`)
+    && (errorAboutRef.current[key] ?? []).some((itemKey) => history.some((item) => item.key === itemKey)))
+  const listError = listErrorKeys.length > 0 ? listErrorKeys.map((key) => errors[key]).join(' ') : undefined
   let details: ReactNode = null
   if (openKey === HISTORY_KEY) {
     details = <>
-      <DetailsError message={listError} onDismiss={() => clearError(HISTORY_KEY)} />
-      <HistoryDetails items={history} actions={actions(HISTORY_KEY)} actionsOf={(item) => actions(item.key)} onOpen={(item) => setOpenKey(item.key)}
+      <DetailsError message={listError} onDismiss={() => { for (const key of listErrorKeys) clearError(key) }} />
+      <HistoryDetails items={history} actions={actions(listKey)} actionsOf={(item) => actions(item.key)} onOpen={(item) => setOpenKey(item.key)}
         errorOf={(item) => errors[item.key]} onDismissError={(item) => clearError(item.key)} />
     </>
   } else if (openKey === OVERFLOW_KEY) {
