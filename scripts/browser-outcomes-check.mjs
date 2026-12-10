@@ -49,7 +49,7 @@ if (!process.versions.electron) {
         <button id="aria-hidden" aria-hidden="true">Aria hidden</button><button id="disabled" disabled>Disabled</button>
         <button id="covered" style="position:fixed;left:10px;top:210px">Covered</button><div id="cover"></div>
         <div data-private><button id="private-button" title="Secret">Secret name</button></div>
-        <details><summary id="summary"><span id="summary-span">More</span></summary><summary id="second-summary">Second</summary><button id="in-details">Inside details</button><details open><summary id="inner-summary">Inner</summary></details></details>
+        <details><summary id="summary"><span id="summary-span">More</span><span id="summary-host"></span></summary><summary id="second-summary">Second</summary><button id="in-details">Inside details</button><details open><summary id="inner-summary">Inner</summary></details></details>
         <fieldset disabled><legend><button id="legend-button">Active</button></legend><button id="body-button">Inactive</button></fieldset>
         <div style="content-visibility:hidden"><button id="in-skipped">Skipped</button></div>
         <script>
@@ -57,6 +57,7 @@ if (!process.versions.electron) {
           document.querySelector('#open-later').onclick = () => setTimeout(() => window.open('/viewer/2'), 300)
           document.querySelector('#open-redirect').onclick = () => window.open('/redirect')
           document.querySelector('#alert-open').onclick = () => { alert('Unexpected'); window.open('/viewer/1') }
+          document.querySelector('#summary-host').attachShadow({ mode: 'open' }).innerHTML = '<b id="summary-shadow">Shadow</b>'
           document.querySelector('#late-alert-open').onclick = () => setTimeout(() => { alert('Late'); window.open('/viewer/1') }, 400)
           document.querySelector('#warn').onclick = () => setTimeout(() => { document.querySelector('#warning').hidden = false }, 300)
         </script>`)
@@ -105,6 +106,7 @@ if (!process.versions.electron) {
       assert.equal(popup.stop.openerId, opener)
       assert.equal(popup.continuation.pageId, browser.snapshot.activePageId)
       assert.deepEqual(popup.steps[1].data.matched, { index: 0, condition: 'popupOpened' })
+      assert.deepEqual(popup.steps[1].data.conditions.map(condition => [condition.condition, condition.passed]), [['popupOpened', true], ['visible', false]])
       assert.equal(new URL(popup.steps[1].data.popup.origin).origin, new URL(url).origin)
       assert.ok(!JSON.stringify(popup).includes('study=secret'), 'the popup query is never reported')
       // The stopped run stays readable from the session's status and on the popup's panel, labelled with its page.
@@ -209,6 +211,7 @@ if (!process.versions.electron) {
         { action: 'inspect', selector: '#in-details' }, { action: 'inspect', selector: '#summary' }, { action: 'inspect', selector: '#in-skipped' },
         { action: 'inspect', selector: '#summary-span' }, { action: 'inspect', selector: '#second-summary' }, { action: 'inspect', selector: '#inner-summary' },
         { action: 'inspect', selector: '#legend-button' }, { action: 'inspect', selector: '#body-button' },
+        { action: 'inspect', selector: '#summary-shadow' },
         { action: 'assert', selector: 'body', condition: 'visible' }])
       assert.equal(inspected.status, 'passed', JSON.stringify(inspected))
       const element = index => inspected.steps[index].data.element
@@ -226,7 +229,8 @@ if (!process.versions.electron) {
       assert.equal(element(9).matches[0].visible, true, 'what the first summary contains stays shown')
       assert.deepEqual([element(10).matches[0].visible, element(11).matches[0].visible], [false, false], 'a second summary and a nested summary in the closed body are hidden')
       assert.deepEqual([element(12).matches[0].enabled, element(13).matches[0].enabled, element(13).matches[0].disabledReason], [true, false, 'disabled'])
-      assert.ok(inspected.steps.slice(0, 14).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
+      assert.deepEqual([element(14).count, element(14).matches[0]?.visible], [1, true], 'shadow content in the first summary stays shown')
+      assert.ok(inspected.steps.slice(0, 15).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
       results.inspect = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))

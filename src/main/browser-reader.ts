@@ -1141,7 +1141,10 @@ export class BrowserReader {
       if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return { passed: false, reason: `Popup page ${stop.pageId} was closed, so the test cannot continue in it.` }
       for (const [condition, index] of alternatives) {
         const result = this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline)
-        if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' } } : {}), popup: result.popup } }
+        // The same per-alternative evidence as any reports elsewhere: the page was left for the popup, so other alternatives were not probed.
+        const conditions = step.any?.map((alternative, at) => at === index ? { condition: 'popupOpened', passed: true }
+          : { condition: alternative.condition, passed: false, reason: alternative.condition === 'popupOpened' ? 'Another popup alternative matched first.' : 'Not probed: the run continued in the popup.' })
+        if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' }, conditions } : {}), popup: result.popup } }
         reason = result.reason
       }
       // The popup can no longer commit an address once it is closed; a client that disconnected is not waiting for the answer.

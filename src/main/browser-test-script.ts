@@ -259,7 +259,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         for (let node = parent(element); node; node = parent(node)) {
           if (node.localName === 'details' && !node.hasAttribute('open')) {
             const summary = [...node.children].find(child => child.localName === 'summary')
-            if (!summary || !summary.contains(element)) return 'closed-details'
+            if (!summary || !contains(summary, element)) return 'closed-details'
           }
           if (styleOf(node).contentVisibility === 'hidden') return 'content-visibility'
         }

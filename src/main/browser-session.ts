@@ -429,7 +429,7 @@ Navigation completion alone is not application readiness.
 waitFor and assert accept all:[conditions] (1–10) instead of a single condition, or
 any:[conditions] (1–10): the first alternative that holds ends the step, and
 data.matched {index,condition} says which (data.conditions gives each one's last
-state). Use any when either of two outcomes may follow an action, e.g. a popup or
+state; after a popup handoff, the alternatives on the left page say not probed). Use any when either of two outcomes may follow an action, e.g. a popup or
 an in-page dialog: {action:"assert",any:[{condition:"popupOpened"},{selector:"#warning",
 condition:"visible"}]}. visualStable cannot be one of any.
 popupOpened (no target) holds once the test page itself has opened a popup (window.open
