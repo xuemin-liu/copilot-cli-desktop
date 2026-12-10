@@ -780,6 +780,45 @@ export class BrowserReader {
     return stretch >= windowMs ? { passed: true, data } : { passed: false, data, reason: `The image has been unchanged for ${stretch} of ${windowMs} ms.` }
   }
 
+  private async generatedCanvasCover(page: PageReader, frameId: string, reference: string, area: Rectangle,
+    generated: string[][], signal: AbortSignal): Promise<'covered-canvas' | 'generated-bounds-unavailable' | undefined> {
+    if (!generated.length) return undefined
+    const sessionId = page.sessions.get(frameId)
+    const objectGroup = `desktop-canvas-${reference}`
+    try {
+      const contextId = await this.isolatedContext(page, frameId, signal)
+      const { result } = await this.command(page, 'Runtime.evaluate', {
+        expression: `globalThis.__desktopTestCanvas?.key === ${JSON.stringify(reference)} ? globalThis.__desktopTestCanvas.hosts : null`,
+        contextId, objectGroup,
+      }, sessionId, 10000, signal)
+      if (!result?.objectId) return 'generated-bounds-unavailable'
+      const properties = await this.command(page, 'Runtime.getProperties', { objectId: result.objectId, ownProperties: true }, sessionId, 10000, signal)
+      const hosts = new Map<string, string>(properties.result.map((property: Params) => [property.name, property.value?.objectId]))
+      for (const [index, kinds] of generated.entries()) {
+        const objectId = hosts.get(String(index))
+        if (!objectId) return 'generated-bounds-unavailable'
+        const { node } = await this.command(page, 'DOM.describeNode', { objectId, depth: 0 }, sessionId, 10000, signal)
+        for (const kind of kinds) {
+          const pseudo = node?.pseudoElements?.find((element: Params) => element.pseudoType === kind)
+          if (!pseudo?.backendNodeId) return 'generated-bounds-unavailable'
+          const { model } = await this.command(page, 'DOM.getBoxModel', { backendNodeId: pseudo.backendNodeId }, sessionId, 10000, signal)
+          const border = model?.border as number[] | undefined
+          if (border?.length !== 8 || !border.every(Number.isFinite)) return 'generated-bounds-unavailable'
+          const xs = [border[0]!, border[2]!, border[4]!, border[6]!], ys = [border[1]!, border[3]!, border[5]!, border[7]!]
+          const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys)
+          if (right > left && bottom > top && left < area.x + area.width && right > area.x && top < area.y + area.height && bottom > area.y) {
+            return 'covered-canvas'
+          }
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) throw error
+      return 'generated-bounds-unavailable'
+    } finally {
+      await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
+    }
+  }
+
   private async testCanvas(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
     const unavailable = (code: string, reason: string): TestObservation => ({ passed: false, reason, data: { canvas: { state: 'unavailable', code } } })
     const comparing = step.action === 'compareCanvas'
@@ -801,6 +840,8 @@ export class BrowserReader {
     if (estimatedPixels(area.width, area.height) > MAX_CANVAS_PIXELS || estimatedPixels(before.viewportWidth, before.viewportHeight) > MAX_CANVAS_VIEWPORT_PIXELS) {
       return unavailable('capture-limit', 'The canvas or viewport exceeds the presentation capture budget.')
     }
+    const generatedCover = await this.generatedCanvasCover(page, top, reference, area, before.generated, signal)
+    if (generatedCover) return unavailable(generatedCover, 'The canvas may be obscured by generated content.')
     const image = await this.run('screenshot', [String(page.contents.id)], signal, true, area, true) as Params
     if (this.captureEpoch !== epoch) return unavailable('canvas-replaced', 'The canvas document changed while capturing.')
     const after = await bounds(true)
@@ -809,6 +850,8 @@ export class BrowserReader {
       return unavailable(String(after.code ?? 'canvas-moved'), 'The canvas or its geometry changed while capturing.')
     }
     if (image.state !== 'available') return unavailable(String(image.code ?? 'capture-unavailable'), String(image.reason ?? 'The presented canvas is unavailable.'))
+    const afterCover = await this.generatedCanvasCover(page, top, reference, area, after.generated, signal)
+    if (afterCover) return unavailable(afterCover, 'The canvas may be obscured by generated content.')
     const captured: CanvasCapture = { bitmap: image.bitmap, size: image.size, css: { width: area.width, height: area.height } }
     if (!baseline) {
       if (uniformCanvas(captured.bitmap)) return unavailable('uniform-baseline', 'The canvas baseline is uniform. Verify that the reference series has rendered first.')

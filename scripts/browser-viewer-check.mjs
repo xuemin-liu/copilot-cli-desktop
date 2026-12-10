@@ -321,6 +321,12 @@ if (!process.versions.electron) {
         })()`)
         const emptyHostCover = await execute([capture, layout('viewer')])
         assert.deepEqual(emptyHostCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent += '#canvas-overlay::before{position:relative;display:block}'`)
+        const relativeGeneratedCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(relativeGeneratedCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.contentVisibility="hidden"')
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.contentVisibility="visible"')
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").textContent += "#canvas-overlay::before{left:600px}"')
         pass(await execute([capture, layout('viewer')]))
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
@@ -333,6 +339,10 @@ if (!process.versions.electron) {
           document.head.append(sheet)
         })()`)
         pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`document.querySelector('#ancestor-pseudo-style').textContent = '#presented-image{position:absolute;inset:0}'
+          + '#presentation::after{content:"";display:block;width:100%;height:100%;isolation:isolate;background:linear-gradient(red,blue)}'`)
+        const isolatedGeneratedCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(isolatedGeneratedCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
         await wc.executeJavaScript('document.querySelector("#ancestor-pseudo-style").remove()')
         const capturePage = wc.capturePage
         wc.capturePage = async (...args) => {
