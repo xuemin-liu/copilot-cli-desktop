@@ -262,7 +262,15 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         for (let current: Element | null = node; current; current = rendered(current)) if (current === ancestor) return true
         return false
       }
+      // Chromium's own rendered visibility decides whether content is skipped (it sees closed shadow roots and CSS that opens a closed
+      // details' body); the ancestor walk names the reason when it can.
       const skipped = (element: Element): string | null => {
+        const reason = skippedBy(element)
+        const check = (element as Element & { checkVisibility?: () => boolean }).checkVisibility
+        if (typeof check !== 'function') return reason
+        return check.call(element) ? null : reason ?? 'content-visibility'
+      }
+      const skippedBy = (element: Element): string | null => {
         for (let node = rendered(element); node; node = rendered(node)) {
           if (node.localName === 'details' && !node.hasAttribute('open')) {
             const summary = [...node.children].find(child => child.localName === 'summary')
@@ -287,7 +295,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const describe = (element: Element): Record<string, any> => {
         const rect = element.getBoundingClientRect(), shown = seen(element), protectedContent = privateRegion(element)
         let transparent = false
-        for (let node: Element | null = element; node; node = parent(node)) if (Number(styleOf(node).opacity) === 0) { transparent = true; break }
+        for (let node: Element | null = element; node; node = rendered(node)) if (Number(styleOf(node).opacity) === 0) { transparent = true; break }
         const left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom)
         const inViewport = shown && right > left && bottom > top
         // The clamped visible centre, as a click without a point would use it.
@@ -296,7 +304,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const disabledReason = (() => {
           // Native :disabled already follows fieldsets, exempting controls in a disabled fieldset's first legend.
           if (element.matches(':disabled')) return 'disabled'
-          for (let node: Element | null = element; node; node = parent(node)) {
+          for (let node: Element | null = element; node; node = rendered(node)) {
             if (node.matches('[inert]')) return 'inert'
             if (node.getAttribute('aria-disabled') === 'true') return 'aria-disabled'
           }

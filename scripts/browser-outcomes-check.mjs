@@ -42,7 +42,7 @@ if (!process.versions.electron) {
       if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
       if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
       response.end(`<!doctype html><style>#cover{position:fixed;left:0;top:200px;width:300px;height:60px;background:#fff}</style>
-        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button><button id="late-alert-open">Late alert then open</button><input id="vanish" value="draft"><slotted-details id="slotted"><span slot="label" id="slotted-label">Label</span><button id="slotted-body">Body</button></slotted-details>
+        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button><button id="late-alert-open">Late alert then open</button><input id="vanish" value="draft"><slotted-details id="slotted"><span slot="label" id="slotted-label">Label</span><button id="slotted-body">Body</button></slotted-details><closed-details id="closed-root"><button id="closed-root-body">Closed root body</button></closed-details><open-body id="open-body"><button id="open-body-button">Opened by CSS</button></open-body><inert-slot id="inert-slot"><button id="inert-slotted">Inert</button></inert-slot><clear-slot id="clear-slot"><button id="clear-slotted">Clear</button></clear-slot>
         <button id="warn">Show warning</button><section id="warning" hidden><p>Study warning</p></section>
         <a id="same-origin" href="/next">Next</a>
         <div id="hidden-parent" style="display:none"><button id="hidden-button">Hidden</button></div>
@@ -57,6 +57,10 @@ if (!process.versions.electron) {
           document.querySelector('#open-later').onclick = () => setTimeout(() => window.open('/viewer/2'), 300)
           document.querySelector('#open-redirect').onclick = () => window.open('/redirect')
           document.querySelector('#alert-open').onclick = () => { alert('Unexpected'); window.open('/viewer/1') }
+          document.querySelector('#closed-root').attachShadow({ mode: 'closed' }).innerHTML = '<details><summary>Closed</summary><slot></slot></details>'
+          document.querySelector('#open-body').attachShadow({ mode: 'open' }).innerHTML = '<style>details::details-content { content-visibility: visible; display: block }</style><details><summary>Open</summary><slot></slot></details>'
+          document.querySelector('#inert-slot').attachShadow({ mode: 'open' }).innerHTML = '<section inert><slot></slot></section>'
+          document.querySelector('#clear-slot').attachShadow({ mode: 'open' }).innerHTML = '<section style="opacity:0"><slot></slot></section>'
           document.querySelector('#slotted').attachShadow({ mode: 'open' }).innerHTML = '<details><summary><slot name="label"></slot></summary><slot></slot></details>'
           document.querySelector('#vanish').oninput = event => { if (!event.target.value) event.target.remove() }
           document.querySelector('#summary-host').attachShadow({ mode: 'open' }).innerHTML = '<b id="summary-shadow">Shadow</b>'
@@ -223,6 +227,7 @@ if (!process.versions.electron) {
         { action: 'inspect', selector: '#summary-span' }, { action: 'inspect', selector: '#second-summary' }, { action: 'inspect', selector: '#inner-summary' },
         { action: 'inspect', selector: '#legend-button' }, { action: 'inspect', selector: '#body-button' },
         { action: 'inspect', selector: '#summary-shadow' }, { action: 'inspect', selector: '#slotted-label' }, { action: 'inspect', selector: '#slotted-body' },
+        { action: 'inspect', selector: '#closed-root-body' }, { action: 'inspect', selector: '#open-body-button' }, { action: 'inspect', selector: '#inert-slotted' }, { action: 'inspect', selector: '#clear-slotted' },
         { action: 'assert', selector: 'body', condition: 'visible' }])
       assert.equal(inspected.status, 'passed', JSON.stringify(inspected))
       const element = index => inspected.steps[index].data.element
@@ -243,7 +248,11 @@ if (!process.versions.electron) {
       assert.deepEqual([element(14).count, element(14).matches[0]?.visible], [1, true], 'shadow content in the first summary stays shown')
       assert.equal(element(15).matches[0].visible, true, 'content slotted into the summary stays shown')
       assert.deepEqual([element(16).matches[0].visible, element(16).matches[0].hiddenReason, element(16).visibleCount], [false, 'closed-details', 0], 'content slotted into the closed body is hidden')
-      assert.ok(inspected.steps.slice(0, 17).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
+      assert.equal(element(17).matches[0].visible, false, 'content slotted into a closed details in a closed shadow root is hidden')
+      assert.equal(element(18).matches[0].visible, true, 'a closed details body that CSS renders stays shown')
+      assert.deepEqual([element(19).matches[0].enabled, element(19).matches[0].disabledReason], [false, 'inert'], 'inertness follows the slot')
+      assert.equal(element(20).matches[0].transparent, true, 'opacity follows the slot')
+      assert.ok(inspected.steps.slice(0, 21).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
       results.inspect = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
