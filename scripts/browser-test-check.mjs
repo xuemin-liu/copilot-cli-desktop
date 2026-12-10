@@ -449,6 +449,15 @@ if (!process.versions.electron) {
       const reportName = basename(canvasReport.path, '.json')
       assert.ok(!(await readdir(artifacts)).some(file => file.startsWith(reportName + '.image-')))
       assert.doesNotMatch(await readFile(canvasReport.path, 'utf8'), /imageBase64|bitmap/)
+      const continuedCanvas = await execute([
+        { action: 'captureCanvas', selector: '#summary-only-canvas', relativeRegion: { x: 0.1, y: 0.1, width: 0.2, height: 0.2 }, onUnavailable: 'continue' },
+        visible('#summary-only-canvas'),
+      ], process.platform === 'win32')
+      assert.equal(continuedCanvas.status, 'failed')
+      assert.equal(continuedCanvas.steps[0].data.canvas.code, 'uniform-baseline')
+      assert.equal(continuedCanvas.steps[0].continued, true)
+      assert.equal(continuedCanvas.steps[1].status, 'passed')
+      assert.deepEqual(continuedCanvas.screenshots, [])
       await browser.view.webContents.executeJavaScript('document.querySelector("#summary-only-canvas").remove()')
       const controller = JSON.parse(await readFile(endpoint, 'utf8'))
       const request = (value, signal) => fetch(`http://127.0.0.1:${controller.port}/test`, { method: 'POST', headers: { authorization: `Bearer ${controller.token}`, 'content-type': 'application/json' }, body: JSON.stringify(value), ...(signal ? { signal } : {}) })

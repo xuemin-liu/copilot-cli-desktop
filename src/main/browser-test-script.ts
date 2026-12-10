@@ -1,5 +1,7 @@
+import type { browserPrivateElements } from './browser-read-script.js'
+
 /** Serialized fixed browser operations. Selectors and values are data, never source code. */
-export function browserTestScript(operation: string, args: Record<string, any>): Record<string, any> | Promise<Record<string, any>> {
+export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>): Record<string, any> | Promise<Record<string, any>> {
   if (Date.now() > args.deadline) return { error: 'Test operation expired.' }
   if (args.allowedOrigin && location.origin !== args.allowedOrigin) return { error: 'Test input frame is outside the enabled origin.' }
   const parent = (element: Element): Element | null => element.parentElement
@@ -281,8 +283,11 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const canvas = matches[0]!
       if (!(canvas instanceof HTMLCanvasElement) || !canvas.width || !canvas.height || privateContent(canvas)) return unavailable('unsupported-canvas')
       if (args.requireReference && (scope.__desktopTestCanvas?.key !== args.reference || scope.__desktopTestCanvas?.element !== canvas)) return unavailable('canvas-replaced')
-      const canvasReference = { key: String(args.reference), element: canvas, hosts: [] as Element[] }
-      scope.__desktopTestCanvas = canvasReference
+      const protectedCover = (element: Element): boolean => {
+        if (privateContent(element)) return true
+        for (let node: Element | null = element; node; node = parent(node)) if (privacy.masked(node)) return true
+        return false
+      }
       const box = canvas.getBoundingClientRect()
       const canvasStyle = styleOf(canvas)
       const zoom = canvas.currentCSSZoom ?? 1
@@ -291,14 +296,14 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const right = inset(canvasStyle.borderRightWidth, canvasStyle.paddingRight)
       const top = inset(canvasStyle.borderTopWidth, canvasStyle.paddingTop)
       const bottom = inset(canvasStyle.borderBottomWidth, canvasStyle.paddingBottom)
-      const r = new DOMRect(box.x + left, box.y + top, box.width - left - right, box.height - top - bottom)
-      if (r.width < 1 || r.height < 1 || r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return unavailable('clipped-canvas')
+      const content = new DOMRect(box.x + left, box.y + top, box.width - left - right, box.height - top - bottom)
+      if (content.width < 1 || content.height < 1 || content.left < 0 || content.top < 0 || content.right > innerWidth || content.bottom > innerHeight) return unavailable('clipped-canvas')
       const objectFit = canvasStyle.objectFit
       const position = canvasStyle.objectPosition.split(' ')
       const insidePosition = position.length === 2 && position.every(value => value === '0px'
         || /^\d+(?:\.\d+)?%$/.test(value) && parseFloat(value) <= 100)
       const exhaustsBox = objectFit === 'fill' || objectFit === 'cover'
-        || (objectFit === 'contain' && Math.abs(r.width * canvas.height - r.height * canvas.width) / Math.max(canvas.width, canvas.height) <= 0.01)
+        || (objectFit === 'contain' && Math.abs(content.width * canvas.height - content.height * canvas.width) / Math.max(canvas.width, canvas.height) <= 0.01)
       if (!exhaustsBox || !insidePosition) return unavailable('unsupported-canvas-fit')
       const topLayer = ':modal,:popover-open,:fullscreen'
       let canvasTopLayer: Element | null = null
@@ -314,10 +319,28 @@ export function browserTestScript(operation: string, args: Record<string, any>):
           const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
           const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
           const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
-          if ((style.overflowX !== 'visible' && (r.left < clipLeft || r.right > clipRight))
-            || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return unavailable('clipped-canvas')
+          if ((style.overflowX !== 'visible' && (content.left < clipLeft || content.right > clipRight))
+            || (style.overflowY !== 'visible' && (content.top < clipTop || content.bottom > clipBottom))) return unavailable('clipped-canvas')
         }
         if (node.matches(topLayer)) { canvasTopLayer = node; break }
+      }
+      const region = args.relativeRegion as { x: number; y: number; width: number; height: number } | undefined
+      const r = region ? new DOMRect(content.x + content.width * region.x, content.y + content.height * region.y,
+        content.width * region.width, content.height * region.height) : content
+      if (r.width < 1 || r.height < 1) return unavailable('invalid-canvas-region')
+      const rect = ({ x, y, width, height }: DOMRect) => ({ x, y, width, height })
+      const geometry = { area: rect(r), content: rect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
+      if (args.geometryOnly) {
+        const host = scope.__desktopTestCanvas?.hosts[args.hostIndex]
+        return { ...geometry, hostProtected: !host?.isConnected || protectedCover(host) }
+      }
+      const hosts: Element[] = []
+      scope.__desktopTestCanvas = { key: String(args.reference), element: canvas, hosts }
+      const covered = (element: Element, source: 'hit-stack' | 'pointer-transparent', point?: { x: number; y: number }) => {
+        if (protectedCover(element)) return { ...geometry, code: 'covered-canvas', cover: { source, protected: true } }
+        const tags = ['canvas', 'div', 'dialog', 'iframe', 'img', 'section', 'span', 'svg', 'video', 'object', 'embed']
+        const tag = tags.includes(element.localName) ? element.localName : 'other'
+        return { ...geometry, code: 'covered-canvas', cover: { source, tag, bounds: rect(element.getBoundingClientRect()), point } }
       }
       const paintedSurface = (style: CSSStyleDeclaration): boolean => style.backgroundImage !== 'none' || style.backdropFilter !== 'none'
         || /\binset\b/.test(style.boxShadow)
@@ -391,20 +414,29 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         layers.push({ root, target })
         target = root instanceof ShadowRoot ? root.host : null
       }
-      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element): boolean => {
+      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element): Element | null => {
         for (const element of root.elementsFromPoint(x, y)) {
           if (element.getRootNode() !== root) continue
           if (target && contains(element, target)) break
-          if (paintedCover(element, styleOf(element)) || element.shadowRoot && paintedAt(element.shadowRoot, x, y)) return true
+          if (paintedCover(element, styleOf(element))) return element
+          const shadow = element.shadowRoot && paintedAt(element.shadowRoot, x, y)
+          if (shadow) return shadow
         }
-        return false
+        return null
       }
-      for (const fy of [0.1, 0.3, 0.5, 0.7, 0.9]) for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) {
-        if (layers.some(({ root, target }) => paintedAt(root, r.left + r.width * fx, r.top + r.height * fy, target))) return unavailable('covered-canvas')
+      const fractions = [0.1, 0.3, 0.5, 0.7, 0.9]
+      // Keep the original full-box samples inside a regional crop as well as the crop's own grid.
+      for (const box of region ? [r, content] : [r]) for (const fy of fractions) for (const fx of fractions) {
+        const x = box.left + box.width * fx, y = box.top + box.height * fy
+        if (x < r.left || x >= r.right || y < r.top || y >= r.bottom) continue
+        for (const { root, target } of layers) {
+          const cover = paintedAt(root, x, y, target)
+          if (cover) return covered(cover, 'hit-stack', { x, y })
+        }
       }
       // Pointer-transparent curtains are absent from the hit stack. Include shadow trees of neighboring components.
       const roots: (Document | ShadowRoot)[] = [document]
-      const generated: string[][] = []
+      const generated: { kinds: string[]; protected: boolean }[] = []
       let inspected = 0
       for (const root of roots) for (const node of root.querySelectorAll('*')) {
         if (++inspected > 30000) return unavailable('inspection-limit')
@@ -424,17 +456,17 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         })
         if (pseudos.length) {
           if (generated.length >= 256) return unavailable('inspection-limit')
-          canvasReference.hosts.push(node)
-          generated.push(pseudos)
+          hosts.push(node)
+          generated.push({ kinds: pseudos, protected: protectedCover(node) })
         }
         if (ancestor || style.pointerEvents !== 'none' || style.visibility !== 'visible' || !paintedCover(node, style)
           || !overlaps(node.getBoundingClientRect()) || !paintVisible(node)) continue
         let layer: Element | null = node
         while (layer && styleOf(layer).position === 'static' && stackingLevel(layer) === null && !contains(layer, canvas)) layer = parent(layer)
         if (!layer || contains(layer, canvas)) continue
-        if (!behind(node)) return unavailable('covered-canvas')
+        if (!behind(node)) return covered(node, 'pointer-transparent')
       }
-      return { x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio, generated }
+      return { ...geometry, generated }
     }
     if (operation === 'bounds') {
       if (matches.length !== 1) return { error: `Screenshot target needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : 'no visible match'}.` }
