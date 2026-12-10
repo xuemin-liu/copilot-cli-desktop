@@ -289,6 +289,10 @@ if (!process.versions.electron) {
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.zIndex="2"')
         const covered = await execute([capture, layout('viewer')])
         assert.deepEqual(covered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").setAttribute("aria-hidden", "true")')
+        const accessibilityHiddenCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(accessibilityHiddenCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("aria-hidden")')
         await wc.executeJavaScript(`(() => {
           const overlay = document.querySelector('#canvas-overlay')
           const wrapper = document.createElement('div')
@@ -309,8 +313,27 @@ if (!process.versions.electron) {
         })()`)
         const pseudoCover = await execute([capture, layout('viewer')])
         assert.deepEqual(pseudoCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.width = '0'; overlay.style.height = '0'
+          document.querySelector('#pseudo-cover-style').textContent = '#canvas-overlay::before{content:"";position:absolute;left:0;top:0;'
+            + 'width:380px;height:220px;background:linear-gradient(red,blue)}'
+        })()`)
+        const emptyHostCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(emptyHostCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").textContent += "#canvas-overlay::before{left:600px}"')
+        pass(await execute([capture, layout('viewer')]))
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
+        await wc.executeJavaScript(`(() => {
+          const sheet = document.createElement('style')
+          sheet.id = 'ancestor-pseudo-style'
+          sheet.textContent = 'body::before{content:"";position:fixed;inset:0;z-index:-1;background:linear-gradient(red,blue)}'
+            + '#presentation::before{content:"";display:block;height:8px;background:red}'
+          document.head.append(sheet)
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#ancestor-pseudo-style").remove()')
         const capturePage = wc.capturePage
         wc.capturePage = async (...args) => {
           const image = await capturePage.apply(wc, args)

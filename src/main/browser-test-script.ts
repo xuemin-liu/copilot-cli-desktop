@@ -285,7 +285,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const box = canvas.getBoundingClientRect()
       const canvasStyle = styleOf(canvas)
       const zoom = canvas.currentCSSZoom ?? 1
-      const inset = (border: string, padding: string): number => (parseFloat(border) + parseFloat(padding)) * zoom
+      const inset = (border: string, padding: string, scale = zoom): number => (parseFloat(border) + parseFloat(padding)) * scale
       const left = inset(canvasStyle.borderLeftWidth, canvasStyle.paddingLeft)
       const right = inset(canvasStyle.borderRightWidth, canvasStyle.paddingRight)
       const top = inset(canvasStyle.borderTopWidth, canvasStyle.paddingTop)
@@ -351,15 +351,49 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         return order.reverse()
       }
       const canvasOrder = paintOrder(canvas)
-      const behind = (cover: Element): boolean => {
+      const behind = (cover: Element, pseudo?: CSSStyleDeclaration): boolean => {
         const coverOrder = paintOrder(cover)
         if (!canvasOrder || !coverOrder) return false
         const divergence = coverOrder.findIndex(({ node }, index) => canvasOrder[index]?.node !== node)
-        return divergence >= 0 && canvasOrder[divergence] !== undefined && coverOrder[divergence]!.level < canvasOrder[divergence]!.level
+        if (divergence >= 0) return canvasOrder[divergence] !== undefined && coverOrder[divergence]!.level < canvasOrder[divergence]!.level
+        if (!pseudo || !contains(cover, canvas)) return false
+        const explicitLevel = pseudo.position !== 'static' || /\b(?:flex|grid)\b/.test(styleOf(cover).display)
+        return explicitLevel && Number(pseudo.zIndex) < (canvasOrder[coverOrder.length]?.level ?? 0)
       }
-      const overlaps = (element: Element): boolean => {
-        const b = element.getBoundingClientRect()
-        return b.width > 0 && b.height > 0 && b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top
+      const inNormalFlow = (container: CSSStyleDeclaration, pseudo: CSSStyleDeclaration): boolean => {
+        return pseudo.position === 'static' && pseudo.zIndex === 'auto' && pseudo.float === 'none'
+          && !/\b(?:flex|grid)\b/.test(container.display) && [pseudo.transform, pseudo.translate, pseudo.rotate, pseudo.scale].every(value => value === 'none')
+          && [pseudo.marginTop, pseudo.marginRight, pseudo.marginBottom, pseudo.marginLeft].every(value => parseFloat(value) >= 0)
+      }
+      const overlaps = (box: DOMRect): boolean => {
+        return box.width > 0 && box.height > 0 && box.left < r.right && box.right > r.left && box.top < r.bottom && box.bottom > r.top
+      }
+      const generatedOverlaps = (host: Element, style: CSSStyleDeclaration, pseudo: CSSStyleDeclaration, box: DOMRect): boolean => {
+        if (pseudo.position !== 'absolute') return overlaps(box) || pseudo.position === 'fixed' || pseudo.position === 'sticky'
+        // Resolve simple absolute boxes against the host's padding edge. An unresolved containing block or
+        // transform cannot rule out coverage, even when the originating host has no area.
+        if (style.position === 'static' || style.display === 'contents' || style.direction !== 'ltr' || style.writingMode !== 'horizontal-tb' || pseudo.zoom !== '1'
+          || [pseudo.transform, pseudo.translate, pseudo.rotate, pseudo.scale].some(value => value !== 'none')) return true
+        for (let node: Element | null = host; node; node = parent(node)) {
+          const style = styleOf(node)
+          if ([style.transform, style.rotate, style.scale, style.perspective].some(value => value !== 'none')) return true
+        }
+        const zoom = host.currentCSSZoom ?? 1
+        const values = [pseudo.left, pseudo.top, pseudo.width, pseudo.height, pseudo.marginLeft, pseudo.marginTop]
+        if (values.some(value => !/^-?(?:\d+\.?\d*|\.\d+)px$/.test(value))) return true
+        const [left, top, width, height, marginLeft, marginTop] = values.map(value => parseFloat(value)) as [number, number, number, number, number, number]
+        const extraWidth = pseudo.boxSizing === 'border-box' ? 0 : inset(pseudo.borderLeftWidth, pseudo.paddingLeft, zoom) + inset(pseudo.borderRightWidth, pseudo.paddingRight, zoom)
+        const extraHeight = pseudo.boxSizing === 'border-box' ? 0 : inset(pseudo.borderTopWidth, pseudo.paddingTop, zoom) + inset(pseudo.borderBottomWidth, pseudo.paddingBottom, zoom)
+        const x = box.left + (parseFloat(style.borderLeftWidth) - host.scrollLeft + left + marginLeft) * zoom
+        const y = box.top + (parseFloat(style.borderTopWidth) - host.scrollTop + top + marginTop) * zoom
+        return overlaps(new DOMRect(x, y, width * zoom + extraWidth, height * zoom + extraHeight))
+      }
+      const paintVisible = (element: Element): boolean => {
+        for (let node: Element | null = element; node; node = parent(node)) {
+          const style = styleOf(node)
+          if (style.display === 'none' || Number(style.opacity) === 0 || node !== element && style.contentVisibility === 'hidden') return false
+        }
+        return true
       }
       // Hit tests retarget at a shadow host. Check the painted stack on both sides of each boundary.
       const layers: { root: Document | ShadowRoot; target: Element }[] = []
@@ -388,16 +422,18 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         if (node.shadowRoot) roots.push(node.shadowRoot)
         if (node === canvas) continue
         const style = styleOf(node)
-        const intersects = overlaps(node)
+        const box = node.getBoundingClientRect()
         const ancestor = contains(node, canvas)
-        const elementCover = !ancestor && intersects && style.pointerEvents === 'none' && paintedCover(node, style)
+        const elementCover = !ancestor && overlaps(box) && style.pointerEvents === 'none' && style.visibility === 'visible' && paintedCover(node, style)
+        // A positioned generated box can paint outside its host, including a host with no area.
         const pseudoCover = paintedPseudos(node).some(pseudo =>
-          (pseudo.pointerEvents === 'none' || ancestor) && (intersects || pseudo.position === 'fixed'))
-        if ((!elementCover && !pseudoCover) || !visible(node) || Number(style.opacity) === 0) continue
-        if (ancestor) return unavailable('covered-canvas')
+          (pseudo.pointerEvents === 'none' || ancestor && !inNormalFlow(style, pseudo))
+            && generatedOverlaps(node, style, pseudo, box) && !behind(node, pseudo))
+        if ((!elementCover && !pseudoCover) || !paintVisible(node)) continue
+        if (pseudoCover) return unavailable('covered-canvas')
         let layer: Element | null = node
         while (layer && styleOf(layer).position === 'static' && stackingLevel(layer) === null && !contains(layer, canvas)) layer = parent(layer)
-        if ((!layer || contains(layer, canvas)) && !pseudoCover) continue
+        if (!layer || contains(layer, canvas)) continue
         if (!behind(node)) return unavailable('covered-canvas')
       }
       return { x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
