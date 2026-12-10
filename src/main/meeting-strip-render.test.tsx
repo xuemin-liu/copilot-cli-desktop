@@ -462,4 +462,8 @@ test('history lists each finished item with its transcript or pull request, and 
   assert.match(html, /aria-label="Remove PR #42 from the strip"/)
   assert.doesNotMatch(html, /aria-label="Hide/, 'Hide already means un-peek')
   assert.match(html, />Clear all<\/button>/)
+  assert.doesNotMatch(html, />Details<\/button>/, 'no details offered where they cannot open')
+  const withDetails = renderToStaticMarkup(<HistoryDetails items={model.history} actions={actions} onOpen={() => undefined} />)
+  assert.match(withDetails, /aria-label="Details of PR #42"[^>]*>Details<\/button>/, 'a finished run keeps its seats and stop reason reachable')
+  assert.match(withDetails, /aria-label="Details of Meeting K7QF"[^>]*>Details<\/button>/)
 })

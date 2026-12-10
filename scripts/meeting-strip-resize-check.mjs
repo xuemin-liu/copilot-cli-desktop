@@ -27,6 +27,7 @@ if (!process.versions.electron) {
       window.sizes = [];
       window.calls = [];
       window.failActions = false;
+      window.heldHides = [];
       const api = {
         getTabSnapshot: async () => ({ data: '', sequence: 0 }),
         onTabOutput: () => () => {},
@@ -37,6 +38,7 @@ if (!process.versions.electron) {
         hideStripItems: async (request) => {
           window.calls.push(['hide', request]);
           if (window.failHide) { await new Promise(wait => setTimeout(wait, 300)); throw new Error('Only a closed meeting can be removed from the strip.'); }
+          if (window.holdHide) await new Promise(answer => window.heldHides.push(answer));
         },
       };
       window.copilotDesktop = new Proxy(api, { get: (target, name) => target[name]
@@ -342,6 +344,39 @@ if (!process.versions.electron) {
       assert.equal((await strip()).shown, true, 'an expiry after an earlier clear keeps the strip')
       assert.equal(await sizeChanges(), 0, 'and does not resize the terminal')
       done.push('an earlier clear does not make a later expiry resize')
+
+      // 12. A finished run keeps its seats and the reason it stopped reachable from history.
+      const stopped = run('g3', { meetingId: undefined, prLabel: 'PR #9', prNumber: 9, stage: 'ended', outcome: 'stopped', endedAt: Date.now(),
+        notice: 'Could not prepare the checkout: the base commit is missing.',
+        seats: [{ ...run('g3').seats[0], verdict: 'failed', error: 'checkout failed' }] })
+      await set({ meetings: [], groups: [stopped] })
+      await ui(`(chip => { chip.focus(); chip.click() })(document.querySelector('.meeting-strip-history'))`)
+      await until(async () => (await strip()).details, 'history open')
+      await ui(`document.querySelector('.meeting-strip-details [aria-label="Details of PR #9"]').click()`)
+      const runDetails = await until(async () => { const text = (await strip()).details?.text ?? ''; return /base commit is missing/.test(text) ? text : null }, 'the run\'s details from history')
+      assert.match(runDetails, /Claude Code/, 'its seats are listed')
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+      await until(async () => !(await strip()).details, 'closed')
+      done.push('a finished run\'s seats and stop reason open from history')
+
+      // 13. Two removals in a row, both answered before the list catches up: together they clear the strip.
+      const ended2 = id => meeting(id, { stage: 'closed', outcome: 'agreed' })
+      await set({ meetings: [ended2('XXXX'), ended2('WWWW')], groups: [] })
+      await sizeChanges()
+      await ui('window.holdHide = true')
+      await ui(`document.querySelector('.meeting-strip-history').click()`)
+      await until(async () => (await strip()).details, 'history open for two removals')
+      await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting XXXX from the strip"]').click()`)
+      await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting WWWW from the strip"]').click()`)
+      await until(() => ui('window.heldHides.length === 2'), 'both removals asked for')
+      await ui('window.holdHide = false; window.heldHides.splice(0).forEach(answer => answer())')
+      await settle()
+      await set({ meetings: [ended2('WWWW')] })
+      await set({ meetings: [] })
+      assert.equal((await strip()).shown, false, 'no empty strip is left behind')
+      assert.equal(await sizeChanges(), 1, 'the person\'s clear is the one resize')
+      done.push('two removals in a row clear the strip')
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, done }, null, 2))
       console.log(`[meeting-strip] ${done.length} checks passed:\n- ${done.join('\n- ')}`)
