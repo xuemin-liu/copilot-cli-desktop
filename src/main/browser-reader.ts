@@ -14,7 +14,7 @@ import { browserPickScript } from './browser-pick-script.js'
 import { formatPickedElement } from './browser-pick-format.js'
 import { testStopMessage, validateBrowserTestPlan } from './browser-test-plan.js'
 import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, BrowserTestStepResult, TestDelivery, TestStop } from './browser-test-plan.js'
-import { defaultPopupSince, TestPopups } from './browser-test-popups.js'
+import { defaultPopupSince, PopupAlternatives, TestPopups } from './browser-test-popups.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
 import { capturedActivePage } from './browser-active-page.js'
 import { inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
@@ -1134,30 +1134,17 @@ export class BrowserReader {
   private async popupBranch(openerId: number, step: BrowserTestStep, stepNumber: number, deadline: number, request: AbortSignal): Promise<TestObservation | null> {
     const stop = this.testStop
     if (stop?.reason !== 'popup-selected' || stop.openerId !== openerId || stop.pageId === undefined || !this.testPopups.has(stop.pageId)) return null
-    const alternatives: [BrowserTestCondition, number][] = step.any ? step.any.flatMap((condition, index) => condition.condition === 'popupOpened' ? [[condition, index] as [BrowserTestCondition, number]] : []) : [[step, 0]]
-    let reason = 'No popup matched.'
-    // Each popup alternative's last result across the wait's polls.
-    const tried = new Map<number, string>()
-    // The same per-alternative evidence as any reports elsewhere: popup alternatives keep the reason they were last checked with,
-    // ones after a winner were not evaluated, and the page was left for the popup, so its alternatives were not probed.
-    const conditions = (winner?: number): Params[] | undefined => step.any?.map((alternative, at) => at === winner ? { condition: 'popupOpened', passed: true }
-      : { condition: alternative.condition, passed: false, reason: tried.get(at)
-        ?? (alternative.condition !== 'popupOpened' ? 'Not probed: the run continued in the popup.'
-          : winner !== undefined ? 'Not evaluated: an earlier popup alternative matched.' : 'Not evaluated: the popup branch ended before it was checked.') })
-    const failed = (why: string): TestObservation => ({ passed: false, reason: why, ...(step.any ? { data: { conditions: conditions() } } : {}) })
+    const alternatives = new PopupAlternatives(step.any ?? [step], Boolean(step.any))
+    const failed = (why: string): TestObservation => ({ passed: false, reason: why, ...(step.any ? { data: { conditions: alternatives.conditions() } } : {}) })
     while (true) {
       // The run continues in the popup, so it must still be open: its recorded addresses alone are not enough.
       if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return failed(`Popup page ${stop.pageId} was closed, so the test cannot continue in it.`)
-      for (const [condition, index] of alternatives) {
-        const result = this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline)
-        if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' }, conditions: conditions(index) } : {}), popup: result.popup } }
-        tried.set(index, result.reason)
-        reason = result.reason
-      }
+      const winner = alternatives.poll(condition => this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline))
+      if (winner) return { passed: true, data: { ...(step.any ? { matched: { index: winner.index, condition: 'popupOpened' }, conditions: alternatives.conditions(winner.index) } : {}), popup: winner.popup } }
       // The popup can no longer commit an address once it is closed; a client that disconnected is not waiting for the answer.
       if (request.aborted) return failed(testStopMessage({ reason: 'client-disconnected' }))
       if (this.disposed) return failed(testStopMessage({ reason: 'disposed' }))
-      if (Date.now() >= deadline) return failed(reason)
+      if (Date.now() >= deadline) return failed(alternatives.reason)
       await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))))
     }
   }

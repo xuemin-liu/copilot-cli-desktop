@@ -66,3 +66,40 @@ export class TestPopups {
     return { passed: false, reason: `A popup opened ${from}, but none of its committed addresses matches the expected one.` }
   }
 }
+
+/**
+ * The popup alternatives of one handoff, checked poll by poll. Each keeps its last result across polls, so a mismatch recorded
+ * earlier is still reported when another alternative matches later.
+ */
+export class PopupAlternatives {
+  private readonly tried = new Map<number, string>()
+  private last = 'No popup matched.'
+  /** `alternatives` are the step itself, or its any list; only popupOpened entries are checked. */
+  constructor(private readonly alternatives: readonly BrowserTestCondition[], private readonly any: boolean) {}
+
+  /** One poll: the index of the first alternative that matches, or null. `check` matches one alternative. */
+  poll(check: (condition: BrowserTestCondition) => ReturnType<TestPopups['match']>): { index: number; popup: PopupMatch } | null {
+    for (const [index, condition] of this.alternatives.entries()) {
+      if (condition.condition !== 'popupOpened' && this.any) continue
+      const result = check(condition)
+      if (result.passed) return { index, popup: result.popup }
+      this.tried.set(index, result.reason)
+      this.last = result.reason
+    }
+    return null
+  }
+
+  get reason(): string { return this.last }
+
+  /**
+   * Each alternative's state, as any reports it elsewhere: popup alternatives keep the reason they were last checked with, ones
+   * never checked say why (an earlier one matched, or the branch ended first), and the left page's alternatives were not probed.
+   */
+  conditions(winner?: number): { condition: string; passed: boolean; reason?: string }[] | undefined {
+    if (!this.any) return undefined
+    return this.alternatives.map((alternative, at) => at === winner ? { condition: 'popupOpened', passed: true }
+      : { condition: String(alternative.condition), passed: false, reason: this.tried.get(at)
+        ?? (alternative.condition !== 'popupOpened' ? 'Not probed: the run continued in the popup.'
+          : winner !== undefined ? 'Not evaluated: an earlier popup alternative matched.' : 'Not evaluated: the popup branch ended before it was checked.') })
+  }
+}

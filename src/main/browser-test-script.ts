@@ -255,11 +255,18 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       // (viewport, opacity, the element at the centre) are reported beside it, since they do not make an element hidden.
       // Content the page does not render although it keeps boxes: inside a closed details, apart from that details' first summary
       // and what it contains, or under an ancestor with content-visibility: hidden (the ancestor's own box stays shown).
+      // Rendering ancestors follow slot assignment (the flat tree): slotted content is rendered where its slot is, so a closed
+      // details inside a component's shadow tree skips the light-DOM content assigned to its body slot.
+      const rendered = (node: Element): Element | null => node.assignedSlot ?? parent(node)
+      const renderedWithin = (ancestor: Element, node: Element): boolean => {
+        for (let current: Element | null = node; current; current = rendered(current)) if (current === ancestor) return true
+        return false
+      }
       const skipped = (element: Element): string | null => {
-        for (let node = parent(element); node; node = parent(node)) {
+        for (let node = rendered(element); node; node = rendered(node)) {
           if (node.localName === 'details' && !node.hasAttribute('open')) {
             const summary = [...node.children].find(child => child.localName === 'summary')
-            if (!summary || !contains(summary, element)) return 'closed-details'
+            if (!summary || !renderedWithin(summary, element)) return 'closed-details'
           }
           if (styleOf(node).contentVisibility === 'hidden') return 'content-visibility'
         }
