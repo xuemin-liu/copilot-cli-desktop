@@ -41,8 +41,9 @@ printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --silent --show-e
 `
 export function terminalInstructions(platform = process.platform): string {
   const helper = platform === 'win32' ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_TERMINAL_HELPER"' : 'sh "$COPILOT_DESKTOP_TERMINAL_HELPER"'
+  const bash = platform === 'win32' ? '\nIn Windows Bash use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$COPILOT_DESKTOP_TERMINAL_HELPER" list`.' : ''
   return `# Workspace terminal tools
-The app has project-owned Local, WSL and SSH terminal tabs. Call ${helper} list.
+The app has project-owned Local, WSL and SSH terminal tabs. Call ${helper} list.${bash}
 Use ${helper} read TERMINAL_ID [cursor] to inspect bounded raw output. Keep the returned cursor for incremental reads; start > requested cursor means older output was discarded.
 Use ${helper} request ABSOLUTE_JSON_FILE for actions:
 {"action":"create","kind":"local"} (or wsl with config.distro, or ssh with config.host, username, port, identityFile).

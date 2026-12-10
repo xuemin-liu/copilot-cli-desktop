@@ -98,7 +98,13 @@ Example request files:
 
 Other actions: `list`, `read` (optional `cursor` and `generation`), `interrupt`, `close`, `start`, `restart`,
 `split` and `unsplit` (parent terminal ID). `list` includes split channel IDs with their `parentId`.
-Terminal IDs are explicit: selecting another visible tab never redirects input. A live session can use its own terminals in the background and shared workspace terminals while active. Read-only, side-chat, and remote CLI sessions cannot use terminal control. A shell helper can access terminals belonging to its owner. Workspace shell helpers run while their project is active. An input request already accepted before switching may continue
+Terminal IDs are explicit: selecting another visible tab never redirects input. An eligible live Copilot CLI session can
+use its own terminals in the background and shared workspace terminals while active. Codex CLI, Claude Code and
+Antigravity CLI receive the terminal helper only when Desktop launched them with explicit **Allow all** approval and
+the session is eligible for the browser bridge. Codex full-access sandbox mode alone leaves approval separate.
+The browser and terminal routes check their permissions independently. The session's guide is available through
+`COPILOT_DESKTOP_TERMINAL_GUIDE` when terminal access is enabled. A shell helper can access terminals belonging to its
+owner. Workspace shell helpers run while their project is active. An input request already accepted before switching may continue
 executing; switching does not kill background work.
 
 Read responses contain raw terminal output, `cursor`, `start`, process `generation`, and shell status. Retained

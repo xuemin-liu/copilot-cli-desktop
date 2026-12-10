@@ -554,7 +554,7 @@ export function recordingPrompt(recording: RecordingExport, labels: boolean, max
   const clip = (line: string): string => line.length > PROMPT_LINE_MAX ? `${line.slice(0, PROMPT_LINE_MAX - 1)}…` : line
   const actions = recording.actions.filter(action => action.type !== 'gap' && action.type !== 'unsupported').length
   const header = clip(`[Browser recording] "${recording.name.replace(/"/g, "'")}" ${recording.id}: ${actions} actions over ${formatDuration(recording.durationMs)} across ${recording.pages.length} page${recording.pages.length === 1 ? '' : 's'}${recording.truncated ? ' (truncated)' : ''}`)
-  const footer = `Full JSON: run the browser helper with: recording ${recording.id}`
+  const footer = `Full JSON: run COPILOT_DESKTOP_BROWSER_HELPER with recording ${recording.id}. Read COPILOT_DESKTOP_BROWSER_GUIDE before replay.`
   const starts = recording.pages.filter(page => page.url).map(page => clip(`page ${page.id} was at ${page.url} when the recording reached it`))
   const lines = timelineLines(recording, labels).map(clip)
   // Room for the header, the footer and one "… N more" line, each with its line break.

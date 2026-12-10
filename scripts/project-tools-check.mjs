@@ -1,11 +1,12 @@
 // Real Electron pages and session transports: no renderer mock can prove resources close.
 import './check-electron-output.mjs'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 const out = resolve('test-results/project-tools')
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 if (!process.versions.electron) {
@@ -174,14 +175,17 @@ if (!process.versions.electron) {
     await action({ type: 'visible', visible: false }); await action({ type: 'visible', visible: true })
     assert.equal(state().activeId, a.id)
     assert.equal(await contents(a).executeJavaScript('document.querySelector("#value").value'), 'retained form')
-    const bridge = async id => {
-      const path = join(out, `${id}-control.json`)
-      await tools.startBridge(id, 'p1', path)
+    const connect = async path => {
       const endpoint = JSON.parse(await readFile(path, 'utf8'))
       return async route => {
         const response = await fetch(`http://127.0.0.1:${endpoint.port}${route}`, { headers: { authorization: `Bearer ${endpoint.token}` }, method: route.startsWith('/read/select') ? 'POST' : 'GET' })
         return { status: response.status, body: await response.json() }
       }
+    }
+    const bridge = async id => {
+      const path = join(out, `${id}-control.json`)
+      await tools.startBridge(id, 'p1', path)
+      return connect(path)
     }
     const s1 = await bridge('s1'); let s2 = await bridge('s2')
     assert.equal((await s1('/status')).status, 409)
@@ -435,8 +439,31 @@ if (!process.versions.electron) {
     const startPage = recording().export(Date.now()).pages.find(page => page.id === reopened.pageId)
     assert.ok(startPage?.url?.startsWith(url), 'a page the recording started on keeps its address')
     const sharedId = (await tools.stopRecording(reopened.resource)).id
+    sessions.get('s2').cli = 'codex'
+    assert.equal(tools.recordingState(reopened.resource).canShare, true)
+    assert.match(tools.recordingPromptFor(reopened.resource, sharedId, 's2', true), /COPILOT_DESKTOP_BROWSER_GUIDE/)
     tools.shareRecording(reopened.resource, sharedId, 's2', true)
     assert.deepEqual((await s2('/read/recordings')).body.recordings.map(entry => entry.id), [sharedId])
+    sessions.set('another-session', { workspaceProfileId: 'p1', status: 'running', cli: 'claude' })
+    const anotherSession = await bridge('another-session')
+    assert.equal((await anotherSession(`/read/recording?arg=${sharedId}`)).status, 404, 'no other harness owns the recording')
+    await tools.stopBridge('another-session')
+    sessions.delete('another-session')
+    const sessionPath = join(out, 's2-control.json')
+    const rotatedPath = join(out, 's2-rotated.json')
+    const stagedBridge = await tools.prepareBridge('s2', 'p1', rotatedPath)
+    const rotated = await connect(rotatedPath)
+    assert.equal((await rotated('/read/recordings')).status, 409, 'preparation does not authorize the replacement')
+    assert.equal((await s2(`/read/recording?arg=${sharedId}`)).status, 200, 'preparation leaves the old bridge usable')
+    await tools.stopBridge('s2')
+    await assert.rejects(readFile(sessionPath))
+    assert.equal(tools.recordingState(reopened.resource).canShare, false)
+    stagedBridge.activate()
+    s2 = rotated
+    const { stdout } = await promisify(execFile)(process.execPath, [resolve('dist/src/cli/cli.js'), 'browser', 'recording', sharedId], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', COPILOT_DESKTOP_BROWSER_STATE: rotatedPath }, windowsHide: true,
+    })
+    assert.match(stdout, new RegExp(sharedId), 'the next Codex process can read the full recording through the browser command')
     await action({ type: 'close', id: recordedTab.id })
     await tools.startRecording(reopened.resource, { includeText: false, labels: true })
     currentSession = 's1'; tools.refreshConnections()

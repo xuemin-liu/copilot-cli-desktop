@@ -101,7 +101,7 @@ test('the pasted block keeps whole lines within the paste limit and always ends 
   assert.ok(prompt.length <= 11_500, `${prompt.length}`)
   assert.equal(promptInsertText(prompt, true), prompt, 'nothing is cut when pasted')
   const lines = prompt.split('\n')
-  assert.equal(lines.at(-1), 'Full JSON: run the browser helper with: recording r100001')
+  assert.equal(lines.at(-1), 'Full JSON: run COPILOT_DESKTOP_BROWSER_HELPER with recording r100001. Read COPILOT_DESKTOP_BROWSER_GUIDE before replay.')
   assert.match(lines.at(-2)!, /^… 4 more starting pages, \d+ more actions$/)
   assert.ok(lines.every(line => line.length <= 300))
   assert.ok(lines.some(line => line.startsWith('#1 ')), 'the first action is shown')
@@ -216,7 +216,7 @@ test('the timeline leads with the element, and the review can strip labels every
   assert.equal(stripped.privacy.labels, false)
   const prompt = recordingPrompt(exported, true)
   assert.match(prompt, /^\[Browser recording\] "Worklist to study" r100001: 4 actions over 0:05 across 2 pages\n/)
-  assert.match(prompt, /Full JSON: run the browser helper with: recording r100001$/)
+  assert.match(prompt, /Full JSON: run COPILOT_DESKTOP_BROWSER_HELPER with recording r100001\. Read COPILOT_DESKTOP_BROWSER_GUIDE before replay\.$/)
   assert.ok(!recordingPrompt(stripped, false).includes('Open in MPR'))
 })
 

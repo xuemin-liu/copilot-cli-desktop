@@ -46,7 +46,7 @@ function CertificateWarning({ warning, popup, banner, answer }: { warning: Brows
         <dt>Fingerprint</dt><dd>{warning.fingerprint}</dd>
       </dl>
       {certificateCanProceed(warning.error) ? <>
-        <p>Only continue if you trust this site and expect this certificate. The browser will accept this certificate for {warning.host} until the app quits, including when Copilot CLI uses the browser.</p>
+        <p>Only continue if you trust this site and expect this certificate. The browser will accept this certificate for {warning.host} until the app quits, including during session browser tests.</p>
         <button type="button" className="browser-certificate-proceed" onClick={() => answer('proceed')}>Proceed to {warning.host} (unsafe)</button>
       </> : <p>This error can't be bypassed, so the browser won't open this site.</p>}
     </details>
