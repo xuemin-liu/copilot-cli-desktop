@@ -289,6 +289,27 @@ if (!process.versions.electron) {
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.zIndex="2"')
         const covered = await execute([capture, layout('viewer')])
         assert.deepEqual(covered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          const wrapper = document.createElement('div')
+          wrapper.id = 'overlay-size-query'; wrapper.style.cssText = 'position:absolute;inset:0;container-type:inline-size'
+          overlay.before(wrapper); wrapper.append(overlay)
+        })()`)
+        const sizeQueryCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(sizeQueryCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const wrapper = document.querySelector('#overlay-size-query')
+          const overlay = document.querySelector('#canvas-overlay')
+          wrapper.replaceWith(overlay)
+          overlay.style.background = 'transparent'
+          const sheet = document.createElement('style')
+          sheet.id = 'pseudo-cover-style'
+          sheet.textContent = '#canvas-overlay::before { content:""; position:absolute; inset:0; background:linear-gradient(red, blue) }'
+          document.head.append(sheet)
+        })()`)
+        const pseudoCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(pseudoCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
         const capturePage = wc.capturePage
         wc.capturePage = async (...args) => {

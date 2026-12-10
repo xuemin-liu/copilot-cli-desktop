@@ -314,16 +314,28 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         if ((style.overflowX !== 'visible' && (r.left < clipLeft || r.right > clipRight))
           || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return unavailable('clipped-canvas')
       }
+      const paintedSurface = (style: CSSStyleDeclaration): boolean => style.backgroundImage !== 'none' || style.backdropFilter !== 'none'
+        || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
       const paintedCover = (element: Element, style: CSSStyleDeclaration): boolean => Number(style.opacity) > 0
-        && (style.backgroundImage !== 'none' || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
-          || element.matches('canvas, img, video, iframe, object, embed'))
+        && (paintedSurface(style) || element.matches('canvas, img, video, iframe, object, embed'))
+      const pseudoPaint = new WeakMap<Element, CSSStyleDeclaration[]>()
+      const paintedPseudos = (element: Element): CSSStyleDeclaration[] => {
+        let styles = pseudoPaint.get(element)
+        if (!styles) {
+          styles = ['::before', '::after'].map(pseudo => getComputedStyle(element, pseudo)).filter(style =>
+            style.content !== 'none' && style.content !== 'normal' && style.display !== 'none' && style.visibility === 'visible'
+              && Number(style.opacity) > 0 && (paintedSurface(style) || style.content.includes('url(')))
+          pseudoPaint.set(element, styles)
+        }
+        return styles
+      }
       const topLayer = ':modal,:popover-open,:fullscreen'
       const stackingLevel = (node: Element): number | null => {
         const style = styleOf(node)
         const container = parent(node)
         if (style.zIndex !== 'auto' && (style.position !== 'static' || container && /\b(?:flex|grid)\b/.test(styleOf(container).display))) return Number(style.zIndex)
         if (style.position === 'fixed' || style.position === 'sticky' || Number(style.opacity) < 1 || style.isolation === 'isolate'
-          || style.mixBlendMode !== 'normal' || style.containerType !== 'normal' || /\b(?:layout|paint|strict|content)\b/.test(style.contain)
+          || style.mixBlendMode !== 'normal' || /\b(?:layout|paint|strict|content)\b/.test(style.contain)
           || style.transformStyle === 'preserve-3d' || [style.transform, style.rotate, style.scale, style.translate, style.filter,
             style.backdropFilter, style.perspective, style.clipPath, style.maskImage].some(value => value !== 'none')
           || /\b(?:opacity|transform|rotate|scale|translate|filter|backdrop-filter|perspective|clip-path|mask|mask-image|mix-blend-mode|contain|z-index)\b/.test(style.willChange)) return 0
@@ -360,7 +372,8 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         for (const element of root.elementsFromPoint(x, y)) {
           if (element.getRootNode() !== root) continue
           if (target && contains(element, target)) break
-          if (paintedCover(element, styleOf(element)) || element.shadowRoot && paintedAt(element.shadowRoot, x, y)) return true
+          if (paintedCover(element, styleOf(element)) || paintedPseudos(element).length > 0
+            || element.shadowRoot && paintedAt(element.shadowRoot, x, y)) return true
         }
         return false
       }
@@ -373,12 +386,18 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       for (const root of roots) for (const node of root.querySelectorAll('*')) {
         if (++inspected > 30000) return unavailable('inspection-limit')
         if (node.shadowRoot) roots.push(node.shadowRoot)
-        if (node === canvas || contains(node, canvas)) continue
+        if (node === canvas) continue
         const style = styleOf(node)
-        if (style.pointerEvents !== 'none' || !paintedCover(node, style) || !visible(node) || !overlaps(node)) continue
+        const intersects = overlaps(node)
+        const ancestor = contains(node, canvas)
+        const elementCover = !ancestor && intersects && style.pointerEvents === 'none' && paintedCover(node, style)
+        const pseudoCover = paintedPseudos(node).some(pseudo =>
+          (pseudo.pointerEvents === 'none' || ancestor) && (intersects || pseudo.position === 'fixed'))
+        if ((!elementCover && !pseudoCover) || !visible(node) || Number(style.opacity) === 0) continue
+        if (ancestor) return unavailable('covered-canvas')
         let layer: Element | null = node
         while (layer && styleOf(layer).position === 'static' && stackingLevel(layer) === null && !contains(layer, canvas)) layer = parent(layer)
-        if (!layer || contains(layer, canvas)) continue
+        if ((!layer || contains(layer, canvas)) && !pseudoCover) continue
         if (!behind(node)) return unavailable('covered-canvas')
       }
       return { x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
