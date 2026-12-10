@@ -268,7 +268,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const reason = skippedBy(element)
         const check = (element as Element & { checkVisibility?: () => boolean }).checkVisibility
         if (typeof check !== 'function') return reason
-        return check.call(element) ? null : reason ?? 'content-visibility'
+        // checkVisibility() is also false for an element with no box (display: contents, an option in a closed select): that is no-box.
+        return check.call(element) ? null : reason ?? (element.getClientRects().length ? 'content-visibility' : null)
       }
       const skippedBy = (element: Element): string | null => {
         for (let node = rendered(element); node; node = rendered(node)) {
@@ -296,6 +297,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const rect = element.getBoundingClientRect(), shown = seen(element), protectedContent = privateRegion(element)
         let transparent = false
         for (let node: Element | null = element; node; node = rendered(node)) if (Number(styleOf(node).opacity) === 0) { transparent = true; break }
+        // Chromium's opacity-aware check also sees ancestors a closed shadow root hides from the walk.
+        const checkVisibility = (element as Element & { checkVisibility?: (options?: Record<string, boolean>) => boolean }).checkVisibility
+        if (!transparent && shown && typeof checkVisibility === 'function' && checkVisibility.call(element) && !checkVisibility.call(element, { opacityProperty: true })) transparent = true
         const left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom)
         const inViewport = shown && right > left && bottom > top
         // The clamped visible centre, as a click without a point would use it.
@@ -304,6 +308,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const disabledReason = (() => {
           // Native :disabled already follows fieldsets, exempting controls in a disabled fieldset's first legend.
           if (element.matches(':disabled')) return 'disabled'
+          // Computed interactivity is Chromium's effective inertness, including through closed shadow roots.
+          if (styleOf(element).getPropertyValue('interactivity') === 'inert') return 'inert'
           for (let node: Element | null = element; node; node = rendered(node)) {
             if (node.matches('[inert]')) return 'inert'
             if (node.getAttribute('aria-disabled') === 'true') return 'aria-disabled'
