@@ -112,9 +112,9 @@ interface WindowChrome {
   /** A Record or Stop from this window still under way: further ones are ignored until it settles. */
   pending: 'starting' | 'stopping' | null
   /** What the last Record or Stop came to, until the next one, a navigation from the toolbar, or a change of the
-   * recording state it was about (`noticeState`). */
+   * recording state, owner or pending review it was about (`noticeContext`). */
   notice: string | null
-  noticeState: ToolbarRecording | null
+  noticeContext: string | null
   fit(): void
   /** Remove what the window added to its page, once. */
   dispose(): void
@@ -126,6 +126,8 @@ interface WindowChrome {
  */
 export interface WindowRecordControl {
   state(pageId: number): ToolbarRecording
+  /** Whom the window records for and the review waiting for them: a notice about one no longer applies to another. */
+  context(pageId: number): string
   start(pageId: number): Promise<void>
   stop(pageId: number): Promise<void>
 }
@@ -684,7 +686,7 @@ export class BrowserDebug {
     }
     const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
     let disposed = false
-    const chrome: WindowChrome = { window, toolbar, addressError: null, pending: null, notice: null, noticeState: null, fit, dispose: () => {
+    const chrome: WindowChrome = { window, toolbar, addressError: null, pending: null, notice: null, noticeContext: null, fit, dispose: () => {
       if (disposed) return
       disposed = true
       // The page outlives a window it returns from, so it keeps none of this window's listeners.
@@ -757,7 +759,7 @@ export class BrowserDebug {
     const settle = (notice: string | null): void => {
       chrome.pending = null
       chrome.notice = notice
-      chrome.noticeState = this.windowRecordingState(pageId)
+      chrome.noticeContext = this.windowNoticeContext(pageId)
       this.syncWindow(page)
     }
     void (start ? control.start(pageId) : control.stop(pageId)).then(() => {
@@ -816,7 +818,7 @@ export class BrowserDebug {
     const warning = page.certificateWarning
     const recording = chrome.pending ?? this.windowRecordingState(page.contents.id)
     // A notice is about the state it settled in: once the run starts, ends or changes hands elsewhere, it no longer applies.
-    if (chrome.notice && !chrome.pending && recording !== chrome.noticeState) chrome.notice = null
+    if (chrome.notice && !chrome.pending && this.windowNoticeContext(page.contents.id) !== chrome.noticeContext) chrome.notice = null
     chrome.toolbar.update({ url: shownUrl(page), canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
       loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
       recording, notice: chrome.notice,
@@ -826,6 +828,11 @@ export class BrowserDebug {
   private windowRecordingState(pageId: number): ToolbarRecording {
     if (!this.recordControl) return 'unavailable'
     try { return this.recordControl.state(pageId) } catch { return 'unavailable' }
+  }
+  private windowNoticeContext(pageId: number): string {
+    let context = ''
+    try { context = this.recordControl?.context(pageId) ?? '' } catch {}
+    return `${this.windowRecordingState(pageId)}\u0000${context}`
   }
 
   /**

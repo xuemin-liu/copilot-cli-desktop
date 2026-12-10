@@ -639,8 +639,11 @@ export class ProjectToolService {
   }
   /** Switch projects without destroying live pages; restore only the selected page. */
   showProject(profileId: string | null, initialWidth?: number): void {
-    if (this.shownProject !== profileId) for (const project of this.projects.values()) project.broadcast = false
+    const switched = this.shownProject !== profileId
+    if (switched) for (const project of this.projects.values()) project.broadcast = false
     this.shownProject = profileId
+    // Whether a page window can record depends on the workspace in front.
+    if (switched) for (const group of this.groups.values()) group.browser.syncWindows()
     this.refreshFolderForeground()
     for (const [id, group] of this.groups) if (id !== profileId) group.browser.setBounds(null)
     if (!profileId) return
@@ -700,7 +703,9 @@ export class ProjectToolService {
    * sessions to the front, whose panel does not show that recording: such a window does not offer Record.
    */
   private reviewUnreachable(profileId: string, owner: string): boolean {
-    return owner === WORKSPACE_RECORDING_OWNER && this.shownProject !== profileId
+    // The workspace in front: the desktop's active one where it says, which changes before the panel is shown again.
+    const front = this.options.currentProject ? this.options.currentProject() : this.shownProject
+    return owner === WORKSPACE_RECORDING_OWNER && front !== profileId
   }
   /** Record and Stop in a project page's own window: the same owner, pages and defaults as its Browser panel's. */
   private windowRecordControl(profileId: string): WindowRecordControl {
@@ -717,6 +722,10 @@ export class ProjectToolService {
         if (active.owner !== owner) return 'busy'
         const status = active.log.status
         return status === 'stopped' ? 'stopping' : status
+      },
+      context: pageId => {
+        const { owner } = this.recordingOwner(resource(pageId))
+        return `${owner}\u0000${this.recordings.pending(profileId, owner)?.id ?? ''}`
       },
       start: async pageId => {
         const id = resource(pageId)
@@ -748,6 +757,8 @@ export class ProjectToolService {
     const { profileId, owner } = this.recordingOwner(id)
     this.checkShareTarget(profileId, owner, target)
     this.recordings.share(profileId, owner, recordingId, labels)
+    // A page window's notice may point at the review this ends.
+    this.groups.get(profileId)?.browser.syncWindows()
   }
   private checkShareTarget(profileId: string, owner: string, target: unknown): void {
     if (owner === WORKSPACE_RECORDING_OWNER) throw new Error('No session owns this recording. Save it as JSON instead.')
@@ -769,6 +780,7 @@ export class ProjectToolService {
   closeRecordingReview(id: string, recordingId: string, discard: boolean): void {
     const { profileId, owner } = this.recordingOwner(id)
     if (discard) this.recordings.remove(profileId, owner, recordingId); else this.recordings.reviewed(profileId, owner, recordingId)
+    this.groups.get(profileId)?.browser.syncWindows()
   }
   /** `recordings` and `recording <id>` for a session's CLI: only that session's recordings the user added to its prompt. */
   private serveRecordings(request: IncomingMessage, response: ServerResponse, sessionId: string, profileId: string, port: number): void {

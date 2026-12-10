@@ -351,22 +351,44 @@ if (!process.versions.electron) {
     // A run started anywhere (here from the panel) clears what an earlier Record or Stop in a page window came to.
     const windowChrome = browser.pages.get(reopened.pageId).chrome
     windowChrome.notice = 'Recording stopped. Review it in a Browser tab of this session (Return to panel).'
-    windowChrome.noticeState = 'idle'
+    windowChrome.noticeContext = browser.windowNoticeContext(reopened.pageId)
     browser.syncWindows()
     await until(() => shows(reopened.pageId, 'notice'), 'the window shows its notice')
     await tools.startRecording(reopened.resource, { includeText: false, labels: true })
     assert.equal(windowChrome.notice, null, 'no stale notice beside REC')
     await until(async () => !await shows(reopened.pageId, 'notice') && await shows(reopened.pageId, 'stop-form'), 'the notice is hidden while REC shows')
     tools.closeRecordingReview(reopened.resource, (await tools.stopRecording(reopened.resource)).id, true)
+    // A Stop notice in a page window is about its owner's pending review: it goes when another session comes to the front,
+    // or when that review is closed anywhere, although the window's Record state stays idle throughout.
+    const workspacePage = browser.pages.get(windowedWorkspace.pageId)
+    const stopFromWindow = async () => {
+      await control.start(windowedWorkspace.pageId)
+      browser.windowCommand(workspacePage, { type: 'stop-recording' })
+      await until(() => shows(windowedWorkspace.pageId, 'notice'), 'the window says where to review')
+      return tools.recordingState(windowedWorkspace.resource).review
+    }
+    const firstReview = await stopFromWindow()
+    assert.ok(firstReview, 'the stop waits for review')
+    currentSession = 's1'; tools.refreshConnections()
+    await until(async () => !await shows(windowedWorkspace.pageId, 'notice'), 'the notice goes when another session comes to the front')
+    currentSession = 's2'; tools.refreshConnections()
+    tools.closeRecordingReview(windowedWorkspace.resource, firstReview.id, true)
+    const secondReview = await stopFromWindow()
+    tools.closeRecordingReview(windowedWorkspace.resource, secondReview.id, true)
+    await until(async () => !await shows(windowedWorkspace.pageId, 'notice'), 'the notice goes when its review is closed elsewhere')
     // A workspace page whose workspace is not in front would record for no session, and Return to panel would bring one
     // of its sessions to the front without that review: its window does not offer Record then.
-    currentSession = null; tools.showProject('p2'); tools.refreshConnections()
+    // As in the app, the connections refresh before the panel shows the other workspace: showing it alone resyncs windows.
+    const recordDisabled = () => toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("record").disabled')
+    currentSession = null; tools.refreshConnections(); tools.showProject('p2')
     assert.equal(control.state(windowedWorkspace.pageId), 'elsewhere')
     await assert.rejects(control.start(windowedWorkspace.pageId), /Show this page's workspace/)
     assert.equal(browser.activeRecording, null, 'nothing started')
-    await until(async () => await shows(windowedWorkspace.pageId, 'record-form')
-      && await toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("record").disabled'), 'the window refuses Record')
-    tools.showProject('p1'); currentSession = 's2'; tools.refreshConnections()
+    await until(async () => await shows(windowedWorkspace.pageId, 'record-form') && await recordDisabled(), 'the window refuses Record')
+    tools.refreshConnections(); tools.showProject('p1')
+    assert.equal(control.state(windowedWorkspace.pageId), 'idle', 'its workspace in front again, the window records for it')
+    await until(async () => !await recordDisabled(), 'the window offers Record again once its workspace is shown')
+    currentSession = 's2'; tools.refreshConnections()
     assert.equal(control.state(windowedWorkspace.pageId), 'idle', 'in front again, the window records for the session in front')
     await action({ type: 'close', id: windowedWorkspace.id })
     const returned = await action({ type: 'return', id: reopened.id })
