@@ -662,6 +662,9 @@ export function MeetingStrip({
     ))}
   </>
 
+  // A failed action is told on the chip until it is dismissed, ahead of any other reason (a paused meeting whose
+  // "Allow 3 more rounds" failed still says the action failed).
+  const chipAttention = (item: StripItem): string | null => errors[item.key] ? 'action failed' : stripAttention(item, now)
   let details: ReactNode = null
   if (openKey === HISTORY_KEY) {
     details = <>
@@ -673,7 +676,7 @@ export function MeetingStrip({
       <section className="meeting-strip-section" aria-label="More meetings and reviewers">
         <ul className="meeting-strip-history-list">
           {overflow.map((item) => {
-            const attention = stripAttention(item, now) ?? (errors[item.key] ? 'action failed' : null)
+            const attention = chipAttention(item)
             return (
               <li key={item.key}>
                 <button type="button" className={`meeting-strip-chip${attention ? ' meeting-strip-chip-attention' : ''}`} onClick={() => setOpenKey(item.key)}>
@@ -707,7 +710,7 @@ export function MeetingStrip({
     <div ref={stripRef} className="meeting-strip" role="region" aria-label="Meetings and reviewers">
       <div ref={rowRef} className="meeting-strip-chips">
         {shownLive.map((item) => {
-          const attention = stripAttention(item, now) ?? (errors[item.key] ? 'action failed' : null)
+          const attention = chipAttention(item)
           return (
             <button key={item.key} type="button" ref={(element) => { if (element) chipRefs.current.set(item.key, element); else chipRefs.current.delete(item.key) }}
               className={`meeting-strip-chip${attention ? ' meeting-strip-chip-attention' : ''}`} aria-expanded={openKey === item.key} aria-haspopup="dialog"
@@ -732,7 +735,7 @@ export function MeetingStrip({
       <div ref={measureRef} className="meeting-strip-measure" aria-hidden="true">
         {live.map((item) => (
           <span key={item.key} className={`meeting-strip-chip${stripAttention(item, now) || errors[item.key] ? ' meeting-strip-chip-attention' : ''}`}>
-            <ChipFace item={item} attention={stripAttention(item, now) ?? (errors[item.key] ? 'action failed' : null)} />
+            <ChipFace item={item} attention={chipAttention(item)} />
           </span>
         ))}
       </div>
