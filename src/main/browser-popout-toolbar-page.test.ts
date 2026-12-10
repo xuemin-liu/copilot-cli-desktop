@@ -138,7 +138,7 @@ test('toolbar update clamps the recording state and notice', () => {
     const script = toolbarUpdateScript(next)
     return JSON.parse(script.slice('globalThis.toolbarUpdate('.length, -1)) as ToolbarState
   }
-  for (const recording of ['unavailable', 'idle', 'busy', 'starting', 'recording', 'paused', 'stopping'] as const) {
+  for (const recording of ['unavailable', 'idle', 'busy', 'elsewhere', 'starting', 'recording', 'paused', 'stopping'] as const) {
     assert.equal(read({ ...state, recording }).recording, recording)
   }
   assert.equal(read({ ...state, recording: 'stopped' as never }).recording, 'unavailable', 'an unknown state offers no control')
@@ -170,6 +170,10 @@ test('toolbar shows Record or Stop for the recording state, and its notice apart
   assert.equal(recordForm.hidden, false)
   assert.equal(record!.disabled, true)
   assert.match(record!.title, /Another session is recording/)
+  toolbar.update({ ...base, recording: 'elsewhere' })
+  assert.equal(recordForm.hidden, false)
+  assert.equal(record!.disabled, true)
+  assert.match(record!.title, /Show this page's workspace/)
   toolbar.update({ ...base, recording: 'starting' })
   assert.equal(record!.disabled, true, 'a start under way cannot be clicked again')
   assert.equal(stopForm.hidden, true)
@@ -180,6 +184,7 @@ test('toolbar shows Record or Stop for the recording state, and its notice apart
     assert.equal(rec!.hidden, false)
     assert.equal(rec!.textContent, label)
     assert.equal(stop!.disabled, recording === 'stopping', 'a stop under way cannot be clicked again')
+    assert.ok(stop!.title.includes(label), 'narrow windows hide the label, so Stop names the state')
   }
   // A failed Record shows even while the page has its own error, which stays.
   toolbar.update({ ...base, recording: 'idle', error: 'Load failed', notice: 'Wait for the browser test to finish before recording.' })

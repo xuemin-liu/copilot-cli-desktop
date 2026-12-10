@@ -695,6 +695,13 @@ export class ProjectToolService {
     this.stoppingRecordings.set(key, work)
     try { return await work } finally { if (this.stoppingRecordings.get(key) === work) this.stoppingRecordings.delete(key) }
   }
+  /**
+   * A workspace page of a workspace that is not in front records for no session, and Return to panel brings one of its
+   * sessions to the front, whose panel does not show that recording: such a window does not offer Record.
+   */
+  private reviewUnreachable(profileId: string, owner: string): boolean {
+    return owner === WORKSPACE_RECORDING_OWNER && this.shownProject !== profileId
+  }
   /** Record and Stop in a project page's own window: the same owner, pages and defaults as its Browser panel's. */
   private windowRecordControl(profileId: string): WindowRecordControl {
     const resource = (pageId: number): string => {
@@ -706,12 +713,16 @@ export class ProjectToolService {
       state: pageId => {
         const { browser, owner } = this.recordingOwner(resource(pageId))
         const active = browser.activeRecording
-        if (!active) return 'idle'
+        if (!active) return this.reviewUnreachable(profileId, owner) ? 'elsewhere' : 'idle'
         if (active.owner !== owner) return 'busy'
         const status = active.log.status
         return status === 'stopped' ? 'stopping' : status
       },
-      start: async pageId => { await this.startRecording(resource(pageId), { labels: true, includeText: false }) },
+      start: async pageId => {
+        const id = resource(pageId)
+        if (this.reviewUnreachable(profileId, this.recordingOwner(id).owner)) throw new Error("Show this page's workspace to record from its window.")
+        await this.startRecording(id, { labels: true, includeText: false })
+      },
       stop: async pageId => { await this.stopRecording(resource(pageId)) },
     }
   }

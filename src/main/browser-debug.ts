@@ -1331,10 +1331,13 @@ export class BrowserDebug {
     try {
       await recorder.start([...this.pages.keys()].filter(id => this.hasPage(id) && options.eligible(id)).map(id => this.recordingPage(id, false)))
     } catch (error) {
-      if (this.recording === record) { this.recording = null; this.reader.setRecorder(null) }
+      // Other page windows may have shown the run while it started: show them it did not.
+      if (this.recording === record) { this.recording = null; this.reader.setRecorder(null); this.changed() }
       throw error
     }
     if (this.recording !== record) { await recorder.discard(); throw new Error('The browser closed while the recording started.') }
+    // What an earlier Record or Stop in any page window came to no longer applies once a run starts, wherever it started.
+    for (const page of this.pages.values()) if (page.chrome) page.chrome.notice = null
     this.changed()
     return recorder.log
   }

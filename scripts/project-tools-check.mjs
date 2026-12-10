@@ -338,7 +338,6 @@ if (!process.versions.electron) {
     assert.equal(await toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("record").disabled'), true)
     currentSession = 's2'; tools.refreshConnections()
     await until(() => shows(windowedWorkspace.pageId, 'stop-form'), 'the window follows the session back')
-    await action({ type: 'close', id: windowedWorkspace.id })
     const registryAdd = tools.recordings.add.bind(tools.recordings)
     const added = []
     tools.recordings.add = (...args) => { added.push(args[2].id); return registryAdd(...args) }
@@ -349,6 +348,23 @@ if (!process.versions.electron) {
     assert.equal(control.state(reopened.pageId), 'idle')
     await until(() => shows(reopened.pageId, 'record-form'), 'the page window offers Record again')
     tools.closeRecordingReview(reopened.resource, stopped.id, true)
+    // A run started anywhere (here from the panel) clears what an earlier Record or Stop in a page window came to.
+    const windowChrome = browser.pages.get(reopened.pageId).chrome
+    windowChrome.notice = 'Recording stopped. Review it in a Browser tab of this session (Return to panel).'
+    await tools.startRecording(reopened.resource, { includeText: false, labels: true })
+    assert.equal(windowChrome.notice, null, 'no stale notice beside REC')
+    tools.closeRecordingReview(reopened.resource, (await tools.stopRecording(reopened.resource)).id, true)
+    // A workspace page whose workspace is not in front would record for no session, and Return to panel would bring one
+    // of its sessions to the front without that review: its window does not offer Record then.
+    currentSession = null; tools.showProject('p2'); tools.refreshConnections()
+    assert.equal(control.state(windowedWorkspace.pageId), 'elsewhere')
+    await assert.rejects(control.start(windowedWorkspace.pageId), /Show this page's workspace/)
+    assert.equal(browser.activeRecording, null, 'nothing started')
+    await until(async () => await shows(windowedWorkspace.pageId, 'record-form')
+      && await toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("record").disabled'), 'the window refuses Record')
+    tools.showProject('p1'); currentSession = 's2'; tools.refreshConnections()
+    assert.equal(control.state(windowedWorkspace.pageId), 'idle', 'in front again, the window records for the session in front')
+    await action({ type: 'close', id: windowedWorkspace.id })
     const returned = await action({ type: 'return', id: reopened.id })
     assert.equal(returned.projects.find(project => project.profileId === 'p1').tabs.find(tab => tab.id === reopened.id).detached, false, 'return reply reflects panel ownership')
     assert.equal(await contents(reopened).executeJavaScript('document.querySelector("#value").value'), 'popout draft')

@@ -44,9 +44,10 @@ export function parseToolbarCommand(raw: string): ToolbarCommand | null {
 
 /**
  * The recording control for the window's page: none (`unavailable`), Record (`idle`), Record refused because another
- * session records in this browser (`busy`), a start or stop under way, or Stop with the run's state.
+ * session records in this browser (`busy`) or because the page's workspace is not in front (`elsewhere`: its review
+ * would have no panel to wait in), a start or stop under way, or Stop with the run's state.
  */
-export const TOOLBAR_RECORDING_STATES = ['unavailable', 'idle', 'busy', 'starting', 'recording', 'paused', 'stopping'] as const
+export const TOOLBAR_RECORDING_STATES = ['unavailable', 'idle', 'busy', 'elsewhere', 'starting', 'recording', 'paused', 'stopping'] as const
 export type ToolbarRecording = typeof TOOLBAR_RECORDING_STATES[number]
 
 /** What the window's toolbar shows about its page. */
@@ -102,9 +103,11 @@ const show=()=>{
   const r=state.recording,running=r==='recording'||r==='paused'||r==='stopping'
   $('record-form').hidden=r==='unavailable'||running;$('stop-form').hidden=!running
   $('record').disabled=r!=='idle';$('stop').disabled=r==='stopping'
-  $('record').title=r==='busy'?"Another session is recording in this project's browser.":r==='starting'?'Starting…'
+  $('record').title=r==='busy'?"Another session is recording in this project's browser."
+    :r==='elsewhere'?"Show this page's workspace to record from its window (Return to panel).":r==='starting'?'Starting…'
     :"Record what you do in this session's browser pages to review in the Browser panel (element labels on, typed text off)"
-  $('rec').hidden=!running;$('rec').textContent=r==='paused'?'Paused':r==='stopping'?'Stopping…':'REC'
+  const shown=r==='paused'?'Paused':r==='stopping'?'Stopping…':'REC'
+  $('rec').hidden=!running;$('rec').textContent=shown;$('stop').title='Stop recording ('+shown+'); review it in the Browser panel'
   notice.textContent=state.notice||'';notice.title=state.notice||'';notice.hidden=!state.notice
 }
 address.addEventListener('focus',()=>{editing=true;address.select()})
@@ -140,7 +143,8 @@ button:disabled{opacity:.4;cursor:default}
 #stop-form{gap:6px;align-items:center}#rec{flex:none;color:#f85149;font-weight:600;font-size:12px}
 #notice{flex:0 1 auto;min-width:0;max-width:30%;color:#c8d3e3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .label{margin-left:6px}
-@media (max-width:560px){.label{display:none}#devtools,#return,#record,#stop{width:28px;height:28px;padding:0}#error{max-width:45%;font-size:12px}#notice{max-width:25%;font-size:12px}#rec{font-size:11px}}
+@media (max-width:560px){.label{display:none}#devtools,#return,#record,#stop{width:28px;height:28px;padding:0}#error{max-width:45%;font-size:12px}#notice{max-width:25%;font-size:12px}#rec{display:none!important}}
+@media (max-width:300px){body{gap:2px;padding:0 3px}.icon,#devtools,#return,#record,#stop{width:24px;height:24px;font-size:13px}form.address{gap:2px}}
 </style></head><body>
 <form action="${commandUrl('back')}"><button type="submit" id="back" class="icon" title="Back" aria-label="Back" disabled>&#8592;</button></form>
 <form action="${commandUrl('forward')}"><button type="submit" id="forward" class="icon" title="Forward" aria-label="Forward" disabled>&#8594;</button></form>
