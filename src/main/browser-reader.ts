@@ -798,7 +798,7 @@ export class BrowserReader {
       const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) ? { navigation: { occurred: true, sameOrigin: true } } : {}
       const carried = error as { delivery?: TestDelivery }
       throw Object.assign(new Error(this.testUnexpectedDialog ?? (error instanceof Error ? error.message : 'Test step failed.')),
-        { delivery: carried.delivery === 'uncertain' ? 'uncertain' : this.testDelivery, data: { ...this.testDiagnostics, ...navigation } })
+        { delivery: carried.delivery === 'uncertain' ? 'uncertain' : this.testDelivery, data: { ...this.testDiagnostics, ...navigation }, dialogHandled: rule.handled !== null })
     } finally {
       // The safety net for paths that never reached the boundary: held modifiers are always released.
       const pending = held.length > 0
@@ -1602,9 +1602,13 @@ export class BrowserReader {
       await this.markDelivered()
       // dragend reaches the source after the drop is handled.
       const reportBy = Date.now() + 1000
-      let report = await evaluate('dragReport')
-      while (!report.dragendFired && Date.now() < reportBy) { await pause(25); report = await evaluate('dragReport') }
-      await evaluate('dragReport', { stop: true })
+      // The report is the drop's own check: if it cannot be read, the drop is not verified, so the step fails (delivery stays delivered).
+      const read = (args: Params = {}): Promise<Params> => evaluate('dragReport', args).catch((error: unknown) => {
+        throw Object.assign(new Error(`The drop was delivered, but whether the target received it could not be verified: ${error instanceof Error ? error.message : 'the drag report is unavailable.'}`), { contract: true })
+      })
+      let report = await read()
+      while (!report.dragendFired && Date.now() < reportBy) { await pause(25); report = await read() }
+      await read({ stop: true })
       Object.assign(result, report)
       check()
       if (!report.dropFired) throw Object.assign(new Error(report.dragoverAccepted ? 'The drop was delivered but no drop event fired.'

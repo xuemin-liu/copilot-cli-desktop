@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { reservedTestImages, validateBrowserTestPlan, type TestDelivery, type TestStop } from './browser-test-plan.js'
+import { reservedTestImages, validateBrowserTestPlan, type BrowserTestStep, type TestDelivery, type TestStop } from './browser-test-plan.js'
 import { inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 
 const assertion = { action: 'assert', label: 'Result visible', selector: '#result', condition: 'visible' }
@@ -468,4 +468,40 @@ test('only transport errors after acknowledgment are inspection results', () => 
   for (const message of ['The step was expected to open a page dialog, but none opened within 1.5 seconds.', 'The drop event reached an element outside the drop target.',
     'Console error during this step: boom', 'Modifier release could not be confirmed; input delivery is uncertain.', 'Test stopped.']) assert.equal(inspectionStatus(new Error(message), true), null, message)
   assert.equal(inspectionStatus(Object.assign(new Error('Browser inspection timed out. Content may not be loaded.'), { contract: true }), false), null)
+})
+
+test('a popup handoff keeps the running step\'s deadline and the plan\'s, and never passes an unverified dialog', async () => {
+  const popupStop: TestStop = { reason: 'popup-selected', pageId: 12, openerId: 1 }
+  const deadlines: number[] = []
+  const run = async (steps: unknown[], extra = {}, execute?: (step: BrowserTestStep, cancelled: AbortController) => Promise<TestObservation>) => {
+    const cancelled = new AbortController(); const started = Date.now()
+    const report = await runBrowserTest(plan(steps, extra), 1, { active: () => true, progress: () => {}, stopReason: () => popupStop,
+      popupBranch: async (_step, _number, deadline) => { deadlines.push(deadline - started); while (Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10)); return { passed: false, reason: 'No popup opened.' } },
+      execute: execute ? step => execute(step, cancelled) : async step => {
+        if (step.action === 'click') { cancelled.abort(); throw Object.assign(new Error('Stopped'), { delivery: 'delivered', dialogHandled: false }) }
+        return { passed: true }
+      } }, cancelled.signal)
+    return report
+  }
+  // The plan deadline caps a new step's own timeout, and an expiry while waiting is a timeout.
+  const capped = await run([launch, { ...popupAssert, timeoutMs: 5000 }], { timeoutMs: 300 })
+  assert.ok(deadlines[0]! <= 320, String(deadlines[0]))
+  assert.equal(capped.status, 'failed')
+  assert.deepEqual(capped.stop, { reason: 'timed-out' })
+  assert.match(capped.steps[1]!.reason!, /timed out/)
+  // A wait already running keeps the deadline it started with.
+  deadlines.length = 0; let polls = 0
+  await run([launch, { ...popupAssert, action: 'waitFor', timeoutMs: 400 }, assertion], {}, async (step, cancelled) => {
+    if (step.action === 'click') return { passed: true, delivery: 'delivered' }
+    if (++polls === 1) await new Promise(resolve => setTimeout(resolve, 250))
+    cancelled.abort(); return { passed: false }
+  })
+  assert.ok(deadlines[0]! <= 420, String(deadlines[0]))
+  // A click that expects a dialog, stopped before the dialog was seen, is delivered but not verified: no handoff, no pass.
+  deadlines.length = 0
+  const dialog = await run([{ ...launch, dialog: { accept: true } }, popupAssert])
+  assert.deepEqual(deadlines, [])
+  assert.equal(dialog.status, 'cancelled')
+  assert.deepEqual([dialog.steps[0]!.status, dialog.steps[0]!.delivery], ['failed', 'delivered'])
+  assert.match(dialog.steps[0]!.reason!, /dialog the step expects was not verified/)
 })

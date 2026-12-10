@@ -77,8 +77,11 @@ if (!process.versions.electron) {
     }
     const fresh = async () => {
       // One test page, selected, and nothing else open.
+      // A popup a run left behind may still be loading its own address: let it finish, so it cannot replace the next one.
+      await until(() => browser.snapshot.pages.every(page => !page.loading), 'pages loaded')
       for (const page of browser.snapshot.pages) if (page.id !== browser.snapshot.activePageId) await browser.closePage(page.id)
       await browser.navigate(url)
+      await until(() => !browser.snapshot.loading && browser.snapshot.url === url, 'test page loaded')
       return browser.snapshot.activePageId
     }
     const popupOrWarning = (expected = `${url}viewer*`) => ({ action: 'assert', label: 'Popup or warning', timeoutMs: 5000,
@@ -104,6 +107,13 @@ if (!process.versions.electron) {
       assert.equal(status.testing.report?.continuation?.pageId, browser.snapshot.activePageId, JSON.stringify(status.testing))
       assert.equal(browser.snapshot.testing.report?.pageId, opener)
       results.popupBranch = true
+
+      // A click that expects a dialog but only opens a popup is delivered, not verified: the plan cannot pass.
+      await fresh()
+      const unverified = await execute([{ action: 'click', selector: '#open', dialog: { accept: true } }, popupOrWarning()])
+      assert.notEqual(unverified.status, 'passed', JSON.stringify(unverified))
+      assert.deepEqual([unverified.steps[0].status, unverified.steps[0].delivery], ['failed', 'delivered'])
+      results.unverifiedDialogBlocksHandoff = true
 
       // A popup opened a moment after the click, while the wait runs.
       opener = await fresh()
@@ -138,7 +148,7 @@ if (!process.versions.electron) {
       // A page a person opens during a run is not a popup: the run stops as page-selected.
       await fresh()
       let pending = request(plan([{ action: 'waitFor', selector: '#never', condition: 'visible', timeoutMs: 10000 }, popupOrWarning()]))
-      await until(() => browser.snapshot.testing.running, 'test started')
+      await until(() => browser.snapshot.testing.currentAction?.action === 'waitFor', 'test started')
       browser.action('new-page')
       const personal = await (await pending).json()
       assert.equal(personal.status, 'cancelled')
@@ -149,12 +159,12 @@ if (!process.versions.electron) {
       // The Stop button and closing the test page each give their own reason.
       await fresh()
       pending = request(plan([{ action: 'waitFor', selector: '#never', condition: 'visible', timeoutMs: 10000 }, { action: 'assert', selector: 'body', condition: 'visible' }]))
-      await until(() => browser.snapshot.testing.running, 'test started for stop')
+      await until(() => browser.snapshot.testing.currentAction?.action === 'waitFor', 'test started for stop')
       browser.action('testing:off')
       assert.equal((await (await pending).json()).stop.reason, 'user-stopped')
       browser.action('new-page'); const closing = await fresh()
       pending = request(plan([{ action: 'waitFor', selector: '#never', condition: 'visible', timeoutMs: 10000 }, { action: 'assert', selector: 'body', condition: 'visible' }]))
-      await until(() => browser.snapshot.testing.running, 'test started for close')
+      await until(() => browser.snapshot.testing.currentAction?.action === 'waitFor', 'test started for close')
       await browser.closePage(closing)
       assert.equal((await (await pending).json()).stop.reason, 'page-closed')
       results.stopReasons = true

@@ -135,12 +135,16 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
       status: 'skipped', outcome: 'skipped', delivery: 'not-attempted', durationMs: 0, ...(reason ? { reason: safe(reason) } : {}) })
   }
   /** Records a popupOpened step judged after the run stopped on the popup, then skips the rest. True when it applied. */
-  const popupHandoff = async (index: number, stop: TestStop): Promise<boolean> => {
+  /** `stepDeadline` is the step's own end: the one it was already running against, or a new one for a step not yet started.
+   * The plan's deadline still caps it, and a plan that expires while waiting for the popup times out. */
+  const popupHandoff = async (index: number, stop: TestStop, stepDeadline?: number): Promise<boolean> => {
     const step = plan.steps[index]
     if (!step || !popupStep(step) || stop.reason !== 'popup-selected' || !executor.popupBranch) return false
     const stepStart = Date.now(), id = `${report.runId}:${index + 1}`
-    const observed = await executor.popupBranch(step, index + 1, stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000)))
+    const planDeadline = started + (plan.timeoutMs ?? 120000)
+    let observed = await executor.popupBranch(step, index + 1, Math.min(planDeadline, stepDeadline ?? stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000))))
     if (!observed) return false
+    if (!observed.passed && Date.now() >= planDeadline) { observed = { ...observed, reason: testStopMessage({ reason: 'timed-out' }) }; report.stop = { reason: 'timed-out' } }
     const assertion = assertionStep(step)
     report.steps.push({ id, action: step.action, label: safe(step.label), status: observed.passed ? 'passed' : 'failed',
       outcome: observed.passed ? assertion ? 'assertion-passed' : 'observed' : assertion ? 'assertion-failed' : 'failed', delivery: 'not-attempted', durationMs: Date.now() - stepStart,
@@ -212,9 +216,18 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
         if (!imagesKept) { for (const image of result?.screenshots ?? []) report.screenshots.push({ ...image, step: index + 1 }); measured(result) }
         const failure = { delivery: result?.delivery, data: result?.data, ...error as { delivery?: TestDelivery; data?: Record<string, unknown> } }
         // A popup selected while its own wait was running: that wait is judged on the popup instead of being cancelled.
-        if (cancelled && earlierPassed && stop && !latch() && await popupHandoff(index, stop)) break
+        if (cancelled && earlierPassed && stop && !latch() && await popupHandoff(index, stop, stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000)))) break
         // Input fully acknowledged before the run stopped stays a delivered action; the stop is the run's, not the step's.
         const deliveredBeforeStop = cancelled && failure.delivery === 'delivered' && !latch()
+        // A dialog the step expects is its own check: stopped before it was seen, the step is delivered but not verified.
+        if (deliveredBeforeStop && step.dialog && !(error as { dialogHandled?: boolean }).dialogHandled) {
+          report.steps.push({ id, action: step.action, label, status: 'failed', outcome: 'failed', delivery: 'delivered',
+            ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart,
+            reason: safe(`${testStopMessage(stop!)} The input was delivered, but the page dialog the step expects was not verified before the stop.`), ...stepConsole(consoleStart) })
+          skipRest(index + 1)
+          executor.checkpoint?.(report, null)
+          break
+        }
         if (deliveredBeforeStop) {
           report.steps.push({ id, action: step.action, label, status: 'passed', outcome: 'delivered', delivery: 'delivered',
             ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart, reason: safe(testStopMessage(stop!)), ...stepConsole(consoleStart) })
