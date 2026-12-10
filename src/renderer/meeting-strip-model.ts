@@ -247,9 +247,12 @@ export function stripHideRequest(items: readonly StripItem[]): { meetings: strin
 }
 
 /** What a screen reader hears when something starts needing the person: one line per item. */
-export function stripAnnouncement(items: readonly StripItem[], now: number): string {
+export function stripAnnouncement(
+  items: readonly StripItem[], now: number,
+  attentionOf: (item: StripItem) => string | null = (item) => stripAttention(item, now),
+): string {
   return items.flatMap((item) => {
-    const attention = stripAttention(item, now)
+    const attention = attentionOf(item)
     return attention ? [`${item.kind === 'meeting' ? `Meeting ${item.meeting.id}` : item.group.prLabel}: ${attention}.`] : []
   }).join(' ')
 }

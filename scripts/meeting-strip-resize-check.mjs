@@ -28,12 +28,17 @@ if (!process.versions.electron) {
       window.calls = [];
       window.failActions = false;
       window.heldHides = [];
+      window.heldActions = [];
       const api = {
         getTabSnapshot: async () => ({ data: '', sequence: 0 }),
         onTabOutput: () => () => {},
         resizeTab: async (tabId, cols, rows) => { window.sizes.push({ tabId, cols, rows }); },
         writeTab: async () => ({}),
-        meetingAction: async (...args) => { window.calls.push(['meeting', ...args]); if (window.failActions) throw new Error('The meeting is no longer listed.'); },
+        meetingAction: async (...args) => {
+          window.calls.push(['meeting', ...args]);
+          if (window.holdActions) await new Promise((answer, refuse) => window.heldActions.push({ answer, refuse }));
+          if (window.failActions) throw new Error('The meeting is no longer listed.');
+        },
         tempReviewerAction: async (...args) => { window.calls.push(['run', ...args]); },
         hideStripItems: async (request) => {
           window.calls.push(['hide', request]);
@@ -80,6 +85,10 @@ if (!process.versions.electron) {
 } else {
   const { app, BrowserWindow } = await import('electron')
   app.setPath('userData', join(artifacts, 'user-data'))
+  // A locked screen or a covered window must not stop the page from laying out (xterm sizes itself on a frame).
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion')
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+  app.commandLine.appendSwitch('disable-renderer-backgrounding')
   void run().catch(error => { console.error(error); app.exit(1) })
   async function run() {
     await app.whenReady()
@@ -118,6 +127,8 @@ if (!process.versions.electron) {
       return {
         shown: Boolean(element), height: element ? Math.round(element.getBoundingClientRect().height) : 0,
         chips: [...document.querySelectorAll('.meeting-strip-chips .meeting-strip-chip')].map(chip => chip.textContent),
+        history: document.querySelector('.meeting-strip-history')?.textContent ?? null,
+        announced: document.querySelector('.meeting-strip [role="status"]')?.textContent ?? '',
         details: details ? { inflow: details.classList.contains('meeting-strip-details-inflow'), position: getComputedStyle(details).position,
           left: Math.round(box.left), right: Math.round(box.right), text: details.innerText } : null,
         column: column ? { left: Math.round(column.left), right: Math.round(column.right), width: Math.round(column.width) } : null,
@@ -414,6 +425,41 @@ if (!process.versions.electron) {
       window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
       done.push('a refused removal next to a successful one keeps the strip and the error')
+      await until(async () => !(await strip()).details, 'closed')
+
+      // 15. A failure that arrives after its details closed is still told: on the chip, and in the live region. One on a
+      // finished entry opened from history shows on the history chip and flags its row.
+      await set({ meetings: [meeting('K7QF', { stage: 'paused', pauseReason: 'round-limit', round: 6 })], groups: [] })
+      await settle()
+      await sizeChanges()
+      assert.match((await strip()).announced, /K7QF: paused/)
+      assert.equal((await strip()).history, null, 'the history (and the refusal kept with it in 14) is gone')
+      await ui(`(chip => { chip.focus(); chip.click() })(document.querySelector('.meeting-strip-chips .meeting-strip-chip'))`)
+      await until(async () => (await strip()).details, 'paused meeting open')
+      await ui('window.holdActions = true')
+      await ui(`[...document.querySelectorAll('.meeting-strip-details button')].find(button => button.textContent === 'Allow 3 more rounds').click()`)
+      await until(() => ui('window.heldActions.length === 1'), 'the action is asked for')
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+      await until(async () => !(await strip()).details, 'closed before the reply')
+      await ui(`window.holdActions = false; window.heldActions.splice(0)[0].refuse(new Error('The meeting is no longer listed.'))`)
+      await until(async () => /K7QF: action failed/.test((await strip()).announced), 'the late failure is announced')
+      assert.match((await strip()).chips.join(' '), /action failed/)
+
+      await set({ meetings: [meeting('TTTT', { stage: 'closed', outcome: 'agreed' }), meeting('K7QF', { stage: 'paused', pauseReason: 'round-limit', round: 6 })] })
+      assert.equal((await strip()).history, '1 ended', 'an earlier refusal does not come back with a new history')
+      await set({ meetings: [meeting('K7QF', { stage: 'closed', outcome: 'agreed' }), meeting('TTTT', { stage: 'closed', outcome: 'agreed' })] })
+      await until(async () => /action failed/.test((await strip()).history ?? ''), 'the ended meeting\'s failure shows on the history chip')
+      await ui(`(chip => { chip.focus(); chip.click() })(document.querySelector('.meeting-strip-history'))`)
+      await until(async () => (await strip()).details, 'history open')
+      const rows = await ui(`[...document.querySelectorAll('.meeting-strip-history-list li')].map(row => row.innerText)`)
+      assert.deepEqual(rows.map(row => /action failed/.test(row)), rows.map(row => /K7QF/.test(row)), 'only the failed entry is flagged')
+      await ui(`document.querySelector('.meeting-strip-details [aria-label="Details of Meeting K7QF"]').click()`)
+      await until(async () => /no longer listed/.test((await strip()).details?.text ?? ''), 'its details hold the error')
+      await ui(`document.querySelector('.meeting-strip-error button').click()`)
+      await until(async () => !/action failed/.test((await strip()).history ?? '') && !/action failed/.test((await strip()).announced), 'dismissed everywhere')
+      assert.equal(await sizeChanges(), 0, 'none of it resizes the terminal')
+      done.push('a failure after the details close is announced, and one from history is flagged there')
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, done }, null, 2))
       console.log(`[meeting-strip] ${done.length} checks passed:\n- ${done.join('\n- ')}`)

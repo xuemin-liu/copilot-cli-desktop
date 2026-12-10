@@ -370,6 +370,8 @@ test('what needs the person is written on the chip, and those chips come first',
   const ordered = buildStripModel(context([calm, paused], [], { now }))
   assert.deepEqual(ordered.live.map((item) => item.key), ['meeting:BBBB', 'meeting:AAAA'])
   assert.equal(stripAnnouncement(ordered.live, now), 'Meeting BBBB: paused.')
+  const failedFirst = (item: { key: string }): string | null => item.key === 'meeting:BBBB' ? 'action failed' : null
+  assert.equal(stripAnnouncement(ordered.live, now, failedFirst), 'Meeting BBBB: action failed.', 'a failure is announced ahead of the pause')
 })
 
 test('chip labels are short: where the meeting or run stands, with the round', () => {
@@ -466,4 +468,8 @@ test('history lists each finished item with its transcript or pull request, and 
   const withDetails = renderToStaticMarkup(<HistoryDetails items={model.history} actions={actions} onOpen={() => undefined} />)
   assert.match(withDetails, /aria-label="Details of PR #42"[^>]*>Details<\/button>/, 'a finished run keeps its seats and stop reason reachable')
   assert.match(withDetails, /aria-label="Details of Meeting K7QF"[^>]*>Details<\/button>/)
+  assert.doesNotMatch(withDetails, /action failed/)
+  const flagged = renderToStaticMarkup(<HistoryDetails items={model.history} actions={actions} onOpen={() => undefined} failed={(item) => item.kind === 'meeting'} />)
+  assert.equal(flagged.match(/action failed/g)?.length, 1, 'only the entry whose action failed is flagged')
+  assert.match(flagged, /Meeting K7QF<\/span>.*action failed.*<\/li>.*PR #42/s)
 })

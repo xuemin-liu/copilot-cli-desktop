@@ -351,6 +351,8 @@ export interface HistoryDetailsProps {
   actions: StripActions
   /** Opens an entry's own details: its seats, verdicts and the reason a run stopped stay reachable after it ended. */
   onOpen?: (item: StripItem) => void
+  /** Entries with an action that failed and is not yet dismissed: flagged, so the person can find the failure. */
+  failed?: (item: StripItem) => boolean
 }
 
 function historyOutcome(item: StripItem): string {
@@ -359,7 +361,7 @@ function historyOutcome(item: StripItem): string {
 }
 
 /** Finished meetings and runs: one entry each, with its transcript or pull request, and removing it from the strip. */
-export function HistoryDetails({ items, actions, onOpen }: HistoryDetailsProps): JSX.Element {
+export function HistoryDetails({ items, actions, onOpen, failed }: HistoryDetailsProps): JSX.Element {
   return (
     <section className="meeting-strip-section" aria-label="Finished meetings and reviewers">
       <ul className="meeting-strip-history-list">
@@ -369,6 +371,7 @@ export function HistoryDetails({ items, actions, onOpen }: HistoryDetailsProps):
             <li key={item.key}>
               <span className="meeting-strip-history-name">{name}</span>
               <span className="meeting-strip-history-outcome">{historyOutcome(item)}</span>
+              {failed?.(item) && <span className="meeting-strip-history-failed">action failed</span>}
               {item.kind === 'meeting' && item.meeting.topic && <span className="meeting-strip-history-topic" title={item.meeting.topic}>{item.meeting.topic}</span>}
               {onOpen && <button type="button" className="meeting-bar-button" aria-label={`Details of ${name}`} onClick={() => onOpen(item)}>Details</button>}
               {item.kind === 'meeting' && <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(item.meeting, 'transcript')}>Transcript</button>}
@@ -489,6 +492,13 @@ export function MeetingStrip({
   mountKeyRef.current = mountKey
   useEffect(() => {
     for (const itemKey of removedRef.current) if (!itemKeys.includes(itemKey)) removedRef.current.delete(itemKey)
+  })
+  // An error goes with what it was about: once that entry (or the whole history) is gone, it is not brought back by a
+  // later entry under the same chip.
+  useEffect(() => {
+    const kept = (key: string): boolean => itemKeys.includes(key) || (key === HISTORY_KEY && history.length > 0) || (key === OVERFLOW_KEY && live.length > 0)
+    if (Object.keys(errors).every(kept)) return
+    setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => kept(key))))
   })
 
   // Which chips fit is measured off-row: it changes which chips show, never the strip's height.
@@ -669,7 +679,7 @@ export function MeetingStrip({
   if (openKey === HISTORY_KEY) {
     details = <>
       <DetailsError message={errors[HISTORY_KEY]} onDismiss={() => clearError(HISTORY_KEY)} />
-      <HistoryDetails items={history} actions={actions(HISTORY_KEY)} onOpen={(item) => setOpenKey(item.key)} />
+      <HistoryDetails items={history} actions={actions(HISTORY_KEY)} onOpen={(item) => setOpenKey(item.key)} failed={(item) => Boolean(errors[item.key])} />
     </>
   } else if (openKey === OVERFLOW_KEY) {
     details = (
@@ -698,6 +708,10 @@ export function MeetingStrip({
 
   const attentionCount = (items: readonly StripItem[]): number => items.filter((item) => stripAttention(item, now) !== null || errors[item.key]).length
   const overflowAttention = attentionCount(overflow)
+  // A failed action on a finished entry (opened from History) stays told on the history chip and in the live region
+  // after its details close, like one on a live chip.
+  const historyFailed = history.filter((item) => errors[item.key])
+  const historyFailures = historyFailed.length + (errors[HISTORY_KEY] ? 1 : 0)
   const toggle = (key: string): void => setOpenKey((current) => current === key ? null : key)
   const panel = details && (dock.takeover
     ? <div ref={detailsRef} className="meeting-strip-details meeting-strip-details-inflow" role="dialog" aria-label="Meeting details" tabIndex={-1}>{details}</div>
@@ -728,9 +742,10 @@ export function MeetingStrip({
         {live.length === 0 && history.length === 0 && <span className="meeting-strip-empty">No meetings or reviewers</span>}
       </div>
       {history.length > 0 && (
-        <button ref={historyRef} type="button" className={`meeting-strip-chip meeting-strip-history${errors[HISTORY_KEY] ? ' meeting-strip-chip-attention' : ''}`}
-          aria-expanded={openKey === HISTORY_KEY} aria-haspopup="dialog" aria-label={`${history.length} finished: show or remove`}
-          onClick={() => toggle(HISTORY_KEY)}>{history.length} ended</button>
+        <button ref={historyRef} type="button" className={`meeting-strip-chip meeting-strip-history${historyFailures ? ' meeting-strip-chip-attention' : ''}`}
+          aria-expanded={openKey === HISTORY_KEY} aria-haspopup="dialog"
+          aria-label={`${history.length} finished: show or remove${historyFailures ? `, ${historyFailures === 1 ? 'an action' : `${historyFailures} actions`} failed` : ''}`}
+          onClick={() => toggle(HISTORY_KEY)}>{history.length} ended{historyFailures ? <span className="meeting-strip-chip-reason"> · action failed</span> : null}</button>
       )}
       <div ref={measureRef} className="meeting-strip-measure" aria-hidden="true">
         {live.map((item) => (
@@ -739,7 +754,7 @@ export function MeetingStrip({
           </span>
         ))}
       </div>
-      <div className="visually-hidden" role="status" aria-live="polite">{stripAnnouncement(live, now)}</div>
+      <div className="visually-hidden" role="status" aria-live="polite">{stripAnnouncement([...live, ...historyFailed], now, chipAttention)}</div>
     </div>
     {panel}
   </>
