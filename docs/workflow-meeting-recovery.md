@@ -33,7 +33,7 @@ A model call that fails (a provider's error, an exhausted balance) ends its turn
 `session.error`, with the CLI back at its prompt. In real logs (CLI 1.0.104 to 1.0.106) it never went on by itself after
 one. Desktop reads that as the turn's end: the delivery is settled because it arrived, and the failure is neither a reply
 nor a host's silence. What the session still owes goes in again 15 seconds later, at most twice, as a new delivery. After
-that the person gets a notification, the meeting bar shows the model's error, a host's meeting pauses, and a reviewer's round
+that the person gets a notification, the meeting's chip and details show the model's error, a host's meeting pauses, and a reviewer's round
 runs out as usual. A host that posted its round before its model failed owes nothing, so the replies reach it as usual.
 
 The new delivery's identity is saved in the meeting before the old receipt is settled, since a restart drops a settled
@@ -55,7 +55,7 @@ switch invalidates the old delivery; it does not authorize Ctrl+C against the ne
 Queued handoffs can be inspected and discarded, including when a crash left a queue entry without a restored meeting.
 Closed meeting scopes are retired when the in-memory outbox has no work and no turn is still running. An entry left
 uncertain is discarded then: a closed meeting takes no more replies, so it can no longer matter, and keeping it would block
-that session from every later meeting. In an open meeting uncertain evidence is retained, and the meeting bar and a
+that session from every later meeting. In an open meeting uncertain evidence is retained, and the meeting's details and a
 notification say so. Choosing Send again in Handoffs re-queues a still-owed meeting delivery that has already left the
 outbox and pumps it at once; choosing Discard also pumps work waiting behind it. If a host answers its round directly
 (`round` or `propose-close`, for instance after reading the reply file), Desktop waits for the new round's durable
@@ -67,8 +67,8 @@ current-round digests, reviewer handoffs, and other meetings untouched). Storage
 An individual intake rejection is shown as a waiting handoff and leaves other destinations and recovery actions usable;
 it is distinct from an unavailable/corrupt journal.
 
-A message that cannot be typed is never silent. After 15 seconds the person gets one notification and the meeting bar
-says which session and why: text in its prompt box, an open session picker, a second session held by its CLI, an earlier
+A message that cannot be typed is never silent. After 15 seconds the person gets one notification and the meeting's details
+say which session and why: text in its prompt box, an open session picker, a second session held by its CLI, an earlier
 handoff awaiting a decision, a menu or dialog possibly open. A prompt recalled from history holds nothing the person wrote,
 so after 5 quiet seconds the desktop clears it with Ctrl+C. Right after a command a dialog may have the keyboard, and typed
 text would go into it, so nothing is typed until the prompt's footer is the last thing on screen. A round does not time out
