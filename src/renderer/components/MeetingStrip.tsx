@@ -464,7 +464,10 @@ export function MeetingStrip({
   const [busyGroupIds, setBusyGroupIds] = useState<ReadonlySet<string>>(() => new Set())
   // A failed action is told inside the details (and on its chip), never by a row added above the terminal.
   const [errors, setErrors] = useState<Readonly<Record<string, string>>>({})
-  const fail = useCallback((key: string) => (error: unknown): void => {
+  // What each error is about: its own entry, or for one on the whole list ("Clear all"), the entries of that request.
+  const errorAboutRef = useRef<Record<string, readonly string[]>>({})
+  const fail = useCallback((key: string, about: readonly string[] = [key]) => (error: unknown): void => {
+    errorAboutRef.current[key] = about
     setErrors((previous) => ({ ...previous, [key]: error instanceof Error ? error.message : String(error) }))
   }, [])
   const clearError = (key: string): void => setErrors((previous) => {
@@ -500,13 +503,15 @@ export function MeetingStrip({
   useEffect(() => {
     for (const itemKey of removedRef.current) if (!itemKeys.includes(itemKey)) removedRef.current.delete(itemKey)
   })
-  // An error is kept with its entry until it is dismissed, even while the entry is out of this view (another tab, a
-  // peek that lost focus); it goes only with the meeting or run itself.
+  // An error is kept until it is dismissed, even while what it is about is out of this view (another tab, a peek that
+  // lost focus); it goes with the meetings or runs themselves, so a refused "Clear all" never lands on later entries.
   useEffect(() => {
-    const exists = (key: string): boolean => key === HISTORY_KEY || key === OVERFLOW_KEY
-      || meetings.some((meeting) => key === `meeting:${meeting.id}`) || groups.some((group) => key === `group:${group.id}`)
-    if (Object.keys(errors).every(exists)) return
-    setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => exists(key))))
+    const exists = (itemKey: string): boolean => meetings.some((meeting) => itemKey === `meeting:${meeting.id}`)
+      || groups.some((group) => itemKey === `group:${group.id}`)
+    const kept = (key: string): boolean => (errorAboutRef.current[key] ?? [key]).some(exists)
+    if (Object.keys(errors).every(kept)) return
+    for (const key of Object.keys(errorAboutRef.current)) if (!kept(key)) delete errorAboutRef.current[key]
+    setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => kept(key))))
   })
 
   // Which chips fit is measured off-row: it changes which chips show, never the strip's height.
@@ -667,7 +672,7 @@ export function MeetingStrip({
         if (mountKeyRef.current === asked && listed.every((itemKey) => removedRef.current.has(itemKey))) {
           setReleased({ mountKey: asked, keys: new Set([...listed, ...removing]) })
         }
-      }, fail(key))
+      }, fail(key, removing))
     },
   })
 
