@@ -42,7 +42,7 @@ if (!process.versions.electron) {
       if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
       if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
       response.end(`<!doctype html><style>#cover{position:fixed;left:0;top:200px;width:300px;height:60px;background:#fff}</style>
-        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button><button id="late-alert-open">Late alert then open</button>
+        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button><button id="late-alert-open">Late alert then open</button><input id="vanish" value="draft">
         <button id="warn">Show warning</button><section id="warning" hidden><p>Study warning</p></section>
         <a id="same-origin" href="/next">Next</a>
         <div id="hidden-parent" style="display:none"><button id="hidden-button">Hidden</button></div>
@@ -57,6 +57,7 @@ if (!process.versions.electron) {
           document.querySelector('#open-later').onclick = () => setTimeout(() => window.open('/viewer/2'), 300)
           document.querySelector('#open-redirect').onclick = () => window.open('/redirect')
           document.querySelector('#alert-open').onclick = () => { alert('Unexpected'); window.open('/viewer/1') }
+          document.querySelector('#vanish').oninput = event => { if (!event.target.value) event.target.remove() }
           document.querySelector('#summary-host').attachShadow({ mode: 'open' }).innerHTML = '<b id="summary-shadow">Shadow</b>'
           document.querySelector('#late-alert-open').onclick = () => setTimeout(() => { alert('Late'); window.open('/viewer/1') }, 400)
           document.querySelector('#warn').onclick = () => setTimeout(() => { document.querySelector('#warning').hidden = false }, 300)
@@ -141,6 +142,13 @@ if (!process.versions.electron) {
       assert.equal(late.continuation, undefined)
       assert.equal(late.steps[1].status, 'failed')
       results.unexpectedDialogBlocksHandoff = true
+
+      // An empty fill is delivered once its Backspace is acknowledged, even when the input handler removes the field.
+      await fresh()
+      const cleared = await execute([{ action: 'fill', selector: '#vanish', value: '' }, { action: 'assert', selector: '#vanish', condition: 'hidden' }])
+      assert.equal(cleared.status, 'passed', JSON.stringify(cleared))
+      assert.deepEqual([cleared.steps[0].status, cleared.steps[0].delivery], ['passed', 'delivered'])
+      results.emptyFillRemovesField = true
 
       // A popup opened a moment after the click, while the wait runs.
       opener = await fresh()

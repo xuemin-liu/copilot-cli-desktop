@@ -1136,17 +1136,18 @@ export class BrowserReader {
     if (stop?.reason !== 'popup-selected' || stop.openerId !== openerId || stop.pageId === undefined || !this.testPopups.has(stop.pageId)) return null
     const alternatives: [BrowserTestCondition, number][] = step.any ? step.any.flatMap((condition, index) => condition.condition === 'popupOpened' ? [[condition, index] as [BrowserTestCondition, number]] : []) : [[step, 0]]
     let reason = 'No popup matched.'
-    let tried = new Map<number, string>()
+    // Each popup alternative's last result across the wait's polls.
+    const tried = new Map<number, string>()
     // The same per-alternative evidence as any reports elsewhere: popup alternatives keep the reason they were last checked with,
     // ones after a winner were not evaluated, and the page was left for the popup, so its alternatives were not probed.
     const conditions = (winner?: number): Params[] | undefined => step.any?.map((alternative, at) => at === winner ? { condition: 'popupOpened', passed: true }
       : { condition: alternative.condition, passed: false, reason: tried.get(at)
-        ?? (alternative.condition === 'popupOpened' ? 'Not evaluated: an earlier popup alternative matched.' : 'Not probed: the run continued in the popup.') })
+        ?? (alternative.condition !== 'popupOpened' ? 'Not probed: the run continued in the popup.'
+          : winner !== undefined ? 'Not evaluated: an earlier popup alternative matched.' : 'Not evaluated: the popup branch ended before it was checked.') })
     const failed = (why: string): TestObservation => ({ passed: false, reason: why, ...(step.any ? { data: { conditions: conditions() } } : {}) })
     while (true) {
       // The run continues in the popup, so it must still be open: its recorded addresses alone are not enough.
       if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return failed(`Popup page ${stop.pageId} was closed, so the test cannot continue in it.`)
-      tried = new Map()
       for (const [condition, index] of alternatives) {
         const result = this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline)
         if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' }, conditions: conditions(index) } : {}), popup: result.popup } }
@@ -1727,8 +1728,12 @@ export class BrowserReader {
       if (step.action === 'fill') {
         const selectAll = process.platform === 'darwin' ? 4 : 2
         await key(testKey('a', selectAll), selectAll); acknowledged = await key(testKey('Backspace', 0))
-        check(); await targetPoint(true); await evaluate('focused')
-        if (step.value) { await this.command(page, 'Input.insertText', { text: step.value }, undefined, 10000, signal); acknowledged = true }
+        // An empty fill is complete once its Backspace is acknowledged: the field may be gone or replaced by then, and the target and
+        // focus probes only prepare text insertion.
+        if (step.value) {
+          check(); await targetPoint(true); await evaluate('focused')
+          await this.command(page, 'Input.insertText', { text: step.value }, undefined, 10000, signal); acknowledged = true
+        }
       } else {
         acknowledged = await key(testKey(step.key!, modifiers))
       }
