@@ -437,8 +437,9 @@ drawing buffer was discarded. It reports `match`, `mismatch` or `unavailable` wi
 files. A uniform baseline is unavailable. A uniform comparison image with a usable nonuniform reference
 is a mismatch. Clipped or covered canvases and crops intersecting a privacy mask are unavailable.
 Canvas identity and geometry must be stable during each capture. The same selector can resolve to a
-remounted canvas later in the run. The comparison excludes the outermost display pixel at each edge to
-avoid differences from compositor blending at fractional display scales.
+remounted canvas later in the run. The crop starts at the canvas content box, inside its border and
+padding, and excludes one display pixel along each edge to avoid compositor blending at fractional
+display scales.
 
 By default the crops need matching size. `normalizeSize: true` allows at most 5% width or height change and
 2% aspect ratio change. `imageTolerance` uses the usual per-channel and differing-pixel limits. Optional

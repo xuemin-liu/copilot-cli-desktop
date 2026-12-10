@@ -248,7 +248,17 @@ if (!process.versions.electron) {
           assert.equal(report.steps.at(-1).data.canvas.uniform, uniform, JSON.stringify(report.steps.at(-1)))
           assert.deepEqual(report.screenshots, [])
         }
+        pass(await execute([click('#restore-blank'), ready, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const canvas = document.querySelector('#presented-image')
+          canvas.style.border = '4px solid red'; canvas.style.padding = '5px'; canvas.style.boxSizing = 'border-box'
+        })()`)
+        const blankWithBorder = await execute([capture, layout('viewer')])
+        assert.deepEqual(blankWithBorder.steps[0].data.canvas, { state: 'unavailable', code: 'uniform-baseline' })
         pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
+        await wc.executeJavaScript(`void Object.assign(document.querySelector('#presentation').style, { width: '300.4px', height: '160.4px', overflow: 'hidden' })`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`void Object.assign(document.querySelector('#presentation').style, { width: '300px', height: '160px', overflow: '' })`)
         const resized = [ready, capture, click('#restore-small'), ready]
         fail(await execute([...resized, compare]), /size-changed/)
         pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
@@ -258,7 +268,13 @@ if (!process.versions.electron) {
         assert.deepEqual(masked.steps[0].data.canvas, { state: 'unavailable', code: 'privacy-mask' })
         assert.deepEqual(masked.screenshots, [])
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("data-private")')
-        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.background="black"')
+        await wc.executeJavaScript(`(() => {
+          const presentation = document.querySelector('#presentation')
+          const overlay = document.querySelector('#canvas-overlay')
+          presentation.style.zIndex = '1'; overlay.style.zIndex = '0'; overlay.style.background = 'black'
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.zIndex="2"')
         const covered = await execute([capture, layout('viewer')])
         assert.deepEqual(covered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
@@ -272,6 +288,29 @@ if (!process.versions.electron) {
           const replaced = await execute([capture, layout('viewer')])
           assert.deepEqual(replaced.steps[0].data.canvas, { state: 'unavailable', code: 'canvas-replaced' })
         } finally { wc.capturePage = capturePage }
+        await wc.executeJavaScript(`(() => {
+          const host = document.querySelector('#presentation')
+          host.replaceChildren()
+          host.attachShadow({ mode: 'open' }).innerHTML = '<canvas id="shadow-canvas" width="300" height="160"></canvas><div id="shadow-cover" hidden></div>'
+          const context = host.shadowRoot.querySelector('canvas').getContext('2d')
+          context.fillRect(0, 0, 150, 160); context.fillStyle = 'red'; context.fillRect(150, 0, 150, 160)
+        })()`)
+        const shadowCapture = { ...capture, selector: '#shadow-canvas' }
+        pass(await execute([shadowCapture, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const cover = document.querySelector('#presentation').shadowRoot.querySelector('#shadow-cover')
+          cover.hidden = false; cover.style.cssText = 'position:absolute;inset:0;background:#000'
+        })()`)
+        const insideShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(insideShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          document.querySelector('#presentation').shadowRoot.querySelector('#shadow-cover').hidden = true
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.cssText = 'position:absolute;inset:0;z-index:3;pointer-events:none'
+          overlay.innerHTML = '<div style="height:100%;background:#000"></div>'
+        })()`)
+        const outsideShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(outsideShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
         await load()
       }
       await checkCompositedCanvas()
