@@ -504,4 +504,12 @@ test('a popup handoff keeps the running step\'s deadline and the plan\'s, and ne
   assert.equal(dialog.status, 'cancelled')
   assert.deepEqual([dialog.steps[0]!.status, dialog.steps[0]!.delivery], ['failed', 'delivered'])
   assert.match(dialog.steps[0]!.reason!, /dialog the step expects was not verified/)
+  // A click whose dialog was seen before the popup stopped the run is verified: it stays passed and hands off.
+  deadlines.length = 0
+  const seen = await run([{ ...launch, dialog: { accept: true } }, popupAssert], {}, async (step, cancelled) => {
+    if (step.action === 'click') { cancelled.abort(); return { passed: true, delivery: 'delivered', detail: 'confirm dialog was accepted.' } }
+    return { passed: true }
+  })
+  assert.deepEqual([seen.steps[0]!.status, seen.steps[0]!.delivery], ['passed', 'delivered'])
+  assert.equal(deadlines.length, 1, 'the popup step is judged on the popup')
 })
