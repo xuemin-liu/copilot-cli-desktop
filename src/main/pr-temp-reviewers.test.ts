@@ -1226,4 +1226,31 @@ test('a retained run that ends after the workspace filled its places takes one, 
   registry.dismissSeat(dismissed.group.id, seatId)
   assert.equal(retained(), 8, 'and when its last seat is dismissed')
   assert.ok(registry.group(dismissed.group.id))
+  // A clock that goes back does not change who goes first: the order the runs ended does.
+  const earlier = start(null, 600)
+  const earlierSeat = [...earlier.group.requiredSeats.keys()][0]!
+  now -= 1_000
+  registry.dismissSeat(earlier.group.id, earlierSeat)
+  assert.equal(retained(), 8)
+  assert.ok(registry.group(earlier.group.id), 'a run ending after the clock went back keeps its record')
+})
+
+test('runs that end at the same moment go in the order they ended, not the order they started', () => {
+  const registry = new TempReviewerRegistry(() => 7_000)
+  const baseInit = {
+    profileId: 'prof-1', projectPath: '/tmp/repo', repository: 'host/org/repo', head: HEAD, base: BASE,
+    reviewers: resolvedReviewers(['claude']), allowAll: true, origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+  const untagged = start(null, 700)
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-z${index}`, 710 + index)
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-z${index}`)
+  }
+  registry.endGroup(untagged.group.id, 'approved')
+  assert.ok(registry.group(untagged.group.id), 'the run started first but ended last keeps its record')
+  assert.equal(registry.authorizeHostKey(untagged.hostKey)?.id, untagged.group.id, 'its host key still reads its outcome')
 })
