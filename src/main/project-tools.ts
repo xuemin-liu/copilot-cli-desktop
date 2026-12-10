@@ -8,7 +8,7 @@ import { BrowserDebug, type WindowRecordControl } from './browser-debug.js'
 import type { BrowserCursor } from './browser-reader.js'
 import type { BrowserBounds, BrowserRecordingState } from './browser-debug-types.js'
 import { RecordingRegistry, WORKSPACE_RECORDING_OWNER } from './browser-recordings.js'
-import { recordingPrompt, timelineLines, type RecordingExport, type RecordingSummary } from './browser-recording.js'
+import { recordingPrompt, timelineLines, type RecordingExport, type RecordingLog, type RecordingSummary } from './browser-recording.js'
 import { validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { browserProfilePaths, normalizeBrowserProfileId, SHARED_BROWSER_PROFILE_ID } from './browser-profile.js'
 import { writeFileAtomic } from './atomic-file.js'
@@ -95,6 +95,8 @@ export class ProjectToolService {
   private readonly groups = new Map<string, Group>()
   /** Stopped workflow recordings, per project and owner. They outlive the project's browser pages. */
   private readonly recordings = new RecordingRegistry()
+  /** Recordings already handed to review: a run that both a Stop and a sweep end goes to review once. */
+  private readonly handedOff = new WeakSet<RecordingLog>()
   /** Stops under way by project and owner: a second Stop waits for the first, which alone hands the log to review. */
   private readonly stoppingRecordings = new Map<string, Promise<RecordingSummary>>()
   private readonly bridges = new Map<string, Bridge>()
@@ -442,7 +444,7 @@ export class ProjectToolService {
     // with no page ends and waits for its owner's review, instead of holding the project's browser for a session not in front.
     for (const [profileId, group] of this.groups) {
       const ended = group.browser.sweepRecording()
-      if (ended) void group.browser.discardRecording(ended).then(log => { if (log) this.recordings.add(profileId, ended, log) }).catch(this.options.error)
+      if (ended) void group.browser.discardRecording(ended).then(log => { if (log) this.handOffRecording(profileId, ended, log) }).catch(this.options.error)
     }
     const project = this.shownProject ? this.projects.get(this.shownProject) : undefined
     const id = this.options.currentSession()
@@ -623,7 +625,7 @@ export class ProjectToolService {
       this.groups.delete(profileId); this.focusPages.delete(profileId)
       // The last page closed: what was recorded so far stays for review.
       const recording = group.browser.activeRecording
-      if (recording) this.recordings.add(profileId, recording.owner, recording.log)
+      if (recording) this.handOffRecording(profileId, recording.owner, recording.log)
       void group.browser.dispose().catch(this.options.error)
     }
     else {
@@ -692,7 +694,7 @@ export class ProjectToolService {
     if (running) return running
     const work = (async () => {
       const log = await browser.stopRecording(owner)
-      this.recordings.add(profileId, owner, log)
+      this.handOffRecording(profileId, owner, log)
       return log.summary(Date.now())
     })()
     this.stoppingRecordings.set(key, work)
@@ -706,6 +708,12 @@ export class ProjectToolService {
     // The workspace in front: the desktop's active one where it says, which changes before the panel is shown again.
     const front = this.options.currentProject ? this.options.currentProject() : this.shownProject
     return owner === WORKSPACE_RECORDING_OWNER && front !== profileId
+  }
+  /** Keep a run that ended for its owner's review, once: a review closed meanwhile does not come back. */
+  private handOffRecording(profileId: string, owner: string, log: RecordingLog): void {
+    if (this.handedOff.has(log)) return
+    this.handedOff.add(log)
+    this.recordings.add(profileId, owner, log)
   }
   /** Record and Stop in a project page's own window: the same owner, pages and defaults as its Browser panel's. */
   private windowRecordControl(profileId: string): WindowRecordControl {
@@ -1441,7 +1449,7 @@ export class ProjectToolService {
     const dropRecordings = async (): Promise<void> => {
       const running = await this.groups.get(profileId)?.browser.discardRecording(owner)
       // An unloaded session comes back with its conversation, so what its prompt named stays readable; a closed one is gone.
-      if (unload) { if (running) this.recordings.add(profileId, owner, running) }
+      if (unload) { if (running) this.handOffRecording(profileId, owner, running) }
       else this.recordings.dropOwner(profileId, owner)
     }
     this.releasing.add(owner)

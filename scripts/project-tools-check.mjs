@@ -379,6 +379,16 @@ if (!process.versions.electron) {
     const switchedReview = tools.recordingState(windowedWorkspace.resource).review
     assert.ok(switchedReview, 'the review waits for the session that stopped it')
     tools.closeRecordingReview(windowedWorkspace.resource, switchedReview.id, true)
+    // A run a session switch ends (the sweep hands it to review) while an explicit Stop is still flushing goes to review
+    // once: a review closed before the Stop settles does not come back.
+    await control.start(windowedWorkspace.pageId)
+    const sweptOwner = tools.recordingOwner(windowedWorkspace.resource).owner
+    const sweptLog = browser.activeRecording.log
+    const explicitStop = tools.stopRecording(windowedWorkspace.resource)
+    tools.handOffRecording('p1', sweptOwner, sweptLog)
+    tools.closeRecordingReview(windowedWorkspace.resource, sweptLog.id, true)
+    await explicitStop
+    assert.equal(tools.recordingState(windowedWorkspace.resource).review, null, 'the closed review stays closed after the Stop settles')
     const firstReview = await stopFromWindow()
     assert.ok(firstReview, 'the stop waits for review')
     currentSession = 's1'; tools.refreshConnections()
