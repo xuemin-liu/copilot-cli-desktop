@@ -1,5 +1,7 @@
+import type { browserPrivateElements } from './browser-read-script.js'
+
 /** Serialized fixed browser operations. Selectors and values are data, never source code. */
-export function browserTestScript(operation: string, args: Record<string, any>): Record<string, any> | Promise<Record<string, any>> {
+export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>): Record<string, any> | Promise<Record<string, any>> {
   if (Date.now() > args.deadline) return { error: 'Test operation expired.' }
   if (args.allowedOrigin && location.origin !== args.allowedOrigin) return { error: 'Test input frame is outside the enabled origin.' }
   const parent = (element: Element): Element | null => element.parentElement
@@ -281,11 +283,16 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const canvas = matches[0]!
       if (!(canvas instanceof HTMLCanvasElement) || !canvas.width || !canvas.height || privateContent(canvas)) return unavailable('unsupported-canvas')
       if (args.requireReference && (scope.__desktopTestCanvas?.key !== args.reference || scope.__desktopTestCanvas?.element !== canvas)) return unavailable('canvas-replaced')
+      const protectedCover = (element: Element): boolean => {
+        if (privateContent(element)) return true
+        for (let node: Element | null = element; node; node = parent(node)) if (privacy.masked(node)) return true
+        return false
+      }
       const hosts: Element[] = []
       const canvasReference = { key: String(args.reference), element: canvas, hosts,
         hostProtected: (index: number): boolean => {
           const host = hosts[index]
-          return !host?.isConnected || privateContent(host)
+          return !host?.isConnected || protectedCover(host)
         } }
       scope.__desktopTestCanvas = canvasReference
       const box = canvas.getBoundingClientRect()
@@ -329,11 +336,12 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         content.width * region.width, content.height * region.height) : content
       if (r.width < 1 || r.height < 1) return unavailable('invalid-canvas-region')
       const rect = ({ x, y, width, height }: DOMRect) => ({ x, y, width, height })
+      const geometry = { area: rect(r), content: rect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
       const covered = (element: Element, source: 'hit-stack' | 'pointer-transparent', point?: { x: number; y: number }) => {
-        if (privateContent(element)) return { code: 'covered-canvas', cover: { source, protected: true } }
+        if (protectedCover(element)) return { ...geometry, code: 'covered-canvas', cover: { source, protected: true } }
         const tags = ['canvas', 'div', 'dialog', 'iframe', 'img', 'section', 'span', 'svg', 'video', 'object', 'embed']
         const tag = tags.includes(element.localName) ? element.localName : 'other'
-        return { code: 'covered-canvas', area: rect(r), cover: { source, tag, bounds: rect(element.getBoundingClientRect()), point } }
+        return { ...geometry, code: 'covered-canvas', cover: { source, tag, bounds: rect(element.getBoundingClientRect()), point } }
       }
       const paintedSurface = (style: CSSStyleDeclaration): boolean => style.backgroundImage !== 'none' || style.backdropFilter !== 'none'
         || /\binset\b/.test(style.boxShadow)
@@ -450,7 +458,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         if (pseudos.length) {
           if (generated.length >= 256) return unavailable('inspection-limit')
           hosts.push(node)
-          generated.push({ kinds: pseudos, protected: privateContent(node) })
+          generated.push({ kinds: pseudos, protected: protectedCover(node) })
         }
         if (ancestor || style.pointerEvents !== 'none' || style.visibility !== 'visible' || !paintedCover(node, style)
           || !overlaps(node.getBoundingClientRect()) || !paintVisible(node)) continue
@@ -459,7 +467,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         if (!layer || contains(layer, canvas)) continue
         if (!behind(node)) return covered(node, 'pointer-transparent')
       }
-      return { area: rect(r), content: rect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio, generated }
+      return { ...geometry, generated }
     }
     if (operation === 'bounds') {
       if (matches.length !== 1) return { error: `Screenshot target needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : 'no visible match'}.` }

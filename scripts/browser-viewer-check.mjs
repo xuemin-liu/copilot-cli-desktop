@@ -321,6 +321,18 @@ if (!process.versions.electron) {
         assert.deepEqual(privateGenerated.steps[0].data.canvasCover, { source: 'generated-box', phase: 'before', protected: true })
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("data-private")')
         const sendCommand = wc.debugger.sendCommand
+        wc.debugger.sendCommand = async function (method, ...args) {
+          const result = await sendCommand.call(this, method, ...args)
+          if (method === 'DOM.getBoxModel') {
+            await wc.executeJavaScript('document.querySelector("#canvas-overlay").setAttribute("name", "credential-panel")')
+          }
+          return result
+        }
+        try {
+          const protectedAfterBox = await execute([capture, layout('viewer')])
+          assert.deepEqual(protectedAfterBox.steps[0].data.canvasCover, { source: 'generated-box', phase: 'before', protected: true })
+        } finally { wc.debugger.sendCommand = sendCommand }
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("name")')
         wc.debugger.sendCommand = function (method, ...args) {
           return method === 'DOM.getBoxModel' ? Promise.resolve({}) : sendCommand.call(this, method, ...args)
         }
@@ -599,6 +611,10 @@ if (!process.versions.electron) {
         assert.equal(preservedProbe.steps[0].data.canvasCover.tag, 'other')
         assert.ok(Math.abs(preservedProbe.steps[0].data.canvasCover.samplePoint.x - (500 + contentOrigin.x)) < 0.05)
         assert.doesNotMatch(JSON.stringify(preservedProbe.steps), /patient-fixture-identity/)
+        await wc.executeJavaScript('document.querySelector("#region-overlay").id = "credential-panel"')
+        const credentialCover = await execute([crop, layout('viewer')])
+        assert.deepEqual(credentialCover.steps[0].data.canvasCover, { source: 'hit-stack', phase: 'before', protected: true })
+        await wc.executeJavaScript('document.querySelector("#credential-panel").id = "region-overlay"')
 
         await changeOverlay('')
         const capturePage = wc.capturePage
@@ -614,6 +630,33 @@ if (!process.versions.electron) {
         await changeOverlay('')
         wc.capturePage = async (...args) => {
           const image = await capturePage.apply(wc, args)
+          await changeOverlay(curtain + 'left:80px;width:50px')
+          await wc.executeJavaScript("document.querySelector('#region-canvas').style.left = '2px'")
+          return image
+        }
+        try {
+          const moved = await execute([{ ...crop, ...optional }, click('#region-enter'), layout('mpr')])
+          assert.equal(moved.steps[0].data.canvas.code, 'canvas-moved')
+          assert.equal(moved.steps[0].data.canvasCover.phase, 'after')
+          assert.equal(moved.steps[0].continued, undefined)
+          assert.equal(moved.steps[1].status, 'skipped')
+        } finally { wc.capturePage = capturePage }
+        await wc.executeJavaScript("document.querySelector('#region-canvas').style.left = '0px'")
+        await changeOverlay('')
+        wc.capturePage = async () => {
+          await changeOverlay(curtain + 'left:80px;width:50px')
+          throw new Error('Synthetic compositor capture failure')
+        }
+        try {
+          const failedCapture = await execute([{ ...crop, ...optional }, click('#region-enter'), layout('mpr')])
+          assert.equal(failedCapture.steps[0].data.canvas.code, 'capture-unavailable')
+          assert.equal(failedCapture.steps[0].data.canvasCover.phase, 'after')
+          assert.equal(failedCapture.steps[0].continued, undefined)
+          assert.equal(failedCapture.steps[1].status, 'skipped')
+        } finally { wc.capturePage = capturePage }
+        await changeOverlay('')
+        wc.capturePage = async (...args) => {
+          const image = await capturePage.apply(wc, args)
           await wc.loadURL(origin + '/?replacement')
           return image
         }
@@ -623,6 +666,21 @@ if (!process.versions.electron) {
           assert.equal(replaced.steps[0].continued, undefined)
           assert.equal(replaced.steps[1].status, 'skipped')
         } finally { wc.capturePage = capturePage }
+        await load()
+        await wc.executeJavaScript(`(${function () {
+          const canvas = document.createElement('canvas')
+          canvas.id = 'viewport-edge-canvas'; canvas.width = 448; canvas.height = 120
+          canvas.style.cssText = 'position:fixed;right:0;top:260px;z-index:500;width:448px;height:120px'
+          const context = canvas.getContext('2d')
+          context.fillRect(0, 0, 448, 120)
+          context.fillStyle = 'red'; context.fillRect(330, 0, 118, 120)
+          document.body.append(canvas)
+        }.toString()})()`)
+        const atViewportEdge = await execute([
+          { ...capture, selector: '#viewport-edge-canvas', relativeRegion: { x: 0.55, y: 0.1, width: 0.45, height: 0.8 } },
+          { ...compare, selector: '#viewport-edge-canvas' },
+        ], { viewport: { width: 1000, height: 620, dpr: 1 } })
+        pass(atViewportEdge)
         await load()
       }
       await checkRegionalCanvas()

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import { dialog, nativeImage } from 'electron'
 import type { BaseWindow, WebContents } from 'electron'
-import { browserReadScript } from './browser-read-script.js'
+import { browserPrivateElements, browserReadScript } from './browser-read-script.js'
 import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
 import { SENSITIVE_ELEMENT_SOURCE } from './browser-record-privacy.js'
 import { RuntimeHolds, type RuntimeRelease } from './browser-recorder.js'
@@ -680,7 +680,7 @@ export class BrowserReader {
     const sessionId = page.sessions.get(frameId)
     const contextId = await this.isolatedContext(page, frameId, signal)
     const result = await this.command(page, 'Runtime.evaluate', {
-      expression: `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})`,
+      expression: `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)}))`,
       contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
     }, sessionId, operation === 'mask' || testing && operation === 'settle' ? 1500 : 10000, signal)
     if (result.exceptionDetails) throw new Error('Control or snapshot is stale or unavailable. Read the frame again.')
@@ -875,15 +875,25 @@ export class BrowserReader {
     if (this.captureEpoch !== epoch) return replaced()
     const geometryChanged = (first: Rectangle, next: Rectangle | undefined): boolean => !next
       || (['x', 'y', 'width', 'height'] as const).some(key => Math.abs(first[key] - next[key]) >= 0.5)
-    if (after.error || after.code || geometryChanged(area, after.area) || geometryChanged(content, after.content)
+    const changedReason = 'The canvas or its geometry changed while capturing.'
+    if (after.error || (after.code && after.code !== 'covered-canvas')) {
+      return unavailable(String(after.code ?? 'canvas-moved'), changedReason)
+    }
+    if (geometryChanged(area, after.area) || geometryChanged(content, after.content)
       || Math.abs(after.viewportWidth - before.viewportWidth) >= 0.5 || Math.abs(after.viewportHeight - before.viewportHeight) >= 0.5
       || Math.abs(after.devicePixelRatio - before.devicePixelRatio) >= 0.001) {
-      return unavailable(String(after.code ?? 'canvas-moved'), 'The canvas or its geometry changed while capturing.', after.cover, after.area, 'after')
+      return unavailable('canvas-moved', changedReason, after.cover, after.area, 'after')
     }
-    if (image.state !== 'available') return unavailable(String(image.code ?? 'capture-unavailable'), String(image.reason ?? 'The presented canvas is unavailable.'))
+    const imageUnavailable = (): TestObservation => unavailable(String(image.code ?? 'capture-unavailable'),
+      String(image.reason ?? 'The presented canvas is unavailable.'), after.cover, after.area, 'after')
+    if (image.state !== 'available' && image.code !== 'privacy-mask') return imageUnavailable()
+    if (after.code === 'covered-canvas') {
+      return unavailable(after.code, 'The canvas became obscured while capturing.', after.cover, after.area, 'after')
+    }
     const afterCover = await this.generatedCanvasCover(page, top, reference, area, after.generated, signal)
     if (this.captureEpoch !== epoch) return replaced()
     if (afterCover) return unavailable(afterCover.code, 'The canvas may be obscured by generated content.', afterCover.cover, area, 'after')
+    if (image.state !== 'available') return imageUnavailable()
     const captured: CanvasCapture = { bitmap: image.bitmap, size: image.size, css: { width: area.width, height: area.height },
       contentCss: { width: content.width, height: content.height }, ...regionEvidence }
     if (!baseline) {
@@ -1783,7 +1793,11 @@ export class BrowserReader {
           || mask.viewport.width !== requested.width || mask.viewport.height !== requested.height)) return { ...metadata, state: 'unavailable', reason: 'Viewport capture dimensions differ from the configured CSS size/DPR; no image was exported.' }
         if (canvasCrop) {
           const geometry = mask as ScreenshotMaskGeometry
-          if (!crop || crop.x < 0 || crop.y < 0 || crop.x + crop.width > geometry.viewport.width || crop.y + crop.height > geometry.viewport.height) {
+          // Regional fractions are validated against the full content box. Allow arithmetic roundoff
+          // at the viewport edge, then clip to the actual image when calculating pixel bounds.
+          const epsilon = canvasCrop === 'region' ? 4 * Number.EPSILON : 0
+          if (!crop || crop.x < 0 || crop.y < 0 || crop.x + crop.width > geometry.viewport.width * (1 + epsilon)
+            || crop.y + crop.height > geometry.viewport.height * (1 + epsilon)) {
             return { state: 'unavailable', code: 'clipped-canvas', reason: 'The canvas crop extends outside the captured viewport.' }
           }
           const rounding = canvasCrop === 'region' ? 'stable-interior' : 'interior'
