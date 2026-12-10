@@ -1338,6 +1338,9 @@ export class ProjectToolService {
       dispose: () => this.bridges.get(sessionId) === bridge ? this.stopBridge(sessionId) : this.closeBridge(bridge),
     }
   }
+  hasSessionBridge(sessionId: string): boolean {
+    return this.bridges.has(sessionId)
+  }
   async stopBridge(sessionId: string): Promise<void> {
     const bridge = this.bridges.get(sessionId)
     if (!bridge) return this.closingBridges.get(sessionId)

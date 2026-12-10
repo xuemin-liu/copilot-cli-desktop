@@ -3222,17 +3222,17 @@ test('local harnesses receive a process-owned browser helper and rotate it on re
     }, ...(method === 'POST' ? { body: '{"action":"list"}' } : {}) })
   }
   try {
-    for (const cli of ['codex', 'claude', 'antigravity'] as const) {
-      const state = await harness.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, { cli })
+    for (const cli of [undefined, 'codex', 'claude', 'antigravity'] as const) {
+      const state = await harness.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, cli ? { cli } : undefined)
       const tabId = state.activeTabId!
       const original = harness.spawns.at(-1)!
       const path = original.env.COPILOT_DESKTOP_BROWSER_STATE!
       await access(original.env.COPILOT_DESKTOP_BROWSER_HELPER!)
       assert.match(await readFile(original.env.COPILOT_DESKTOP_BROWSER_GUIDE!, 'utf8'), /reading|recording r123456/i)
-      assert.equal(original.env.COPILOT_DESKTOP_TERMINAL_STATE, undefined)
+      assert.equal(original.env.COPILOT_DESKTOP_TERMINAL_STATE, cli ? undefined : path)
       assert.equal(original.env[inherited], undefined)
       assert.equal((await call(path, '/read/recordings')).status, 200)
-      assert.equal((await call(path, '/terminal', 'POST')).status, 409)
+      assert.equal((await call(path, '/terminal', 'POST')).status, cli ? 409 : 200)
       harness.failNextSessionToolPreparation()
       await assert.rejects(harness.request('desktop:restart-tab', tabId), /Session tool endpoint unavailable/)
       assert.equal(original.stopped, false)
@@ -3245,6 +3245,16 @@ test('local harnesses receive a process-owned browser helper and rotate it on re
       assert.equal((await call(restarted, '/read/recordings')).status, 200)
       await harness.request('desktop:unload-tab', tabId)
       await assert.rejects(access(restarted))
+      harness.failNextSessionToolPreparation()
+      const withoutHelper = await harness.request<DesktopState>('desktop:restart-tab', tabId)
+      assert.equal(withoutHelper.tabs.find(tab => tab.id === tabId)?.status, 'running')
+      assert.equal(harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE, undefined)
+      const helperlessProcess = harness.spawns.at(-1)!
+      harness.failNextSessionToolPreparation()
+      const helperlessRestart = await harness.request<DesktopState>('desktop:restart-tab', tabId)
+      assert.equal(helperlessRestart.tabs.find(tab => tab.id === tabId)?.status, 'running')
+      assert.equal(helperlessProcess.stopped, true)
+      assert.equal(harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE, undefined)
       await harness.request('desktop:restart-tab', tabId)
       const resumed = harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE!
       assert.notEqual(resumed, restarted)
@@ -3252,7 +3262,8 @@ test('local harnesses receive a process-owned browser helper and rotate it on re
       harness.setNextSpawn(async () => { throw new Error('Launch failed') })
       await assert.rejects(harness.request('desktop:restart-tab', tabId), /Launch failed/)
       await assert.rejects(access(resumed))
-      assert.deepEqual(await readdir(dirname(dirname(resumed))), [], 'the failed process keeps no helper directory')
+      const processDirectories = (await readdir(dirname(dirname(resumed)))).filter(name => name.startsWith('process-'))
+      assert.deepEqual(processDirectories, [], 'the failed process keeps no helper directory')
       await harness.request('desktop:close-tab', tabId)
     }
   } finally {

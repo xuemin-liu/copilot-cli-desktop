@@ -3358,61 +3358,64 @@ async function startSessionTab(
       .catch((error) => writeAppLog(`Could not remove the unused session helpers for ${id}: ${String(error)}`))
     return snapshot()
   }
+  let session: PtySession
+  let nextTabs: typeof tabsState
   try {
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
     assertWorkspaceListed(profile)
+    const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId)
+    if (sideOptions.sideChat) args.push('--mode=interactive')
+    if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
+
+    session = new PtySession({
+      file: plan.file,
+      args,
+      cwd: plan.cwd,
+      env: plan.env,
+      toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
+      spawnPty: spawnNodePty,
+      worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
+      sessionId: deterministicSessionId,
+      discoverSessionIdFromOutput: deterministicSessionId === null && connectSessionId === null,
+      // An unnamed session reaches the store only with its first prompt, which can come any time.
+      ...(worktreeName ? { discoverSessionIdFromStore: { root: copilotSessionRoot({ ...process.env, ...plan.env }), since: Date.now(), launchCwd: plan.cwd, worktreeName,
+        ...(plan.nameSession === false ? { timeoutMs: Number.POSITIVE_INFINITY } : {}) } } : {}),
+      monitorSessionPermissions: connectSessionId === null,
+    })
+    nextTabs = createTab(tabsState, {
+      id,
+      title: connectSessionId ? `Remote ${connectSessionId.slice(0, 12)}` : sessionTitle,
+      ...(sideOptions.reviewer ? {} : { browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)) }),
+      workspaceProfileId: profile.id,
+      sessionPermissionPreset,
+      sessionPermissionMode,
+      permissionWarning: sideOptions.sideChat ? SIDE_CHAT_PERMISSION_WARNING : connectSessionId ? null : permissionCompatibilityWarning(sessionPermissionPreset!, copilotCapabilities),
+      remote: connectSessionId !== null,
+      cliVersion: plan.cliVersion,
+      lastSessionId: deterministicSessionId,
+      ...(sideOptions.sideChat ? { sideChat: true as const } : {}),
+      ...(sideOptions.sideParentTabId ? { sideParentTabId: sideOptions.sideParentTabId } : {}),
+      ...(sideOptions.reviewer ? { reviewer: true as const } : {}),
+      privateOverrides: !connectSessionId && !sideOptions.reviewer && (sideOptions.privateOverrides
+        ?? desktopConfig.browserOverrides === 'private'),
+      canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
+      ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
+      ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
+      autoTitle,
+    }, desktopConfig.maxSessionTabs)
+    onCreated?.(id)
   } catch (error) {
     await sessionTools?.bridge.dispose()
     throw error
   }
-  const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId)
-  if (sideOptions.sideChat) args.push('--mode=interactive')
-  if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
-
-  const session = new PtySession({
-    file: plan.file,
-    args,
-    cwd: plan.cwd,
-    env: plan.env,
-    toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
-    spawnPty: spawnNodePty,
-    worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
-    sessionId: deterministicSessionId,
-    discoverSessionIdFromOutput: deterministicSessionId === null && connectSessionId === null,
-    // An unnamed session reaches the store only with its first prompt, which can come any time.
-    ...(worktreeName ? { discoverSessionIdFromStore: { root: copilotSessionRoot({ ...process.env, ...plan.env }), since: Date.now(), launchCwd: plan.cwd, worktreeName,
-      ...(plan.nameSession === false ? { timeoutMs: Number.POSITIVE_INFINITY } : {}) } } : {}),
-    monitorSessionPermissions: connectSessionId === null,
-  })
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, resumeMode === 'picker')
   profilesWithSessionTabs.add(profile.id)
-  if (deterministicSessionId && !connectSessionId) usageService?.associate(deterministicSessionId, sideOptions.sideChat === true)
+  if (session.lastSessionId && !connectSessionId) usageService?.associate(session.lastSessionId, sideOptions.sideChat === true)
   const previousProfileId = desktopConfig.activeProfileId
-  onCreated?.(id)
-  tabsState = createTab(tabsState, {
-    id,
-    title: connectSessionId ? `Remote ${connectSessionId.slice(0, 12)}` : sessionTitle,
-    ...(sideOptions.reviewer ? {} : { browserProfileId: selectBrowserProfileId(undefined, tabsState.tabs.map(tab => tab.browserProfileId)) }),
-    workspaceProfileId: profile.id,
-    sessionPermissionPreset,
-    sessionPermissionMode,
-    permissionWarning: sideOptions.sideChat ? SIDE_CHAT_PERMISSION_WARNING : connectSessionId ? null : permissionCompatibilityWarning(sessionPermissionPreset!, copilotCapabilities),
-    remote: connectSessionId !== null,
-    cliVersion: plan.cliVersion,
-    lastSessionId: deterministicSessionId,
-    ...(sideOptions.sideChat ? { sideChat: true as const } : {}),
-    ...(sideOptions.sideParentTabId ? { sideParentTabId: sideOptions.sideParentTabId } : {}),
-    ...(sideOptions.reviewer ? { reviewer: true as const } : {}),
-    privateOverrides: !connectSessionId && !sideOptions.reviewer && (sideOptions.privateOverrides
-      ?? desktopConfig.browserOverrides === 'private'),
-    canFork: !connectSessionId && !sideOptions.sideChat && !sideOptions.reviewer && supportsSessionFork(state.resolution?.version ?? null),
-    ...(connectSessionId || sideOptions.reviewer ? {} : { launchWorktree: profile.launch.worktree === true }),
-    ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
-    autoTitle,
-  }, desktopConfig.maxSessionTabs)
+  tabsState = nextTabs
   desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
@@ -9586,6 +9589,10 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     const folderProblem = await tabFolderProblem(tab, savedProfile)
     setFolderMissing(tabId, folderProblem)
     if (folderProblem) throw new SessionFolderMissingError(folderProblem)
+    const handleToolSetupFailure = (error: unknown): null => {
+      if (projectToolService?.hasSessionBridge(tabId)) throw error
+      return sessionToolSetupFailed(error)
+    }
     if (tab.cli) {
       // Another CLI: the same program in the same folder, resuming its own session when it stored one.
       const cli = tab.cli
@@ -9621,7 +9628,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       setOtherCliBlocked(tabId, null)
       if (!sideCli) configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
       const inlineCodex = await supportsCodexInline(resolution)
-      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab)
+      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab).catch(handleToolSetupFailure)
       stopRequested = true
       meetingHub.closeChatsForOwner(tabId)
       cancelHeldInput(tabId)
@@ -9833,11 +9840,13 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     const decidedFor = movePending && bestKnownStored ? bestKnownSessionId : null
     let moveDecision = decidedFor ? await decideMove(decidedFor) : null
     if (moveDecision === 'move') plan.changeDirectory = plan.cwd
-    await protectBrowserSessionsRoot(browserSessionRoot())
-    sessionTools = await prepareSessionTools(tabId, workspaceProfileId, { ...tab, sessionPermissionPreset }, plan.env)
-    if (sessionTools) plan.env = sessionTools.env
-    plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
-    const desktopEnvironment = sessionTools ? await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env) : null
+    let desktopEnvironment: NodeJS.ProcessEnv | null = null
+    if (await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, handleToolSetupFailure)) {
+      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, { ...tab, sessionPermissionPreset }, plan.env).catch(handleToolSetupFailure)
+      if (sessionTools) plan.env = sessionTools.env
+      plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
+      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
+    }
     if (desktopEnvironment) plan.env = desktopEnvironment
     await desktopControl?.unregister(tabId, 'Turned off: the session restarted.')
 
