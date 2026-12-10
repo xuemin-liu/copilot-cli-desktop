@@ -345,6 +345,11 @@ if (!process.versions.electron) {
       }, 'embedded replay viewer')
       const framed = await execute([step('click', 'Activate the pane inside an offset frame', { ...click, frame: child.id }), active('true', child.id)])
       assert.equal(framed.status, 'passed', JSON.stringify(framed))
+      const relativeFramed = await execute([step('doubleClick', 'Activate the input overlay by pane fractions inside an offset frame', {
+        selector: '#upper-pane', inputSelector: '#pane-input', relativePoint: { x: 0.5, y: 0.5 }, frame: child.id,
+      }), active('double', child.id)])
+      assert.equal(relativeFramed.status, 'passed', JSON.stringify(relativeFramed))
+      assert.equal(relativeFramed.steps[0].data.pointer.hit.id, 'pane-input')
       await browser.navigate(url)
     }
     try {

@@ -325,11 +325,68 @@ about the surface under the recorded pointer. The browser delivers the replayed 
 the point even when the plan keeps the original shared selector. Stop replay at that step if the intended
 recipient cannot be verified.
 
-For a verified click on a shared surface, copy `point.vx` and `point.vy` into the test's `viewportPoint.x` and
-`viewportPoint.y`. Use `frames` to identify the live frame for a recorded frame alias. Inspect the live pane
-and find a verified point if the layout has changed or a recorded fraction is outside the supported range, such
-as a value rounded to 1. After the click, wait for the intended pane to become active or the resulting control
-to become visible or enabled before clicking that control.
+For a click or double-click, copy `point.rx` and `point.ry` into `relativePoint.x` and `relativePoint.y`.
+These fractions refer to the recorded target's CSS bounding box. Keep that selector as the coordinate anchor
+and use a verified `hitSelector` as `inputSelector` when the overlay accepts the input. Recompute the point
+if you change the anchor to the overlay. Use `viewportPoint` with `point.vx` and `point.vy` when the live frame
+viewport still matches. Use `frames` to match a recorded frame alias to a live frame. Inspect the target when
+fractions are missing, redacted, or outside [0, 1), including values rounded to 1.
+
+### Replaying a DICOM viewer workflow
+
+The recorder uses positional selectors for data rows. Verify the series before replaying a thumbnail drop.
+In a synthetic viewer, select a row with a list selector and public fixture text, or discover its live
+`targetRef`. A recording's drop point supplies the destination fraction only. Leave the source at its
+visible center unless you have a verified grab point.
+
+```json
+{
+  "description": "Load the phantom series and open multiplanar reformation",
+  "expected": "The phantom series is ready and all three MPR panes are shown",
+  "steps": [
+    {
+      "action": "dragTo",
+      "selector": "#series-list li",
+      "text": "Phantom axial series",
+      "dropSelector": "#viewer-input",
+      "dropRelativePoint": { "x": 0.525, "y": 0.418 }
+    },
+    {
+      "action": "waitFor",
+      "all": [
+        { "condition": "attribute", "selector": "#viewport", "attribute": "data-series", "expected": "phantom-axial" },
+        { "condition": "attribute", "selector": "#viewport", "attribute": "data-render", "expected": "ready" }
+      ]
+    },
+    {
+      "action": "click",
+      "selector": "#viewport",
+      "inputSelector": "#viewer-input",
+      "relativePoint": { "x": 0.51, "y": 0.398 }
+    },
+    { "action": "waitFor", "condition": "enabled", "selector": "#open-mpr" },
+    { "action": "click", "selector": "#open-mpr" },
+    {
+      "action": "assert",
+      "all": [
+        { "condition": "count", "selector": "#mpr canvas", "expected": 3 },
+        { "condition": "attribute", "selector": "#mpr", "attribute": "data-render", "expected": "ready" }
+      ]
+    }
+  ]
+}
+```
+
+Use the actual viewer's public selectors and state attributes. An instrumented viewer can use
+`frameCommitted` to verify that it rendered the requested frame. `canvasPainted` is a best-effort UI check
+that can read empty pixels from WebGL and refuses backing stores above 4,000,000 pixels. Verify the image
+aspect ratio, zoom, pan and orientation when the replay point must correspond to anatomy. Pointer drag
+paths and wheel input still take CSS pixels in test plans.
+
+Run a separate test segment after a popup changes the selected page. Use `tabs` to find it and
+`select PAGE` to target it. Show the page for input if it is hidden, since command selection only
+changes the helper's target. Include an assertion in each segment. Use the Desktop window controls
+to reproduce a recorded pop-out or return to the panel.
 
 ## Sharing between projects
 
@@ -577,6 +634,10 @@ and hit the target or the specified input surface.
 ```json
 { "action": "click", "selector": "#viewer", "viewportPoint": { "x": 0.75, "y": 0.192 } }
 ```
+
+Choose `relativePoint: {x,y}` to use fractions of the selected element's current box instead.
+The runner recalculates the point after scrolling and checks that it still hits the intended surface.
+Each step accepts one of `point`, `relativePoint`, or `viewportPoint`.
 
 Pointer actions support `button` (`left`, `middle`, `right`, default `left`). Pointer
 actions and `press` support unique `modifiers` from `Alt`, `Control`, `Meta`, `Shift`.
@@ -1252,7 +1313,8 @@ cancelled, so no operating-system drag follows the real cursor.
 To drop one element on another with HTML5 drag-and-drop, such as a thumbnail onto
 an empty viewer cell, use `dragTo`. It needs a source (`selector` or `targetRef`,
 optionally filtered by `text`) and a drop target (`dropSelector` or `dropRef`,
-optionally filtered by `dropText`) in the same frame. `point` and `dropPoint` are
+optionally filtered by `dropText`) in the same frame. `relativePoint` and `dropRelativePoint`
+take fractions in [0, 1) for the source and destination respectively. `point` and `dropPoint` are
 CSS pixels inside each element and default to its visible center. `durationMs`
 (100–5000, default 500) is how long the pointer takes to cross to the drop point.
 `modifiers` are held throughout, for drops that copy with Ctrl.

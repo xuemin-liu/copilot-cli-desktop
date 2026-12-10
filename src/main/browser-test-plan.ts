@@ -81,6 +81,8 @@ export interface BrowserTestStep extends BrowserTestCondition {
   inputSelector?: string
   inputRef?: string
   point?: { x: number; y: number }
+  /** Fractions of the selected element's current CSS bounding box. */
+  relativePoint?: { x: number; y: number }
   /** Fractions of the selected frame's current CSS viewport. */
   viewportPoint?: { x: number; y: number }
   modifiers?: ('Alt' | 'Control' | 'Meta' | 'Shift')[]
@@ -127,6 +129,8 @@ export interface BrowserTestStep extends BrowserTestCondition {
   dropRef?: string
   dropText?: string
   dropPoint?: { x: number; y: number }
+  /** Fractions of the drop target's current CSS bounding box. */
+  dropRelativePoint?: { x: number; y: number }
   durationMs?: number
   timeoutMs?: number
   /** All conditions must hold in the same polling pass. No user code is evaluated. */
@@ -366,9 +370,9 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       networkSummary: ['networkMatch', 'minRequests', 'maxRequests', 'maxBytes', 'minCacheHits', 'maxFailures'],
       sampleMetrics: ['selector', 'targetRef', 'frame', 'samples', 'since'],
       assertMeasurement: ['selector', 'targetRef', 'frame', 'expected', 'tolerance', 'unit'],
-      click: [...pointer, 'viewportPoint', 'button', 'dialog'], doubleClick: [...pointer, 'viewportPoint', 'button', 'dialog'], hover: pointer,
+      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog'], doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog'], hover: pointer,
       drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs'],
-      dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'durationMs', 'dialog'],
+      dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'relativePoint', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'dropRelativePoint', 'durationMs', 'dialog'],
       fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'], select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'],
       press: ['selector', 'targetRef', 'text', 'frame', 'key', 'modifiers', 'dialog', 'scope'], scroll: ['selector', 'targetRef', 'text', 'frame', 'pixels'],
       wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs'],
@@ -441,17 +445,23 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       const p = object(raw); fields(p, ['x', 'y'])
       if (![p.x, p.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 20000)) fail('coordinates must be finite CSS pixels within 0–19999.')
     }
+    const fractionPoint = (raw: unknown, field: string): void => {
+      const p = object(raw); fields(p, ['x', 'y'])
+      if (![p.x, p.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 1)) {
+        fail(`${field} needs finite x and y fractions from 0 up to, but excluding, 1.`)
+      }
+    }
     if (step.point !== undefined) point(step.point)
     if (step.viewportPoint !== undefined) {
       if (step.point !== undefined) fail('use one point or viewportPoint.')
-      const viewportPoint = object(step.viewportPoint)
-      fields(viewportPoint, ['x', 'y'])
-      if (![viewportPoint.x, viewportPoint.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 1)) {
-        fail('viewportPoint needs finite x and y fractions from 0 up to, but excluding, 1.')
-      }
+      fractionPoint(step.viewportPoint, 'viewportPoint')
+    }
+    if (step.relativePoint !== undefined) {
+      if (step.point !== undefined || step.viewportPoint !== undefined) fail('relativePoint cannot be combined with point or viewportPoint.')
+      fractionPoint(step.relativePoint, 'relativePoint')
     }
     if (step.action !== 'drag' && (step.inputSelector !== undefined || step.inputRef !== undefined)
-      && step.point === undefined && step.viewportPoint === undefined) fail('pointer input surface requires a point.')
+      && step.point === undefined && step.viewportPoint === undefined && step.relativePoint === undefined) fail('pointer input surface requires a point.')
     if (step.modifiers !== undefined && (!Array.isArray(step.modifiers) || step.modifiers.length > 4 || new Set(step.modifiers).size !== step.modifiers.length || step.modifiers.some(m => !['Alt', 'Control', 'Meta', 'Shift'].includes(String(m))))) fail('invalid modifiers.')
     if (step.button !== undefined && !['left', 'middle', 'right'].includes(String(step.button))) fail('unsupported pointer button.')
     if (step.dialog !== undefined) {
@@ -470,6 +480,10 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       if ((step.dropSelector === undefined) === (step.dropRef === undefined)) fail('dragTo needs exactly one dropSelector or dropRef.')
       if (step.dropText !== undefined) string(step.dropText, 2000)
       if (step.dropPoint !== undefined) point(step.dropPoint)
+      if (step.dropRelativePoint !== undefined) {
+        if (step.dropPoint !== undefined) fail('use one dropPoint or dropRelativePoint.')
+        fractionPoint(step.dropRelativePoint, 'dropRelativePoint')
+      }
     }
     if ((step.action === 'drag' || step.action === 'dragTo') && step.durationMs !== undefined && (typeof step.durationMs !== 'number' || !Number.isInteger(step.durationMs) || step.durationMs < 100 || step.durationMs > 5000)) fail('drag duration must be within 100–5000 milliseconds.')
     if (step.action === 'fill' || step.action === 'select') string(step.value, 8192, true)
