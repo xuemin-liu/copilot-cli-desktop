@@ -236,6 +236,10 @@ export interface TempReviewerGroupView {
   meetingId?: string
   sessionChat?: true
   awaitingConsent?: boolean
+  /** When the run ended: the strip keeps the latest ended run of a meeting and hides runs ended over 30 minutes ago. */
+  endedAt?: number | null
+  /** The host tab closed after the run ended: shown only in the workspace's history, not on any tab. */
+  hostTabClosedAt?: number
 }
 
 /** A session Copilot stored, as the History list shows it. Everything but the last two fields is data the CLI wrote. */

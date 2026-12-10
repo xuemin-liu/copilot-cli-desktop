@@ -208,6 +208,8 @@ export interface CopilotDesktopBridge {
    * confirms exactly that recipient; null when it did not change. */
   scheduleRecipient(id: string): Promise<{ change: string; token: string } | null>
   meetingAction(meetingId: string, action: 'stop' | 'resume' | 'join' | 'remove' | 'transcript' | 'use-answer', tabId?: string, role?: string): Promise<void>
+  /** Remove finished items from the meeting strip: a closed meeting with all its runs, or finished runs. Display only. */
+  hideStripItems(request: { meetings: string[]; groups: string[] }): Promise<void>
   sessionChatAction(tabId: string, action: import('../main/session-chat-types.js').SessionChatAction): Promise<void>
   /** Invite an outside agent to review: returns the invitation to paste into it, also put on the clipboard. `short`: the
    * agent has the meeting tools, so the invitation names only them (refused when the tools are not served). */

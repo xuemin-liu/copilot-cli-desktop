@@ -220,6 +220,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   insertSkill: (tabId, skill, promptConfirmed) => ipcRenderer.invoke('desktop:insert-skill', tabId, skill, promptConfirmed === true),
   gitResolve: (profileId, repoId, tabId, text) => ipcRenderer.invoke('desktop:git-resolve', profileId, repoId, tabId, text),
   meetingAction: (meetingId, action, tabId, role) => ipcRenderer.invoke('desktop:meeting-action', meetingId, action, tabId, role),
+  hideStripItems: (request) => ipcRenderer.invoke('desktop:hide-strip-items', request),
   sessionChatAction: (tabId, action) => ipcRenderer.invoke('desktop:session-chat-action', tabId, action),
   meetingInvite: (meetingId, name, role, short) => ipcRenderer.invoke('desktop:meeting-invite', meetingId, name, role, short),
   meetingHostInvite: (folder, short) => ipcRenderer.invoke('desktop:meeting-host-invite', folder, short),

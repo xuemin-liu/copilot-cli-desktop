@@ -58,6 +58,8 @@ export interface MeetingReviewerGroup {
   outcome: 'closed' | 'stopped' | null
   seats: Map<string, MeetingReviewerSeat>
   notice: string | null
+  /** When the run ended (its last seat dismissed, or ended with its meeting): the strip's display expiry runs from it. */
+  endedAt: number | null
 }
 
 export class MeetingReviewerError extends Error {
@@ -66,6 +68,8 @@ export class MeetingReviewerError extends Error {
 
 export class MeetingReviewerRegistry {
   private readonly groups = new Map<string, MeetingReviewerGroup>()
+
+  constructor(private readonly clock: () => number = Date.now) {}
 
   list(): MeetingReviewerGroup[] { return [...this.groups.values()] }
   group(id: string): MeetingReviewerGroup | null { return this.groups.get(id) ?? null }
@@ -106,7 +110,7 @@ export class MeetingReviewerRegistry {
     const group: MeetingReviewerGroup = {
       id, meetingId: input.meetingId, hostTabId: input.hostTabId, profileId: input.profileId, projectPath: input.projectPath,
       ...(input.chat ? { chat: true as const } : {}),
-      commit: null, allowAll: input.allowAll, stage: 'consent', outcome: null, seats: new Map(), notice: null, ask: input.ask ?? true,
+      commit: null, allowAll: input.allowAll, stage: 'consent', outcome: null, seats: new Map(), notice: null, endedAt: null, ask: input.ask ?? true,
     }
     for (const reviewer of input.reviewers) group.seats.set(reviewer.id, newSeat(id, reviewer, false))
     this.groups.set(id, group)
@@ -154,6 +158,7 @@ export class MeetingReviewerRegistry {
     seat.lifecycle = 'stopped'
     if (group.seats.size === 0 && group.stage !== 'ended') {
       group.stage = 'ended'
+      group.endedAt ??= this.clock()
       group.outcome = 'stopped'
       group.notice = group.chat ? 'All background sessions were dismissed.' : 'All hidden reviewers were dismissed; the meeting continues without them.'
     }
@@ -203,6 +208,7 @@ export class MeetingReviewerRegistry {
     const group = this.groups.get(groupId)
     if (!group || group.stage === 'ended') return []
     group.stage = 'ended'
+    group.endedAt ??= this.clock()
     group.outcome = outcome
     if (notice) group.notice = notice
     const seats = [...group.seats.values()]
@@ -212,6 +218,21 @@ export class MeetingReviewerRegistry {
 
   forgetEnded(groupId: string): void {
     if (this.groups.get(groupId)?.stage === 'ended') this.groups.delete(groupId)
+  }
+
+  /**
+   * Forget ended runs whose meeting the hub no longer holds (it forgets closed meetings after a while). A run that is
+   * not over is never dropped here: it still holds hidden tabs and checkouts its own cleanup must release.
+   */
+  forgetEndedWithoutMeeting(meetingKnown: (meetingId: string) => boolean): string[] {
+    const forgotten: string[] = []
+    for (const [id, group] of this.groups) {
+      if (group.stage === 'ended' && !meetingKnown(group.meetingId)) {
+        this.groups.delete(id)
+        forgotten.push(id)
+      }
+    }
+    return forgotten
   }
 
   view(group: MeetingReviewerGroup): TempReviewerGroupView {
@@ -241,6 +262,7 @@ export class MeetingReviewerRegistry {
       outcome: group.outcome,
       seats,
       notice: group.notice,
+      endedAt: group.endedAt,
       meetingId: group.meetingId,
       ...(group.chat ? { sessionChat: true as const, awaitingConsent: group.stage === 'consent' && group.ask } : {}),
     }
