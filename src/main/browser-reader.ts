@@ -794,7 +794,7 @@ export class BrowserReader {
       if (!result?.objectId) return 'generated-bounds-unavailable'
       const properties = await this.command(page, 'Runtime.getProperties', { objectId: result.objectId, ownProperties: true }, sessionId, 10000, signal)
       const hosts = new Map<string, string>(properties.result.map((property: Params) => [property.name, property.value?.objectId]))
-      for (const [index, kinds] of generated.entries()) {
+      const inspectHost = async (index: number, kinds: string[]): Promise<'covered-canvas' | 'generated-bounds-unavailable' | undefined> => {
         const objectId = hosts.get(String(index))
         if (!objectId) return 'generated-bounds-unavailable'
         const { node } = await this.command(page, 'DOM.describeNode', { objectId, depth: 0 }, sessionId, 10000, signal)
@@ -809,6 +809,13 @@ export class BrowserReader {
           if (right > left && bottom > top && left < area.x + area.width && right > area.x && top < area.y + area.height && bottom > area.y) {
             return 'covered-canvas'
           }
+        }
+      }
+      for (let start = 0; start < generated.length; start += 8) {
+        const batch = await Promise.allSettled(generated.slice(start, start + 8).map((kinds, index) => inspectHost(start + index, kinds)))
+        for (const item of batch) {
+          if (item.status === 'rejected') throw item.reason
+          if (item.value) return item.value
         }
       }
     } catch (error) {

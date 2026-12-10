@@ -313,6 +313,10 @@ if (!process.versions.electron) {
         })()`)
         const pseudoCover = await execute([capture, layout('viewer')])
         assert.deepEqual(pseudoCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent += '#canvas-overlay::before{background:transparent;'
+          + 'box-shadow:inset 180px 0 red,inset -180px 0 blue}'`)
+        const insetShadowCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(insetShadowCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
         await wc.executeJavaScript(`(() => {
           const overlay = document.querySelector('#canvas-overlay')
           overlay.style.width = '0'; overlay.style.height = '0'
@@ -329,8 +333,27 @@ if (!process.versions.electron) {
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.contentVisibility="visible"')
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").textContent += "#canvas-overlay::before{left:600px}"')
         pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.cssText = 'position:absolute;left:0;top:-60px;width:30px;height:30px;z-index:2;pointer-events:none;overflow:hidden'
+          document.querySelector('#pseudo-cover-style').textContent = '#canvas-overlay::before{content:"";position:absolute;left:0;top:60px;'
+            + 'width:380px;height:220px;background:linear-gradient(red,blue)}'
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.overflow="visible"')
+        const unclippedCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(unclippedCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
+        await wc.executeJavaScript(`(() => {
+          const badges = document.createElement('section')
+          badges.id = 'canvas-test-badges'; badges.style.cssText = 'position:absolute;top:70px;left:8px;z-index:2;width:110px'
+          badges.innerHTML = '<style>#canvas-test-badges i{position:relative;display:inline-block;width:10px;height:10px}'
+            + '#canvas-test-badges i::before{content:"";position:absolute;inset:0;background:blue}</style>' + '<i></i>'.repeat(65)
+          document.body.append(badges)
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-test-badges").remove()')
         await wc.executeJavaScript(`(() => {
           const sheet = document.createElement('style')
           sheet.id = 'ancestor-pseudo-style'

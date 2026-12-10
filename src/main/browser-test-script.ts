@@ -316,6 +316,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
           || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return unavailable('clipped-canvas')
       }
       const paintedSurface = (style: CSSStyleDeclaration): boolean => style.backgroundImage !== 'none' || style.backdropFilter !== 'none'
+        || /\binset\b/.test(style.boxShadow)
         || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
       const paintedCover = (element: Element, style: CSSStyleDeclaration): boolean => Number(style.opacity) > 0
         && (paintedSurface(style) || element.matches('canvas, img, video, iframe, object, embed'))
@@ -352,6 +353,20 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       }
       const overlaps = (box: DOMRect): boolean => {
         return box.width > 0 && box.height > 0 && box.left < r.right && box.right > r.left && box.top < r.bottom && box.bottom > r.top
+      }
+      const clippedOutsideCrop = (host: Element, pseudo: CSSStyleDeclaration): boolean => {
+        // A fixed box can escape overflow. An absolute box can escape until its containing block.
+        if (pseudo.position === 'fixed' || pseudo.position === 'absolute'
+          && (styleOf(host).position === 'static' || styleOf(host).display === 'contents')) return false
+        for (let node: Element | null = host; node; node = parent(node)) {
+          if (node === document.body || node === document.documentElement) continue
+          const style = styleOf(node)
+          const blocksOverflow = (value: string): boolean => /^(?:hidden|scroll|auto)$/.test(value)
+          if (!blocksOverflow(style.overflowX) || !blocksOverflow(style.overflowY) || ['inline', 'contents'].includes(style.display)) continue
+          const box = node.getBoundingClientRect()
+          if (box.right <= r.left || box.left >= r.right || box.bottom <= r.top || box.top >= r.bottom) return true
+        }
+        return false
       }
       const paintVisible = (element: Element): boolean => {
         for (let node: Element | null = element; node; node = parent(node)) {
@@ -393,9 +408,10 @@ export function browserTestScript(operation: string, args: Record<string, any>):
             const pseudo = getComputedStyle(node, `::${kind}`)
             return pseudo.content !== 'none' && pseudo.content !== 'normal' && pseudo.display !== 'none' && pseudo.visibility === 'visible'
               && Number(pseudo.opacity) > 0 && (paintedSurface(pseudo) || pseudo.content.includes('url(')) && !behind(node, pseudo)
+              && !clippedOutsideCrop(node, pseudo)
           })
           if (pseudos.length && paintVisible(node)) {
-            if (generated.length >= 64) return unavailable('inspection-limit')
+            if (generated.length >= 256) return unavailable('inspection-limit')
             canvasReference.hosts.push(node)
             generated.push(pseudos)
           }
