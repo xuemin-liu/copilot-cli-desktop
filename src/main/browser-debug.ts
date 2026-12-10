@@ -1800,8 +1800,10 @@ export class BrowserDebug {
       this.addPage(new WebContentsView({ webPreferences: { session: storage,
         sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: true } }), this.activePageId === id)
     } else if (this.activePageId === id) {
-      this.endFind(); this.reader.stopTest({ reason: 'page-closed' })
-      this.activePageId = page.window && page.opener !== null && this.pages.has(page.opener) ? page.opener : firstTab.contents.id
+      // A run on the closed page already stopped as closed; any other run sees its page lose the selection.
+      const next = page.window && page.opener !== null && this.pages.has(page.opener) ? page.opener : firstTab.contents.id
+      this.endFind(); this.reader.stopTest({ reason: 'page-selected', pageId: next })
+      this.activePageId = next
       this.showView('page')
     }
     if (primary && this.firstTab) this.rememberUrl(this.firstTab, this.firstTab.view.webContents.getURL())

@@ -108,6 +108,13 @@ if (!process.versions.electron) {
       assert.equal(browser.snapshot.testing.report?.pageId, opener)
       results.popupBranch = true
 
+      // Enter on the button opens the popup on keyDown: the key stays delivered and hands off like a click.
+      await fresh()
+      const keyed = await execute([{ action: 'press', selector: '#open', key: 'Enter' }, popupOrWarning()])
+      assert.equal(keyed.status, 'passed', JSON.stringify(keyed))
+      assert.deepEqual(keyed.steps.map(step => [step.status, step.delivery]), [['passed', 'delivered'], ['passed', 'not-attempted']])
+      results.keyboardPopup = true
+
       // A click that expects a dialog but only opens a popup is delivered, not verified: the plan cannot pass.
       await fresh()
       const unverified = await execute([{ action: 'click', selector: '#open', dialog: { accept: true } }, popupOrWarning()])

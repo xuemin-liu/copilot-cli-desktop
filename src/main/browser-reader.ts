@@ -12,7 +12,7 @@ import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, reda
 import { browserTestScript } from './browser-test-script.js'
 import { browserPickScript } from './browser-pick-script.js'
 import { formatPickedElement } from './browser-pick-format.js'
-import { validateBrowserTestPlan } from './browser-test-plan.js'
+import { testStopMessage, validateBrowserTestPlan } from './browser-test-plan.js'
 import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, BrowserTestStepResult, TestDelivery, TestStop } from './browser-test-plan.js'
 import { defaultPopupSince, TestPopups } from './browser-test-popups.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
@@ -268,6 +268,8 @@ export class BrowserReader {
 
   /** Stops the open run, if any. The first reason given while it is open is the one its report gives. */
   stopTest(stop?: TestStop): void {
+    // A popup some other page opened is, for this run, just another page selected.
+    if (stop?.reason === 'popup-selected' && stop.openerId !== this.testPageId) stop = { reason: 'page-selected', ...(stop.pageId !== undefined ? { pageId: stop.pageId } : {}) }
     if (stop && this.testAbort && !this.testAbort.signal.aborted && !this.testStop) this.testStop = stop
     this.testAbort?.abort()
     this.testPageId = null
@@ -356,7 +358,7 @@ export class BrowserReader {
           try { const selected = this.activeId(); if (selected !== pageId) return { reason: 'page-selected', pageId: selected } } catch { /* The session's cursor is gone. */ }
           return { reason: 'unknown' }
         },
-        popupBranch: (step, stepNumber, deadline) => this.popupBranch(pageId, step, stepNumber, deadline),
+        popupBranch: (step, stepNumber, deadline) => this.popupBranch(pageId, step, stepNumber, deadline, signal),
         checkpoint: (report, currentAction) => {
           this.testRunSteps = report.steps
           // A checkpoint without a current action follows a finished step.
@@ -1118,7 +1120,7 @@ export class BrowserReader {
    * never the stopped page, and waits within the step's deadline for an expected address to commit. Null when the run did not stop
    * on a popup this run's test page opened.
    */
-  private async popupBranch(openerId: number, step: BrowserTestStep, stepNumber: number, deadline: number): Promise<TestObservation | null> {
+  private async popupBranch(openerId: number, step: BrowserTestStep, stepNumber: number, deadline: number, request: AbortSignal): Promise<TestObservation | null> {
     const stop = this.testStop
     if (stop?.reason !== 'popup-selected' || stop.openerId !== openerId || stop.pageId === undefined || !this.testPopups.has(stop.pageId)) return null
     const alternatives: [BrowserTestCondition, number][] = step.any ? step.any.flatMap((condition, index) => condition.condition === 'popupOpened' ? [[condition, index] as [BrowserTestCondition, number]] : []) : [[step, 0]]
@@ -1129,7 +1131,11 @@ export class BrowserReader {
         if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' } } : {}), popup: result.popup } }
         reason = result.reason
       }
-      if (Date.now() >= deadline || this.disposed) return { passed: false, reason }
+      // The popup can no longer commit an address once it is closed; a client that disconnected is not waiting for the answer.
+      if (request.aborted) return { passed: false, reason: testStopMessage({ reason: 'client-disconnected' }) }
+      if (this.disposed) return { passed: false, reason: testStopMessage({ reason: 'disposed' }) }
+      if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return { passed: false, reason: `${reason} Popup page ${stop.pageId} was closed.` }
+      if (Date.now() >= deadline) return { passed: false, reason }
       await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))))
     }
   }
@@ -1159,7 +1165,8 @@ export class BrowserReader {
       const frames = await this.frames(page, signal)
       check()
       for (const frameId of new Set(probed.map(([, condition]) => condition.frame ?? frames[0]?.id))) {
-        if (frameId && frames.some(frame => frame.id === frameId)) await this.isolatedContext(page, frameId, signal)
+        // A frame that detaches meanwhile fails only the alternatives in it, when they are probed.
+        if (frameId && frames.some(frame => frame.id === frameId)) await this.isolatedContext(page, frameId, signal).catch((error: unknown) => { if (signal.aborted) throw error })
       }
       const branches = new AbortController()
       const probeSignal = AbortSignal.any([signal, branches.signal])
@@ -1616,6 +1623,10 @@ export class BrowserReader {
       if (report.dropOnTarget === false) throw Object.assign(new Error('The drop event reached an element outside the drop target.'), { contract: true })
       return { passed: true, data: { dragAndDrop: result } }
     }
+    // A key that opens a popup (Enter on a link or button) is activated on keyDown: the popup this page opened, selected while the
+    // key was still being acknowledged, shows the key was delivered, so it is released and counted like a click's release.
+    const openedPopup = (): boolean => this.testStop?.reason === 'popup-selected' && this.testStop.openerId === page.contents.id
+    const keyPopup = (error: unknown): void => { if (!openedPopup()) throw error }
     if (step.action === 'press' && step.scope === 'page') {
       const focus = await evaluate('pageFocus')
       if (focus.inFrame) throw new Error('Keyboard focus is inside a frame. Press on an element in that frame instead of on the page.')
@@ -1623,11 +1634,11 @@ export class BrowserReader {
       const info = testKey(step.key!, modifiers)
       check()
       let released = false
-      try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers }, undefined, 10000, signal) }
+      try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers }, undefined, 10000, signal).catch(keyPopup) }
       finally {
         if (!page.contents.isDestroyed()) {
           const release = this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: info.key, code: info.code, windowsVirtualKeyCode: info.windowsVirtualKeyCode, modifiers }, undefined, 1000)
-          if (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) await release.catch(() => {})
+          if (!openedPopup() && (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id)) await release.catch(() => {})
           else { await release; released = true }
         }
       }
@@ -1653,11 +1664,11 @@ export class BrowserReader {
         await targetPoint(true)
         await evaluate('focused')
         let released = false
-        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers: keyModifiers }, undefined, 10000, signal) }
+        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers: keyModifiers }, undefined, 10000, signal).catch(keyPopup) }
         finally {
           if (!page.contents.isDestroyed()) {
             const release = this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: info.key, code: info.code, windowsVirtualKeyCode: info.windowsVirtualKeyCode, modifiers }, undefined, 1000)
-            if (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) await release.catch(() => {})
+            if (!openedPopup() && (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id)) await release.catch(() => {})
             else { await release; released = true }
           }
         }
