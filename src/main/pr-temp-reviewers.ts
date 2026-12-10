@@ -1089,6 +1089,7 @@ export class TempReviewerRegistry {
       group.outcome = 'stopped'
       group.notice = 'All reviewer seats were dismissed; temporary review ended.'
       groupEnded = true
+      this.retainEnded(group)
     }
     this.wakeAll()
     return { removed: seat, groupEnded }
@@ -1105,8 +1106,14 @@ export class TempReviewerRegistry {
     group.endedAt ??= this.clock()
     group.outcome = outcome
     if (notice !== null) group.notice = notice
+    this.retainEnded(group)
     this.wakeAll()
     return seats
+  }
+
+  /** A run kept for no tab (untagged, or its host tab closed) takes one of the workspace's places when it ends. */
+  private retainEnded(group: TempReviewerGroup): void {
+    if (group.hostTabId === null || group.hostTabClosedAt !== null) this.enforceRetainedCap(group.profileId, MAX_RETAINED_ENDED_GROUPS)
   }
 
   /**
@@ -1125,9 +1132,10 @@ export class TempReviewerRegistry {
 
   /** Oldest first, drop ended groups no open tab can replace until at most `max` remain for the workspace. */
   private enforceRetainedCap(profileId: string, max: number): void {
+    // The longest ended go first: a run that has just ended keeps its record for the reads that follow its end.
     const retained = [...this.groups.values()].filter((group) => (
       group.profileId === profileId && group.stage === 'ended' && (group.hostTabId === null || group.hostTabClosedAt !== null)
-    ))
+    )).sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0))
     while (retained.length > Math.max(0, max)) this.groups.delete(retained.shift()!.id)
   }
 

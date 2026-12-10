@@ -1192,5 +1192,38 @@ test('ended runs keep the moment they first ended, and a closed host keeps its f
   assert.ok(registry.group(otherWorkspace.group.id))
   // A new untagged run makes room for itself among the retained ones.
   start(null, 200)
-  assert.equal(registry.list().filter((group) => group.profileId === 'prof-1' && group.stage === 'ended' && group.hostTabClosedAt !== null).length, 7)
+  assert.equal(registry.list().filter((group) => group.profileId === 'prof-1' && group.stage === 'ended' && group.hostTabClosedAt !== null).length, 7)})
+
+test('a retained run that ends after the workspace filled its places takes one, and keeps its own record', () => {
+  let now = 1_000
+  const registry = new TempReviewerRegistry(() => now)
+  const baseInit = {
+    profileId: 'prof-1', projectPath: '/tmp/repo', repository: 'host/org/repo', head: HEAD, base: BASE,
+    reviewers: resolvedReviewers(['claude']), allowAll: true, origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+  const retained = (): number => registry.list().filter((group) => group.profileId === 'prof-1' && group.stage === 'ended' && (group.hostTabId === null || group.hostTabClosedAt !== null)).length
+  // An untagged run reserves a place when it starts, then eight tab-hosted runs end and their hosts close meanwhile.
+  const untagged = start(null, 300)
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-y${index}`, 310 + index)
+    now += 10
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-y${index}`)
+  }
+  assert.equal(retained(), 8)
+  // The untagged run ends last: the place it takes is the longest-ended run's, not its own.
+  now += 10
+  registry.endGroup(untagged.group.id, 'approved')
+  assert.equal(retained(), 8, 'the cap holds when a retained run ends')
+  assert.ok(registry.group(untagged.group.id), 'the run that just ended keeps its record for the reads that follow')
+  // Dismissing the last seat ends a run the same way.
+  const dismissed = start(null, 400)
+  const seatId = [...dismissed.group.requiredSeats.keys()][0]!
+  now += 10
+  registry.dismissSeat(dismissed.group.id, seatId)
+  assert.equal(retained(), 8, 'and when its last seat is dismissed')
+  assert.ok(registry.group(dismissed.group.id))
 })
