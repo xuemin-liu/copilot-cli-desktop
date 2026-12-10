@@ -191,6 +191,90 @@ if (!process.versions.electron) {
         await load()
       }
       await checkRelativeReplay()
+      const checkCompositedCanvas = async () => {
+        await wc.executeJavaScript(`(${function () {
+          const fixture = document.createElement('section')
+          fixture.style.cssText = 'position:absolute;top:240px;left:180px;width:380px;height:220px'
+          fixture.innerHTML = '<div id="presentation" data-ready="no" style="position:relative;width:300px;height:160px"></div>'
+            + '<div id="canvas-overlay" style="position:absolute;inset:0 80px 60px 0;pointer-events:none"></div>'
+            + '<button id="layout-mpr">MPR</button><button id="layout-restore">Restore</button>'
+            + '<button id="restore-blank">Blank</button><button id="restore-wrong">Other series</button><button id="restore-small">Resize</button>'
+          document.body.append(fixture)
+          const presentation = fixture.querySelector('#presentation')
+          const render = mode => {
+            presentation.dataset.ready = 'no'
+            presentation.dataset.layout = mode === 'mpr' ? 'mpr' : 'viewer'
+            presentation.style.width = mode === 'resize' ? '306px' : '300px'
+            presentation.style.height = mode === 'resize' ? '163px' : '160px'
+            const canvas = document.createElement('canvas')
+            canvas.id = 'presented-image'
+            canvas.width = 300
+            canvas.height = 160
+            canvas.style.cssText = 'display:block;width:100%;height:100%'
+            presentation.replaceChildren(canvas)
+            const gl = canvas.getContext('webgl', { antialias: false, preserveDrawingBuffer: false })
+            requestAnimationFrame(() => {
+              gl.clearColor(0, 0, 0, 1)
+              gl.clear(gl.COLOR_BUFFER_BIT)
+              if (mode !== 'blank') {
+                gl.enable(gl.SCISSOR_TEST)
+                gl.scissor(mode === 'wrong' || mode === 'mpr' ? 150 : 0, 0, 150, 160)
+                gl.clearColor(1, 0.4, 0.2, 1)
+                gl.clear(gl.COLOR_BUFFER_BIT)
+              }
+              presentation.dataset.ready = 'yes'
+            })
+          }
+          for (const [id, mode] of [['layout-mpr', 'mpr'], ['layout-restore', 'same'], ['restore-blank', 'blank'], ['restore-wrong', 'wrong'], ['restore-small', 'resize']]) {
+            fixture.querySelector('#' + id).onclick = () => render(mode)
+          }
+          render('same')
+        }.toString()})()`)
+        const ready = { action: 'waitFor', condition: 'attribute', selector: '#presentation', attribute: 'data-ready', expected: 'yes' }
+        const layout = expected => ({ action: 'assert', condition: 'attribute', selector: '#presentation', attribute: 'data-layout', expected })
+        const click = selector => ({ action: 'click', selector })
+        const capture = { action: 'captureCanvas', selector: '#presented-image' }
+        const compare = { action: 'compareCanvas', selector: '#presented-image', baselineStep: 2 }
+        const replay = await execute([ready, capture, click('#layout-mpr'), ready, layout('mpr'), click('#layout-restore'), ready, layout('viewer'), compare])
+        pass(replay)
+        assert.equal(replay.steps.at(-1).data.canvas.state, 'match')
+        assert.deepEqual(replay.screenshots, [])
+        assert.doesNotMatch(JSON.stringify(reader.testState.journal), /imageBase64|bitmap/)
+        for (const [selector, uniform] of [['#restore-blank', true], ['#restore-wrong', false]]) {
+          pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
+          const report = await execute([ready, capture, click(selector), ready, compare])
+          fail(report, /differs from the captured reference/)
+          assert.equal(report.steps.at(-1).data.canvas.state, 'mismatch')
+          assert.equal(report.steps.at(-1).data.canvas.uniform, uniform, JSON.stringify(report.steps.at(-1)))
+          assert.deepEqual(report.screenshots, [])
+        }
+        pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
+        const resized = [ready, capture, click('#restore-small'), ready]
+        fail(await execute([...resized, compare]), /size-changed/)
+        pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
+        pass(await execute([...resized, { ...compare, normalizeSize: true, imageTolerance: { channel: 40, maxDiffRatio: 0.02 } }]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").setAttribute("data-private", "")')
+        const masked = await execute([capture, layout('viewer')])
+        assert.deepEqual(masked.steps[0].data.canvas, { state: 'unavailable', code: 'privacy-mask' })
+        assert.deepEqual(masked.screenshots, [])
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("data-private")')
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.background="black"')
+        const covered = await execute([capture, layout('viewer')])
+        assert.deepEqual(covered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
+        const capturePage = wc.capturePage
+        wc.capturePage = async (...args) => {
+          const image = await capturePage.apply(wc, args)
+          await wc.executeJavaScript('(() => { const target = document.querySelector("#presented-image"); target.replaceWith(target.cloneNode()) })()')
+          return image
+        }
+        try {
+          const replaced = await execute([capture, layout('viewer')])
+          assert.deepEqual(replaced.steps[0].data.canvas, { state: 'unavailable', code: 'canvas-replaced' })
+        } finally { wc.capturePage = capturePage }
+        await load()
+      }
+      await checkCompositedCanvas()
       const frameSteps = id => [{ action: 'click', selector: id }, { action: 'waitFor', condition: 'consoleMessage', expected: 'frames complete' },
         { action: 'frameSequence', sequence: { viewport: 'v1', epoch: 'fixture1', since: 1, minFrames: 3 } }]
       pass(await execute(frameSteps('#good')))

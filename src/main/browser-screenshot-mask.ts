@@ -13,17 +13,20 @@ export function sameScreenshotLayout(before: ScreenshotLayout, after: Screenshot
     })
 }
 
-/** The physical-pixel rectangle for a CSS-pixel viewport region, rounded outwards and clipped to
- * the image. Null when nothing of the region is on screen. Applied after masking, never before. */
-export function screenshotCrop(size: Size, viewport: Size, region: Rectangle): Rectangle | null {
+/** The physical-pixel rectangle for a CSS-pixel viewport region, clipped to the image. Presentation
+ * checks round inwards and inset one display pixel to exclude the compositor's blended edge. */
+export function screenshotCrop(size: Size, viewport: Size, region: Rectangle, interior = false): Rectangle | null {
   if (![size.width, size.height, viewport.width, viewport.height, region.x, region.y, region.width, region.height].every(Number.isFinite)
     || size.width < 1 || size.height < 1 || viewport.width <= 0 || viewport.height <= 0 || region.width <= 0 || region.height <= 0) return null
   const scaleX = size.width / viewport.width
   const scaleY = size.height / viewport.height
-  const left = Math.max(0, Math.floor(region.x * scaleX))
-  const top = Math.max(0, Math.floor(region.y * scaleY))
-  const right = Math.min(size.width, Math.ceil((region.x + region.width) * scaleX))
-  const bottom = Math.min(size.height, Math.ceil((region.y + region.height) * scaleY))
+  const roundStart = interior ? Math.ceil : Math.floor
+  const roundEnd = interior ? Math.floor : Math.ceil
+  const inset = interior ? 1 : 0
+  const left = Math.max(0, roundStart(region.x * scaleX) + inset)
+  const top = Math.max(0, roundStart(region.y * scaleY) + inset)
+  const right = Math.min(size.width, roundEnd((region.x + region.width) * scaleX) - inset)
+  const bottom = Math.min(size.height, roundEnd((region.y + region.height) * scaleY) - inset)
   return right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : null
 }
 
@@ -56,10 +59,10 @@ export function maskScreenshotBitmap(bitmap: Buffer, size: Size, geometry: Scree
 /** Masks the whole viewport bitmap, then cuts out the region. Masks use full-viewport geometry,
  * so they must be painted before the crop: cutting first would shift every mask. Null when the
  * region is not on screen. */
-export function maskAndCrop(bitmap: Buffer, size: Size, geometry: ScreenshotMaskGeometry, region?: Rectangle): { bitmap: Buffer; size: Size; pixels: Rectangle | null } | null {
+export function maskAndCrop(bitmap: Buffer, size: Size, geometry: ScreenshotMaskGeometry, region?: Rectangle, interior = false): { bitmap: Buffer; size: Size; pixels: Rectangle | null } | null {
   const masked = maskScreenshotBitmap(bitmap, size, geometry)
   if (!region) return { bitmap: masked, size, pixels: null }
-  const pixels = screenshotCrop(size, geometry.viewport, region)
+  const pixels = screenshotCrop(size, geometry.viewport, region, interior)
   if (!pixels) return null
   const out = Buffer.alloc(pixels.width * pixels.height * 4)
   for (let row = 0; row < pixels.height; row++) {

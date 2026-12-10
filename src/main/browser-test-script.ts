@@ -70,7 +70,10 @@ export function browserTestScript(operation: string, args: Record<string, any>):
     return matches.filter(element => !filterText || !args.text
       || !privateContent(element) && (element as HTMLElement).innerText?.includes(args.text))
   }
-  const scope = globalThis as typeof globalThis & { __desktopTestDiscovery?: { generation: string; nodes: Map<string, Element> } }
+  const scope = globalThis as typeof globalThis & {
+    __desktopTestDiscovery?: { generation: string; nodes: Map<string, Element> }
+    __desktopTestCanvas?: { key: string; element: Element }
+  }
   const fromRef = (ref: string): Element => {
     const element = scope.__desktopTestDiscovery?.nodes.get(ref)
     if (!element || !element.isConnected || element.ownerDocument !== document) throw new Error('Target reference is stale, replaced, or belongs to another page, frame, document or discovery generation. Discover targets again.')
@@ -92,7 +95,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
   try {
     if (operation === 'invalidate') { delete scope.__desktopTestDiscovery; return { passed: true } }
     const scalarScope = globalThis as typeof globalThis & { __desktopTestScalars?: { run: string; values: Map<string, { value: string; element: Element; attribute: string; step: number }>; filled: WeakSet<Element> } }
-    if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; return { passed: true } }
+    if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; delete scope.__desktopTestCanvas; return { passed: true } }
     const scalarState = (): NonNullable<typeof scalarScope.__desktopTestScalars> => {
       if (!scalarScope.__desktopTestScalars || scalarScope.__desktopTestScalars.run !== args.runScope) scalarScope.__desktopTestScalars = { run: args.runScope, values: new Map(), filled: new WeakSet() }
       return scalarScope.__desktopTestScalars
@@ -272,6 +275,48 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       state.values.set(args.name, { value, element: matches[0]!, attribute: args.attribute, step: args.stepNumber })
       return { passed: true, value }
     }
+    if (operation === 'canvasBounds') {
+      const unavailable = (code: string): Record<string, string> => ({ code })
+      if (matches.length !== 1) return unavailable(matches.length > 1 ? 'ambiguous-canvas' : 'hidden-canvas')
+      const canvas = matches[0]!
+      if (!(canvas instanceof HTMLCanvasElement) || !canvas.width || !canvas.height || privateContent(canvas)) return unavailable('unsupported-canvas')
+      if (args.requireReference && (scope.__desktopTestCanvas?.key !== args.reference || scope.__desktopTestCanvas?.element !== canvas)) return unavailable('canvas-replaced')
+      scope.__desktopTestCanvas = { key: String(args.reference), element: canvas }
+      const r = canvas.getBoundingClientRect()
+      if (r.width < 1 || r.height < 1 || r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return unavailable('clipped-canvas')
+      for (let node: Element | null = canvas; node; node = parent(node)) {
+        const style = styleOf(node)
+        if (Number(style.opacity) === 0 || style.transform !== 'none' || style.clipPath !== 'none' || style.maskImage !== 'none') return unavailable('unsupported-canvas')
+        if (node === canvas || node === document.documentElement || node === document.body) continue
+        const bounds = node.getBoundingClientRect()
+        const left = bounds.left + node.clientLeft, top = bounds.top + node.clientTop
+        if ((style.overflowX !== 'visible' && (r.left < left || r.right > left + node.clientWidth))
+          || (style.overflowY !== 'visible' && (r.top < top || r.bottom > top + node.clientHeight))) return unavailable('clipped-canvas')
+      }
+      const paintedCover = (element: Element, style: CSSStyleDeclaration): boolean => Number(style.opacity) > 0
+        && (style.backgroundImage !== 'none' || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
+          || element.matches('canvas, img, video, iframe, object, embed'))
+      // Sample the stack inside the crop. Passive transparent input layers do not replace the presentation.
+      for (const fy of [0.1, 0.3, 0.5, 0.7, 0.9]) for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+        const stack = document.elementsFromPoint(r.left + r.width * fx, r.top + r.height * fy)
+        for (const element of stack) {
+          if (contains(element, canvas)) break
+          if (paintedCover(element, styleOf(element))) return unavailable('covered-canvas')
+        }
+      }
+      // Pointer-transparent positioned curtains are absent from the hit stack. Refuse intersecting painted candidates.
+      const candidates = canvas.getRootNode() as Document | ShadowRoot
+      const nodes = candidates.querySelectorAll('*')
+      if (nodes.length > 30000) return unavailable('inspection-limit')
+      for (const node of nodes) {
+        if (node === canvas || contains(node, canvas)) continue
+        const b = node.getBoundingClientRect()
+        if (b.width <= 0 || b.height <= 0 || b.left >= r.right || b.right <= r.left || b.top >= r.bottom || b.bottom <= r.top) continue
+        const style = styleOf(node)
+        if (style.pointerEvents === 'none' && style.position !== 'static' && visible(node) && paintedCover(node, style)) return unavailable('covered-canvas')
+      }
+      return { x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
+    }
     if (operation === 'bounds') {
       if (matches.length !== 1) return { error: `Screenshot target needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : 'no visible match'}.` }
       const r = matches[0]!.getBoundingClientRect()
@@ -375,6 +420,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
     const viewportPoint = args.viewportPoint as { x: number; y: number } | undefined
     const relativeOffset = args.relativeOffset as { x: number; y: number } | null | undefined
     const coordinate = dragging || Boolean(args.offset || relativeOffset || viewportPoint)
+    if (operation === 'guardClick' && matches.length === 0) return { skip: 'The optional click target did not appear.' }
     if (matches.length !== 1 || (!pointer && !(matches[0] instanceof HTMLElement))) return { error: `${args.action === 'dragTo' ? `Drag ${args.dragPoint}: ` : ''}Action needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : found.length ? 'target is hidden' : 'no matching target exists'}. Refine the selector or discover a reference.` }
     const target = matches[0]!
     const inputs = coordinate && args.inputRef ? [fromRef(String(args.inputRef))].filter(visible) : coordinate && args.inputSelector ? find(String(args.inputSelector), false).filter(visible) : [target]
@@ -391,7 +437,12 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       if (previous && previous.input !== input) return { error: 'Drag input surface was replaced during the action. Inspect the page again.' }
       if (!previous) { if (records.size >= 4) records.delete(records.keys().next().value!); records.set(String(args.reference), { element: target, input }) }
     }
+    if (args.onlyIf === 'unchecked') {
+      if (!(target instanceof HTMLInputElement) || target.type !== 'checkbox' || privateContent(target)) return { error: 'An unchecked guard needs a public checkbox.' }
+      if (target.checked) return operation === 'guardClick' ? { skip: 'The optional checkbox is already checked.' } : { error: 'The optional checkbox changed before the click completed.' }
+    }
     if ([target, input].some(disabled)) return { error: 'Target is disabled or inert.' }
+    if (operation === 'guardClick') return { passed: true }
     if (operation === 'focused') return (target.getRootNode() as Document | ShadowRoot).activeElement === target
       ? { passed: true } : { error: 'Input focus changed during the action.' }
     const pointAt = (rect: DOMRect): { x: number; y: number } => {

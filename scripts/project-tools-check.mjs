@@ -177,8 +177,11 @@ if (!process.versions.electron) {
     assert.equal(await contents(a).executeJavaScript('document.querySelector("#value").value'), 'retained form')
     const connect = async path => {
       const endpoint = JSON.parse(await readFile(path, 'utf8'))
-      return async route => {
-        const response = await fetch(`http://127.0.0.1:${endpoint.port}${route}`, { headers: { authorization: `Bearer ${endpoint.token}` }, method: route.startsWith('/read/select') ? 'POST' : 'GET' })
+      return async (route, method = route.startsWith('/read/select') ? 'POST' : 'GET', payload) => {
+        const response = await fetch(`http://127.0.0.1:${endpoint.port}${route}`, {
+          headers: { authorization: `Bearer ${endpoint.token}`, ...(payload ? { 'content-type': 'application/json' } : {}) },
+          method, ...(payload ? { body: JSON.stringify(payload) } : {}),
+        })
         return { status: response.status, body: await response.json() }
       }
     }
@@ -191,6 +194,7 @@ if (!process.versions.electron) {
     assert.equal((await s1('/status')).status, 409)
     currentSession = 's1'; tools.refreshConnections()
     assert.equal((await s1('/status')).body.activePageId, a.pageId)
+    assert.equal((await s1(`/read/window?arg=${a.pageId}&arg=pop-out`, 'POST')).status, 409, 'the shared page cannot be moved')
     assert.equal((await s2('/status')).status, 409)
     await action({ type: 'select', id: b.id })
     assert.equal((await s1('/status')).body.activePageId, b.pageId)
@@ -301,9 +305,42 @@ if (!process.versions.electron) {
     // Pop-out/return reuse the same native page and its form state.
     await action({ type: 'select', id: reopened.id })
     await until(() => contents(reopened)?.getURL().endsWith('/reopened') && !contents(reopened).isLoading(), 'reopened loaded')
+    const placement = mode => `/read/window?arg=${reopened.pageId}&arg=${mode}`
+    assert.equal((await s2(placement('pop-out'))).status, 405, 'GET cannot move the window')
+    assert.equal((await s2(placement('close'), 'POST')).status, 400)
+    assert.equal((await s2(`/read/window?arg=${other.pageId}&arg=pop-out`, 'POST')).status, 409)
+    const browser = tools.resource(reopened.resource).browser
+    const sameContents = contents(reopened)
+    win.showInactive()
+    const outReply = await s2(placement('pop-out'), 'POST')
+    assert.deepEqual(outReply.body, { pageId: reopened.pageId, window: true, ready: true, changed: true })
+    assert.equal((await s2('/status')).body.activePageId, reopened.pageId)
+    assert.deepEqual((await s2(placement('pop-out'), 'POST')).body, { ...outReply.body, changed: false })
+    const inFlight = s2('/test', 'POST', {
+      description: 'Wait in the detached browser', expected: 'The viewer signals readiness',
+      steps: [{ action: 'waitFor', condition: 'attribute', selector: '#touch', attribute: 'data-viewer-ready', expected: 'yes', timeoutMs: 3000 },
+        { action: 'assert', condition: 'visible', selector: '#touch' }],
+    })
+    await until(() => browser.snapshot.testing.running, 'test running in the detached browser')
+    assert.equal((await s2(placement('return'), 'POST')).status, 409, 'an active test blocks the window move')
+    await sameContents.executeJavaScript('document.querySelector("#touch").dataset.viewerReady = "yes"')
+    assert.equal((await inFlight).body.status, 'passed')
+    await tools.startRecording(reopened.resource, { includeText: false, labels: false })
+    assert.equal((await s2(placement('return'), 'POST')).status, 409, 'a recording blocks the window move')
+    const stopped = await tools.stopRecording(reopened.resource)
+    tools.closeRecordingReview(reopened.resource, stopped.id, true)
+    const returnReply = await s2(placement('return'), 'POST')
+    assert.deepEqual(returnReply.body, { pageId: reopened.pageId, window: false, ready: false, changed: true })
+    assert.deepEqual((await s2(placement('return'), 'POST')).body, { ...returnReply.body, changed: false })
+    assert.equal(contents(reopened), sameContents)
+    tools.bounds(reopened.resource, { x: 0, y: 0, width: 900, height: 650 })
+    const afterReturn = await s2('/test', 'POST', {
+      description: 'Test the same browser after return', expected: 'The worklist control is visible',
+      steps: [{ action: 'assert', condition: 'visible', selector: '#touch' }],
+    })
+    assert.equal(afterReturn.body.status, 'passed', JSON.stringify(afterReturn.body))
     // A cancelled session close keeps its browser available to its background owner.
     await contents(reopened).executeJavaScript('document.querySelector("#value").value="popout draft"')
-    const browser = tools.resource(reopened.resource).browser
     await browser.action('view:console')
     assert.equal(browser.view.getVisible(), false)
     const popped = await action({ type: 'pop-out', id: reopened.id })
@@ -359,6 +396,8 @@ if (!process.versions.electron) {
     assert.equal((await guest(`/read/select?arg=${reopened.pageId}`)).status, 400)
     assert.equal((await guest(`/read/snapshot?arg=${reopened.pageId}`)).status, 400)
     assert.equal((await s2('/status')).body.activePageId, reopened.pageId)
+    assert.equal((await s2(placement('pop-out'), 'POST')).status, 409, 'the owning background session cannot move its page')
+    assert.equal((await guest(placement('pop-out'), 'POST')).status, 409, 'a foreign foreground session cannot move the page')
     await action({ type: 'add', kind: 'browser', url: `${url}/foreground` })
     const foregroundTab = state().tabs.find(tab => tab.id === state().activeId)
     await until(() => contents(foregroundTab)?.getURL().endsWith('/foreground') && !contents(foregroundTab).isLoading(), 'foreground loaded')

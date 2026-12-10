@@ -1,10 +1,38 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { validateBrowserTestPlan } from './browser-test-plan.js'
+import { reservedTestImages, validateBrowserTestPlan } from './browser-test-plan.js'
 import { redactTestEvidence, runBrowserTest } from './browser-test-runner.js'
 
 const assertion = { action: 'assert', label: 'Result visible', selector: '#result', condition: 'visible' }
 const plan = (steps: unknown[] = [assertion], extra = {}) => validateBrowserTestPlan({ description: 'Test the app', expected: 'The result is visible', steps, ...extra })
+
+test('guarded clicks remain optional and a skip records no input delivery', async () => {
+  const click = { action: 'click', selector: '#confirmation input', onlyIf: 'unchecked' }
+  assert.throws(() => plan([click]), /at least one assertion/)
+  for (const invalid of [{ onlyIf: 'hidden' }, { modifiers: ['Alt'] }, { button: 'right' }, { dialog: { accept: true } }, { action: 'doubleClick' }]) {
+    assert.throws(() => plan([{ ...click, ...invalid }, assertion]), /Invalid browser test/)
+  }
+  const report = await runBrowserTest(plan([click, assertion]), 1, {
+    active: () => true, progress: () => {},
+    execute: async step => step.onlyIf ? { passed: true, skipped: true, reason: 'The optional checkbox is already checked.' } : { passed: true },
+  }, new AbortController().signal)
+  assert.equal(report.status, 'passed')
+  assert.deepEqual(report.steps.map(({ status, outcome, delivery }) => [status, outcome, delivery]),
+    [['skipped', 'skipped', 'not-attempted'], ['passed', 'assertion-passed', 'not-attempted']])
+  assert.match(report.steps[0]!.reason!, /already checked/)
+})
+
+test('canvas comparison uses only a prior in-memory canvas baseline and reserves no PNGs', () => {
+  const capture = { action: 'captureCanvas', selector: '#canvas' }
+  const compare = { action: 'compareCanvas', selector: '#canvas', baselineStep: 1 }
+  assert.equal(reservedTestImages(plan([capture, { ...compare, normalizeSize: true }]).steps), 0)
+  assert.throws(() => plan([capture]), /at least one assertion/)
+  for (const invalid of [{ baselineStep: 0 }, { baselineStep: 2 }, { normalizeSize: 'yes' }, { baseline: '/tmp/test.png' }, { frame: 'frame' }]) {
+    assert.throws(() => plan([capture, { ...compare, ...invalid }]), /Invalid browser test/)
+  }
+  assert.throws(() => plan([{ action: 'screenshot' }, compare]), /earlier captureCanvas/)
+  assert.throws(() => plan([capture, compare, compare, compare, compare]), /at most four canvas/)
+})
 
 test('drag plans accept bounded CSS-pixel paths and reject malformed input', () => {
   const drag = { action: 'drag', selector: '#canvas', path: [{ x: 1.5, y: 20 }, { x: 240, y: 90 }], durationMs: 500 }

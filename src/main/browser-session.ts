@@ -47,9 +47,9 @@ done
 [ "$output_state" = pending ] && fail "$prefix-OutputPath needs a path."
 case "$command" in
   status|console|network|request) read_command=0 ;;
-  tabs|select|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets|recordings|recording) read_command=1 ;;
+  tabs|select|window|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets|recordings|recording) read_command=1 ;;
   test) read_command=0 ;;
-  *) fail "$prefix""Usage: browser.sh status|console|network|request <id>|tabs|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets|recordings|recording <id>|test" ;;
+  *) fail "$prefix""Usage: browser.sh status|console|network|request <id>|tabs|window PAGE pop-out|return|frames|snapshot|screenshot|scroll|activate|responses|response|test-targets|recordings|recording <id>|test" ;;
 esac
 command -v curl >/dev/null 2>&1 || fail "$prefix""The browser helper needs curl. Install it and try again."
 work=$(mktemp -d) || fail "$prefix""Could not create a temporary folder."
@@ -134,7 +134,7 @@ fi
   printf 'write-out = "\\n%%{http_code}"\n'
   printf 'header = "Authorization: Bearer %s"\n' "$token"
   printf 'url = "http://127.0.0.1:%s/%s"\n' "$port" "$route"
-  case "$command" in select|scroll|activate) printf 'request = "POST"\n' ;; esac
+  case "$command" in select|window|scroll|activate) printf 'request = "POST"\n' ;; esac
 } > "$work/config"
 chmod 600 "$work/config"
 if [ "$command" = test ]; then
@@ -165,7 +165,7 @@ fail "$prefix$message"
 // No Node installation, installed desktop CLI, or third-party MCP is required.
 const BROWSER_HELPER = String.raw`[CmdletBinding(PositionalBinding=$false)]
 param(
-  [Parameter(Position=0)][ValidateSet('status', 'console', 'network', 'request', 'tabs', 'select', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets', 'recordings', 'recording', 'test')][string]$Command = 'status',
+  [Parameter(Position=0)][ValidateSet('status', 'console', 'network', 'request', 'tabs', 'select', 'window', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets', 'recordings', 'recording', 'test')][string]$Command = 'status',
   [Parameter(Position=1, ValueFromRemainingArguments=$true)][string[]]$Arguments,
   [string]$OutputPath
 )
@@ -193,7 +193,7 @@ try {
       throw 'Screenshot output must be a local absolute .png path; network and device paths are not allowed.'
     }
   }
-  $browserReadCommands = @('tabs', 'select', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets', 'recordings', 'recording')
+  $browserReadCommands = @('tabs', 'select', 'window', 'frames', 'snapshot', 'screenshot', 'scroll', 'activate', 'responses', 'response', 'test-targets', 'recordings', 'recording')
   $browserIsReadCommand = $browserReadCommands -contains $Command
   if (!$browserIsReadCommand -and (($Command -eq 'request' -and ($Arguments.Count -ne 1 -or $Arguments[0] -notmatch '^\d+$')) -or ($Command -ne 'request' -and $Arguments.Count -gt 0))) {
     throw 'Usage: browser.ps1 status|console|network|request <id>'
@@ -212,7 +212,7 @@ try {
     }
     $browserReadRoute
   } elseif ($Command -eq 'request') { 'request/' + $Arguments[0] } else { $Command }
-  $browserMethod = if (@('select', 'scroll', 'activate') -contains $Command) { 'POST' } else { 'GET' }
+  $browserMethod = if (@('select', 'window', 'scroll', 'activate') -contains $Command) { 'POST' } else { 'GET' }
   $browserTimeout = if ($Command -eq 'activate') { 300 } else { 30 }
   $browserRequest = @{
     UseBasicParsing = $true
@@ -685,8 +685,26 @@ pane's layout. If it needs to correspond to anatomy, verify the image aspect rat
 Wheel and pointer-drag paths still use CSS pixel input in test plans.
 
 Split replay at page changes, since a new popup tab stops the original run. Use tabs and select PAGE to
-check the next target and keep it visible for input. Each segment needs an assertion. Use the Desktop
-window controls for recorded pop-out and return actions.
+check the next target and keep it visible for input. Record the existing tab IDs and the opener ID
+before clicking. Wait boundedly for the known confirmation on the opener or one new tab with the expected
+origin, path and openerId. In the confirmation branch, use onlyIf:"unchecked" for the checkbox and
+onlyIf:"visible" for the known Yes button. These guards skip an absent or hidden target; ambiguity or a
+wrong control type fails. Include an assertion in each segment and verify the new viewer independently.
+
+To replay a pop-out, select the live viewer and run the window command before the viewer test segment:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" window PAGE pop-out
+Use window PAGE return after finishing. The foreground session must exclusively own the selected page.
+If the reply says ready:false after return, wait for status to show testing.enabled before starting the next
+segment. A move is refused during conflicting browser activity.
+
+For a DICOM presentation check after MPR, use one test segment on the viewer. Capture the known rendered
+pane with {action:"captureCanvas",selector:"#viewport-canvas"}, verify MPR entry and exit with public
+viewer state, then use {action:"compareCanvas",selector:"#viewport-canvas",baselineStep:N}.
+N is the one-based capture step. These steps compare composited canvas presentation in memory and produce
+only evidence counts and a status, including mismatch or unavailable. A discarded WebGL readback buffer
+does not prevent a compositor comparison. A changed image, an opaque cover or a masked area can prevent
+a match. normalizeSize:true permits a small resize. This compares presentation; use the app's state or
+frame events to verify series or frame identity.
 `
 
 /** The instructions with the commands for this platform's shell: `sh` and the helper's path outside Windows. */
