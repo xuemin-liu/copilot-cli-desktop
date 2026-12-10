@@ -38,7 +38,7 @@ if (!process.versions.electron) {
         hideStripItems: async (request) => {
           window.calls.push(['hide', request]);
           if (window.failHide) { await new Promise(wait => setTimeout(wait, 300)); throw new Error('Only a closed meeting can be removed from the strip.'); }
-          if (window.holdHide) await new Promise(answer => window.heldHides.push(answer));
+          if (window.holdHide) await new Promise((answer, refuse) => window.heldHides.push({ answer, refuse }));
         },
       };
       window.copilotDesktop = new Proxy(api, { get: (target, name) => target[name]
@@ -370,13 +370,34 @@ if (!process.versions.electron) {
       await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting XXXX from the strip"]').click()`)
       await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting WWWW from the strip"]').click()`)
       await until(() => ui('window.heldHides.length === 2'), 'both removals asked for')
-      await ui('window.holdHide = false; window.heldHides.splice(0).forEach(answer => answer())')
+      await ui('window.holdHide = false; window.heldHides.splice(0).forEach(held => held.answer())')
       await settle()
       await set({ meetings: [ended2('WWWW')] })
       await set({ meetings: [] })
       assert.equal((await strip()).shown, false, 'no empty strip is left behind')
       assert.equal(await sizeChanges(), 1, 'the person\'s clear is the one resize')
       done.push('two removals in a row clear the strip')
+
+      // 14. The same, with the first refused before the second succeeds (replies come in order): the refused item and
+      // its error stay, and so does the terminal's size.
+      await set({ meetings: [ended2('VVVV'), ended2('UUUU')], groups: [] })
+      await ui(`(chip => { chip.focus(); chip.click() })(document.querySelector('.meeting-strip-history'))`)
+      await until(async () => (await strip()).details, 'history open for a refused and a successful removal')
+      await sizeChanges()
+      await ui('window.holdHide = true')
+      await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting VVVV from the strip"]').click()`)
+      await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting UUUU from the strip"]').click()`)
+      await until(() => ui('window.heldHides.length === 2'), 'both removals asked for')
+      await ui(`window.holdHide = false; (([first, second]) => { first.refuse(new Error('Meeting VVVV is no longer listed.')); setTimeout(() => second.answer(), 50) })(window.heldHides.splice(0))`)
+      await settle()
+      await set({ meetings: [ended2('VVVV')] })
+      const refused = await strip()
+      assert.equal(refused.shown, true, 'the strip stays with the refused item in it')
+      assert.match(refused.details?.text ?? '', /no longer listed/, 'the refusal is shown where the person clicked')
+      assert.equal(await sizeChanges(), 0, 'and the terminal keeps its size')
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+      done.push('a refused removal next to a successful one keeps the strip and the error')
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, done }, null, 2))
       console.log(`[meeting-strip] ${done.length} checks passed:\n- ${done.join('\n- ')}`)

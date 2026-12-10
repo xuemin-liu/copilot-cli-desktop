@@ -471,8 +471,8 @@ export function MeetingStrip({
   const moreRef = useRef<HTMLButtonElement>(null)
   const historyRef = useRef<HTMLButtonElement>(null)
   const chipRefs = useRef(new Map<string, HTMLButtonElement>())
-  // Removals asked for and not yet gone from the list: two removals in a row together can clear the strip.
-  const removingRef = useRef(new Set<string>())
+  // Removals that succeeded while their items may still be listed: two removals in a row together can clear the strip.
+  const removedRef = useRef(new Set<string>())
 
   // Once shown for this workspace and tab, the strip stays (see stripMount), so the terminal is not resized at random.
   const mountKey = `${activeProfileId ?? ''}|${activeTabId ?? ''}`
@@ -483,8 +483,12 @@ export function MeetingStrip({
   useEffect(() => { if (nextSticky !== sticky) setSticky(nextSticky) }, [nextSticky, sticky])
   useEffect(() => { if (nextReleased !== released) setReleased(nextReleased) }, [nextReleased, released])
 
+  const itemKeysRef = useRef(itemKeys)
+  itemKeysRef.current = itemKeys
+  const mountKeyRef = useRef(mountKey)
+  mountKeyRef.current = mountKey
   useEffect(() => {
-    for (const itemKey of removingRef.current) if (!itemKeys.includes(itemKey)) removingRef.current.delete(itemKey)
+    for (const itemKey of removedRef.current) if (!itemKeys.includes(itemKey)) removedRef.current.delete(itemKey)
   })
 
   // Which chips fit is measured off-row: it changes which chips show, never the strip's height.
@@ -635,20 +639,17 @@ export function MeetingStrip({
       clearError(key)
       const request = stripHideRequest(items)
       const removing = items.map((item) => item.key)
-      for (const itemKey of removing) removingRef.current.add(itemKey)
-      // Removing the last thing in the strip (with any removals still on their way) releases it once that succeeded: the
-      // person is clicking here, not typing. Until then the strip and its details stay, so a refusal is shown where they
-      // clicked and the terminal keeps its size.
-      const last = itemKeys.every((itemKey) => removingRef.current.has(itemKey))
-      const releasing = { mountKey, keys: new Set(itemKeys) }
+      const asked = mountKey
+      // A removal that leaves nothing listed but what was removed releases the strip: the person is clicking here, not
+      // typing. It is decided when the answer comes, against the list as it is then, so another removal still on its way
+      // or refused keeps the strip, its details and its error, and the terminal its size.
       void window.copilotDesktop.hideStripItems(request).then(() => {
-        if (last) setReleased(releasing)
-      }, (error: unknown) => {
-        for (const itemKey of removing) removingRef.current.delete(itemKey)
-        // A refusal after another removal released the strip brings it back, with the refusal in it.
-        setReleased((current) => current && removing.some((itemKey) => current.keys.has(itemKey)) ? null : current)
-        fail(key)(error)
-      })
+        for (const itemKey of removing) removedRef.current.add(itemKey)
+        const listed = itemKeysRef.current
+        if (mountKeyRef.current === asked && listed.every((itemKey) => removedRef.current.has(itemKey))) {
+          setReleased({ mountKey: asked, keys: new Set([...listed, ...removing]) })
+        }
+      }, fail(key))
     },
   })
 
