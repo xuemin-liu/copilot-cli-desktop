@@ -342,6 +342,30 @@ if (!process.versions.electron) {
           assert.deepEqual(unresolved.steps[0].data.canvasCover, { source: 'generated-box', phase: 'before' })
           assert.equal(unresolved.steps[1].status, 'skipped')
         } finally { wc.debugger.sendCommand = sendCommand }
+        await wc.executeJavaScript(`(() => {
+          const original = document.querySelector('#canvas-overlay')
+          const second = original.cloneNode()
+          second.id = 'second-generated-cover'
+          original.after(second)
+          document.querySelector('#pseudo-cover-style').textContent += '#second-generated-cover::before { content:""; position:absolute; inset:0; background:blue }'
+        })()`)
+        for (const rejected of [false, true]) {
+          wc.debugger.sendCommand = async function (method, ...args) {
+            const result = await sendCommand.call(this, method, ...args)
+            if (method === 'DOM.describeNode' && result.node?.attributes?.includes('second-generated-cover')) {
+              if (rejected) throw new Error('Synthetic generated box inspection failure')
+              return { node: { ...result.node, pseudoElements: [] } }
+            }
+            return result
+          }
+          try {
+            const mixed = await execute([{ ...capture, onUnavailable: 'continue' }, layout('viewer')])
+            assert.equal(mixed.steps[0].data.canvas.code, 'generated-bounds-unavailable')
+            assert.equal(mixed.steps[0].continued, undefined)
+            assert.equal(mixed.steps[1].status, 'skipped')
+          } finally { wc.debugger.sendCommand = sendCommand }
+        }
+        await wc.executeJavaScript('document.querySelector("#second-generated-cover").remove()')
         await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent += '#canvas-overlay::before{background:transparent;'
           + 'box-shadow:inset 180px 0 red,inset -180px 0 blue}'`)
         const insetShadowCover = await execute([capture, layout('viewer')])
@@ -654,6 +678,42 @@ if (!process.versions.electron) {
           assert.equal(failedCapture.steps[0].continued, undefined)
           assert.equal(failedCapture.steps[1].status, 'skipped')
         } finally { wc.capturePage = capturePage }
+        const sendCommand = wc.debugger.sendCommand
+        for (const change of ['stable', 'move', 'replace']) {
+          await changeOverlay('')
+          wc.capturePage = async (...args) => {
+            const image = await capturePage.apply(wc, args)
+            await changeOverlay('position:absolute;z-index:2;pointer-events:none;left:80px;top:20px;width:50px;height:100px')
+            await wc.executeJavaScript(`(() => {
+              const sheet = document.createElement('style')
+              sheet.id = 'regional-generated-cover'
+              sheet.textContent = '#region-overlay::before { content:""; position:absolute; inset:0; background:blue }'
+              document.head.append(sheet)
+            })()`)
+            return image
+          }
+          wc.debugger.sendCommand = async function (method, ...args) {
+            const result = await sendCommand.call(this, method, ...args)
+            if (method === 'DOM.getBoxModel' && change !== 'stable') {
+              await wc.executeJavaScript(change === 'move' ? "document.querySelector('#region-canvas').style.left = '2px'"
+                : "document.querySelector('#region-leave').click()")
+            }
+            return result
+          }
+          try {
+            const generated = await execute([{ ...crop, ...optional }, layout('viewer')])
+            const code = { stable: 'covered-canvas', move: 'canvas-moved', replace: 'canvas-replaced' }[change]
+            assert.equal(generated.steps[0].data.canvas.code, code)
+            assert.equal(generated.steps[0].data.canvasCover.source, 'generated-box')
+            assert.equal(generated.steps[0].data.canvasCover.phase, 'after')
+            assert.equal(generated.steps[0].continued, change === 'stable' ? true : undefined)
+            assert.equal(generated.steps[1].status, change === 'stable' ? 'passed' : 'skipped')
+          } finally {
+            wc.capturePage = capturePage
+            wc.debugger.sendCommand = sendCommand
+            await wc.executeJavaScript(`document.querySelector('#regional-generated-cover')?.remove(); document.querySelector('#region-canvas').style.left = '0px'`)
+          }
+        }
         await changeOverlay('')
         wc.capturePage = async (...args) => {
           const image = await capturePage.apply(wc, args)

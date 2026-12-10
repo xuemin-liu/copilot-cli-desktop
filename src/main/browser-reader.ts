@@ -34,7 +34,8 @@ const PICK_IDLE_MS = 120_000
 const RECORDING_REFUSAL = 'The user is recording in this page; try again after the recording stops.'
 type Params = Record<string, any> // CDP's JSON events have domain-specific structures.
 type GeneratedCoverHost = { kinds: NonNullable<CanvasCover['pseudo']>[]; protected: boolean }
-type GeneratedCover = { code: 'covered-canvas' | 'generated-bounds-unavailable'; cover: CanvasCover }
+type GeneratedCover = { code: 'covered-canvas'; cover: CanvasCover; hostIndex: number }
+  | { code: 'generated-bounds-unavailable'; cover: CanvasCover }
 const CONTINUABLE_CANVAS_CODES = new Set(['covered-canvas', 'privacy-mask', 'uniform-baseline', 'size-changed', 'insufficient-coverage', 'missing-baseline'])
 async function abortable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return operation
@@ -802,6 +803,7 @@ export class BrowserReader {
         const objectId = hosts.get(String(index))
         if (!objectId) return missing
         const { node } = await this.command(page, 'DOM.describeNode', { objectId, depth: 0 }, sessionId, 10000, signal)
+        let cover: GeneratedCover | undefined
         for (const kind of candidate.kinds) {
           const pseudo = node?.pseudoElements?.find((element: Params) => element.pseudoType === kind)
           if (!pseudo?.backendNodeId) return missing
@@ -810,24 +812,23 @@ export class BrowserReader {
           if (border?.length !== 8 || !border.every(Number.isFinite)) return missing
           const xs = [border[0]!, border[2]!, border[4]!, border[6]!], ys = [border[1]!, border[3]!, border[5]!, border[7]!]
           const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys)
-          if (right > left && bottom > top && left < area.x + area.width && right > area.x && top < area.y + area.height && bottom > area.y) {
-            // Box inspection is asynchronous. Recheck privacy before exposing geometry from a previously public host.
-            const protection = candidate.protected ? true : (await this.command(page, 'Runtime.evaluate', {
-              expression: `globalThis.__desktopTestCanvas?.key === ${JSON.stringify(reference)} ? globalThis.__desktopTestCanvas.hostProtected(${index}) : true`,
-              contextId, returnByValue: true,
-            }, sessionId, 10000, signal)).result?.value !== false
-            return { code: 'covered-canvas', cover: { source: 'generated-box', ...(protection ? { protected: true }
+          if (!cover && right > left && bottom > top && left < area.x + area.width && right > area.x && top < area.y + area.height && bottom > area.y) {
+            cover = { code: 'covered-canvas', hostIndex: index, cover: { source: 'generated-box', ...(candidate.protected ? { protected: true }
               : { pseudo: kind, bounds: { x: left, y: top, width: right - left, height: bottom - top } }) } }
           }
         }
+        return cover
       }
+      let firstCover: GeneratedCover | undefined
       for (let start = 0; start < generated.length; start += 8) {
-        const batch = await Promise.allSettled(generated.slice(start, start + 8).map((kinds, index) => inspectHost(start + index, kinds)))
+        const batch = await Promise.allSettled(generated.slice(start, start + 8).map((candidate, index) => inspectHost(start + index, candidate)))
         for (const item of batch) {
           if (item.status === 'rejected') throw item.reason
-          if (item.value) return item.value
+          if (item.value?.code === 'generated-bounds-unavailable') return missing
+          firstCover ??= item.value
         }
       }
+      return firstCover
     } catch (error) {
       if (signal.aborted) throw error
       return missing
@@ -853,8 +854,8 @@ export class BrowserReader {
     if (this.captureEpoch !== epoch) return replaced()
     if (!top) return unavailable('missing-frame', 'The viewer document is unavailable.')
     const reference = randomBytes(16).toString('hex')
-    const bounds = (requireReference: boolean): Promise<Params> => this.evaluate(page, top, 'canvasBounds', {
-      selector: step.selector, targetRef: step.targetRef, reference, requireReference, relativeRegion,
+    const bounds = (requireReference: boolean, geometryOnly = false, hostIndex?: number): Promise<Params> => this.evaluate(page, top, 'canvasBounds', {
+      selector: step.selector, targetRef: step.targetRef, reference, requireReference, relativeRegion, geometryOnly, hostIndex,
     }, true, signal) as Promise<Params>
     const before = await bounds(false)
     if (this.captureEpoch !== epoch) return replaced()
@@ -866,33 +867,48 @@ export class BrowserReader {
     if (estimatedPixels(area.width, area.height) > MAX_CANVAS_PIXELS || estimatedPixels(before.viewportWidth, before.viewportHeight) > MAX_CANVAS_VIEWPORT_PIXELS) {
       return unavailable('capture-limit', 'The canvas or viewport exceeds the presentation capture budget.')
     }
-    const generatedCover = await this.generatedCanvasCover(page, top, reference, area, before.generated, signal)
-    if (this.captureEpoch !== epoch) return replaced()
-    if (generatedCover) return unavailable(generatedCover.code, 'The canvas may be obscured by generated content.', generatedCover.cover, area)
+    const geometryChanged = (first: Rectangle, next: Rectangle | undefined): boolean => !next
+      || (['x', 'y', 'width', 'height'] as const).some(key => Math.abs(first[key] - next[key]) >= 0.5)
+    const checkGeometry = (probe: Params, phase: 'before' | 'after', cover?: CanvasCover): TestObservation | undefined => {
+      const reason = 'The canvas or its geometry changed while capturing.'
+      if (probe.error || (probe.code && probe.code !== 'covered-canvas')) {
+        return unavailable(String(probe.code ?? 'canvas-moved'), reason, cover, area, phase)
+      }
+      if (geometryChanged(area, probe.area) || geometryChanged(content, probe.content)
+        || Math.abs(probe.viewportWidth - before.viewportWidth) >= 0.5 || Math.abs(probe.viewportHeight - before.viewportHeight) >= 0.5
+        || Math.abs(probe.devicePixelRatio - before.devicePixelRatio) >= 0.001) {
+        return unavailable('canvas-moved', reason, cover, area, phase)
+      }
+    }
+    const inspectGenerated = async (probe: Params, phase: 'before' | 'after'): Promise<TestObservation | undefined> => {
+      if (!probe.generated.length) return undefined
+      const generated = await this.generatedCanvasCover(page, top, reference, area, probe.generated, signal)
+      if (this.captureEpoch !== epoch) return replaced()
+      const reason = 'The canvas may be obscured by generated content.'
+      if (generated?.code === 'generated-bounds-unavailable') return unavailable(generated.code, reason, generated.cover, area, phase)
+      // CDP measurement and cleanup yield to the page. Verify the same canvas and recheck the
+      // selected host's privacy before accepting the pixels or reporting any cover geometry.
+      const checked = await bounds(true, true, generated?.hostIndex)
+      if (this.captureEpoch !== epoch) return replaced()
+      const cover = generated && (checked.hostProtected === false ? generated.cover : { source: 'generated-box' as const, protected: true as const })
+      return checkGeometry(checked, phase, cover) ?? (generated ? unavailable(generated.code, reason, cover, area, phase) : undefined)
+    }
+    const generatedBefore = await inspectGenerated(before, 'before')
+    if (generatedBefore) return generatedBefore
     const image = await this.run('screenshot', [String(page.contents.id)], signal, true, area, relativeRegion ? 'region' : 'full') as Params
     if (this.captureEpoch !== epoch) return replaced()
     const after = await bounds(true)
     if (this.captureEpoch !== epoch) return replaced()
-    const geometryChanged = (first: Rectangle, next: Rectangle | undefined): boolean => !next
-      || (['x', 'y', 'width', 'height'] as const).some(key => Math.abs(first[key] - next[key]) >= 0.5)
-    const changedReason = 'The canvas or its geometry changed while capturing.'
-    if (after.error || (after.code && after.code !== 'covered-canvas')) {
-      return unavailable(String(after.code ?? 'canvas-moved'), changedReason)
-    }
-    if (geometryChanged(area, after.area) || geometryChanged(content, after.content)
-      || Math.abs(after.viewportWidth - before.viewportWidth) >= 0.5 || Math.abs(after.viewportHeight - before.viewportHeight) >= 0.5
-      || Math.abs(after.devicePixelRatio - before.devicePixelRatio) >= 0.001) {
-      return unavailable('canvas-moved', changedReason, after.cover, after.area, 'after')
-    }
+    const changed = checkGeometry(after, 'after', after.cover)
+    if (changed) return changed
     const imageUnavailable = (): TestObservation => unavailable(String(image.code ?? 'capture-unavailable'),
       String(image.reason ?? 'The presented canvas is unavailable.'), after.cover, after.area, 'after')
     if (image.state !== 'available' && image.code !== 'privacy-mask') return imageUnavailable()
     if (after.code === 'covered-canvas') {
       return unavailable(after.code, 'The canvas became obscured while capturing.', after.cover, after.area, 'after')
     }
-    const afterCover = await this.generatedCanvasCover(page, top, reference, area, after.generated, signal)
-    if (this.captureEpoch !== epoch) return replaced()
-    if (afterCover) return unavailable(afterCover.code, 'The canvas may be obscured by generated content.', afterCover.cover, area, 'after')
+    const generatedAfter = await inspectGenerated(after, 'after')
+    if (generatedAfter) return generatedAfter
     if (image.state !== 'available') return imageUnavailable()
     const captured: CanvasCapture = { bitmap: image.bitmap, size: image.size, css: { width: area.width, height: area.height },
       contentCss: { width: content.width, height: content.height }, ...regionEvidence }

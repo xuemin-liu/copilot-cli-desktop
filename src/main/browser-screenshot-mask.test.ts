@@ -62,3 +62,14 @@ test('masks are painted on the whole viewport before the crop, so they stay over
   const whole = maskAndCrop(Buffer.alloc(20 * 10 * 4, 255), size, geometry)!
   assert.deepEqual([whole.size, whole.pixels], [size, null])
 })
+
+test('a regional crop keeps its width across a fractional-scale pixel boundary', () => {
+  const size = { width: 1250, height: 875 }, viewport = { width: 1000, height: 700 }
+  const region = { x: 55.20000000000001, y: 50, width: 222.39999999999998, height: 100 }
+  for (const shift of [-1 / 64, 0, 1 / 64]) {
+    const x = region.x + shift
+    const pixels = screenshotCrop(size, viewport, { ...region, x }, 'stable-interior')!
+    assert.equal(pixels.width, 275)
+    assert.ok(pixels.x > x * 1.25 && pixels.x + pixels.width < (x + region.width) * 1.25)
+  }
+})

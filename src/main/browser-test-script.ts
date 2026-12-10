@@ -74,7 +74,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
   }
   const scope = globalThis as typeof globalThis & {
     __desktopTestDiscovery?: { generation: string; nodes: Map<string, Element> }
-    __desktopTestCanvas?: { key: string; element: Element; hosts: Element[]; hostProtected: (index: number) => boolean }
+    __desktopTestCanvas?: { key: string; element: Element; hosts: Element[] }
   }
   const fromRef = (ref: string): Element => {
     const element = scope.__desktopTestDiscovery?.nodes.get(ref)
@@ -288,13 +288,6 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         for (let node: Element | null = element; node; node = parent(node)) if (privacy.masked(node)) return true
         return false
       }
-      const hosts: Element[] = []
-      const canvasReference = { key: String(args.reference), element: canvas, hosts,
-        hostProtected: (index: number): boolean => {
-          const host = hosts[index]
-          return !host?.isConnected || protectedCover(host)
-        } }
-      scope.__desktopTestCanvas = canvasReference
       const box = canvas.getBoundingClientRect()
       const canvasStyle = styleOf(canvas)
       const zoom = canvas.currentCSSZoom ?? 1
@@ -337,6 +330,12 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       if (r.width < 1 || r.height < 1) return unavailable('invalid-canvas-region')
       const rect = ({ x, y, width, height }: DOMRect) => ({ x, y, width, height })
       const geometry = { area: rect(r), content: rect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
+      if (args.geometryOnly) {
+        const host = scope.__desktopTestCanvas?.hosts[args.hostIndex]
+        return { ...geometry, hostProtected: !host?.isConnected || protectedCover(host) }
+      }
+      const hosts: Element[] = []
+      scope.__desktopTestCanvas = { key: String(args.reference), element: canvas, hosts }
       const covered = (element: Element, source: 'hit-stack' | 'pointer-transparent', point?: { x: number; y: number }) => {
         if (protectedCover(element)) return { ...geometry, code: 'covered-canvas', cover: { source, protected: true } }
         const tags = ['canvas', 'div', 'dialog', 'iframe', 'img', 'section', 'span', 'svg', 'video', 'object', 'embed']
