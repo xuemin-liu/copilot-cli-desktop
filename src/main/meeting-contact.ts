@@ -4,7 +4,7 @@ import type { MeetingView } from './meeting.js'
  * Whether an outside agent still takes part. It gets its messages by asking, so an agent that ended its turn looks like one
  * that is thinking. The desktop can wake some agents (meeting-guest-wake.ts); when it cannot, or a wake-up brings no answer, the
  * person is told. Nothing here changes the meeting: a late answer still counts, and the person decides what to do. No Node
- * imports: the meeting bar reads this too.
+ * imports: the meeting strip reads this too.
  */
 
 /**

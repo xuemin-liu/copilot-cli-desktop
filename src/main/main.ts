@@ -5385,7 +5385,7 @@ function stalledMeetingDeliveries(): Array<{ tabId: string; meetingId: string; r
   return [...blocked, ...lost]
 }
 
-/** Tells the person, once per stall, which message cannot be typed and why, and keeps the meeting bar current. */
+/** Tells the person, once per stall, which message cannot be typed and why, and keeps the meeting strip current. */
 function reportBlockedDeliveries(): void {
   const long = stalledMeetingDeliveries()
   const told = new Set<string>()
@@ -7252,7 +7252,7 @@ function settleMeetingReviewerGate(group: MeetingReviewerGroup): void {
 
 /**
  * A managed seat's meeting seat is gone by a road other than its session ending: its agent left, the person removed it
- * in the meeting bar, or the meeting took it out for its silence. The run says so, and the seat can be started again.
+ * in the meeting strip, or the meeting took it out for its silence. The run says so, and the seat can be started again.
  * Its session may well be running still; the tab stays for the person to look at.
  */
 function onMeetingReviewerSeatGone(guestSeatId: string, why: string): void {
@@ -8532,7 +8532,7 @@ const meetingControl = new MeetingControlServer(handleMeetingCommand, {
   handle: async (token, command, fields, signal) => {
     const seat = guestMailbox.seatOf(token)
     if (!seat) return null
-    // Every request says the guest is still there, which the meeting bar shows.
+    // Every request says the guest is still there, which the meeting strip shows.
     try { return await handleGuestRequest(guestMailbox, guestDeps, seat, command, fields, signal) } finally { broadcastState() }
   },
   release: () => guestMailbox.release(),
@@ -13196,7 +13196,7 @@ async function inviteHostFromMenu(): Promise<void> {
     type: 'question' as const,
     title: 'Host a meeting from an outside agent',
     message: 'Let an outside agent, such as Claude Code, host a review meeting?',
-    // With no meeting open there is no meeting bar to show the address, and a short invitation needs the agent to reach it.
+    // With no meeting open there is no meeting strip to show the address, and a short invitation needs the agent to reach it.
     detail: 'You get an invitation to paste into the agent. It starts the meeting and answers the reviewers you add. To let it attach its uncommitted changes, pick its project folder.'
       + (guestMcp.usesFallbackPort() ? `\n\nThe usual port for the meeting tools was taken, so this run serves them at ${guestMcp.url()}. An agent set up with another address needs this one, and it can change when the desktop restarts.` : ''),
     buttons: ['Pick a Project Folder…', 'No Changes', 'Cancel'],

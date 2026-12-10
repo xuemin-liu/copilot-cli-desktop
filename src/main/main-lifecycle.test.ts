@@ -8455,7 +8455,7 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(participantView.desktopTabId, liveRun.tabId, 'tabOfSeat falls back to meetingReviewers.seatByGuest(partyId)?.seat.tabId')
   assert.equal(existsSync(liveRun.checkoutPath!), true)
 
-  // Fire manual tab close AND ReviewerBar Stop concurrently:
+  // Fire manual tab close AND the strip's Stop reviewers concurrently:
   await Promise.all([
     h.request('desktop:close-tab', liveRun.tabId!),
     h.request('desktop:temp-reviewer-action', liveRun.groupId, 'stop'),

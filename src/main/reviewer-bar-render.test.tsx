@@ -6,7 +6,9 @@ import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build } from 'esbuild'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ReviewerBar } from '../renderer/components/ReviewerBar.js'
+import type { JSX } from 'react'
+import { RunDetails, type StripActions } from '../renderer/components/MeetingStrip.js'
+import { buildStripModel } from '../renderer/meeting-strip-model.js'
 import { Sidebar } from '../renderer/components/Sidebar.js'
 import { resolvePeekHostAndTab } from './session-tab-machine.js'
 import { DEFAULT_SESSION_LAUNCH_CONFIG } from './session-launch.js'
@@ -20,6 +22,20 @@ const PROFILE: WorkspaceProfile = {
   defaultResumeMode: 'new',
   launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG },
   tabs: [],
+}
+
+const noopActions: StripActions = {
+  meeting: () => {}, invite: () => {}, run: () => {}, peek: () => {}, openUrl: () => {}, copy: () => {}, hide: () => {},
+}
+
+/** The reviewer runs the meeting strip offers for this tab, as their details; '' when it shows none. */
+function ReviewerRuns({ groups, activeTabId, activeProfileId = null, peekTabId }: {
+  groups: TempReviewerGroupView[]; activeTabId: string | null; activeProfileId?: string | null; peekTabId: string | null; onPeek?: unknown; onError?: unknown
+}): JSX.Element {
+  const model = buildStripModel({ meetings: [], groups, tabs: [], activeTabId: null, focusedPeekTabId: null, peekHostTabId: activeTabId, activeProfileId, now: 0 })
+  return <>{[...model.live, ...model.history].map((item) => item.kind === 'run'
+    ? <RunDetails key={item.key} group={item.group} peekTabId={peekTabId} busy={false} actions={noopActions} />
+    : null)}</>
 }
 
 function makeTab(id: string, title: string, extra: Partial<DesktopSessionTab> = {}): DesktopSessionTab {
@@ -40,7 +56,7 @@ function makeTab(id: string, title: string, extra: Partial<DesktopSessionTab> = 
   }
 }
 
-test('ReviewerBar renders per-CLI chips, needs-approval indicator, and Peek/Hide/Retry/Dismiss/Stop controls', () => {
+test('reviewer run details show per-CLI seats, the needs-approval indicator, and Peek/Hide/Retry/Dismiss/Stop controls', () => {
   const group: TempReviewerGroupView = {
     id: '22222222-2222-4222-8222-222222222222',
     hostTabId: 'tab-1',
@@ -104,7 +120,7 @@ test('ReviewerBar renders per-CLI chips, needs-approval indicator, and Peek/Hide
   }
 
   const activeHtml = renderToStaticMarkup(
-    <ReviewerBar groups={[group]} activeTabId="tab-1" peekTabId="tab-2" onPeek={() => {}} onError={() => {}} />,
+    <ReviewerRuns groups={[group]} activeTabId="tab-1" peekTabId="tab-2" onPeek={() => {}} onError={() => {}} />,
   )
   assert.match(activeHtml, /PR #42/)
   assert.match(activeHtml, /Copilot CLI/)
@@ -136,20 +152,20 @@ test('ReviewerBar renders per-CLI chips, needs-approval indicator, and Peek/Hide
     }],
   }
   const startingHtml = renderToStaticMarkup(
-    <ReviewerBar groups={[startingGroup]} activeTabId="tab-1" peekTabId={null} onPeek={() => {}} onError={() => {}} />,
+    <ReviewerRuns groups={[startingGroup]} activeTabId="tab-1" peekTabId={null} onPeek={() => {}} onError={() => {}} />,
   )
   assert.equal((startingHtml.match(/>Retry</g) ?? []).length, 0)
   assert.equal((startingHtml.match(/>Dismiss</g) ?? []).length, 1)
 
   // When focus moves into the peeked reviewer terminal (activeTabId === 'tab-2'), Hide and Peek remain available:
   const focusedOnReviewerHtml = renderToStaticMarkup(
-    <ReviewerBar groups={[group]} activeTabId="tab-2" peekTabId="tab-2" onPeek={() => {}} onError={() => {}} />,
+    <ReviewerRuns groups={[group]} activeTabId="tab-2" peekTabId="tab-2" onPeek={() => {}} onError={() => {}} />,
   )
   assert.match(focusedOnReviewerHtml, /Hide/)
   assert.match(focusedOnReviewerHtml, /Peek/)
 
   const unrelatedHtml = renderToStaticMarkup(
-    <ReviewerBar groups={[group]} activeTabId="tab-99" peekTabId={null} onPeek={() => {}} onError={() => {}} />,
+    <ReviewerRuns groups={[group]} activeTabId="tab-99" peekTabId={null} onPeek={() => {}} onError={() => {}} />,
   )
   assert.equal(unrelatedHtml, '')
 
@@ -164,26 +180,26 @@ test('ReviewerBar renders per-CLI chips, needs-approval indicator, and Peek/Hide
     outcome: 'approved',
   }
   const endedHtml = renderToStaticMarkup(
-    <ReviewerBar groups={[endedGroup]} activeTabId="tab-99" activeProfileId={PROFILE.id} peekTabId={null} onPeek={() => {}} onError={() => {}} />,
+    <ReviewerRuns groups={[endedGroup]} activeTabId="tab-99" activeProfileId={PROFILE.id} peekTabId={null} onPeek={() => {}} onError={() => {}} />,
   )
   assert.match(endedHtml, /<span class="reviewer-bar-pr"[^>]*>MR !7<\/span>/)
   assert.match(endedHtml, /Approved on PR/)
 
-  // Passing workspace-scoped hostTabId from resolvePeekHostAndTab keeps ReviewerBar visible when the host's sideChat is
+  // Passing workspace-scoped hostTabId from resolvePeekHostAndTab keeps the run visible when the host's sideChat is
   // active, and hides a foreign workspace's hosted reviewer group when an empty workspace is selected:
   const hostTab = makeTab('tab-1', 'Host')
   const sideTab = makeTab('tab-side', 'Side', { sideChat: true, sideParentTabId: 'tab-1' })
   const sideResolved = resolvePeekHostAndTab({ tabs: [hostTab, sideTab], activeTabId: 'tab-side' }, {}, PROFILE.id)
   const sideHtml = renderToStaticMarkup(
-    <ReviewerBar groups={[group]} activeTabId={sideResolved.hostTabId} activeProfileId={PROFILE.id} peekTabId={null} onPeek={() => {}} onError={() => {}} />,
+    <ReviewerRuns groups={[group]} activeTabId={sideResolved.hostTabId} activeProfileId={PROFILE.id} peekTabId={null} onPeek={() => {}} onError={() => {}} />,
   )
-  assert.match(sideHtml, /PR #42/, 'hosted ReviewerBar stays visible when host sideChat is active')
+  assert.match(sideHtml, /PR #42/, 'a hosted run stays visible when the host sideChat is active')
 
   const foreignResolved = resolvePeekHostAndTab({ tabs: [hostTab], activeTabId: 'tab-1' }, {}, 'fedcba9876543210')
   const foreignHtml = renderToStaticMarkup(
-    <ReviewerBar groups={[group]} activeTabId={foreignResolved.hostTabId} activeProfileId="fedcba9876543210" peekTabId={null} onPeek={() => {}} onError={() => {}} />,
+    <ReviewerRuns groups={[group]} activeTabId={foreignResolved.hostTabId} activeProfileId="fedcba9876543210" peekTabId={null} onPeek={() => {}} onError={() => {}} />,
   )
-  assert.equal(foreignHtml, '', 'foreign workspace hosted ReviewerBar is hidden in an empty workspace')
+  assert.equal(foreignHtml, '', 'a foreign workspace hosted run is hidden in an empty workspace')
 })
 
 test('Sidebar hides tempReviewer tabs from main session lists and tucks them into a Reviewers disclosure under the host tab', () => {

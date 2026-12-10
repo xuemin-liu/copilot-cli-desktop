@@ -15,6 +15,15 @@ import { dirname, join } from 'node:path'
 import { app, BrowserWindow, clipboard } from 'electron'
 import { MEETING_REVIEW_MARK } from './meeting-check-model.mjs'
 
+// The meeting strip shows one chip per meeting; its text (guests, roles, cost, outcome) is in the details the chip opens.
+// Polled: a first call opens the chip and answers '', a later one reads the open details.
+const stripText = (label) => `(() => {
+  const chip = [...document.querySelectorAll('.meeting-strip-chip')].find(candidate => candidate.textContent.includes(${JSON.stringify(label)}))
+  if (!chip) return ''
+  if (chip.getAttribute('aria-expanded') !== 'true') { chip.click(); return '' }
+  return document.querySelector('.meeting-strip-details')?.innerText || ''
+})()`
+
 const GUEST_REVIEW_MARK = 'guest-review-mark-5150'
 const TOOL_REVIEW_MARK = 'tool-review-mark-6261'
 
@@ -117,7 +126,7 @@ export async function runMeetingCheck() {
     assert.ok(JSON.parse(await readFile(join(guestRoot, 'endpoint.json'), 'utf8')).port > 0, 'the endpoint file names the port')
     const seats = await until(async () => { const text = await readFile(join(guestRoot, 'seats.json'), 'utf8').catch(() => ''); return text.includes('Script agent') ? text : null }, 'guest seat saved')
     assert.ok(!seats.includes(token), 'no token on disk')
-    await until(() => ui('/Script agent \\(performance reviewer\\) · invited, not connected yet/.test(document.querySelector(".meeting-bar")?.innerText || "")'), 'meeting bar shows the invitation')
+    await until(() => ui(`/Script agent \\(performance reviewer\\) · invited, not connected yet/.test(${stripText(`Meeting ${opening.id}`)})`), 'the meeting details show the invitation')
     await writeFile(join(artifacts, 'guest-invitation.txt'), invitation)
     await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, meeting: opening.id }))
     console.log(`[meeting] run 1: meeting ${opening.id} is open with an outside agent invited; quitting with it open`)
@@ -206,7 +215,7 @@ export async function runMeetingCheck() {
     await type(reviewer.id, `join meeting ${id} as security reviewer`)
     const joined = await until(async () => (await state()).meetings?.find(meeting => meeting.id === id)?.participants.find(participant => participant.tabId === reviewer.id), 'reviewer joined')
     assert.equal(joined.role, 'security reviewer')
-    await until(() => ui('/reviewers: Script agent \\(guest\\) \\(performance reviewer\\), Tool agent \\(guest\\), meeting reviewer \\(security reviewer\\)[\\s\\S]*AI credits used \\(Copilot sessions only\\)/.test(document.querySelector(".meeting-bar")?.innerText || "")'), 'meeting bar shows the guests, the role and the cost')
+    await until(() => ui(`/reviewers: Script agent \\(guest\\) \\(performance reviewer\\), Tool agent \\(guest\\), meeting reviewer \\(security reviewer\\)[\\s\\S]*AI credits used \\(Copilot sessions only\\)/.test(${stripText(`Meeting ${id}`)})`), 'the meeting details show the guests, the role and the cost')
     await screenshot('01-joined-after-restart').catch(cause => console.error('[meeting] no screenshot:', cause))
     await until(async () => (await backlog(reviewer.id)).includes('Added directory to allowed list'), 'the meeting folder added to the reviewer', 90_000)
 
@@ -246,7 +255,7 @@ export async function runMeetingCheck() {
     assert.equal(JSON.parse(await readFile(join(folder, 'meeting.json'), 'utf8')).stage, 'closed', 'saved as closed: it will not be restored again')
     await until(async () => (await backlog(host.id)).includes('Everyone agreed; here is the outcome.'), 'host told the meeting agreed', 60_000)
     await ui(`window.copilotDesktop.activateTab(${JSON.stringify(host.id)})`)
-    await until(() => ui('/everyone agreed/i.test(document.querySelector(".meeting-bar")?.innerText || "")'), 'closed meeting shown on the host')
+    await until(() => ui(`/everyone agreed/i.test(${stripText(' ended')})`), 'closed meeting shown in the host\'s history')
     await screenshot('02-agreed').catch(cause => console.error('[meeting] no screenshot:', cause))
 
     // Phase 3: an outside agent hosts a meeting of its own. The person makes a host invitation for the host project's
@@ -267,7 +276,7 @@ export async function runMeetingCheck() {
     // Written in order but asynchronously, like the transcript.
     const hostedPatch = await until(() => readFile(join(hosted.folder, 'round-1', 'changes.patch'), 'utf8').catch(() => null), 'the hosted meeting\'s patch written')
     assert.match(hostedPatch, /\+retry = 3/, 'the desktop attached the picked folder\'s changes')
-    await until(() => ui(`/Meeting ${hostedId}[\\s\\S]*Hosted by Outside agent \\(guest\\)/.test(document.querySelector(".meeting-bars")?.innerText || "")`), 'the outside host\'s meeting shown on a tab not in it')
+    await until(() => ui(`/Meeting ${hostedId}[\\s\\S]*Hosted by Outside agent \\(guest\\)/.test(${stripText(`Meeting ${hostedId}`)})`), 'the outside host\'s meeting shown on a tab not in it')
     await screenshot('03-outside-host').catch(cause => console.error('[meeting] no screenshot:', cause))
     await ui(`window.copilotDesktop.meetingAction(${JSON.stringify(hostedId)}, 'join', ${JSON.stringify(reviewer.id)})`)
     const digest = await until(async () => { const next = await outsideHost.call('meeting_next', { wait_seconds: 30 }); return / · replies · from the desktop\]/.test(next) ? next : null }, 'the review reached the outside host', 150_000)
@@ -281,7 +290,7 @@ export async function runMeetingCheck() {
 
     await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, meeting: id, cli: (await state()).resolution.version,
       checks: ['host helper starts a meeting with plan and patch', 'meeting saved with session ids and restored after the app restarts', 'restored host started and given the folder again',
-        'join with a role by typed request from a read-only session in another project', 'role and cost in the meeting bar', 'review collected and delivered to the host',
+        'join with a role by typed request from a read-only session in another project', 'role and cost in the meeting details', 'review collected and delivered to the host',
         'restored host proposes to close through the new endpoint', 'reviewer agrees and the meeting closes, saved as closed', 'host told',
         'outside agent invited, its seat restored after the restart', 'guest reads show commands and pages the patch', 'guest review and vote counted', 'guest told the meeting closed',
         'second outside agent joins, reviews and votes through the meeting tools over MCP',

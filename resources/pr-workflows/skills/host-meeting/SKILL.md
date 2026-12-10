@@ -17,7 +17,7 @@ If this session has neither the meeting tools nor the shell helper, tell the per
 
 Use these manual start options for this skill. When the person asks Desktop to start its configured hidden reviewers, use `review-meeting`.
 
-Share the meeting ID in the start result. Tell attendees to type `join meeting <id>` in a running Copilot Desktop session or an agent session with the meeting tools. The host can use **Add session…** on the meeting bar. For outside agents without the tools, use **Invite outside agent…** on that bar.
+Share the meeting ID in the start result. Tell attendees to type `join meeting <id>` in a running Copilot Desktop session or an agent session with the meeting tools. The host can use **Add session…** in the meeting's details (click its chip in the strip above the terminal). For outside agents without the tools, use **Invite outside agent…** there.
 
 Keep the MCP seat key private. After reconnecting, pass that key as `invitation` to `meeting_join` to reclaim the host seat.
 

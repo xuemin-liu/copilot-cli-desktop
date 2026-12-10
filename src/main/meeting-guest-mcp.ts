@@ -494,7 +494,7 @@ const seatKey = (token: string): string =>
 
 /**
  * "join meeting K7QF", on this computer: the agent takes a seat of its own in that meeting, by the person's word to it, and
- * the meeting bar shows it with Remove. Wrong ids are counted, so a program cannot guess its way into a meeting.
+ * the meeting strip shows it with Remove. Wrong ids are counted, so a program cannot guess its way into a meeting.
  */
 async function joinById(
   sessions: GuestMcpSessions, session: Session, mailbox: GuestMailbox, deps: GuestDeps, args: Record<string, unknown>,

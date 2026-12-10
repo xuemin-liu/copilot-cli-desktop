@@ -384,13 +384,13 @@ ${MEETING_HELPER_COMMAND} join
 \`\`\`
 
 Tell the person what the helper reports and end your turn. If you cannot use the shell, end your turn so Desktop can
-process the join request from the session log. The meeting bar shows the registered attendees.
+process the join request from the session log. The meeting strip shows the registered attendees.
 
 ## Adding outside agents
 
 With the meeting tools set up, an outside agent joins by calling \`meeting_join\` with the meeting id, or hosts by calling
 \`meeting_start\` with its topic, post and project folder and sharing the id it receives. The person can then ask this tab
-to join that id. An agent without the tools still needs an invitation copied from the desktop's meeting bar or host menu.
+to join that id. An agent without the tools still needs an invitation copied from the desktop's meeting strip (a meeting's details) or host menu.
 
 An outside agent keeps the private seat key its join or start returned. After its MCP session restarts, it gets its own
 seat back by calling \`meeting_join\` with that key as \`invitation\`. A join by id in a new MCP session takes a new reviewer

@@ -14,8 +14,7 @@ import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
 import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
 import { readToolDockPreferences } from './tool-dock-state.js'
 import { OperationError } from './components/OperationError.js'
-import { MeetingBar } from './components/MeetingBar.js'
-import { ReviewerBar } from './components/ReviewerBar.js'
+import { MeetingStrip, type StripDock } from './components/MeetingStrip.js'
 import { regularTabCount, resolvePeekHostAndTab, visibleSessionTabs } from '../main/session-tab-machine.js'
 import { activeWorkspaceRegularTab, applyPeekReviewerRequest, clearPeekForActivatedTab, resolveCloseShortcutAction } from './peek-state.js'
 import { errorMessage } from './errors.js'
@@ -231,6 +230,11 @@ export function App(): JSX.Element {
     setFocusedPeekTabId(nextPeekTabId)
   }, [peekKey, state.activeProfileId])
   const updatePeekReviewerRef = useRef(updatePeekReviewer)
+  // The dock's own takeover decision and session column, which the meeting strip's details stay inside.
+  const [stripDock, setStripDock] = useState<StripDock>({ takeover: false, sessionColumn: null })
+  const updateStripDock = useCallback((layout: StripDock): void => {
+    setStripDock((previous) => previous.takeover === layout.takeover && previous.sessionColumn === layout.sessionColumn ? previous : layout)
+  }, [])
   updatePeekReviewerRef.current = updatePeekReviewer
   useEffect(() => window.copilotDesktop.onPeekReviewerRequest(({ tabId, peekKey: requestedKey }) => {
     setPeekReviewerByHost((prev) => applyPeekReviewerRequest(prev, tabsRef.current, { tabId, peekKey: requestedKey }, activeProfileIdRef.current))
@@ -774,16 +778,11 @@ export function App(): JSX.Element {
         ) : (
           <>
           {operationError && <OperationError message={operationError} onDismiss={() => setOperationError(null)} />}
-          <MeetingBar meetings={state.meetings ?? []} tabs={state.tabs} activeTabId={activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} onError={setOperationError} toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} />
-          <ReviewerBar
-            groups={state.tempReviewerGroups ?? []}
-            activeTabId={peekHostTabId}
-            activeProfileId={state.activeProfileId}
-            peekTabId={activePeekTabId}
-            onPeek={updatePeekReviewer}
-            onError={setOperationError}
-          />
-          <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen}
+          <MeetingStrip meetings={state.meetings ?? []} groups={state.tempReviewerGroups ?? []} tabs={state.tabs}
+            activeTabId={activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
+            activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
+            toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} dock={stripDock} />
+          <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen} onDockLayout={updateStripDock}
             chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
             obscured={inputDialog !== null || history !== null || closeConfirm !== null || sidebarProjectsOpen || fanOutNotice !== null}>
           <SessionWorkspace tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
