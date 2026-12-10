@@ -1136,21 +1136,27 @@ export class BrowserReader {
     if (stop?.reason !== 'popup-selected' || stop.openerId !== openerId || stop.pageId === undefined || !this.testPopups.has(stop.pageId)) return null
     const alternatives: [BrowserTestCondition, number][] = step.any ? step.any.flatMap((condition, index) => condition.condition === 'popupOpened' ? [[condition, index] as [BrowserTestCondition, number]] : []) : [[step, 0]]
     let reason = 'No popup matched.'
+    let tried = new Map<number, string>()
+    // The same per-alternative evidence as any reports elsewhere: popup alternatives keep the reason they were last checked with,
+    // ones after a winner were not evaluated, and the page was left for the popup, so its alternatives were not probed.
+    const conditions = (winner?: number): Params[] | undefined => step.any?.map((alternative, at) => at === winner ? { condition: 'popupOpened', passed: true }
+      : { condition: alternative.condition, passed: false, reason: tried.get(at)
+        ?? (alternative.condition === 'popupOpened' ? 'Not evaluated: an earlier popup alternative matched.' : 'Not probed: the run continued in the popup.') })
+    const failed = (why: string): TestObservation => ({ passed: false, reason: why, ...(step.any ? { data: { conditions: conditions() } } : {}) })
     while (true) {
       // The run continues in the popup, so it must still be open: its recorded addresses alone are not enough.
-      if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return { passed: false, reason: `Popup page ${stop.pageId} was closed, so the test cannot continue in it.` }
+      if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return failed(`Popup page ${stop.pageId} was closed, so the test cannot continue in it.`)
+      tried = new Map()
       for (const [condition, index] of alternatives) {
         const result = this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline)
-        // The same per-alternative evidence as any reports elsewhere: the page was left for the popup, so other alternatives were not probed.
-        const conditions = step.any?.map((alternative, at) => at === index ? { condition: 'popupOpened', passed: true }
-          : { condition: alternative.condition, passed: false, reason: alternative.condition === 'popupOpened' ? 'Another popup alternative matched first.' : 'Not probed: the run continued in the popup.' })
-        if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' }, conditions } : {}), popup: result.popup } }
+        if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' }, conditions: conditions(index) } : {}), popup: result.popup } }
+        tried.set(index, result.reason)
         reason = result.reason
       }
       // The popup can no longer commit an address once it is closed; a client that disconnected is not waiting for the answer.
-      if (request.aborted) return { passed: false, reason: testStopMessage({ reason: 'client-disconnected' }) }
-      if (this.disposed) return { passed: false, reason: testStopMessage({ reason: 'disposed' }) }
-      if (Date.now() >= deadline) return { passed: false, reason }
+      if (request.aborted) return failed(testStopMessage({ reason: 'client-disconnected' }))
+      if (this.disposed) return failed(testStopMessage({ reason: 'disposed' }))
+      if (Date.now() >= deadline) return failed(reason)
       await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))))
     }
   }

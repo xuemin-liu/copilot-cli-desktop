@@ -170,6 +170,8 @@ if (!process.versions.electron) {
       assert.equal(redirected.status, 'failed', JSON.stringify(redirected))
       assert.equal(redirected.steps[1].outcome, 'assertion-failed')
       assert.match(redirected.steps[1].reason, /committed addresses/)
+      assert.deepEqual(redirected.steps[1].data.conditions.map(condition => [condition.condition, condition.passed]), [['popupOpened', false], ['visible', false]])
+      assert.match(redirected.steps[1].data.conditions[0].reason, /committed addresses/)
       results.redirectNotMatched = true
 
       // A page a person opens during a run is not a popup: the run stops as page-selected.
