@@ -331,13 +331,17 @@ and use a verified `hitSelector` as `inputSelector` when the overlay accepts the
 if you change the anchor to the overlay. Use `viewportPoint` with `point.vx` and `point.vy` when the live frame
 viewport still matches. Use `frames` to match a recorded frame alias to a live frame. Inspect the target when
 fractions are missing, redacted, or outside [0, 1), including values rounded to 1.
+Older recordings rounded the element fractions to three decimal places. Verify points near a boundary
+inside a shared surface before reusing them.
 
 ### Replaying a DICOM viewer workflow
 
 The recorder uses positional selectors for data rows. Verify the series before replaying a thumbnail drop.
 In a synthetic viewer, select a row with a list selector and public fixture text, or discover its live
-`targetRef`. A recording's drop point supplies the destination fraction only. Leave the source at its
-visible center unless you have a verified grab point.
+`targetRef`. A recording's drop point supplies the destination fraction only. Keep the recorded
+destination as the anchor for `dropRelativePoint`, or recalculate the fractions if you choose a different
+drop surface. The drop selector or reference also identifies the surface used for hit testing. Leave the
+source at its visible center unless you have a verified grab point.
 
 ```json
 {

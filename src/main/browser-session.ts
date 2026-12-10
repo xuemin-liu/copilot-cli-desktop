@@ -669,11 +669,14 @@ Keep the recorded target as the coordinate anchor. A verified hitSelector can be
 check the actual input surface. If you change the anchor, recompute the point against its box.
 Use viewportPoint:{x:vx,y:vy} when the live frame viewport still matches. Resolve frame aliases with frames.
 Inspect the live target when fractions are missing, redacted or outside [0,1), including a value rounded to 1.
+Older recordings rounded element fractions. Verify points near a boundary inside one element before replay.
 
-For a recorded series drop, carry point.rx/ry into dropRelativePoint. The recording has no source point.
+For a recorded series drop, carry point.rx/ry into dropRelativePoint with the recorded destination as
+the coordinate anchor. The dropSelector or dropRef must also hit the receiving surface. Recompute the
+point if you choose a different surface. The recording has no source point.
 Pin a positional series row to the intended series with a verified selector plus public text, or inspect a
 live targetRef. The source defaults to its visible center. An example for a synthetic viewer:
-{action:"dragTo",selector:"#series-list li",text:"Phantom axial series",dropSelector:"#viewport",dropRelativePoint:{x:0.525,y:0.418}}
+{action:"dragTo",selector:"#series-list li",text:"Phantom axial series",dropSelector:"#viewer-input",dropRelativePoint:{x:0.525,y:0.418}}
 Wait for a public ready state and verify series identity before clicking. If the viewer publishes frame
 events, frameCommitted can verify the requested frame. For multiplanar reformation (MPR), verify the
 expected viewports and their application state. canvasPainted is best effort. WebGL drawing buffers

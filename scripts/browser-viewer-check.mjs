@@ -94,7 +94,7 @@ if (!process.versions.electron) {
           const source = document.querySelector('#source')
           const drop = document.querySelector('#drop')
           const pane = document.querySelector('#canvas')
-          drop.style.left = '535px'
+          drop.style.left = '600px'
           const frame = document.createElement('div')
           frame.id = 'relative-pane'
           frame.style.cssText = 'position:absolute;left:20px;top:100px;width:300px;height:150px;pointer-events:none'
@@ -130,7 +130,8 @@ if (!process.versions.electron) {
           for (const axis of ['x', 'y']) assert.ok(Math.abs(actual[axis] - expected[axis]) < 0.04, JSON.stringify({ actual, expected, axis }))
         }
         for (const size of [1, 1.5]) {
-          await wc.executeJavaScript(`source.style.width='${96 * size}px';source.style.height='${40 * size}px';
+          await wc.executeJavaScript(`window.relativeEvidence = {}; drop.dataset.dropped='no';
+            source.style.width='${96 * size}px';source.style.height='${40 * size}px';
             drop.style.width='${100 * size}px';drop.style.height='${80 * size}px';
             canvas.style.width='${300 * size}px';canvas.style.height='${150 * size}px'`)
           const report = await execute([{ ...drag, relativePoint: sourceFraction, dropRelativePoint: dropFraction }, dropped, click, visible])
