@@ -253,12 +253,16 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     if (operation === 'inspectElement') {
       // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
       // (viewport, opacity, the element at the centre) are reported beside it, since they do not make an element hidden.
-      // Content the page does not render although it keeps boxes: inside a closed details (its summary stays shown) or under an
-      // ancestor with content-visibility: hidden (the ancestor's own box stays shown).
+      // Content the page does not render although it keeps boxes: inside a closed details, apart from that details' first summary
+      // and what it contains, or under an ancestor with content-visibility: hidden (the ancestor's own box stays shown).
       const skipped = (element: Element): string | null => {
-        const closed = element.parentElement?.closest('details:not([open])')
-        if (closed && !(element.localName === 'summary' && element.parentElement === closed)) return 'closed-details'
-        for (let node = parent(element); node; node = parent(node)) if (styleOf(node).contentVisibility === 'hidden') return 'content-visibility'
+        for (let node = parent(element); node; node = parent(node)) {
+          if (node.localName === 'details' && !node.hasAttribute('open')) {
+            const summary = [...node.children].find(child => child.localName === 'summary')
+            if (!summary || !summary.contains(element)) return 'closed-details'
+          }
+          if (styleOf(node).contentVisibility === 'hidden') return 'content-visibility'
+        }
         return null
       }
       const seen = (element: Element): boolean => visible(element) && !skipped(element)
@@ -283,8 +287,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const hit = inViewport ? hitAt((left + right) / 2, (top + bottom) / 2) : null
         const covered = inViewport && !contains(element, hit)
         const disabledReason = (() => {
+          // Native :disabled already follows fieldsets, exempting controls in a disabled fieldset's first legend.
+          if (element.matches(':disabled')) return 'disabled'
           for (let node: Element | null = element; node; node = parent(node)) {
-            if (node.matches(':disabled')) return 'disabled'
             if (node.matches('[inert]')) return 'inert'
             if (node.getAttribute('aria-disabled') === 'true') return 'aria-disabled'
           }

@@ -49,7 +49,8 @@ if (!process.versions.electron) {
         <button id="aria-hidden" aria-hidden="true">Aria hidden</button><button id="disabled" disabled>Disabled</button>
         <button id="covered" style="position:fixed;left:10px;top:210px">Covered</button><div id="cover"></div>
         <div data-private><button id="private-button" title="Secret">Secret name</button></div>
-        <details><summary id="summary">More</summary><button id="in-details">Inside details</button></details>
+        <details><summary id="summary"><span id="summary-span">More</span></summary><summary id="second-summary">Second</summary><button id="in-details">Inside details</button><details open><summary id="inner-summary">Inner</summary></details></details>
+        <fieldset disabled><legend><button id="legend-button">Active</button></legend><button id="body-button">Inactive</button></fieldset>
         <div style="content-visibility:hidden"><button id="in-skipped">Skipped</button></div>
         <script>
           document.querySelector('#open').onclick = () => window.open('/viewer/1?study=secret')
@@ -206,6 +207,8 @@ if (!process.versions.electron) {
         { action: 'inspect', selector: '#hidden-button' }, { action: 'inspect', selector: '#aria-hidden' }, { action: 'inspect', selector: '#disabled' },
         { action: 'inspect', selector: '#covered' }, { action: 'inspect', selector: '#private-button' }, { action: 'inspect', selector: '#missing' },
         { action: 'inspect', selector: '#in-details' }, { action: 'inspect', selector: '#summary' }, { action: 'inspect', selector: '#in-skipped' },
+        { action: 'inspect', selector: '#summary-span' }, { action: 'inspect', selector: '#second-summary' }, { action: 'inspect', selector: '#inner-summary' },
+        { action: 'inspect', selector: '#legend-button' }, { action: 'inspect', selector: '#body-button' },
         { action: 'assert', selector: 'body', condition: 'visible' }])
       assert.equal(inspected.status, 'passed', JSON.stringify(inspected))
       const element = index => inspected.steps[index].data.element
@@ -220,7 +223,10 @@ if (!process.versions.electron) {
       assert.deepEqual([element(6).matches[0].visible, element(6).matches[0].hiddenReason, element(6).visibleCount], [false, 'closed-details', 0])
       assert.equal(element(7).matches[0].visible, true, 'a closed details keeps its summary shown')
       assert.deepEqual([element(8).matches[0].visible, element(8).matches[0].hiddenReason], [false, 'content-visibility'])
-      assert.ok(inspected.steps.slice(0, 9).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
+      assert.equal(element(9).matches[0].visible, true, 'what the first summary contains stays shown')
+      assert.deepEqual([element(10).matches[0].visible, element(11).matches[0].visible], [false, false], 'a second summary and a nested summary in the closed body are hidden')
+      assert.deepEqual([element(12).matches[0].enabled, element(13).matches[0].enabled, element(13).matches[0].disabledReason], [true, false, 'disabled'])
+      assert.ok(inspected.steps.slice(0, 14).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
       results.inspect = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
