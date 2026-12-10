@@ -4,7 +4,7 @@ import { readFile, rm } from 'node:fs/promises'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { basename, isAbsolute, join } from 'node:path'
 import type { BrowserWindow } from 'electron'
-import { BrowserDebug } from './browser-debug.js'
+import { BrowserDebug, type WindowRecordControl } from './browser-debug.js'
 import type { BrowserCursor } from './browser-reader.js'
 import type { BrowserBounds, BrowserRecordingState } from './browser-debug-types.js'
 import { RecordingRegistry, WORKSPACE_RECORDING_OWNER } from './browser-recordings.js'
@@ -95,6 +95,8 @@ export class ProjectToolService {
   private readonly groups = new Map<string, Group>()
   /** Stopped workflow recordings, per project and owner. They outlive the project's browser pages. */
   private readonly recordings = new RecordingRegistry()
+  /** Stops under way by project and owner: a second Stop waits for the first, which alone hands the log to review. */
+  private readonly stoppingRecordings = new Map<string, Promise<RecordingSummary>>()
   private readonly bridges = new Map<string, Bridge>()
   private readonly preparedBridges = new Set<Bridge>()
   private readonly closingBridges = new Map<string, Promise<void>>()
@@ -452,6 +454,8 @@ export class ProjectToolService {
       this.syncConnections()
       this.save()
     } else if (this.syncConnections()) this.options.changed()
+    // The session in front owns workspace pages, so what a page window's Record or Stop offers can change here.
+    for (const group of this.groups.values()) group.browser.syncWindows()
   }
   private restoreSelected(project: PanelProject): void {
     const tab = panelTabs(project).find(tab => tab.id === project.activeId)
@@ -549,6 +553,7 @@ export class ProjectToolService {
             .then(() => this.action(project.profileId, { type: 'add', kind: 'new' })).catch(this.options.error)
         },
         onReturnToPanel: pageId => this.returnBrowserToPanel(project.profileId, pageId),
+        recordControl: this.windowRecordControl(project.profileId),
         onPageFocus: pageId => { this.focusPage(project, pageId); this.refreshConnections() },
         onPopup: (pageId, openerId) => {
           const opener = project.tabs.find(tab => tab.pageId === openerId)
@@ -679,9 +684,36 @@ export class ProjectToolService {
   }
   async stopRecording(id: string): Promise<RecordingSummary> {
     const { browser, profileId, owner } = this.recordingOwner(id)
-    const log = await browser.stopRecording(owner)
-    this.recordings.add(profileId, owner, log)
-    return log.summary(Date.now())
+    const key = `${profileId}\u0000${owner}`
+    const running = this.stoppingRecordings.get(key)
+    if (running) return running
+    const work = (async () => {
+      const log = await browser.stopRecording(owner)
+      this.recordings.add(profileId, owner, log)
+      return log.summary(Date.now())
+    })()
+    this.stoppingRecordings.set(key, work)
+    try { return await work } finally { if (this.stoppingRecordings.get(key) === work) this.stoppingRecordings.delete(key) }
+  }
+  /** Record and Stop in a project page's own window: the same owner, pages and defaults as its Browser panel's. */
+  private windowRecordControl(profileId: string): WindowRecordControl {
+    const resource = (pageId: number): string => {
+      const tab = this.projects.get(profileId)?.tabs.find(entry => entry.kind === 'browser' && entry.pageId === pageId)
+      if (!tab) throw new Error('Browser page closed')
+      return `tool:${tab.id}`
+    }
+    return {
+      state: pageId => {
+        const { browser, owner } = this.recordingOwner(resource(pageId))
+        const active = browser.activeRecording
+        if (!active) return 'idle'
+        if (active.owner !== owner) return 'busy'
+        const status = active.log.status
+        return status === 'stopped' ? 'stopping' : status
+      },
+      start: async pageId => { await this.startRecording(resource(pageId), { labels: true, includeText: false }) },
+      stop: async pageId => { await this.stopRecording(resource(pageId)) },
+    }
   }
   /** The recording as the review panel shows it, with or without element labels. */
   reviewRecording(id: string, recordingId: string, labels: boolean): { recording: RecordingExport; lines: string[] } {
@@ -914,6 +946,8 @@ export class ProjectToolService {
     // Browser initialization must not block independent tools or prevent closing a failed page.
     // Keep failed browser navigation gated until its group is closed and explicitly reopened.
     if (action.type === 'add' && action.kind === 'browser') await group?.browser.ready
+    // A promoted page now belongs to the workspace, and so does what its window's Record or Stop acts for.
+    if (action.type === 'promote') group?.browser.syncWindows()
     return this.state()
   }
   private readonly fileWatchers = new FileWatchers(id => {

@@ -188,6 +188,33 @@ if (!process.versions.electron) {
         while (toolbar.isLoading()) { assert.ok(Date.now() < ready); await delay(30) }
         assert.equal(await toolbar.executeJavaScript('document.querySelector("#return").textContent'), 'Return to panel')
         assert.equal(await toolbar.executeJavaScript('typeof window.copilotDesktop'), 'undefined', 'remote browser controls receive no desktop bridge')
+        let stoppedReview = null
+        if (cycle === 0) {
+          // Record and Stop from the page's own window, with no Browser tab docked: the review waits for Return to panel.
+          const resource = `tool:${tab.id}`
+          const shown = id => toolbar.executeJavaScript(`!document.getElementById(${JSON.stringify(id)}).hidden`)
+          const press = async id => {
+            const point = await toolbar.executeJavaScript(`(()=>{const r=document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`)
+            popup.focus(); toolbar.focus()
+            toolbar.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
+            toolbar.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+          }
+          const waitFor = async (test, label) => { const end = Date.now() + 15_000; while (!await test()) { assert.ok(Date.now() < end, label); await delay(30) } }
+          const recordingOf = async () => (await ui(`window.copilotDesktop.browserState(${JSON.stringify(resource)})`)).recording
+          await waitFor(() => shown('record-form'), 'the page window offers Record')
+          assert.equal(await shown('stop-form'), false)
+          await press('record')
+          await waitFor(() => shown('stop-form'), 'Record in the page window starts recording')
+          assert.equal(await shown('record-form'), false)
+          assert.equal(await toolbar.executeJavaScript('document.getElementById("rec").textContent'), 'REC')
+          assert.equal((await recordingOf())?.active?.status, 'recording', "the page window's recording is its tab's")
+          await page.executeJavaScript(`document.querySelector('#note').focus()`)
+          await press('stop')
+          await waitFor(() => shown('record-form'), 'Stop in the page window ends the recording')
+          await waitFor(async () => /Recording stopped/.test(await toolbar.executeJavaScript('document.getElementById("notice").textContent')), 'the page window says where to review')
+          stoppedReview = (await recordingOf())?.review
+          assert.ok(stoppedReview && !(await recordingOf()).active, 'the stopped recording waits for review')
+        }
         popup.setContentSize(760, 530)
         await delay(100)
         const bounds = popup.contentView.children.find(view => view.webContents?.id === page.id).getBounds()
@@ -232,6 +259,11 @@ if (!process.versions.electron) {
         assert.deepEqual(win.getBounds(), mainBounds, 'return preserves main window size and position')
         assert.ok(popup.isDestroyed()); assert.ok(toolbar.isDestroyed(), 'toolbar renderer is disposed on return')
         await until('document.querySelector(".browser-viewport") && !document.querySelector(".workspace-tools:not([hidden]) .tool-empty-panel")', 'returned page fills the panel again')
+        if (stoppedReview) {
+          await until('document.querySelector(".browser-recording-review")', 'Return to panel shows the recording stopped in the page window')
+          await ui(`window.copilotDesktop.browserRecordClose(${JSON.stringify(`tool:${tab.id}`)}, ${JSON.stringify(stoppedReview.id)}, true)`)
+          await until('!document.querySelector(".browser-recording-review")', 'the review closes')
+        }
 
         assert.equal((await current()).tabs.find(t=>t.id===tab.id).detached,false)
         assert.equal(webContents.fromId(tab.pageId),page)

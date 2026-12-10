@@ -36,7 +36,7 @@ import { CertificateExceptions, certificateCanProceed, certificateHost, type Cer
 import { BrowserZoom, nextZoomFactor, zoomSite } from './browser-zoom.js'
 import { contextMenuItems, type ContextMenuId, type ContextMenuInput } from './browser-context-menu.js'
 import { BrowserHistory } from './browser-history.js'
-import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, type BrowserPopoutToolbar, type ToolbarCommand } from './browser-popout-toolbar.js'
+import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, type BrowserPopoutToolbar, type ToolbarCommand, type ToolbarRecording } from './browser-popout-toolbar.js'
 import { OVERRIDES_SCRIPT, POPUP_OVERRIDES_LOADED_SCRIPT, POPUP_OVERRIDES_READY_SCRIPT, overridesFromDevtools, overridesFromPreferences, popupOverrideResponseScript, type OverridesSetting } from './browser-overrides.js'
 import { ConsoleBuffer } from './browser-console-buffer.js'
 import { BrowserRecorder } from './browser-recorder.js'
@@ -109,9 +109,23 @@ interface WindowChrome {
   readonly toolbar: BrowserPopoutToolbar
   /** An address the toolbar refused, shown until the next accepted one. */
   addressError: string | null
+  /** A Record or Stop from this window still under way: further ones are ignored until it settles. */
+  pending: 'starting' | 'stopping' | null
+  /** What the last Record or Stop came to, until the next one or a navigation from the toolbar. */
+  notice: string | null
   fit(): void
   /** Remove what the window added to its page, once. */
   dispose(): void
+}
+
+/**
+ * Recording from a page window's toolbar, for browsers whose recordings have an owner to review them (project browsers).
+ * Each call names the window's page; the owner and the pages recorded are the same as for that page's panel.
+ */
+export interface WindowRecordControl {
+  state(pageId: number): ToolbarRecording
+  start(pageId: number): Promise<void>
+  stop(pageId: number): Promise<void>
 }
 
 /** DevTools takes this share of a page window below its toolbar, as Chrome docks it at the bottom. */
@@ -124,7 +138,11 @@ const ACTIVATION_MS = 5000
 /** Own browser session, with native Chromium DevTools, scoped reading and CLI telemetry.
  * Capture uses Electron events, so opening DevTools cannot detach a CDP collector. */
 /** The workflow recording running in this browser: whose it is, which pages it may cover, and the page last selected. */
-interface ActiveRecording { recorder: BrowserRecorder; owner: string; eligible: (pageId: number) => boolean; selected: number | null }
+interface ActiveRecording {
+  recorder: BrowserRecorder; owner: string; eligible: (pageId: number) => boolean; selected: number | null
+  /** The stop under way: a second Stop (from the panel or a page window) waits for it instead of stopping again. */
+  stopping?: Promise<RecordingLog> | undefined
+}
 
 export class BrowserDebug {
   private readonly pages = new Map<number, BrowserPage>()
@@ -173,6 +191,7 @@ export class BrowserDebug {
    * popups stay tabs. */
   private readonly popupWindows: () => boolean
   private readonly onReturnToPanel: ((pageId: number) => void | Promise<void>) | undefined
+  private readonly recordControl: WindowRecordControl | undefined
   /** The user focused a page, in the panel or in its own window. */
   private readonly onPageFocus: ((pageId: number) => void) | undefined
   private readonly history: BrowserHistory
@@ -190,7 +209,7 @@ export class BrowserDebug {
   }
 
   constructor(private owner: BrowserWindow, private readonly settingsPath: string,
-    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window') => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void } = {}) {
+    options: { endpointPath?: string; partition?: string; devtoolsPartition?: string; reportError?: (message: string) => void; approveInteraction?: (description: string) => Promise<boolean>; approvePermission?: (description: string) => Promise<boolean>; tabId?: string; history?: BrowserHistory; sitePermissions?: SitePermissions; zoom?: BrowserZoom; notify?: (name: 'find' | 'find-close') => void; onAppShortcut?: (name: 'git-toggle' | 'close-window') => boolean; showMenu?: (menu: Menu, window: BaseWindow) => void; confirmLeave?: (window: BaseWindow) => Promise<boolean>; popupWindows?: () => boolean; projectMode?: boolean; panelAllowsPage?: (pageId: number) => boolean; changed?: () => void; canCreatePage?: () => string | null; onNewTab?: (pageId: number) => void; onPopup?: (id: number, openerId: number) => void; onReturnToPanel?: (pageId: number) => void | Promise<void>; onPageFocus?: (pageId: number) => void; recordControl?: WindowRecordControl } = {}) {
     this.projectMode = options.projectMode === true
     this.changed = () => {
       if (!this.disposed) queueMicrotask(() => {
@@ -200,6 +219,7 @@ export class BrowserDebug {
       })
     }
     this.onReturnToPanel = options.onReturnToPanel
+    this.recordControl = options.recordControl
     this.onPageFocus = options.onPageFocus
     this.panelAllowsPage = options.panelAllowsPage ?? (() => true)
     this.onPopup = options.onPopup
@@ -662,7 +682,7 @@ export class BrowserDebug {
     }
     const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
     let disposed = false
-    const chrome: WindowChrome = { window, toolbar, addressError: null, fit, dispose: () => {
+    const chrome: WindowChrome = { window, toolbar, addressError: null, pending: null, notice: null, fit, dispose: () => {
       if (disposed) return
       disposed = true
       // The page outlives a window it returns from, so it keeps none of this window's listeners.
@@ -718,9 +738,33 @@ export class BrowserDebug {
       case 'back': if (history.canGoBack()) history.goBack(); return
       case 'forward': if (history.canGoForward()) history.goForward(); return
       case 'devtools': this.toggleWindowDevtools(page); return
-      case 'navigate': this.navigateWindow(page, command.address); return
+      case 'navigate': if (page.chrome) page.chrome.notice = null; this.navigateWindow(page, command.address); return
+      case 'record': case 'stop-recording': this.windowRecording(page, command.type === 'record'); return
     }
   }
+
+  /** Record or Stop from a page window: one at a time per window, with what it came to shown in that window. */
+  private windowRecording(page: BrowserPage, start: boolean): void {
+    const chrome = page.chrome
+    const control = this.recordControl
+    if (!chrome || !control || chrome.pending) return
+    const pageId = page.contents.id
+    chrome.pending = start ? 'starting' : 'stopping'
+    chrome.notice = null
+    this.syncWindow(page)
+    const settle = (notice: string | null): void => {
+      chrome.pending = null
+      chrome.notice = notice
+      this.syncWindow(page)
+    }
+    void (start ? control.start(pageId) : control.stop(pageId)).then(() => {
+      settle(start ? null : 'Recording stopped. Review it in a Browser tab of this session (Return to panel).')
+      if (start && page.chrome === chrome && !page.contents.isDestroyed()) page.contents.focus()
+    }, error => settle(sanitizedText(error instanceof Error ? error.message : String(error))))
+  }
+
+  /** Show every page window's state again: what its recording control offers can change with no browser event. */
+  syncWindows(): void { for (const page of this.pages.values()) this.syncWindow(page) }
 
   /** The address field: the panel's address rules and loading, with a refused address kept for correcting. */
   private navigateWindow(page: BrowserPage, address: string): void {
@@ -769,7 +813,13 @@ export class BrowserDebug {
     const warning = page.certificateWarning
     chrome.toolbar.update({ url: shownUrl(page), canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
       loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
+      recording: chrome.pending ?? this.windowRecordingState(page.contents.id), notice: chrome.notice,
       error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
+  }
+
+  private windowRecordingState(pageId: number): ToolbarRecording {
+    if (!this.recordControl) return 'unavailable'
+    try { return this.recordControl.state(pageId) } catch { return 'unavailable' }
   }
 
   /**
@@ -1299,10 +1349,13 @@ export class BrowserDebug {
   /** Stops the owner's recording after the pages sent what they still buffered. */
   async stopRecording(owner: string): Promise<RecordingLog> {
     const record = this.ownRecording(owner)
-    await record.recorder.stop()
-    if (this.recording === record) { this.recording = null; this.reader.setRecorder(null) }
-    this.changed()
-    return record.recorder.log
+    record.stopping ??= (async () => {
+      try { await record.recorder.stop() } catch (error) { record.stopping = undefined; throw error }
+      if (this.recording === record) { this.recording = null; this.reader.setRecorder(null) }
+      this.changed()
+      return record.recorder.log
+    })()
+    return record.stopping
   }
 
   /** Ends the running recording without waiting for what the pages buffer: its owner is leaving, or the browser closes. */
