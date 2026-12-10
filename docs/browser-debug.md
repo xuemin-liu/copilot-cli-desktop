@@ -269,6 +269,11 @@ sent: review the prompt, then press Enter.
 workflow instead of describing it. A red **REC** bar shows the elapsed time and the number of actions, with **Pause**,
 **Resume** and **Stop**. Paused time and input are not recorded.
 
+A page in its own window has **Record** and **Stop** in its toolbar too, so you can record without returning it to the
+panel. They act for the same session as the page's panel, with the default options (element labels on, typed text off),
+and show **REC** or **Paused** while it runs; pausing stays in the panel. A recording stopped there waits in that
+session's Browser panel for review: use **Return to panel** when no Browser tab of the session is docked.
+
 What is recorded, in order across pages, popups and frames (including cross-site frames):
 
 - clicks, double-clicks and right-clicks, and whether a right-click opened the app's own menu or the browser's;

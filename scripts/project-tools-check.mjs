@@ -347,6 +347,130 @@ if (!process.versions.electron) {
     assert.equal(popped.projects.find(project => project.profileId === 'p1').tabs.find(tab => tab.id === reopened.id).detached, true, 'pop-out reply reflects native window ownership')
     await until(() => state().tabs.find(tab => tab.id === reopened.id)?.detached, 'popped out')
     assert.equal(browser.view.getVisible(), true, 'a popped-out page is visible even when Console was selected')
+    // Record and Stop in a page's own window act for the page's owner, as its panel does; one stop hands one log to review.
+    const control = browser.recordControl
+    const toolbarOf = pageId => browser.pages.get(pageId)?.chrome?.toolbar.view.webContents
+    const shows = async (pageId, id) => {
+      const toolbar = toolbarOf(pageId)
+      if (!toolbar || toolbar.isLoading()) return false
+      return !await toolbar.executeJavaScript(`document.getElementById(${JSON.stringify(id)}).hidden`)
+    }
+    assert.equal(control.state(reopened.pageId), 'idle')
+    await until(() => shows(reopened.pageId, 'record-form'), 'the page window offers Record')
+    await control.start(reopened.pageId)
+    assert.equal(control.state(reopened.pageId), 'recording')
+    assert.ok(tools.recordingState(reopened.resource).active, "the panel shows the page window's recording")
+    await until(() => shows(reopened.pageId, 'stop-form'), 'the page window offers Stop')
+    await assert.rejects(browser.stopRecording('another-owner'), /No recording is running/, 'another owner cannot stop the run')
+    // A workspace page's window acts for the session in front, and follows it when that changes with no recording change.
+    await action({ type: 'add', kind: 'browser', url: `${url}/workspace-window` })
+    const windowedWorkspace = state().tabs.find(tab => tab.id === state().activeId)
+    await action({ type: 'promote', id: windowedWorkspace.id })
+    await action({ type: 'pop-out', id: windowedWorkspace.id })
+    assert.equal(control.state(windowedWorkspace.pageId), 'recording', 'a workspace window acts for the session in front')
+    await until(() => shows(windowedWorkspace.pageId, 'stop-form'), 'the workspace window offers Stop')
+    currentSession = 's1'; tools.refreshConnections()
+    assert.equal(control.state(windowedWorkspace.pageId), 'busy', "another session's run makes the window's Record unavailable")
+    await until(async () => await shows(windowedWorkspace.pageId, 'record-form') && !await shows(windowedWorkspace.pageId, 'stop-form'), 'the window follows the session in front')
+    assert.equal(await toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("record").disabled'), true)
+    currentSession = 's2'; tools.refreshConnections()
+    await until(() => shows(windowedWorkspace.pageId, 'stop-form'), 'the window follows the session back')
+    const registryAdd = tools.recordings.add.bind(tools.recordings)
+    const added = []
+    tools.recordings.add = (...args) => { added.push(args[2].id); return registryAdd(...args) }
+    const [stopped] = await Promise.all([tools.stopRecording(reopened.resource), control.stop(reopened.pageId), tools.stopRecording(reopened.resource)])
+    tools.recordings.add = registryAdd
+    assert.deepEqual(added, [stopped.id], 'concurrent stops hand the log to review once')
+    assert.equal(tools.recordingState(reopened.resource).review?.id, stopped.id)
+    assert.equal(control.state(reopened.pageId), 'idle')
+    await until(() => shows(reopened.pageId, 'record-form'), 'the page window offers Record again')
+    tools.closeRecordingReview(reopened.resource, stopped.id, true)
+    // A run started anywhere (here from the panel) clears what an earlier Record or Stop in a page window came to.
+    const windowChrome = browser.pages.get(reopened.pageId).chrome
+    windowChrome.notice = 'Recording stopped. Review it in a Browser tab of this session (Return to panel).'
+    windowChrome.noticeContext = browser.windowNoticeContext(reopened.pageId)
+    browser.syncWindows()
+    await until(() => shows(reopened.pageId, 'notice'), 'the window shows its notice')
+    await tools.startRecording(reopened.resource, { includeText: false, labels: true })
+    assert.equal(windowChrome.notice, null, 'no stale notice beside REC')
+    await until(async () => !await shows(reopened.pageId, 'notice') && await shows(reopened.pageId, 'stop-form'), 'the notice is hidden while REC shows')
+    tools.closeRecordingReview(reopened.resource, (await tools.stopRecording(reopened.resource)).id, true)
+    // A Stop notice in a page window is about its owner's pending review: it goes when another session comes to the front,
+    // or when that review is closed anywhere, although the window's Record state stays idle throughout.
+    const workspacePage = browser.pages.get(windowedWorkspace.pageId)
+    const stopFromWindow = async () => {
+      await control.start(windowedWorkspace.pageId)
+      browser.windowCommand(workspacePage, { type: 'stop-recording' })
+      await until(() => shows(windowedWorkspace.pageId, 'notice'), 'the window says where to review')
+      return tools.recordingState(windowedWorkspace.resource).review
+    }
+    // A session switch while Stop is still flushing: the review is the stopping session's, so the window, now acting for
+    // the other session, does not point at it.
+    await control.start(windowedWorkspace.pageId)
+    browser.windowCommand(workspacePage, { type: 'stop-recording' })
+    currentSession = 's1'; tools.refreshConnections()
+    await until(() => !workspacePage.chrome.pending, 'the stop settles')
+    assert.equal(workspacePage.chrome.notice, null, "no notice for another session's review")
+    assert.equal(await shows(windowedWorkspace.pageId, 'notice'), false)
+    currentSession = 's2'; tools.refreshConnections()
+    const switchedReview = tools.recordingState(windowedWorkspace.resource).review
+    assert.ok(switchedReview, 'the review waits for the session that stopped it')
+    tools.closeRecordingReview(windowedWorkspace.resource, switchedReview.id, true)
+    // A run a session switch ends (the sweep hands it to review) while an explicit Stop is still flushing goes to review
+    // once: a review closed before the Stop settles does not come back.
+    await control.start(windowedWorkspace.pageId)
+    const sweptOwner = tools.recordingOwner(windowedWorkspace.resource).owner
+    const sweptLog = browser.activeRecording.log
+    const explicitStop = tools.stopRecording(windowedWorkspace.resource)
+    tools.handOffRecording('p1', sweptOwner, sweptLog)
+    tools.closeRecordingReview(windowedWorkspace.resource, sweptLog.id, true)
+    await explicitStop
+    assert.equal(tools.recordingState(windowedWorkspace.resource).review, null, 'the closed review stays closed after the Stop settles')
+    // A new run started after a sweep ended the old one, while the old run's Stop is still flushing, is stopped by its own
+    // Stop: Stops are shared per run, not per owner.
+    await control.start(windowedWorkspace.pageId)
+    const oldRun = browser.recording
+    const oldStop = oldRun.recorder.stop.bind(oldRun.recorder)
+    let releaseOld
+    oldRun.recorder.stop = () => new Promise(resolve => { releaseOld = resolve }).then(oldStop)
+    const oldStopping = tools.stopRecording(windowedWorkspace.resource)
+    await until(() => releaseOld, 'the old Stop is flushing')
+    const swept = await browser.discardRecording(sweptOwner)
+    tools.handOffRecording('p1', sweptOwner, swept)
+    await tools.startRecording(windowedWorkspace.resource, { includeText: false, labels: true })
+    const newRun = browser.activeRecording.log
+    assert.notEqual(newRun, swept)
+    const newStopped = await tools.stopRecording(windowedWorkspace.resource)
+    assert.equal(newStopped.id, newRun.id, 'the Stop of the new run returns the new run')
+    assert.equal(browser.activeRecording, null, 'the new run stopped')
+    releaseOld()
+    assert.equal((await oldStopping).id, swept.id)
+    tools.closeRecordingReview(windowedWorkspace.resource, swept.id, true)
+    tools.closeRecordingReview(windowedWorkspace.resource, newRun.id, true)
+    const firstReview = await stopFromWindow()
+    assert.ok(firstReview, 'the stop waits for review')
+    currentSession = 's1'; tools.refreshConnections()
+    await until(async () => !await shows(windowedWorkspace.pageId, 'notice'), 'the notice goes when another session comes to the front')
+    currentSession = 's2'; tools.refreshConnections()
+    tools.closeRecordingReview(windowedWorkspace.resource, firstReview.id, true)
+    const secondReview = await stopFromWindow()
+    tools.closeRecordingReview(windowedWorkspace.resource, secondReview.id, true)
+    await until(async () => !await shows(windowedWorkspace.pageId, 'notice'), 'the notice goes when its review is closed elsewhere')
+    // A workspace page whose workspace is not in front would record for no session, and Return to panel would bring one
+    // of its sessions to the front without that review: its window does not offer Record then.
+    // As in the app, the connections refresh before the panel shows the other workspace: showing it alone resyncs windows.
+    const recordDisabled = () => toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("record").disabled')
+    currentSession = null; tools.refreshConnections(); tools.showProject('p2')
+    assert.equal(control.state(windowedWorkspace.pageId), 'elsewhere')
+    await assert.rejects(control.start(windowedWorkspace.pageId), /Show this page's workspace/)
+    assert.equal(browser.activeRecording, null, 'nothing started')
+    await until(async () => await shows(windowedWorkspace.pageId, 'record-form') && await recordDisabled(), 'the window refuses Record')
+    tools.refreshConnections(); tools.showProject('p1')
+    assert.equal(control.state(windowedWorkspace.pageId), 'idle', 'its workspace in front again, the window records for it')
+    await until(async () => !await recordDisabled(), 'the window offers Record again once its workspace is shown')
+    currentSession = 's2'; tools.refreshConnections()
+    assert.equal(control.state(windowedWorkspace.pageId), 'idle', 'in front again, the window records for the session in front')
+    await action({ type: 'close', id: windowedWorkspace.id })
     const returned = await action({ type: 'return', id: reopened.id })
     assert.equal(returned.projects.find(project => project.profileId === 'p1').tabs.find(tab => tab.id === reopened.id).detached, false, 'return reply reflects panel ownership')
     assert.equal(await contents(reopened).executeJavaScript('document.querySelector("#value").value'), 'popout draft')

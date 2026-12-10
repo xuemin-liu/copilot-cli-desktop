@@ -275,6 +275,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           setOwner() {}
           get activeRecording() { return null; }
           sweepRecording() { return null; }
+          syncWindows() {}
           followRecording() {}
           async discardRecording() { return null; }
           async dispose() { const work = disposeWork; disposeWork = null; disposeStarted?.(); disposeStarted = null; await work; }
