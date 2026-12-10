@@ -22,6 +22,7 @@ import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from 
 import { isWorkspaceFolderRoot } from './workspace-folder.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
 import MyTerminalServices from '../../vendor/myterminal/services.cjs'
 import { createBellNotifier, createReconnectController } from '../../vendor/myterminal/lifecycle.cjs'
@@ -52,12 +53,27 @@ interface PanelProject extends ProjectTools {
 }
 interface Group { browser: BrowserDebug; generation: string }
 const liveSession = (status: string | undefined): boolean => status === 'running' || status === 'approval-needed'
-interface Bridge { server: Server; token: string; endpoint: string; profileId: string; connected: boolean; pageId: number | null; uiPageId: number | null; revision: number }
+interface Bridge {
+  server: Server
+  token: string
+  endpoint: string
+  directory?: string
+  profileId: string
+  connected: boolean
+  pageId: number | null
+  uiPageId: number | null
+  revision: number
+  closing?: Promise<void>
+}
+export interface PreparedSessionBridge {
+  activate(): void
+  dispose(): Promise<void>
+}
 interface Options {
   userData: string
   owner(): BrowserWindow | null
   project(id: string): { name: string; path: string | null } | undefined
-  session(id: string): { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string; sideChat?: boolean; remote?: boolean; tempReviewer?: unknown; reviewer?: boolean; sessionPermissionPreset?: string | null } | undefined
+  session(id: string): (SessionToolsPolicy & { workspaceProfileId: string; status: string; browserProfileId?: string; sessionCwd?: string | null; launchWorktreePath?: string }) | undefined
   currentSession(): string | null
   currentProject?(): string | null
   activateProject?(id: string, ownerId?: string): Promise<unknown>
@@ -80,6 +96,8 @@ export class ProjectToolService {
   /** Stopped workflow recordings, per project and owner. They outlive the project's browser pages. */
   private readonly recordings = new RecordingRegistry()
   private readonly bridges = new Map<string, Bridge>()
+  private readonly preparedBridges = new Set<Bridge>()
+  private readonly closingBridges = new Map<string, Promise<void>>()
   private readonly terminalServices = new Map<string, MyTerminalServices>()
   private readonly removedProjects = new Set<string>()
   /** Last user-chosen browser page per owner, independent of the selected tool tab. */
@@ -206,7 +224,7 @@ export class ProjectToolService {
     return session.browserProfileId ?? sessionId
   }
   private bridgeAllowed(session: ReturnType<Options['session']>): boolean {
-    return Boolean(session && !session.sideChat && !session.remote && !session.tempReviewer && !session.reviewer && session.sessionPermissionPreset !== 'read-only')
+    return sessionBrowserAllowed(session)
   }
   private foreground(profileId: string): string | undefined {
     return this.ownerFor(this.options.currentSession(), profileId)
@@ -646,7 +664,9 @@ export class ProjectToolService {
     const now = Date.now()
     const active = browser.activeRecording
     return { active: active && active.owner === owner ? active.log.summary(now) : null, busy: Boolean(active && active.owner !== owner),
-      review: this.recordings.pending(profileId, owner)?.summary(now) ?? null, canShare: owner !== WORKSPACE_RECORDING_OWNER }
+      review: this.recordings.pending(profileId, owner)?.summary(now) ?? null,
+      canShare: [...this.bridges].some(([id, bridge]) => bridge.connected && bridge.profileId === profileId
+        && this.ownerFor(id, profileId) === owner && this.bridgeAllowed(this.options.session(id))) }
   }
   async startRecording(id: string, options: { includeText: boolean; labels: boolean }): Promise<RecordingSummary> {
     const { browser, owner, eligible } = this.recordingOwner(id)
@@ -690,7 +710,11 @@ export class ProjectToolService {
     if (owner === WORKSPACE_RECORDING_OWNER) throw new Error('No session owns this recording. Save it as JSON instead.')
     const session = typeof target === 'string' ? this.options.session(target) : undefined
     if (!session || typeof target !== 'string' || this.ownerFor(target, profileId) !== owner || !this.bridgeAllowed(session) || !liveSession(session.status)) {
-      throw new Error('The recording can only be added to the prompt of the running session it was recorded for. Switch to that session and try again.')
+      throw new Error('The recording can only be shared with its eligible local session. You can save it as JSON.')
+    }
+    this.refreshConnections()
+    if (!this.bridges.get(target)?.connected) {
+      throw new Error('The recording owner has no connected browser helper. Restart the session or save the recording as JSON.')
     }
   }
   /** The recording's JSON, for Save JSON. */
@@ -1068,15 +1092,19 @@ export class ProjectToolService {
           await rm(directory, { recursive: true, force: true })
           throw error
         }
-        // A tool shell is not an agent session; do not inherit browser authority or instruction directories.
-        delete env.COPILOT_DESKTOP_BROWSER_STATE; delete env.COPILOT_DESKTOP_BROWSER_HELPER; delete env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS
         if (process.platform === 'win32') env.WSLENV = [env.WSLENV, 'COPILOT_DESKTOP_TERMINAL_STATE', 'COPILOT_DESKTOP_TERMINAL_WINDOWS_HELPER', 'COPILOT_DESKTOP_TERMINAL_HELPER/p'].filter(Boolean).join(':')
         return { server, directory, env }
       })()
       this.terminalBridges.set(sourceId, pending)
       void pending.catch(() => { if (this.terminalBridges.get(sourceId) === pending) this.terminalBridges.delete(sourceId) })
     }
-    return (await pending).env
+    const env = await pending.then(bridge => bridge.env, error => {
+      this.options.error(error)
+      return sessionToolsSpawnEnvironment(process.env)
+    })
+    // A standalone shell does not load the agent's instruction directories.
+    delete env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS
+    return env
   }
   private async stopTerminalBridge(sourceId: string): Promise<void> {
     const pending = this.terminalBridges.get(sourceId); this.terminalBridges.delete(sourceId)
@@ -1237,10 +1265,18 @@ export class ProjectToolService {
   }
   async startBridge(sessionId: string, profileId: string, endpoint: string): Promise<void> {
     await this.stopBridge(sessionId)
+    const prepared = await this.prepareBridge(sessionId, profileId, endpoint)
+    try { prepared.activate() } catch (error) { await prepared.dispose(); throw error }
+  }
+
+  /** Prepare the next endpoint without changing the running process's bridge. */
+  async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string): Promise<PreparedSessionBridge> {
     const token = randomBytes(32).toString('hex')
     const bridge: Bridge = { server: null as unknown as Server, token, endpoint, profileId, connected: false, pageId: null, uiPageId: null, revision: 0 }
+    if (directory) bridge.directory = directory
     const server = createServer((request, response) => {
       const fail = (status: number, message: string): void => { if (!response.headersSent) response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify({ message })) }
+      if (this.bridges.get(sessionId) !== bridge) { fail(409, 'This session tool connection is not active.'); return }
       const port = (server.address() as { port: number }).port
       if (request.headers.origin || request.headers.host !== `127.0.0.1:${port}`) { fail(403, 'Forbidden'); return }
       if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
@@ -1249,7 +1285,7 @@ export class ProjectToolService {
         void this.serveTerminal(request, response, profileId, () => {
           this.refreshConnections()
           const session = this.options.session(sessionId)
-          if (!this.bridgeAllowed(session)) throw new Error('Terminal control is unavailable to read-only, side-chat, remote, or reviewer sessions')
+          if (!sessionTerminalAllowed(session)) throw new Error('Terminal control requires an eligible local session with terminal access.')
           if (this.bridges.get(sessionId) !== bridge || !bridge.connected) throw new Error('Terminal control requires a live session in its owning project.')
         }, { ownerId: this.ownerFor(sessionId, profileId), sessionId }); return
       }
@@ -1282,18 +1318,51 @@ export class ProjectToolService {
       catch (error) { fail(409, error instanceof Error ? error.message : 'Browser unavailable') }
     })
     bridge.server = server
-    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
-    this.bridges.set(sessionId, bridge)
-    try { await writeFileAtomic(endpoint, JSON.stringify({ pid: process.pid, port: (server.address() as { port: number }).port, token })) }
-    catch (error) { await this.stopBridge(sessionId); throw error }
-    this.refreshConnections()
+    try {
+      await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+      await writeFileAtomic(endpoint, JSON.stringify({ pid: process.pid, port: (server.address() as { port: number }).port, token }))
+      if (this.stopping) throw new Error('Workspace tools are shutting down')
+      this.preparedBridges.add(bridge)
+    } catch (error) {
+      await this.closeBridge(bridge)
+      throw error
+    }
+    return {
+      activate: () => {
+        if (this.stopping || this.bridges.has(sessionId) || !this.preparedBridges.delete(bridge)) {
+          throw new Error('The session tool connection cannot be activated.')
+        }
+        this.bridges.set(sessionId, bridge)
+        this.refreshConnections()
+      },
+      dispose: () => this.bridges.get(sessionId) === bridge ? this.stopBridge(sessionId) : this.closeBridge(bridge),
+    }
   }
   async stopBridge(sessionId: string): Promise<void> {
-    const bridge = this.bridges.get(sessionId); if (!bridge) return
-    this.bridges.delete(sessionId); bridge.revision++; bridge.connected = false
-    bridge.server.closeAllConnections(); bridge.server.close()
-    try { if (JSON.parse(await readFile(bridge.endpoint, 'utf8')).token === bridge.token) await rm(bridge.endpoint, { force: true }) } catch { /* Already removed. */ }
+    const bridge = this.bridges.get(sessionId)
+    if (!bridge) return this.closingBridges.get(sessionId)
+    this.bridges.delete(sessionId)
+    const closing = this.closeBridge(bridge)
+    this.closingBridges.set(sessionId, closing)
+    try { await closing }
+    finally { if (this.closingBridges.get(sessionId) === closing) this.closingBridges.delete(sessionId) }
     this.options.changed()
+  }
+  private closeBridge(bridge: Bridge): Promise<void> {
+    this.preparedBridges.delete(bridge)
+    bridge.closing ??= (async () => {
+      bridge.revision++
+      bridge.connected = false
+      bridge.server.closeAllConnections()
+      if (bridge.server.listening) bridge.server.close()
+      if (bridge.directory) {
+        await rm(bridge.directory, { recursive: true, force: true }).catch(this.options.error)
+      } else {
+        try { if (JSON.parse(await readFile(bridge.endpoint, 'utf8')).token === bridge.token) await rm(bridge.endpoint, { force: true }) }
+        catch { /* Already removed. */ }
+      }
+    })()
+    return bridge.closing
   }
   /** Close guarded pages before stopping shells or allowing worktree removal. A
    * cancelled close keeps the owner and its tab records, including pages already closed. */
@@ -1420,6 +1489,8 @@ export class ProjectToolService {
     await Promise.all(this.closingTerminalBridges)
     await this.writing.catch(this.options.error)
     await Promise.all([...this.bridges.keys()].map(id => this.stopBridge(id)))
+    await Promise.all(this.closingBridges.values())
+    await Promise.all([...this.preparedBridges].map(bridge => this.closeBridge(bridge)))
     await Promise.all([...this.groups.values()].map(group => group.browser.dispose()))
     this.groups.clear()
   }

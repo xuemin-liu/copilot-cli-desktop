@@ -99,6 +99,7 @@ interface Harness {
   /** Linked-worktree lookups finish, call `started`, then wait for `work` before returning. */
   blockWorktreeLookups(work: Promise<void>, started: () => void): void
   setNextSpawn(work: () => Promise<void>): void
+  failNextSessionToolPreparation(): void
   flushConfig(): Promise<void>
   checkMigrationIdle(): void
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
@@ -590,6 +591,10 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           spawns,
           setNextSpawn,
           flushConfig: () => configWriteQueue,
+          failNextSessionToolPreparation() {
+            const tools = projectTools(), prepare = tools.prepareBridge.bind(tools);
+            tools.prepareBridge = async () => { tools.prepareBridge = prepare; throw new Error('Session tool endpoint unavailable'); };
+          },
           maintenanceCalls,
           configure(config, capabilities) { desktopConfig = config; copilotCapabilities = capabilities;
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
@@ -2261,7 +2266,8 @@ test('promoted workspace browser survives session switches, restart and session 
   const second=(await harness.createMain()).activeTabId!;
   assert.notEqual(harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE,harness.spawns[1]!.env.COPILOT_DESKTOP_BROWSER_STATE);
   await harness.request('desktop:activate-tab',first);await harness.request('desktop:restart-tab',first);
-  assert.equal(harness.spawns[2]!.env.COPILOT_DESKTOP_BROWSER_STATE,harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE);
+  assert.notEqual(harness.spawns[2]!.env.COPILOT_DESKTOP_BROWSER_STATE,harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE);
+  await assert.rejects(access(harness.spawns[0]!.env.COPILOT_DESKTOP_BROWSER_STATE!))
   assert.deepEqual((await harness.request<any>('desktop:tools-state')).connections.map((connection:any)=>connection.sessionId).sort(),[first,second].sort(),'both live sessions retain their bridges');
   await harness.request('desktop:close-tab',first);await harness.request('desktop:close-tab',second);
   assert.equal((await harness.request<any>('desktop:browser-state',resource)).url,'https://first.example/');
@@ -3200,6 +3206,59 @@ test('browser profile identity persists with restored tabs, CLI restarts, and le
   await harness.flushConfig()
   const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.browserProfileId), opened.tabs.map(tab => tab.browserProfileId))
+}))
+
+test('local harnesses receive a process-owned browser helper and rotate it on restart', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  harness.createTestWindow()
+  harness.mockOtherCliSideChat()
+  const inherited = 'COPILOT_DESKTOP_CONTROL_STATE'
+  const previous = process.env[inherited]
+  process.env[inherited] = join(directory, 'unrelated-control.json')
+  const call = async (path: string, route: string, method = 'GET') => {
+    const { port, token } = JSON.parse(await readFile(path, 'utf8'))
+    return fetch(`http://127.0.0.1:${port}${route}`, { method, headers: {
+      authorization: `Bearer ${token}`, ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
+    }, ...(method === 'POST' ? { body: '{"action":"list"}' } : {}) })
+  }
+  try {
+    for (const cli of ['codex', 'claude', 'antigravity'] as const) {
+      const state = await harness.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, { cli })
+      const tabId = state.activeTabId!
+      const original = harness.spawns.at(-1)!
+      const path = original.env.COPILOT_DESKTOP_BROWSER_STATE!
+      await access(original.env.COPILOT_DESKTOP_BROWSER_HELPER!)
+      assert.match(await readFile(original.env.COPILOT_DESKTOP_BROWSER_GUIDE!, 'utf8'), /reading|recording r123456/i)
+      assert.equal(original.env.COPILOT_DESKTOP_TERMINAL_STATE, undefined)
+      assert.equal(original.env[inherited], undefined)
+      assert.equal((await call(path, '/read/recordings')).status, 200)
+      assert.equal((await call(path, '/terminal', 'POST')).status, 409)
+      harness.failNextSessionToolPreparation()
+      await assert.rejects(harness.request('desktop:restart-tab', tabId), /Session tool endpoint unavailable/)
+      assert.equal(original.stopped, false)
+      assert.equal((await call(path, '/read/recordings')).status, 200)
+      await harness.request('desktop:restart-tab', tabId)
+      const restarted = harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE!
+      assert.notEqual(restarted, path)
+      assert.equal(original.stopped, true)
+      await assert.rejects(access(path))
+      assert.equal((await call(restarted, '/read/recordings')).status, 200)
+      await harness.request('desktop:unload-tab', tabId)
+      await assert.rejects(access(restarted))
+      await harness.request('desktop:restart-tab', tabId)
+      const resumed = harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE!
+      assert.notEqual(resumed, restarted)
+      assert.equal((await call(resumed, '/read/recordings')).status, 200)
+      harness.setNextSpawn(async () => { throw new Error('Launch failed') })
+      await assert.rejects(harness.request('desktop:restart-tab', tabId), /Launch failed/)
+      await assert.rejects(access(resumed))
+      assert.deepEqual(await readdir(dirname(dirname(resumed))), [], 'the failed process keeps no helper directory')
+      await harness.request('desktop:close-tab', tabId)
+    }
+  } finally {
+    if (previous === undefined) delete process.env[inherited]
+    else process.env[inherited] = previous
+  }
 }))
 
 test('a Settings window whose page fails to load is destroyed, so the next open starts again', async () => fixture(async (harness, directory) => {

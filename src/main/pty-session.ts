@@ -17,6 +17,7 @@ import type { ActivityDetail } from './activity-label.js'
 import { BracketedPasteTracker, isPassiveTerminalInput, isTerminalReply } from './session-task.js'
 import { SessionBindingReader, sessionResumeOffset, type SessionBinding } from './session-binding.js'
 import { stat } from 'node:fs/promises'
+import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 
 const execFileAsync = promisify(execFile)
 const MAX_OUTPUT_LINES = 500
@@ -32,6 +33,8 @@ export interface PtySessionOptions {
   args: string[]
   cwd: string
   env?: NodeJS.ProcessEnv
+  /** Tool endpoints prepared for this process, supplied separately from the inherited shell environment. */
+  toolEnv?: NodeJS.ProcessEnv
   cols?: number
   rows?: number
   spawnPty: SpawnPtyFn
@@ -443,7 +446,7 @@ export class PtySession extends EventEmitter {
       this.bindingStartedAt = Date.now()
       pty = await this.options.spawnPty(this.options.file, this.options.args, {
         cwd: this.options.cwd,
-        env: { ...process.env, ...this.options.env },
+        env: sessionToolsSpawnEnvironment({ ...process.env, ...this.options.env }, this.options.toolEnv),
         cols: spawnCols,
         rows: spawnRows,
         signal: this.startupAbort.signal,

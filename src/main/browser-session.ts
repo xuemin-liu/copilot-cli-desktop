@@ -6,10 +6,15 @@ import { writeFileAtomic } from './atomic-file.js'
 import { isSessionTabId } from './external-targets.js'
 import { BROWSER_TEST_HELPER } from './browser-test-helper.js'
 import { TERMINAL_HELPER_PS, TERMINAL_HELPER_SH, TERMINAL_HELPER_WSL, terminalInstructions } from './terminal-helper.js'
+import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 
 export function browserSessionPaths(root: string, tabId: string): { directory: string; endpoint: string; settings: string; helper: string } {
   if (!isSessionTabId(tabId)) throw new Error('Invalid browser session')
   const directory = join(root, tabId)
+  return helperPaths(directory)
+}
+
+function helperPaths(directory: string) {
   return { directory, endpoint: join(directory, 'control.json'), settings: join(directory, 'settings.json'),
     helper: join(directory, process.platform === 'win32' ? 'browser.ps1' : 'browser.sh') }
 }
@@ -73,7 +78,8 @@ if [ "$read_command" -eq 0 ] && [ "$command" != test ]; then
   fi
 fi
 state=$COPILOT_DESKTOP_BROWSER_STATE
-if [ -z "$state" ] || [ ! -f "$state" ]; then fail "$prefix""Open or resume this session to use its browser helper."; fi
+if [ -z "$state" ]; then fail "$prefix""The browser helper connection is missing. Run it from its Desktop session and check shell environment inheritance."; fi
+if [ ! -r "$state" ]; then fail "$prefix""The session browser endpoint is unreadable or closed. Check the session and its shell permissions."; fi
 control=$(cat "$state")
 pid=$(printf '%s' "$control" | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p')
 port=$(printf '%s' "$control" | sed -n 's/.*"port":\([0-9][0-9]*\).*/\1/p')
@@ -167,8 +173,11 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 if ($null -eq $Arguments) { $Arguments = @() }
 try {
-  if (!$env:COPILOT_DESKTOP_BROWSER_STATE -or !(Test-Path -LiteralPath $env:COPILOT_DESKTOP_BROWSER_STATE)) {
-    throw 'Open or resume this session to use its browser helper.'
+  if (!$env:COPILOT_DESKTOP_BROWSER_STATE) {
+    throw 'The browser helper connection is missing. Run it from its Desktop session and check shell environment inheritance.'
+  }
+  if (!(Test-Path -LiteralPath $env:COPILOT_DESKTOP_BROWSER_STATE)) {
+    throw 'The session browser endpoint is unreadable or closed. Check the session and its shell permissions.'
   }
   if ($Command -eq 'test') {
     if ($Arguments.Count -ne 1) { throw 'Usage: browser.ps1 test <absolute-plan.json> [-OutputPath new-report.json]' }
@@ -661,6 +670,7 @@ its next click. A delivered click inside a shared element alone does not verify 
 /** The instructions with the commands for this platform's shell: `sh` and the helper's path outside Windows. */
 export function browserInstructions(platform: NodeJS.Platform = process.platform): string {
   if (platform === 'win32') return WINDOWS_BROWSER_INSTRUCTIONS
+    + '\nIn Windows Bash, invoke the helper with `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$COPILOT_DESKTOP_BROWSER_HELPER" status`.\n'
   return WINDOWS_BROWSER_INSTRUCTIONS
     .replaceAll('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER"', 'sh "$COPILOT_DESKTOP_BROWSER_HELPER"')
     .replaceAll('powershell.exe -NoProfile -ExecutionPolicy Bypass -File\n"$env:COPILOT_DESKTOP_BROWSER_HELPER"', 'sh "$COPILOT_DESKTOP_BROWSER_HELPER"')
@@ -681,7 +691,8 @@ const protectedRoots = new Map<string, Promise<void>>()
  * Administrators only. Existing installations are repaired on every start because earlier releases
  * applied POSIX modes, which Windows ignores.
  */
-function protectBrowserSessionsRoot(root: string, reportError: (message: string) => void): Promise<void> {
+export function protectBrowserSessionsRoot(root: string): Promise<void> {
+  if (process.platform !== 'win32') return mkdir(root, { recursive: true, mode: 0o700 }).then(() => undefined)
   const existing = protectedRoots.get(root)
   if (existing) return existing
   const protection = (async () => {
@@ -708,12 +719,9 @@ function protectBrowserSessionsRoot(root: string, reportError: (message: string)
     ].join('\n')
     await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script],
       { windowsHide: true, timeout: 60000, env: { ...process.env, COPILOT_DESKTOP_BROWSER_ROOT: root } })
-  })().catch((error: unknown) => {
-    // A folder that cannot be protected must not stop the session, but the tokens stay reachable,
-    // so the failure has to reach the app log rather than a console nobody sees.
-    reportError(`Could not restrict access to ${root}: ${error instanceof Error ? error.message : String(error)}`)
-  })
+  })()
   protectedRoots.set(root, protection)
+  void protection.catch(() => { if (protectedRoots.get(root) === protection) protectedRoots.delete(root) })
   return protection
 }
 
@@ -730,12 +738,14 @@ async function writeTerminalHelpers(directory: string, endpoint: string): Promis
 
 /** Protect one root. A restarted shell gets a fresh child so the previous bridge can clean up independently. */
 export async function prepareToolTerminalEnvironment(root: string, reportError: (message: string) => void) {
-  if (process.platform === 'win32') await protectBrowserSessionsRoot(root, reportError)
-  else await mkdir(root, { recursive: true, mode: 0o700 })
+  await protectBrowserSessionsRoot(root).catch(error => {
+    reportError(`Could not restrict access to ${root}: ${String(error)}`)
+    throw error
+  })
   const directory = await mkdtemp(join(root, 'terminal-'))
   try {
     const env = await writeTerminalHelpers(directory, join(directory, 'control.json'))
-    return { directory, env: { ...process.env, ...env } }
+    return { directory, env: sessionToolsSpawnEnvironment(process.env, env) }
   } catch (error) {
     await rm(directory, { recursive: true, force: true })
     throw error
@@ -743,22 +753,44 @@ export async function prepareToolTerminalEnvironment(root: string, reportError: 
 }
 
 export async function prepareBrowserSessionEnvironment(root: string, tabId: string, environment: NodeJS.ProcessEnv,
-  reportError: (message: string) => void = message => console.warn(message)): Promise<NodeJS.ProcessEnv> {
-  const paths = browserSessionPaths(root, tabId)
-  if (process.platform === 'win32') {
-    // Before the first file, so no temporary file is ever created under the inherited access.
-    await protectBrowserSessionsRoot(root, reportError)
-    await writeFileAtomic(paths.helper, BROWSER_HELPER)
-    await writeFileAtomic(join(paths.directory, 'browser-test.ps1'), BROWSER_TEST_HELPER)
-  } else await writeFileAtomic(paths.helper, BROWSER_HELPER_SH)
-  await writeFileAtomic(join(paths.directory, '.github', 'instructions', 'browser.instructions.md'), BROWSER_INSTRUCTIONS)
-  const terminal = await writeTerminalHelpers(paths.directory, paths.endpoint)
-  await writeFileAtomic(join(paths.directory, '.github', 'instructions', 'terminal.instructions.md'), terminalInstructions())
-  const existing = environment.COPILOT_CUSTOM_INSTRUCTIONS_DIRS?.split(',').filter(Boolean) ?? []
-  return { ...environment,
-    COPILOT_DESKTOP_BROWSER_STATE: paths.endpoint,
-    COPILOT_DESKTOP_BROWSER_HELPER: paths.helper,
-    ...terminal,
-    COPILOT_CUSTOM_INSTRUCTIONS_DIRS: [...new Set([...existing, paths.directory])].join(','),
+  reportError: (message: string) => void = message => console.warn(message),
+  options: { isolated?: boolean; terminal?: boolean; copilotInstructions?: boolean } = {}): Promise<NodeJS.ProcessEnv> {
+  const tab = browserSessionPaths(root, tabId)
+  await protectBrowserSessionsRoot(root).catch(error => {
+    reportError(`Could not restrict access to ${root}: ${String(error)}`)
+    throw error
+  })
+  let paths = tab
+  if (options.isolated) {
+    await mkdir(tab.directory, { recursive: true, mode: 0o700 })
+    paths = helperPaths(await mkdtemp(join(tab.directory, 'process-')))
+  }
+  try {
+    if (process.platform === 'win32') {
+      await writeFileAtomic(paths.helper, BROWSER_HELPER)
+      await writeFileAtomic(join(paths.directory, 'browser-test.ps1'), BROWSER_TEST_HELPER)
+    } else await writeFileAtomic(paths.helper, BROWSER_HELPER_SH)
+    const guide = join(paths.directory, '.github', 'instructions', 'browser.instructions.md')
+    await writeFileAtomic(guide, BROWSER_INSTRUCTIONS)
+    let terminal: NodeJS.ProcessEnv = {}
+    if (options.terminal !== false) {
+      terminal = await writeTerminalHelpers(paths.directory, paths.endpoint)
+      const terminalGuide = join(paths.directory, '.github', 'instructions', 'terminal.instructions.md')
+      await writeFileAtomic(terminalGuide, terminalInstructions())
+      terminal.COPILOT_DESKTOP_TERMINAL_GUIDE = terminalGuide
+    }
+    const env = sessionToolsSpawnEnvironment(environment)
+    const existing = env.COPILOT_CUSTOM_INSTRUCTIONS_DIRS?.split(',').filter(Boolean) ?? []
+    return { ...env,
+      COPILOT_DESKTOP_BROWSER_STATE: paths.endpoint,
+      COPILOT_DESKTOP_BROWSER_HELPER: paths.helper,
+      COPILOT_DESKTOP_BROWSER_GUIDE: guide,
+      ...terminal,
+      ...(options.copilotInstructions !== false
+        ? { COPILOT_CUSTOM_INSTRUCTIONS_DIRS: [...new Set([...existing, paths.directory])].join(',') } : {}),
+    }
+  } catch (error) {
+    if (options.isolated) await rm(paths.directory, { recursive: true, force: true }).catch(error => reportError(String(error)))
+    throw error
   }
 }

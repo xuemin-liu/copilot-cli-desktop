@@ -180,7 +180,7 @@ test('the sh helper sends the same requests, names a new screenshot file, and up
     await assert.rejects(run('test', plan, '-OutputPath', join(root, 'rejected-large.json')), /exceeds 2 MiB/)
     assert.equal(tests(), before, 'an invalid baseline is refused before the test request')
     await rm(paths.endpoint)
-    await assert.rejects(run('console'), /Open or resume this session to use its browser helper/)
+    await assert.rejects(run('console'), /session browser endpoint is unreadable or closed/)
   } finally { server.closeAllConnections(); server.close(); await rm(root, { recursive: true, force: true }) }
 })
 
@@ -247,7 +247,7 @@ test('the PowerShell test helper reports missing pane guidance and keeps evidenc
     const reserved = async (base: string) => (await readdir(root)).filter(name => name.startsWith(base))
     // The pane check comes before the hand-off, so a missing pane names the pane.
     const report = join(root, 'missing.json')
-    assert.match(await failure(['test', plan, '-OutputPath', report], { ...env, COPILOT_DESKTOP_BROWSER_STATE: '' }), /^Browser diagnostics failed: Open or resume this session to use its browser helper\.\r?\n$/)
+    assert.match(await failure(['test', plan, '-OutputPath', report], { ...env, COPILOT_DESKTOP_BROWSER_STATE: '' }), /^Browser diagnostics failed: The browser helper connection is missing\./)
     assert.deepEqual(await reserved('missing'), [], 'a missing pane reserves nothing')
     await writeFile(paths.endpoint, JSON.stringify({ pid: process.pid, port: (server.address() as { port: number }).port, token: 'e'.repeat(64) }))
     // A payload that arrived but failed validation keeps its evidence, minus the base64 images.
@@ -355,7 +355,7 @@ test('the installed-app PowerShell helper reads only its assigned session withou
       assert.equal(result.stderr, '')
       assert.ok(!result.stdout.includes(token))
       await rm(paths.endpoint)
-      await assert.rejects(exec('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.helper, 'console'], { env, windowsHide: true, timeout: 60000 }), /Open or resume this session to use its browser helper/)
+      await assert.rejects(exec('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', paths.helper, 'console'], { env, windowsHide: true, timeout: 60000 }), /session browser endpoint is unreadable or closed/)
     }
   } finally {
     for (const server of servers) { server.closeAllConnections(); server.close() }

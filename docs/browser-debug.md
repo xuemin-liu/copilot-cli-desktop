@@ -68,7 +68,7 @@ without shrinking it; the same DevTools session and overrides remain alive when
 switching views. Native Network starts collecting when that page's DevTools opens;
 reload to capture requests that happened before inspection started.
 
-**Activity** shows the captured logs used by Copilot CLI, including all pages in
+**Activity** shows the captured logs available to the session, including all pages in
 the terminal. It has separate Console/Network logs, text and page filters,
 console-level and request-type filters, failed-request filtering, request sorting,
 repeat grouping, auto-scroll, individual/log copy, and JSON log export. Separate
@@ -134,13 +134,13 @@ and recognizable credentials and URL secrets are filtered both in the page and a
 app. The page itself is never given a handle to the element or the selection. Elements
 inside cross-origin frames are not supported.
 
-## Copilot CLI access
+## Session CLI access
 
-Local Copilot processes launched by Desktop receive browser diagnostic
-instructions and a session-specific helper automatically. Ask **"Find any
-exceptions in the browser console"** or **"Inspect failed network requests"** in
-the terminal. Copilot can run the read-only helper through its existing shell tool;
-no third-party MCP, Node installation, or desktop CLI installation is required.
+Desktop provides a private browser helper to eligible local Copilot CLI, Codex CLI,
+Claude Code and Antigravity CLI sessions. Ask **"Find any exceptions in the browser
+console"** or **"Inspect failed network requests"** from the owning session.
+The shell can find the helper in `COPILOT_DESKTOP_BROWSER_HELPER` and its guide in
+`COPILOT_DESKTOP_BROWSER_GUIDE`. Copilot also loads the guide as session instructions.
 Open a Browser tab and load the web app. Browser control automatically uses the current running session in that project.
 
 To read the same data directly from a shell inheriting that session's environment:
@@ -149,6 +149,8 @@ To read the same data directly from a shell inheriting that session's environmen
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" console
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BROWSER_HELPER" network
 ```
+
+From Windows Git Bash use `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$COPILOT_DESKTOP_BROWSER_HELPER" status`.
 
 On macOS and Linux the helper is a shell script that needs only `sh` and `curl`. Every helper
 command in this document works the same way: replace
@@ -196,16 +198,32 @@ from their terminal session. An external shell must explicitly set that variable
 to the desired session's endpoint; it does not select whichever browser is focused.
 
 Each session owns a private loopback API with a random bearer token saved in its
-private Desktop session directory. On Windows that folder stops inheriting profile
-access and grants the signed-in user, SYSTEM and Administrators only; the only
-documented caller of the helper and `control.json` is that session's own shell,
-running as the same user. It accepts no browser Origin requests and exposes
+private Desktop session directory. Each replacement process gets a new endpoint
+and bearer token. On Windows the folder grants access to the signed-in user,
+SYSTEM and Administrators. If Desktop cannot protect the folder on Windows, it
+withholds the browser helper, including for Copilot CLI. The browser bridge accepts no browser Origin requests and exposes
 no arbitrary JavaScript, CDP, storage, credential or file-write routes. Test plans
 bind navigation to the selected HTTP/HTTPS page’s origin for each run. No enable toggle is required.
 Constrained browser reading actions use the same authenticated transport. It is independent of the background CLI
 daemon; `copilot-desktop start` is not required. Desktop assigns the endpoint
 path to its session's `COPILOT_DESKTOP_BROWSER_STATE` environment variable;
 independent Desktop launches and their terminal tabs use different paths.
+
+The harness must allow reading the helper and its endpoint, inheriting the session
+environment, and reaching loopback. A Windows elevated Codex sandbox can keep its
+shell account from reading the Desktop-owned directory. When the harness allows
+it, use its usual user-approved host execution for the requested browser command.
+When approval or host access is unavailable, save the recording as JSON.
+Remote sessions, side chats, reviewer sessions, Desktop read-only Copilot and
+Codex launches, and Claude Code or Antigravity CLI launches in Desktop's Plan
+setting do not get the browser helper. Desktop evaluates its saved launch settings
+when the session starts. A native mode change inside another CLI does not update
+those settings.
+
+Desktop-wide input control continues to use its own opt-in, approval, and harness
+rules. Automatic sends, attachment launch arguments, native conversation history,
+side chats, and worktree creation continue to use their provider-specific
+integrations.
 
 The same button, now labelled **Hide browser**, hides the pane and keeps its page, DevTools state, and capture
 alive until the owning terminal session closes or the app quits. The **DevTools / Overrides** button toggles DevTools
@@ -247,7 +265,7 @@ sent: review the prompt, then press Enter.
 
 ## Recording a workflow
 
-**Record** in **More browser controls** (privacy switches under **Options** beside it) records what you do in this session's browser pages, so you can show Copilot a
+**Record** in **More browser controls** (privacy switches under **Options** beside it) records what you do in this session's browser pages, so you can show the assistant a
 workflow instead of describing it. A red **REC** bar shows the elapsed time and the number of actions, with **Pause**,
 **Resume** and **Stop**. Paused time and input are not recorded.
 
@@ -287,9 +305,8 @@ the element box (`rx`, `ry`), which locates a point on a canvas, and of the view
 After **Stop** the review shows the timeline, with a ⚠ on gaps (the browser's debugger disconnected) and actions that
 could not be recorded (file choosers, JavaScript dialogs). Rename it, then:
 
-- **Add to prompt** pastes a short timeline into the session's prompt box (not sent) and lets that session's Copilot CLI
-  read the full JSON with `recordings` and `recording <id>`. Only recordings added to that session's prompt are
-  readable, and only by that session.
+- **Add to prompt** pastes a short timeline into its connected owner's prompt box and names the helper and guide.
+  The owner can read shared JSON with `recordings` and `recording <id>`, including after the browser page closes.
 - **Save JSON…** saves the recording (format `copilot-desktop-browser-recording`, version 1).
 - **Close** keeps a recording you added to the prompt readable; **Discard** deletes it. Each session keeps its ten most
   recent recordings until it closes; unloading a session keeps them, and a running recording is kept for review.
@@ -297,7 +314,7 @@ could not be recorded (file choosers, JavaScript dialogs). Rename it, then:
 A recording started from a workspace Browser tab belongs to the session in front. When another session comes to the
 front, the workspace pages leave the recording; with none left it ends and waits in its session's review.
 
-While recording, Copilot cannot activate, scroll or test the recorded pages, and **Select element** is unavailable.
+While recording, the assistant cannot activate, scroll or test the recorded pages, and **Select element** is unavailable.
 Replay, screenshots of each step and script generation are not part of recording.
 
 When the user asks to reproduce recorded actions with a browser test, read the full JSON with `recording <id>`.
@@ -338,7 +355,7 @@ Cookies, logins, local storage, IndexedDB and cache depend on Settings → **Pro
   on disk until the next app start deletes them, and stay longer while a settings recovery is
   pending.
 - **Shared by all projects, like Chrome**: every project uses one profile, so signing in once
-  signs in everywhere, including for the Copilot agent in each session. **Clear shared browser
+  signs in everywhere, including for the assistant in each eligible session. **Clear shared browser
   data** signs every project out and removes its cookies, site storage and cache.
 
 Changing the setting applies to browsers opened afterwards; an open browser keeps its profile
@@ -382,12 +399,12 @@ whether a site requires HTTPS through HSTS, so **Proceed** is offered on those s
 
 ## Reading authenticated Jira tickets and other pages
 
-Ask the session's Copilot **"Read this Jira ticket, including its comments and linked
+Ask the session's assistant **"Read this Jira ticket, including its comments and linked
 issues"** after loading it in that project's Browser tab and signing in normally.
 The browser's existing permissions and login apply; the assistant never exports
 cookies or tokens, makes extra authenticated requests, or replays captured requests.
-No third-party MCP is required. Instructions are installed for newly started local
-Copilot processes; existing processes can run the updated helper explicitly.
+The app provides a helper and guide when an eligible local process starts. Restart
+an existing session to receive the updated helper.
 
 The installed-app helper and optional desktop CLI support:
 
@@ -1144,7 +1161,7 @@ local CLI session starts; start a new CLI session after updating Desktop to load
 the new guidance. You provide the test description; the assistant prepares the
 structured plan. A user does not need to write selectors or JSON manually.
 
-Tests are ready automatically on the current visible HTTP(S) page. The user's
+Tests are ready automatically on the owning session's current visible HTTP(S) page. The user's
 request defines the test's scope; there is no enable toggle or confirmation per
 step. Progress and **Stop test** appear in the existing footer during a run.
 Stopping cancels that run; it never restarts automatically. Selecting, creating,

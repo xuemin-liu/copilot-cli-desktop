@@ -113,7 +113,7 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
       {(review?.id === id ? review.lines : []).map((line, index) => <li key={index} className={line.includes(' · ⚠') ? 'browser-recording-warning' : undefined}>{line}</li>)}
     </ol>
     <div className="browser-recording-actions">
-      <button type="button" disabled={busy || !recording.canShare} title={recording.canShare ? 'Paste the timeline into this session\'s prompt box (not sent) and let its CLI read the full recording' : 'No session owns this recording; save it as JSON instead.'}
+      <button type="button" disabled={busy || !recording.canShare} title={recording.canShare ? 'Paste the timeline into this session\'s prompt box (not sent) and let its CLI read the full recording' : 'The recording owner needs an active browser helper. You can save the recording as JSON.'}
         onClick={addToPrompt}>Add to prompt</button>
       <button type="button" disabled={busy} onClick={() => act(async () => { if (await window.copilotDesktop.browserRecordSave(tabId, id, labels)) onNotice('Recording saved.') })}>Save JSON…</button>
       <button type="button" disabled={busy} title="Close the review; a recording added to the prompt stays readable by its session" onClick={() => act(() => window.copilotDesktop.browserRecordClose(tabId, id, false))}>Close</button>

@@ -1,5 +1,5 @@
 import { readPrFeedbackPage } from './pr-feedback-page.js'
-import { ProjectToolService, toolWindowActor } from './project-tools.js'
+import { ProjectToolService, toolWindowActor, type PreparedSessionBridge } from './project-tools.js'
 import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
 import { GIT_BUSY_MESSAGE, isTerminalKind, type ToolFile, type ToolsAction } from './tool-tabs.js'
 import { fitToolWindow, type ToolWindowBounds } from './tool-window-placement.js'
@@ -309,7 +309,8 @@ import { DesktopUpdateController, type DesktopUpdateState, type UpdateAdapter } 
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
-import { browserSessionPaths, prepareBrowserSessionEnvironment } from './browser-session.js'
+import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
+import { sessionBrowserAllowed, sessionTerminalAllowed, type SessionToolsPolicy } from './session-tools-policy.js'
 import { DesktopControl, DesktopControlError, type DesktopControlHost } from './desktop-control.js'
 import { prepareDesktopControlSessionEnvironment } from './desktop-control-session.js'
 import { SHARED_BROWSER_PROFILE_ID, browserProfilePaths, selectBrowserProfileId } from './browser-profile.js'
@@ -1190,6 +1191,40 @@ function protectedCredentialPath(): string {
 // filename.
 const launchId = randomUUID()
 function browserSessionRoot(): string { return join(app.getPath('userData'), 'browser-sessions', launchId) }
+
+interface SessionToolLaunch {
+  env: NodeJS.ProcessEnv
+  bridge: PreparedSessionBridge
+}
+
+async function prepareSessionTools(tabId: string, profileId: string, policy: SessionToolsPolicy,
+  environment: NodeJS.ProcessEnv = {}): Promise<SessionToolLaunch | null> {
+  if (!sessionBrowserAllowed(policy)) return null
+  const env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, environment, logBrowserError, {
+    isolated: true, terminal: sessionTerminalAllowed(policy), copilotInstructions: !policy.cli,
+  })
+  const endpoint = env.COPILOT_DESKTOP_BROWSER_STATE!
+  const directory = dirname(endpoint)
+  try {
+    const bridge = await projectTools().prepareBridge(tabId, profileId, endpoint, directory)
+    return { env, bridge }
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true }).catch(error => logBrowserError(String(error)))
+    throw error
+  }
+}
+
+function sessionToolSetupFailed(error: unknown): null {
+  logBrowserError(`Could not prepare this session's browser tools: ${String(error)}`)
+  return null
+}
+
+function sessionToolEnv(tools: SessionToolLaunch | null, desktop: NodeJS.ProcessEnv | null = null): NodeJS.ProcessEnv {
+  return { ...tools?.env, ...(desktop ? {
+    COPILOT_DESKTOP_CONTROL_STATE: desktop.COPILOT_DESKTOP_CONTROL_STATE,
+    COPILOT_DESKTOP_CONTROL_HELPER: desktop.COPILOT_DESKTOP_CONTROL_HELPER,
+  } : {}) }
+}
 
 /** A session gets desktop control's helper when Settings allows it and the session can run shell commands on this computer. */
 async function prepareDesktopControlEnvironment(tabId: string, preset: string | null, sideChat: boolean, environment: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv | null> {
@@ -3282,7 +3317,8 @@ async function startSessionTab(
   const sessionPermissionMode = connectSessionId || sideOptions.sideChat ? null : sessionPermissionModeOverride
   pendingSessionCreations++
   let plan: Awaited<ReturnType<typeof buildSessionSpawnPlan>>
-  let desktopEnvironment: NodeJS.ProcessEnv | null
+  let desktopEnvironment: NodeJS.ProcessEnv | null = null
+  let sessionTools: SessionToolLaunch | null = null
   try {
     // Counted as starting first, so nothing slips in while the folder is checked.
     if (!sideOptions.reviewer) await requireWorkspaceFolder(profile)
@@ -3299,27 +3335,38 @@ async function startSessionTab(
       plan.env = reviewerEnvironment(plan.env, reviewer.area.home, reviewer.area.github)
       plan.env = await prepareMeetingSessionEnvironment(reviewer.area.helper, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: false, remote: false, preset: sessionPermissionPreset })
       await verifyReviewerPolicy(reviewer.area, reviewer.policy)
-      desktopEnvironment = null
-    } else {
-      plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), id, plan.env, logBrowserError)
+    } else if (await protectBrowserSessionsRoot(browserSessionRoot()).then(() => true, sessionToolSetupFailed)) {
+      sessionTools = await prepareSessionTools(id, profile.id, {
+        ...(sideOptions.sideChat ? { sideChat: true } : {}), remote: Boolean(connectSessionId), sessionPermissionPreset,
+      }, plan.env).catch(sessionToolSetupFailed)
+      if (sessionTools) plan.env = sessionTools.env
       plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), id).directory, await meetingControl.register(id), plan.env, { version: plan.cliVersion, sideChat: Boolean(sideOptions.sideChat), remote: Boolean(connectSessionId), preset: sessionPermissionPreset }, bundledPrWorkflows())
-      desktopEnvironment = await prepareDesktopControlEnvironment(id, sessionPermissionPreset, Boolean(sideOptions.sideChat), plan.env)
+      if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(id, sessionPermissionPreset, Boolean(sideOptions.sideChat), plan.env)
       if (desktopEnvironment) plan.env = desktopEnvironment
     }
+  } catch (error) {
+    await sessionTools?.bridge.dispose()
+    throw error
   }
   finally { pendingSessionCreations-- }
   // Recheck after credential resolution: another creation or shutdown may
   // have completed during the await. Register the new tab synchronously.
   if (sideOptions.expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== sideOptions.expectedActiveProfileId) {
+    await sessionTools?.bridge.dispose()
     meetingControl.forget(id)
     await removeBrowserLaunch(app.getPath('userData'), launchId, id)
       .catch((error) => writeAppLog(`Could not remove the unused session helpers for ${id}: ${String(error)}`))
     return snapshot()
   }
-  if (shuttingDown()) throw new Error('The app is shutting down or updating')
-  if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
-  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
-  assertWorkspaceListed(profile)
+  try {
+    if (shuttingDown()) throw new Error('The app is shutting down or updating')
+    if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
+    if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
+    assertWorkspaceListed(profile)
+  } catch (error) {
+    await sessionTools?.bridge.dispose()
+    throw error
+  }
   const { args, deterministicSessionId, worktreeName } = finalizeSessionArgs(plan, resumeMode, resumeSessionId)
   if (sideOptions.sideChat) args.push('--mode=interactive')
   if (sideOptions.reviewer) args.push(...reviewerLaunchArguments(sideOptions.reviewer.area.home))
@@ -3329,6 +3376,7 @@ async function startSessionTab(
     args,
     cwd: plan.cwd,
     env: plan.env,
+    toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
     spawnPty: spawnNodePty,
     worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
     sessionId: deterministicSessionId,
@@ -3377,9 +3425,7 @@ async function startSessionTab(
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
-      if (!sideOptions.reviewer) {
-        await projectTools().startBridge(id, profile.id, browserSessionPaths(browserSessionRoot(), id).endpoint)
-      }
+      sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(id)
       await session.start()
       if (shuttingDown()) {
@@ -3389,7 +3435,7 @@ async function startSessionTab(
     })
     scheduleCopilotResolutionRefresh()
   } catch (error) {
-    await projectToolService?.stopBridge(id)
+    await sessionTools?.bridge.dispose()
     if (managedTabs.get(id)?.session === session) {
       await desktopControl?.forget(id)
       session.removeAllListeners()
@@ -3880,9 +3926,10 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     inlineCodex: boolean
     dimensions?: { cols: number; rows: number } | undefined
     extraEnv?: Record<string, string> | undefined
+    toolEnv?: NodeJS.ProcessEnv | undefined
     side?: { forkFrom?: string } | undefined
   }): PtySession {
-  const { inlineCodex, dimensions, extraEnv, side } = terminal
+  const { inlineCodex, dimensions, extraEnv, toolEnv, side } = terminal
   const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
@@ -3894,6 +3941,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     })],
     cwd,
     env,
+    ...(toolEnv ? { toolEnv } : {}),
     spawnPty: spawnNodePty,
     sessionId: knownId,
     discoverSessionIdFromOutput: false,
@@ -3935,6 +3983,7 @@ async function startOtherCliTab(
   let inlineCodex: boolean
   let quotaSpawn: PreparedStatusLineSpawn | null = null
   let quotaSkipReason: StatusLineBridgeSkipReason | null = null
+  let sessionTools: SessionToolLaunch | null = null
   const meetingTag = newMeetingTabTag()
   try {
     await requireWorkspaceFolder(profile)
@@ -3970,7 +4019,11 @@ async function startOtherCliTab(
         }
       }
     }
+    if (!side) sessionTools = await prepareSessionTools(id, profile.id, {
+      cli, ...(otherCliConfig ? { otherCliConfig } : {}),
+    }).catch(sessionToolSetupFailed)
   } catch (error) {
+    await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
@@ -3986,6 +4039,7 @@ async function startOtherCliTab(
     assertWorkspaceListed(profile)
     if (side) assertSideChatParent(side.parentTabId)
   } catch (error) {
+    await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
@@ -4002,7 +4056,7 @@ async function startOtherCliTab(
         inlineCodex, side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {},
       })
       : createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, {
-        inlineCodex, extraEnv: quotaSpawn?.envAdditions,
+        inlineCodex, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
       })
     tabsState = createTab(tabsState, {
       id,
@@ -4029,6 +4083,7 @@ async function startOtherCliTab(
       } : {}),
     }, desktopConfig.maxSessionTabs)
   } catch (error) {
+    await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
       quotaSpawn.retireToken()
       void quotaSpawn.cleanupFiles().catch(() => {})
@@ -4063,6 +4118,8 @@ async function startOtherCliTab(
   try {
     await queueTabTransition(id, async () => {
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
+      if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
+      sessionTools?.bridge.activate()
       await session.start()
       if (shuttingDown()) {
         await session.stop()
@@ -4070,7 +4127,7 @@ async function startOtherCliTab(
       }
     })
   } catch (error) {
-    await projectToolService?.stopBridge(id)
+    await sessionTools?.bridge.dispose()
     if (managedTabs.get(id)?.session === session) {
       session.removeAllListeners()
       retireAndCleanupQuotaSpawn(id, true)
@@ -9503,6 +9560,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
   // cancel before requesting its stop. A close/unload/native switch independently cancels and wins over restoration.
   const restoreInput=tabTransitionQueue.has(tabId)?undefined:suspendHeldInput(tabId)
   let stopRequested=false
+  let sessionTools: SessionToolLaunch | null = null
   const restartPromise = queueTabTransition(tabId, async () => {
     if (shuttingDown()) throw new Error('An update is installing; sessions cannot be restarted right now')
     // Re-read tab/profile fresh: this callback may run well after the
@@ -9563,9 +9621,11 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       setOtherCliBlocked(tabId, null)
       if (!sideCli) configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTabTag(tabId), resolution, cwd)]
       const inlineCodex = await supportsCodexInline(resolution)
+      sessionTools = await prepareSessionTools(tabId, workspaceProfileId, tab)
       stopRequested = true
       meetingHub.closeChatsForOwner(tabId)
       cancelHeldInput(tabId)
+      await projectToolService?.stopBridge(tabId)
       if (managed) await managed.session.stop()
       retireAndCleanupQuotaSpawn(tabId, true)
       noteTurn((turns) => turns.tabClosed(tabId))
@@ -9647,7 +9707,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       let replacement: PtySession
       try {
         replacement = createOtherCliSession(cli, resolution, cwd, sessionId, stored, configArgs, {
-          inlineCodex, dimensions, extraEnv: quotaSpawn?.envAdditions,
+          inlineCodex, dimensions, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
           side: sideCli ? (forkFrom !== undefined ? { forkFrom } : {}) : undefined,
         })
       } catch (error) {
@@ -9695,6 +9755,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       wireSessionEvents(tabId, replacement)
       reportOtherCliFolder(tabId, replacement, cwd)
       try {
+        sessionTools?.bridge.activate()
         await replacement.start()
       } catch (error) {
         replacement.removeAllListeners()
@@ -9772,15 +9833,18 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     const decidedFor = movePending && bestKnownStored ? bestKnownSessionId : null
     let moveDecision = decidedFor ? await decideMove(decidedFor) : null
     if (moveDecision === 'move') plan.changeDirectory = plan.cwd
-    plan.env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, plan.env, logBrowserError)
+    await protectBrowserSessionsRoot(browserSessionRoot())
+    sessionTools = await prepareSessionTools(tabId, workspaceProfileId, { ...tab, sessionPermissionPreset }, plan.env)
+    if (sessionTools) plan.env = sessionTools.env
     plan.env = await prepareMeetingSessionEnvironment(browserSessionPaths(browserSessionRoot(), tabId).directory, await meetingControl.register(tabId), plan.env, { version: plan.cliVersion, sideChat: Boolean(tab.sideChat), remote: tab.remote, preset: tab.sessionPermissionPreset }, bundledPrWorkflows())
-    const desktopEnvironment = await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env)
+    const desktopEnvironment = sessionTools ? await prepareDesktopControlEnvironment(tabId, sessionPermissionPreset, Boolean(tab.sideChat), plan.env) : null
     if (desktopEnvironment) plan.env = desktopEnvironment
     await desktopControl?.unregister(tabId, 'Turned off: the session restarted.')
 
     stopRequested=true
     meetingHub.closeChatsForOwner(tabId)
     cancelHeldInput(tabId)
+    await projectToolService?.stopBridge(tabId)
     if (managed) await managed.session.stop()
     // Read the freshest known session id directly off the old session
     // object, before removing its listeners: PtySession.stop() can return as
@@ -9855,6 +9919,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
         args: finalized.args,
         cwd: plan.cwd,
         env: plan.env,
+        toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
         spawnPty: spawnNodePty,
         worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
         sessionId: deterministicSessionId,
@@ -9903,7 +9968,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     wireSessionEvents(tabId, session)
 
     try {
-      await projectTools().startBridge(tabId, tab.workspaceProfileId, browserSessionPaths(browserSessionRoot(), tabId).endpoint)
+      sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(tabId)
       await session.start()
       // A fresh session starts in the chosen folder; a moved one stays pending until Copilot records that folder.
@@ -9942,7 +10007,11 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
     }
     persistProfileTabs()
     return snapshot()
-  }).catch(async error=>{if(!stopRequested)restoreInput?.();else await projectToolService?.stopBridge(tabId);throw error})
+  }).catch(async error => {
+    await sessionTools?.bridge.dispose()
+    if (!stopRequested) restoreInput?.()
+    throw error
+  })
   pendingRestarts.set(tabId, restartPromise)
   void restartPromise.catch(() => {}).finally(() => {
     if (pendingRestarts.get(tabId) === restartPromise) pendingRestarts.delete(tabId)
