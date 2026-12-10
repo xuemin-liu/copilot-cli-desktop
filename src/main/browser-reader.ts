@@ -778,7 +778,7 @@ export class BrowserReader {
       catch (error) {
         // After the boundary, a read that timed out or found the page replaced is an inspection result: the input was delivered.
         // A stop, a dialog the step did not expect, and the step's own checks (a drop not accepted, readiness) stay failures.
-        const status = this.testDelivered && !this.testUnexpectedDialog && !signal.aborted && !cleanupFailed ? inspectionStatus(error, this.stepNavigated) : null
+        const status = this.testDelivered && !this.testUnexpectedDialog && !signal.aborted && !cleanupFailed ? inspectionStatus(error, this.stepNavigated && !['navigate', 'reload'].includes(step.action)) : null
         if (!status) throw error
         const reason = error instanceof Error ? error.message : 'Inspection failed.'
         result = { passed: true, detail: `${ACTION_NOUNS[step.action] ?? 'Input'} delivered. ${status === 'timed-out' ? 'Inspection timed out.' : status === 'page-navigated' ? 'The page then navigated within its origin, so it was not inspected.' : 'Inspection found the target replaced or unavailable.'}`,
