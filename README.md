@@ -362,7 +362,7 @@ A meeting lets several sessions review one session's plan or local changes witho
 - **The strip above the terminal** is one fixed-height row of chips, one per meeting or reviewer run of that session, so
   it never resizes the terminal as meetings come and go. A chip shows the meeting and its round, and why it needs you
   (paused, a reviewer failed, an action failed); a narrow window folds the rest into **+N**, and **N ended** keeps
-  finished meetings and runs until you remove them. Click a chip for its details: the round, whom it waits for, each
+  finished meetings and runs for 30 minutes, or until you remove them. Click a chip for its details: the round, whom it waits for, each
   reviewer's role, and what the meeting has cost so far (the AI credits, and premium requests if any, its sessions used
   since they joined, read from each session's own usage records), with **Transcript** and **Stop**.
   A meeting pauses at its round limit (Settings, default 6) and asks whether to allow 3 more rounds. A round stops waiting
