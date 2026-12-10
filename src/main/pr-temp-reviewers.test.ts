@@ -1124,3 +1124,133 @@ test('ended-group eviction stays scoped to the same hostTabId and URL-only PRs d
   assert.equal(registry.group(urlOnly.group.id), null)
   assert.equal(registry.activeForPull('host/org/repo', null, 'https://host/org/repo/pull/99/commits')?.id, restarted.group.id)
 })
+
+test('ended runs keep the moment they first ended, and a closed host keeps its finished runs, bounded per workspace', () => {
+  let now = 1_000
+  const registry = new TempReviewerRegistry(() => now)
+  const baseInit = {
+    profileId: 'prof-1',
+    projectPath: '/tmp/repo',
+    repository: 'host/org/repo',
+    head: HEAD,
+    base: BASE,
+    reviewers: resolvedReviewers(['claude']),
+    allowAll: true,
+    origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+
+  // endGroup stamps endedAt once; ending again keeps it, so the strip's expiry does not restart.
+  const ended = start('tab-a', 1)
+  assert.equal(ended.group.endedAt, null)
+  registry.endGroup(ended.group.id, 'approved')
+  assert.equal(ended.group.endedAt, 1_000)
+  now = 5_000
+  registry.endGroup(ended.group.id, 'merged')
+  assert.equal(ended.group.endedAt, 1_000)
+  assert.equal(registry.view(ended.group).endedAt, 1_000)
+
+  // Dismissing the last seat ends the run too, and stamps it.
+  const dismissed = start('tab-b', 2)
+  registry.dismissSeat(dismissed.group.id, [...dismissed.group.requiredSeats.keys()][0]!)
+  assert.equal(dismissed.group.stage, 'ended')
+  assert.equal(dismissed.group.endedAt, 5_000)
+
+  // The host tab closes after its run finished: the record stays whole for its host key, marked as orphaned.
+  now = 6_000
+  registry.hostTabClosed('tab-a')
+  assert.equal(ended.group.hostTabClosedAt, 6_000)
+  assert.equal(ended.group.hostTabId, 'tab-a', 'the host tab id is kept for lookups')
+  assert.equal(registry.authorizeHostKey(ended.hostKey)?.id, ended.group.id, 'a late host-key wait still reads the final result')
+  assert.equal(registry.latestForHost('tab-a')?.id, ended.group.id)
+  assert.equal(registry.view(ended.group).hostTabClosedAt, 6_000)
+
+  // A run still active when its host closes is not stamped: the caller ends and forgets it as before.
+  const active = start('tab-c', 3)
+  registry.hostTabClosed('tab-c')
+  assert.equal(active.group.hostTabClosedAt, null)
+  assert.equal(registry.view(active.group).hostTabClosedAt, undefined)
+
+  // Orphaned and untagged finished runs share the per-workspace cap; the oldest goes first.
+  const orphans = [ended]
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-x${index}`, 10 + index)
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-x${index}`)
+    orphans.push(run)
+  }
+  assert.equal(registry.group(ended.group.id), null, 'the oldest orphan is dropped once nine are kept')
+  assert.equal(registry.authorizeHostKey(orphans[1]!.hostKey)?.id, orphans[1]!.group.id)
+  assert.equal(registry.list().filter((group) => group.hostTabClosedAt !== null).length, 8)
+  // An unrelated workspace's orphans do not count against this one.
+  const otherWorkspace = registry.createGroup({ ...baseInit, profileId: 'prof-2', hostTabId: 'tab-o', hostSessionId: 's-o', prLabel: 'PR #90', prNumber: 90, prUrl: 'https://host/org/repo/pull/90' })
+  registry.endGroup(otherWorkspace.group.id, 'approved')
+  registry.hostTabClosed('tab-o')
+  assert.equal(registry.list().filter((group) => group.profileId === 'prof-1' && group.hostTabClosedAt !== null).length, 8)
+  assert.ok(registry.group(otherWorkspace.group.id))
+  // A new untagged run makes room for itself among the retained ones.
+  start(null, 200)
+  assert.equal(registry.list().filter((group) => group.profileId === 'prof-1' && group.stage === 'ended' && group.hostTabClosedAt !== null).length, 7)})
+
+test('a retained run that ends after the workspace filled its places takes one, and keeps its own record', () => {
+  let now = 1_000
+  const registry = new TempReviewerRegistry(() => now)
+  const baseInit = {
+    profileId: 'prof-1', projectPath: '/tmp/repo', repository: 'host/org/repo', head: HEAD, base: BASE,
+    reviewers: resolvedReviewers(['claude']), allowAll: true, origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+  const retained = (): number => registry.list().filter((group) => group.profileId === 'prof-1' && group.stage === 'ended' && (group.hostTabId === null || group.hostTabClosedAt !== null)).length
+  // An untagged run reserves a place when it starts, then eight tab-hosted runs end and their hosts close meanwhile.
+  const untagged = start(null, 300)
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-y${index}`, 310 + index)
+    now += 10
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-y${index}`)
+  }
+  assert.equal(retained(), 8)
+  // The untagged run ends last: the place it takes is the longest-ended run's, not its own.
+  now += 10
+  registry.endGroup(untagged.group.id, 'approved')
+  assert.equal(retained(), 8, 'the cap holds when a retained run ends')
+  assert.ok(registry.group(untagged.group.id), 'the run that just ended keeps its record for the reads that follow')
+  // Dismissing the last seat ends a run the same way.
+  const dismissed = start(null, 400)
+  const seatId = [...dismissed.group.requiredSeats.keys()][0]!
+  now += 10
+  registry.dismissSeat(dismissed.group.id, seatId)
+  assert.equal(retained(), 8, 'and when its last seat is dismissed')
+  assert.ok(registry.group(dismissed.group.id))
+  // A clock that goes back does not change who goes first: the order the runs ended does.
+  const earlier = start(null, 600)
+  const earlierSeat = [...earlier.group.requiredSeats.keys()][0]!
+  now -= 1_000
+  registry.dismissSeat(earlier.group.id, earlierSeat)
+  assert.equal(retained(), 8)
+  assert.ok(registry.group(earlier.group.id), 'a run ending after the clock went back keeps its record')
+})
+
+test('runs that end at the same moment go in the order they ended, not the order they started', () => {
+  const registry = new TempReviewerRegistry(() => 7_000)
+  const baseInit = {
+    profileId: 'prof-1', projectPath: '/tmp/repo', repository: 'host/org/repo', head: HEAD, base: BASE,
+    reviewers: resolvedReviewers(['claude']), allowAll: true, origin: 'https://host/org/repo.git',
+  }
+  const start = (hostTabId: string | null, prNumber: number) => registry.createGroup({
+    ...baseInit, hostTabId, hostSessionId: hostTabId ? `s-${hostTabId}` : null, prLabel: `PR #${prNumber}`, prNumber, prUrl: `https://host/org/repo/pull/${prNumber}`,
+  })
+  const untagged = start(null, 700)
+  for (let index = 0; index < 8; index++) {
+    const run = start(`tab-z${index}`, 710 + index)
+    registry.endGroup(run.group.id, 'approved')
+    registry.hostTabClosed(`tab-z${index}`)
+  }
+  registry.endGroup(untagged.group.id, 'approved')
+  assert.ok(registry.group(untagged.group.id), 'the run started first but ended last keeps its record')
+  assert.equal(registry.authorizeHostKey(untagged.hostKey)?.id, untagged.group.id, 'its host key still reads its outcome')
+})

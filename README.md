@@ -346,8 +346,8 @@ A meeting lets several sessions review one session's plan or local changes witho
    Enter. You can also ask **"start a meeting to review your plan"**. The host starts the meeting and gives you an ID
    to share, such as **K7QF**.
 2. In each session that should review it (any project, any model, read-only sessions too), type **"join meeting K7QF"**,
-   or give it a role: **"join meeting K7QF as security reviewer"**. **Add session…** on the meeting bar does the same, with
-   an optional role in the box beside it. A reviewer with a role is asked to look at the material from that angle first.
+   or give it a role: **"join meeting K7QF as security reviewer"**. **Add session…** in the meeting's details (click its chip
+   in the strip above the terminal) does the same, with an optional role in the box beside it. A reviewer with a role is asked to look at the material from that angle first.
    Every reviewer is asked to back each finding with a check it ran or the source that shows it, to mark the rest as
    untested, to do the same for each point when reviewers answer each other, and to name what supports each open item
    when it objects to closing.
@@ -359,9 +359,13 @@ A meeting lets several sessions review one session's plan or local changes witho
 
 - The desktop types a meeting message only when that session is idle and its prompt box is empty, the same moment it uses
   for `/rename`. Type into any session at any time; the meeting waits for it.
-- The meeting bar above a session in a meeting shows the round, whom it waits for, each reviewer's role, and what the
-  meeting has cost so far: the AI credits (and premium requests, if any) its sessions used since they joined, read from
-  each session's own usage records, with **Transcript** and **Stop**.
+- **The strip above the terminal** is one fixed-height row of chips, one per meeting or reviewer run of that session.
+  The terminal resizes only when the strip first appears or you clear its last entry; updates and expiry leave its size
+  alone. A chip shows the meeting and its round, and why it needs you
+  (paused, a reviewer failed, an action failed); a narrow window folds the rest into **+N**, and **N ended** keeps
+  finished meetings and runs for up to 30 minutes. Click a chip for its details: the round, whom it waits for, each
+  reviewer's role, and what the meeting has cost so far (the AI credits, and premium requests if any, its sessions used
+  since they joined, read from each session's own usage records), with **Transcript** and **Stop**.
   A meeting pauses at its round limit (Settings, default 6) and asks whether to allow 3 more rounds. A round stops waiting
   for a reviewer after the round timeout (Settings, default 10 minutes).
 - **Reviewers answering each other** (Settings, off by default): with two or more reviews in a round, each reviewer reads the
@@ -418,8 +422,8 @@ Each row follows that workspace's model and reasoning settings unless you choose
 - **Round 1 waits** until each hidden reviewer has joined or failed to, so a fast reviewer does not answer alone. Each
   reviewer has four minutes from its own start to join; your answer to the question and the preparation of the
   checkouts come before that.
-- **The bar above the terminal** shows each seat: joining, in the meeting, failed or left, with **Peek** to look at its
-  terminal, **Retry** to start it again (it joins from the next round), **Dismiss**, and **Stop** for all of them. A
+- **The meeting's details** (its chip in the strip above the terminal) show each seat: joining, in the meeting, failed or
+  left, with **Peek** to look at its terminal, **Retry** to start it again (it joins from the next round), **Dismiss**, and **Stop** for all of them. A
   seat that fails says why.
 - **What a reviewer works in.** A detached checkout of the project's last commit, in a folder of its own. Your
   uncommitted changes are not in it; attach them to a round and reviewers read them as a patch. In a folder without a
@@ -437,7 +441,7 @@ Each row follows that workspace's model and reasoning settings unless you choose
   hidden reviewers.
 - A workspace runs one set of hidden reviewers at a time, for a meeting or for a pull request.
 - Claude Code shows its work in a hidden tab only in a project it already trusts, and Antigravity CLI's print mode is
-  silent until it finishes: a blank Peek for those two is not a stuck reviewer. Check its seat in the bar.
+  silent until it finishes: a blank Peek for those two is not a stuck reviewer. Check its seat in the meeting's details.
 
 ### Outside agents: start or join by meeting id
 
@@ -447,9 +451,9 @@ needed. An agent chat that was already open when the desktop updated keeps the o
 asks for an invitation: start a new chat, or reconnect its `copilot-meeting` server, first.
 
 - **Start:** tell the agent "start a meeting to review your changes". It calls `meeting_start` with a topic, its post and
-  its project folder, and answers the meeting id, say **K7QF**. The meeting bar appears above your tabs.
-- **Join:** tell another agent "join meeting K7QF". It calls `meeting_join` with that id and is in at once, listed on the
-  meeting bar as a guest with **Remove**. A Copilot tab joins the same way, as always, whoever hosts.
+  its project folder, and answers the meeting id, say **K7QF**. Its chip appears in the strip above your terminal.
+- **Join:** tell another agent "join meeting K7QF". It calls `meeting_join` with that id and is in at once, listed in the
+  meeting's details as a guest with **Remove**. A Copilot tab joins the same way, as always, whoever hosts.
 
 Any agent can host, a Copilot tab or an outside one, and any can review. An agent is named after its client ("Claude
 Code", "Codex"); a second one of the same kind is "Claude Code 2". Joining or starting answers a seat key: after a desktop
@@ -459,7 +463,7 @@ name is not enough, since two agents of one client share it.
 Asking your agent is the consent: the desktop does not ask again. Anything on this computer that can reach `127.0.0.1`
 could join an open meeting the same way, including programs of other Windows accounts on a shared computer: it would get
 the plan and the patch, and its replies would reach the host. Wrong meeting ids are limited to a few a minute, so ids
-cannot be guessed, and the meeting bar always shows who is in, with **Remove**. On a computer others use too, prefer
+cannot be guessed, and the meeting's details always show who is in, with **Remove**. On a computer others use too, prefer
 invitations.
 
 ### Outside agents as reviewers, with an invitation
@@ -467,7 +471,7 @@ invitations.
 An agent without the meeting tools reviews through the guest helper, with an invitation; an agent with them can use one
 too. It needs MCP or a shell tool.
 
-1. On the meeting bar, press **Invite outside agent…**, give the agent a name and, optionally, a role, and press **Copy
+1. Open the meeting's chip in the strip above the terminal and, in its details, press **Invite outside agent…**, give the agent a name and, optionally, a role, and press **Copy
    invitation**. If the agent already has the meeting tools (see below), **Copy short invitation** gives a few lines with
    only those steps, without the helper.
 2. Paste the invitation into that agent. It reviews in a loop, with the meeting tools if it has them, otherwise with the
@@ -490,7 +494,7 @@ Claude Code, Codex CLI, Gemini CLI, a standalone Copilot CLI and other harnesses
 taken, invitations leave the tools out and the helper still works. On Windows, prefer the tools with Claude Code: its
 PowerShell tool refuses to start `powershell.exe -File`, which the helper needs, while its Bash tool runs it.
 
-- An invitation is made only from the meeting bar. Its token works for that one agent in that one meeting
+- An invitation is made only from the meeting's details. Its token works for that one agent in that one meeting
   and stops working when the agent leaves, is removed or the meeting closes. An invitation nobody uses expires after 15
   minutes. Tokens are saved only as hashes, outside the meeting folder.
 - The agent's own model provider sees the plan, the patch and the other reviews. Patches are filtered as for any reviewer.
@@ -500,7 +504,7 @@ PowerShell tool refuses to start `powershell.exe -File`, which the helper needs,
   never into its own project; with the tools, the reply is the tool's argument. The helper and `endpoint.json` (the desktop's
   port, no token) live in that folder too, so a guest keeps working after an app restart. With the tools, an agent joins
   again with the same invitation after a restart.
-- An outside agent's usage is billed by its own provider; the meeting bar's cost counts Copilot sessions only. A guest that
+- An outside agent's usage is billed by its own provider; the cost in the meeting's details counts Copilot sessions only. A guest that
   keeps one turn polling costs one small model call each time a wait ends with nothing (50 seconds with the tools, 100 with
   the helper), more as its conversation grows.
 - An outside agent that lets two rounds in a row pass without a reply (it stopped polling) is taken out of the meeting, so
@@ -516,8 +520,8 @@ just starts one, as [above](#outside-agents-start-or-join-by-meeting-id). Withou
 1. Choose **File → Host a Meeting from an Outside Agent…**. To let the agent attach its uncommitted changes, pick its
    project folder; the host invitation goes to the clipboard. Tick **Short invitation** if the agent has the meeting tools.
 2. Paste it into the agent with what you want reviewed, for example "review your plan with Copilot, then implement it".
-3. The agent starts the meeting (`meeting_start`, or the helper's `start`). Its meeting bar appears above your tabs: add
-   Copilot sessions with **Add session…**, or invite other agents.
+3. The agent starts the meeting (`meeting_start`, or the helper's `start`). Its chip appears in the strip above your terminal: in
+   its details, add Copilot sessions with **Add session…**, or invite other agents.
 4. The agent waits for each round's replies with `meeting_next` and answers with `meeting_round`, or proposes to close
    with `meeting_propose_close`. When everyone agrees, it gets the agreed message and carries on.
 
@@ -529,7 +533,7 @@ just starts one, as [above](#outside-agents-start-or-join-by-meeting-id). Withou
   meeting. Without a folder, the agent describes its changes in its post. A repository around your home folder or a
   drive root (a dotfiles repository, say) is never used for a folder inside it: pick the project's own repository.
 - If the host asks for the same replies again without answering them, it is reminded once; the next time the meeting
-  pauses, as for a Copilot host that lets a turn pass. **Stop** on the meeting bar ends it at any time.
+  pauses, as for a Copilot host that lets a turn pass. **Stop** in the meeting's details ends it at any time.
 
 ## Permission presets
 

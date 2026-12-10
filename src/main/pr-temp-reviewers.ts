@@ -723,6 +723,12 @@ export interface TempReviewerGroup {
   stage: 'starting' | 'active' | 'ended'
   outcome: 'approved' | 'merged' | 'closed' | 'stopped' | null
   notice: string | null
+  /** When the run first ended; kept if it is ended again, so the strip's display expiry does not restart. */
+  endedAt: number | null
+  /** The order in which runs first ended, for the retention cap: unlike endedAt it never ties or goes back. */
+  endedOrder: number
+  /** When the host tab closed after the run had ended: the record stays for the host key, shown only in history. */
+  hostTabClosedAt: number | null
   /** Repo-local CLI/MCP configuration (path to Git object id) shown in a question the person approved for this run. */
   disclosedAgentConfigs: Map<string, string>
   /** Last attention/settled state key returned to a host status/wait call so repeated waits block instead of busy-looping. */
@@ -766,9 +772,19 @@ export function normalizePullUrlKey(url: string): string {
     .replace(/(\/(?:pull|pulls|merge_requests|pull-requests)\/\d+)\/(?:files|commits|checks|diffs|diff|changes|overview|pipelines)(\/.*)?$/, '$1')
 }
 
+/**
+ * Ended groups kept per workspace once no open tab can start a new run that replaces them: untagged runs, and runs whose
+ * host tab closed. A host key can outlive its tab (an untagged MCP caller matched to a Desktop tab), so those keep their
+ * final result for a late wait or finish until newer ones push them out.
+ */
+export const MAX_RETAINED_ENDED_GROUPS = 8
+
 export class TempReviewerRegistry {
   private readonly groups = new Map<string, TempReviewerGroup>()
+  private endedCount = 0
   private readonly waiters = new Set<Waiter>()
+
+  constructor(private readonly clock: () => number = Date.now) {}
 
   list(): TempReviewerGroup[] {
     return [...this.groups.values()]
@@ -879,24 +895,18 @@ export class TempReviewerRegistry {
           this.groups.delete(oldId)
         }
       }
+      this.enforceRetainedCap(init.profileId, MAX_RETAINED_ENDED_GROUPS)
     } else {
-      const endedUntaggedForProfile: string[] = []
       for (const [oldId, oldGroup] of this.groups) {
         if (oldGroup.stage !== 'ended' || oldGroup.hostTabId !== null) continue
         const samePull = (
           (init.prNumber !== null && oldGroup.prNumber !== null && oldGroup.repository.toLowerCase() === repo && oldGroup.prNumber === init.prNumber)
           || (urlKey !== null && oldGroup.prUrl !== null && normalizePullUrlKey(oldGroup.prUrl) === urlKey)
         )
-        if (samePull) {
-          this.groups.delete(oldId)
-        } else if (oldGroup.profileId === init.profileId) {
-          endedUntaggedForProfile.push(oldId)
-        }
+        if (samePull) this.groups.delete(oldId)
       }
-      const maxRetainedEndedUntagged = 8
-      while (endedUntaggedForProfile.length >= maxRetainedEndedUntagged) {
-        this.groups.delete(endedUntaggedForProfile.shift()!)
-      }
+      // One place is kept free for the untagged run being made, which is retained the same way once it ends.
+      this.enforceRetainedCap(init.profileId, MAX_RETAINED_ENDED_GROUPS - 1)
     }
 
     const id = randomUUID()
@@ -952,6 +962,9 @@ export class TempReviewerRegistry {
       stage: 'starting',
       outcome: null,
       notice: null,
+      endedAt: null,
+      endedOrder: 0,
+      hostTabClosedAt: null,
       disclosedAgentConfigs: new Map(),
       lastObservedHostSettledKey: null,
       requiredSeats,
@@ -1076,9 +1089,11 @@ export class TempReviewerRegistry {
     let groupEnded = false
     if (group.requiredSeats.size === 0) {
       group.stage = 'ended'
+      this.markEnded(group)
       group.outcome = 'stopped'
       group.notice = 'All reviewer seats were dismissed; temporary review ended.'
       groupEnded = true
+      this.retainEnded(group)
     }
     this.wakeAll()
     return { removed: seat, groupEnded }
@@ -1092,10 +1107,47 @@ export class TempReviewerRegistry {
       if (seat.lifecycle === 'starting' || seat.lifecycle === 'running') seat.lifecycle = 'stopped'
     }
     group.stage = 'ended'
+    this.markEnded(group)
     group.outcome = outcome
     if (notice !== null) group.notice = notice
+    this.retainEnded(group)
     this.wakeAll()
     return seats
+  }
+
+  /** The first end of a run stamps when (for the strip's expiry) and in which order (for the retention cap). */
+  private markEnded(group: TempReviewerGroup): void {
+    if (group.endedAt !== null) return
+    group.endedAt = this.clock()
+    group.endedOrder = ++this.endedCount
+  }
+
+  /** A run kept for no tab (untagged, or its host tab closed) takes one of the workspace's places when it ends. */
+  private retainEnded(group: TempReviewerGroup): void {
+    if (group.hostTabId === null || group.hostTabClosedAt !== null) this.enforceRetainedCap(group.profileId, MAX_RETAINED_ENDED_GROUPS)
+  }
+
+  /**
+   * The host tab closed. Its active run is ended and forgotten by the caller as before; runs that had already ended are
+   * kept whole, since the caller's host key may outlive the tab, and are bounded with the untagged ones.
+   */
+  hostTabClosed(hostTabId: string): void {
+    const profiles = new Set<string>()
+    for (const group of this.groups.values()) {
+      if (group.hostTabId !== hostTabId || group.stage !== 'ended' || group.hostTabClosedAt !== null) continue
+      group.hostTabClosedAt = this.clock()
+      profiles.add(group.profileId)
+    }
+    for (const profileId of profiles) this.enforceRetainedCap(profileId, MAX_RETAINED_ENDED_GROUPS)
+  }
+
+  /** Oldest first, drop ended groups no open tab can replace until at most `max` remain for the workspace. */
+  private enforceRetainedCap(profileId: string, max: number): void {
+    // The first ended go first: a run that has just ended keeps its record for the reads that follow its end.
+    const retained = [...this.groups.values()].filter((group) => (
+      group.profileId === profileId && group.stage === 'ended' && (group.hostTabId === null || group.hostTabClosedAt !== null)
+    )).sort((a, b) => a.endedOrder - b.endedOrder)
+    while (retained.length > Math.max(0, max)) this.groups.delete(retained.shift()!.id)
   }
 
   allSeatsSettledForRound(group: TempReviewerGroup): boolean {
@@ -1138,7 +1190,7 @@ export class TempReviewerRegistry {
     if (group.skippedSeatsForHead.size > 0) {
       const skippedNames = [...group.skippedSeatsForHead].map((id) => group.requiredSeats.get(id)?.label ?? id).join(', ')
       throw new Error(
-        `Cannot finish as approved because ${skippedNames} had a round force-skipped earlier. Retry or dismiss ${skippedNames} in ReviewerBar first.`,
+        `Cannot finish as approved because ${skippedNames} had a round force-skipped earlier. Retry or dismiss ${skippedNames} in the reviewer details (the strip above the terminal) first.`,
       )
     }
     const unapprovedSeats = [...group.requiredSeats.values()].filter(
@@ -1196,6 +1248,8 @@ export class TempReviewerRegistry {
       outcome: group.outcome,
       seats,
       notice: group.notice,
+      endedAt: group.endedAt,
+      ...(group.hostTabClosedAt !== null ? { hostTabClosedAt: group.hostTabClosedAt } : {}),
     }
   }
 

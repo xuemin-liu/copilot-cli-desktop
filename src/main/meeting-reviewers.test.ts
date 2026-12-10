@@ -279,3 +279,31 @@ test('a message that was typed and never recorded stalls a seat like one that ca
   assert.match(meetingSeatStallReason({ waiting: false, lost: true, blockReason: null })!, /typed into it, and its session never recorded it/)
   assert.equal(meetingSeatStallReason({ waiting: true, lost: true, blockReason: 'It is waiting for an approval.' }), 'It is waiting for an approval.')
 })
+
+test('a run stamps when it ended, and only ended runs of a forgotten meeting are dropped', () => {
+  let now = 100
+  const registry = new MeetingReviewerRegistry(() => now)
+  const ended = run(registry, 'AAAA')
+  assert.equal(registry.view(ended).endedAt, null)
+  registry.end(ended.id, 'closed')
+  assert.equal(ended.endedAt, 100)
+  now = 200
+  registry.end(ended.id, 'stopped')
+  assert.equal(ended.endedAt, 100, 'ending again keeps the first moment')
+  assert.equal(registry.view(ended).endedAt, 100)
+
+  const dismissed = run(registry, 'BBBB')
+  for (const seatId of [...dismissed.seats.keys()]) registry.dismiss(dismissed.id, seatId)
+  assert.equal(dismissed.stage, 'ended')
+  assert.equal(dismissed.endedAt, 200, 'dismissing the last seat ends the run and stamps it')
+
+  const live = run(registry, 'CCCC')
+  // None of the three meetings is held by the hub any more: only the ended runs go; the live one keeps its tabs.
+  const forgotten = registry.forgetEndedWithoutMeeting(() => false)
+  assert.deepEqual(forgotten.sort(), [ended.id, dismissed.id].sort())
+  assert.equal(registry.group(live.id), live)
+  // A run whose meeting the hub still holds is kept.
+  registry.end(live.id, 'closed')
+  assert.deepEqual(registry.forgetEndedWithoutMeeting((meetingId) => meetingId === 'CCCC'), [])
+  assert.equal(registry.group(live.id), live)
+})

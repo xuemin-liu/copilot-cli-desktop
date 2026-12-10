@@ -16,6 +16,14 @@ import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+// A reviewer seat's buttons are in the details its strip chip opens. Polled: a first call opens the first chip.
+const clickStripButton = (text) => `(() => {
+  const button = [...document.querySelectorAll('.meeting-strip-details button')].find(candidate => candidate.textContent === ${JSON.stringify(text)})
+  if (button) { button.click(); return true }
+  if (!document.querySelector('.meeting-strip-details')) document.querySelector('.meeting-strip-chips .meeting-strip-chip')?.click()
+  return false
+})()`
+
 const chatOnly = process.argv.includes('--session-chat')
 const artifacts = resolve(chatOnly ? 'test-results/session-chat-e2e' : 'test-results/review-meeting-e2e')
 const delay = (ms) => new Promise((accept) => setTimeout(accept, ms))
@@ -494,12 +502,13 @@ class AgyStub {
       assert.equal(await toolsHidden(), true, 'closing a background tool keeps the dock hidden')
       await showTools()
       await until('the remaining Chat tab to take over the dock', () => ui(`Boolean(document.querySelector(${JSON.stringify(visibleChat)})?.getClientRects().length)`))
-      await ui(`[...document.querySelectorAll('.reviewer-bars button')].find(button => button.textContent === 'Peek').click()`)
+      await until('Peek in the reviewer run\'s details', () => ui(clickStripButton('Peek')))
       await until('the temporary reviewer alongside the host', () => ui(`Boolean(document.querySelector('.session-pane-visible[aria-label^="Temporary reviewer"]'))`))
       assert.equal(await ui(`document.querySelectorAll(${JSON.stringify(chatTab)}).length`), 1, 'the reviewer shares the host view without receiving its own Chat tab')
       assert.equal(await ui(`document.querySelector('.session-chat-header h2').textContent`), 'Chat host')
       assert.equal(await ui(`document.querySelectorAll('.session-pane[aria-label^="Temporary reviewer"] .session-chat-toggle').length`), 0)
-      await ui(`[...document.querySelectorAll('.reviewer-bars button')].find(button => button.textContent === 'Hide').click()`)
+      // Peek closed the details: the seat's own Hide is reached by opening them again.
+      await until('Hide in the reviewer run\'s details', () => ui(clickStripButton('Hide')))
 
       await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Another session', { cli: 'antigravity' })`)
       const other = await until('another active session', async () => (await getState()).tabs.find(tab => tab.title === 'Another session' && tab.status === 'running'))

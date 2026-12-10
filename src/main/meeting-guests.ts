@@ -119,7 +119,7 @@ export interface GuestSeat {
 
 export type GuestChannel = 'helper' | 'mcp'
 
-/** What the meeting bar shows of a seat. */
+/** What the meeting strip shows of a seat. */
 export interface GuestView extends GuestContact { id: string; meetingId: string; kind: GuestKind; name: string; role: string | null; joined: boolean; desktopTag: string | null }
 
 interface Queue {

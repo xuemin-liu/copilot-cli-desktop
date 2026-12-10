@@ -343,6 +343,27 @@ export class MeetingHub {
     return this.meetings.get(id)?.folder ?? null
   }
 
+  /** Whether the hub still holds this meeting or chat (closed ones are forgotten a while after they close; see prune). */
+  has(id: string): boolean {
+    return this.meetings.has(id)
+  }
+
+  /** Forget closed meetings that are past their linger time, before a caller reads anything tied to them. */
+  prune(): void {
+    this.forgetOldMeetings()
+  }
+
+  /** When the next closed meeting is due to be forgotten, so a view can be refreshed then; null when none is closed. */
+  nextForgetAt(): number | null {
+    let next: number | null = null
+    for (const meeting of this.meetings.values()) {
+      if (meeting.closedAt === null) continue
+      const at = meeting.closedAt + CLOSED_MEETING_LINGER_MS + 1
+      if (next === null || at < next) next = at
+    }
+    return next
+  }
+
   isCoWork(id: string): boolean {
     return this.meetings.get(id)?.coWork === true
   }

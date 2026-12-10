@@ -212,6 +212,7 @@ import {
   MEETING_REVIEWER_BRIEF_FILE, MeetingReviewerError, MeetingReviewerRegistry, meetingCopilotPrimer, meetingSeatStallReason, meetingReviewerBrief, meetingReviewerConsentDetail, meetingReviewerPromptLine,
   type MeetingReviewerGroup, type MeetingReviewerSeat,
 } from './meeting-reviewers.js'
+import { StripRetention, parseStripHideRequest, windowReviewerGroups } from './strip-retention.js'
 import { buildOtherCliLaunchArgs, helpListsFlag, incompatibleOtherCliFields, otherCliModelSelection, validateOtherCliConfig, type IncompatibleField, type PerCliConfig } from './agent-cli-settings.js'
 import { codexSideChatRootArgs, forkCodexThread } from './codex-side-chat.js'
 import { supportsSessionFork, isForkSessionId } from './copilot-rpc.js'
@@ -2080,7 +2081,21 @@ function navigableSessionIds(): ReadonlySet<string> {
 }
 
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
+  stripRetentionPass()
   return { tabs: state.tabs.map(tab => ({ ...tab })), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
+}
+
+/**
+ * Before the runs are read: the hub forgets meetings past their linger time first, so the ended hidden-reviewer runs of
+ * a forgotten meeting go on the same pass, and the strip's removed items are kept only while their record is.
+ */
+function stripRetentionPass(): void {
+  meetingHub.prune()
+  meetingReviewers.forgetEndedWithoutMeeting((meetingId) => meetingHub.has(meetingId))
+  stripRetention.prune({
+    meeting: (id) => meetingHub.has(id),
+    group: (id) => tempReviewers.group(id) !== null || meetingReviewers.group(id) !== null,
+  })
 }
 
 function snapshot(windowSessionId?: string, windowData = sessionWindowData()): DesktopState {
@@ -2100,7 +2115,8 @@ function snapshot(windowSessionId?: string, windowData = sessionWindowData()): D
     ...sessionWindowChatState(windowSessionId ?? mainChatOwnerTabId(), windowData),
     recentLogs: [...state.recentLogs],
     newSessionPrivateOverrides: desktopConfig.browserOverrides === 'private',
-    meetings: meetingViews(),
+    // The strip's history leaves out closed meetings the person removed; other readers use meetingViews() itself.
+    meetings: stripRetention.meetings(meetingViews()),
     tieredReviews: tieredReviews.views(),
     tieredReviewDefault: desktopConfig.tieredReview,
     workflowTasks: tasks,
@@ -2166,6 +2182,10 @@ function broadcastState(): void {
     }
   }
   notifyToolWindows()
+  // Refresh open windows when the next finished item leaves the strip, even if nothing else happens until then.
+  const deadlines = [meetingHub.nextForgetAt(), stripRetention.nextGroupDeadline(windowData.reviewerGroups, (id) => meetingHub.has(id))]
+    .filter((deadline): deadline is number => deadline !== null)
+  stripRetention.arm(deadlines.length ? Math.min(...deadlines) : null, () => broadcastState())
 }
 
 function sessionWindowId(sender: IpcMainInvokeEvent['sender']): string | undefined {
@@ -2184,12 +2204,10 @@ function mainChatOwnerTabId(): string | undefined {
 }
 
 function sessionWindowChatState(ownerTabId: string | undefined, { tabs, reviewerGroups }: ReturnType<typeof sessionWindowData>) {
-  const otherChatGroups = new Set(reviewerGroups
-    .filter(group => group.sessionChat && group.hostTabId !== ownerTabId)
-    .map(group => group.id))
+  const { otherChatGroups, shown } = windowReviewerGroups(reviewerGroups, ownerTabId, stripRetention, (id) => meetingHub.has(id))
   return {
     tabs: tabs.filter(tab => !tab.tempReviewer || !otherChatGroups.has(tab.tempReviewer.groupId)),
-    tempReviewerGroups: reviewerGroups.filter(group => !otherChatGroups.has(group.id)),
+    tempReviewerGroups: shown,
     sessionChats: ownerTabId === undefined ? [] : meetingHub.chatViews(ownerTabId),
   }
 }
@@ -5367,7 +5385,7 @@ function stalledMeetingDeliveries(): Array<{ tabId: string; meetingId: string; r
   return [...blocked, ...lost]
 }
 
-/** Tells the person, once per stall, which message cannot be typed and why, and keeps the meeting bar current. */
+/** Tells the person, once per stall, which message cannot be typed and why, and keeps the meeting strip current. */
 function reportBlockedDeliveries(): void {
   const long = stalledMeetingDeliveries()
   const told = new Set<string>()
@@ -5725,6 +5743,7 @@ function writeGuestEndpoint(port: number): void {
 
 const tempReviewers = new TempReviewerRegistry()
 const meetingReviewers = new MeetingReviewerRegistry()
+const stripRetention = new StripRetention()
 const SAFE_GIT_REF_INPUT = /^[A-Za-z0-9][A-Za-z0-9._/~^-]{0,127}$/
 
 async function resolveGitRevisionsForReview(
@@ -7233,7 +7252,7 @@ function settleMeetingReviewerGate(group: MeetingReviewerGroup): void {
 
 /**
  * A managed seat's meeting seat is gone by a road other than its session ending: its agent left, the person removed it
- * in the meeting bar, or the meeting took it out for its silence. The run says so, and the seat can be started again.
+ * in the meeting strip, or the meeting took it out for its silence. The run says so, and the seat can be started again.
  * Its session may well be running still; the tab stays for the person to look at.
  */
 function onMeetingReviewerSeatGone(guestSeatId: string, why: string): void {
@@ -7987,7 +8006,7 @@ async function discardMeetingReviewerArea(area: ReviewerArea, launchId: string):
   else await store?.keep(launchId, removal.reason === 'detached' ? removal.detachedAt : undefined).catch(() => {})
 }
 
-/** The ReviewerBar's buttons, for a meeting's run. */
+/** The reviewer controls in the meeting strip's details, for a meeting's run. */
 async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknown, payload: unknown, windowSessionId?: string): Promise<DesktopState> {
   if (action === 'dismiss-ended') {
     meetingReviewers.forgetEnded(group.id)
@@ -8513,7 +8532,7 @@ const meetingControl = new MeetingControlServer(handleMeetingCommand, {
   handle: async (token, command, fields, signal) => {
     const seat = guestMailbox.seatOf(token)
     if (!seat) return null
-    // Every request says the guest is still there, which the meeting bar shows.
+    // Every request says the guest is still there, which the meeting strip shows.
     try { return await handleGuestRequest(guestMailbox, guestDeps, seat, command, fields, signal) } finally { broadcastState() }
   },
   release: () => guestMailbox.release(),
@@ -9448,6 +9467,8 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
         await releaseMeetingReviewerSeat(closedMeetingSeat.seat, 'This reviewer\'s tab was closed.', { fromCloseTab: true }).catch(() => {})
         if (closedMeetingSeat.wasLive) settleMeetingReviewerGate(closedMeetingSeat.group)
       }
+      // Runs this tab hosted that had already ended stay whole for a late host-key wait or finish, bounded per workspace.
+      tempReviewers.hostTabClosed(tabId)
       const hostedTempGroup = tempReviewers.activeForHost(tabId)
       if (hostedTempGroup) {
         const seats = tempReviewers.endGroup(hostedTempGroup.id, 'stopped', 'Host session closed.')
@@ -13040,6 +13061,29 @@ ipcMain.handle('desktop:session-chat-action', async (event, tabId: unknown, requ
 })
 
 /** The person's controls for a meeting: stop it, let a paused one go on, add a session, open its transcript. */
+// The meeting strip's × and Clear all: every member of a history entry at once (a closed meeting and all its runs), so
+// no half of it comes back on its own. Display only: the hub and the registries keep their records and final results.
+ipcMain.handle('desktop:hide-strip-items', async (event, request: unknown): Promise<void> => {
+  assertTrustedIpcSender(event)
+  const { meetings, groups } = parseStripHideRequest(request)
+  for (const meetingId of meetings) {
+    if (!MEETING_ID_PATTERN.test(meetingId) || !meetingHub.has(meetingId) || meetingHub.isChat(meetingId)) throw new Error('That meeting is no longer listed.')
+    if (meetingHub.isOpen(meetingId)) throw new Error('Only a closed meeting can be removed from the strip.')
+  }
+  for (const groupId of groups) {
+    if (!isValidSessionId(groupId)) throw new Error('Unknown reviewer run.')
+    const meetingGroup = meetingReviewers.group(groupId)
+    const group = meetingGroup ?? tempReviewers.group(groupId)
+    if (!group) throw new Error('That reviewer run is no longer listed.')
+    if (group.stage !== 'ended') throw new Error('Only a finished reviewer run can be removed from the strip.')
+    if (meetingGroup?.chat && (!meetingGroup.hostTabId || !canControlSessionChat(event, meetingGroup.hostTabId))) {
+      throw new Error('Chat controls belong to the host session window.')
+    }
+  }
+  stripRetention.hide({ meetings, groups })
+  broadcastState()
+})
+
 ipcMain.handle('desktop:meeting-action', async (event, meetingId: unknown, action: unknown, tabId: unknown, role: unknown): Promise<void> => {
   assertTrustedIpcSender(event)
   if (typeof meetingId !== 'string' || !MEETING_ID_PATTERN.test(meetingId)) throw new Error('Invalid meeting')
@@ -13152,7 +13196,7 @@ async function inviteHostFromMenu(): Promise<void> {
     type: 'question' as const,
     title: 'Host a meeting from an outside agent',
     message: 'Let an outside agent, such as Claude Code, host a review meeting?',
-    // With no meeting open there is no meeting bar to show the address, and a short invitation needs the agent to reach it.
+    // With no meeting open there is no meeting strip to show the address, and a short invitation needs the agent to reach it.
     detail: 'You get an invitation to paste into the agent. It starts the meeting and answers the reviewers you add. To let it attach its uncommitted changes, pick its project folder.'
       + (guestMcp.usesFallbackPort() ? `\n\nThe usual port for the meeting tools was taken, so this run serves them at ${guestMcp.url()}. An agent set up with another address needs this one, and it can change when the desktop restarts.` : ''),
     buttons: ['Pick a Project Folder…', 'No Changes', 'Cancel'],

@@ -8456,7 +8456,7 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(participantView.desktopTabId, liveRun.tabId, 'tabOfSeat falls back to meetingReviewers.seatByGuest(partyId)?.seat.tabId')
   assert.equal(existsSync(liveRun.checkoutPath!), true)
 
-  // Fire manual tab close AND ReviewerBar Stop concurrently:
+  // Fire manual tab close AND the strip's Stop reviewers concurrently:
   await Promise.all([
     h.request('desktop:close-tab', liveRun.tabId!),
     h.request('desktop:temp-reviewer-action', liveRun.groupId, 'stop'),
@@ -9292,4 +9292,43 @@ test('discarding a scheduled handoff that is still being answered is refused and
   await assert.rejects(async()=>h.request('desktop:delivery-action',row.id,'discard'),/not waiting for a decision/)
   const schedule=(await h.request('desktop:get-state')).schedules![0]!
   assert.equal(schedule.state,'active');assert.equal(schedule.pending?.state,'begun')
+}))
+
+test('the meeting strip removes a closed meeting with its runs in one request, refuses anything still open, and keeps the records', async () => fixture(async (h, directory) => {
+  const gitExe = await findGitForTests()
+  if (!gitExe) return
+  const repo = join(directory, 'strip-repo')
+  await mkdir(repo, { recursive: true })
+  const plain = (...args: string[]): string => execFileSync(gitExe.path, ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' })
+  plain('init', '-q', '-b', 'main')
+  await writeFile(join(repo, 'doc.md'), 'v1\n')
+  plain('add', '.')
+  plain('commit', '-qm', 'init')
+
+  const { capabilities } = configure(h, directory)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
+  h.createTestWindow()
+
+  const run = await h.setupHiddenMeetingReviewerForTest({ profileId: profile.id, projectPath: repo, commit: null })
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [run.meetingId], groups: [] }), /Only a closed meeting/)
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [], groups: [run.groupId] }), /Only a finished reviewer run/)
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [], groups: [] }), /Nothing to remove/)
+
+  await h.request('desktop:meeting-action', run.meetingId, 'stop')
+  const closed = await h.request('desktop:get-state')
+  assert.equal(closed.meetings?.find((m) => m.id === run.meetingId)?.stage, 'closed')
+  assert.equal(closed.tempReviewerGroups?.find((g) => g.id === run.groupId)?.stage, 'ended')
+  assert.equal(typeof closed.tempReviewerGroups?.find((g) => g.id === run.groupId)?.endedAt, 'number')
+
+  // All or nothing: an unknown member refuses the whole request, and the closed meeting stays shown.
+  await assert.rejects(h.request('desktop:hide-strip-items', { meetings: [run.meetingId], groups: ['00000000-0000-4000-8000-000000000000'] }), /no longer listed/)
+  assert.ok((await h.request('desktop:get-state')).meetings?.some((m) => m.id === run.meetingId))
+
+  await h.request('desktop:hide-strip-items', { meetings: [run.meetingId], groups: [run.groupId] })
+  const hidden = await h.request('desktop:get-state')
+  assert.equal(hidden.meetings?.some((m) => m.id === run.meetingId), false, 'the closed meeting leaves the strip')
+  assert.equal(hidden.tempReviewerGroups?.some((g) => g.id === run.groupId), false, 'and so does its run')
+  // Display only: the run's record is still there, so the existing delete action still finds it.
+  await h.request('desktop:temp-reviewer-action', run.groupId, 'dismiss-ended')
 }))

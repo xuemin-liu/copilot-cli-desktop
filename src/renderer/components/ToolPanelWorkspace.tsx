@@ -43,15 +43,17 @@ interface Props {
   act(profileId: string, action: ToolsAction): void
   /** A failure that happens before an action is sent (a Git tab's drafts could not be kept). */
   reportError?(message: string): void
+  /** The dock's layout, for the meeting strip above it. */
+  onDockLayout?(layout: { takeover: boolean; sessionColumn: HTMLElement | null }): void
 }
 
-export function ToolPanelWorkspace({ children, desktop, tools, open, chatTab, obscured, act, reportError }: Props): JSX.Element {
+export function ToolPanelWorkspace({ children, desktop, tools, open, chatTab, obscured, act, reportError, onDockLayout }: Props): JSX.Element {
   const project = tools.projects.find(project => project.profileId === desktop.activeProfileId)
   // Do not pass peekTabId here: peeking a temporary reviewer must not resize the right-side panel or force ProjectDock
   // into full-window takeover mode. SessionWorkspace handles narrow widths with its compact switcher.
   const { main, side } = visibleSessionTabs({ tabs: desktop.tabs, activeTabId: desktop.activeTabId }, null, desktop.activeProfileId)
   return <div className="tool-panel-workspace">
-    <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side)}
+    <ProjectDock open={open} width={project?.width ?? 420} twoTerminals={Boolean(side)} {...(onDockLayout ? { onLayout: onDockLayout } : {})}
       onWidthChange={width => { if (project) act(project.profileId, { type: 'width', width }) }}
       panel={({ takeover }) => <>
         {tools.projects.map(entry => <ProjectToolsHost key={entry.profileId} project={entry} desktop={desktop} tools={tools}
