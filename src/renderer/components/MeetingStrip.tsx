@@ -688,10 +688,13 @@ export function MeetingStrip({
   // A failed action is told on the chip until it is dismissed, ahead of any other reason (a paused meeting whose
   // "Allow 3 more rounds" failed still says the action failed).
   const chipAttention = (item: StripItem): string | null => errors[item.key] ? 'action failed' : stripAttention(item, now)
+  // A refused "Clear all" is told only with a history that still lists what it was about, not on another tab's.
+  const listError = errors[HISTORY_KEY] && (errorAboutRef.current[HISTORY_KEY] ?? []).some((key) => history.some((item) => item.key === key))
+    ? errors[HISTORY_KEY] : undefined
   let details: ReactNode = null
   if (openKey === HISTORY_KEY) {
     details = <>
-      <DetailsError message={errors[HISTORY_KEY]} onDismiss={() => clearError(HISTORY_KEY)} />
+      <DetailsError message={listError} onDismiss={() => clearError(HISTORY_KEY)} />
       <HistoryDetails items={history} actions={actions(HISTORY_KEY)} actionsOf={(item) => actions(item.key)} onOpen={(item) => setOpenKey(item.key)}
         errorOf={(item) => errors[item.key]} onDismissError={(item) => clearError(item.key)} />
     </>
@@ -725,7 +728,9 @@ export function MeetingStrip({
   // A failed action on a finished entry (opened from History) stays told on the history chip and in the live region
   // after its details close, like one on a live chip.
   const historyFailed = history.filter((item) => errors[item.key])
-  const historyFailures = historyFailed.length + (errors[HISTORY_KEY] ? 1 : 0)
+  const historyFailures = historyFailed.length + (listError ? 1 : 0)
+  const announcement = [stripAnnouncement([...live, ...historyFailed], now, chipAttention), listError ? 'Clearing the finished list failed.' : '']
+    .filter(Boolean).join(' ')
   const toggle = (key: string): void => setOpenKey((current) => current === key ? null : key)
   const panel = details && (dock.takeover
     ? <div ref={detailsRef} className="meeting-strip-details meeting-strip-details-inflow" role="dialog" aria-label="Meeting details" tabIndex={-1}>{details}</div>
@@ -768,7 +773,7 @@ export function MeetingStrip({
           </span>
         ))}
       </div>
-      <div className="visually-hidden" role="status" aria-live="polite">{stripAnnouncement([...live, ...historyFailed], now, chipAttention)}</div>
+      <div className="visually-hidden" role="status" aria-live="polite">{announcement}</div>
     </div>
     {panel}
   </>
