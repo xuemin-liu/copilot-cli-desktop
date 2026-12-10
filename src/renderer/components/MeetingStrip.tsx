@@ -579,6 +579,12 @@ export function MeetingStrip({
     const panel = detailsRef.current
     if (panel && !panel.contains(document.activeElement)) panel.focus({ preventScroll: true })
   }, [shown, openKey])
+  // An action whose button goes away (Remove, Dismiss, one of several history entries) leaves focus on the page body.
+  useEffect(() => {
+    if (!shown) return
+    const focused = document.activeElement
+    if (!focused || focused === document.body) detailsRef.current?.focus({ preventScroll: true })
+  })
 
   if (!mounted) return null
 

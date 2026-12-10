@@ -296,13 +296,18 @@ if (!process.versions.electron) {
       done.push('a click in the docked browser closes the details')
 
       // 10. Clearing the history releases the strip at once: the one resize the person chose.
-      await set({ meetings: [meeting('ZZZZ', { stage: 'closed', outcome: 'agreed' })], groups: [] })
+      const ended = id => meeting(id, { stage: 'closed', outcome: 'agreed' })
+      await set({ meetings: [ended('ZZZZ'), ended('YYYY')], groups: [] })
       await sizeChanges()
-      await ui(`document.querySelector('.meeting-strip-history').click()`)
+      await ui(`(chip => { chip.focus(); chip.click() })(document.querySelector('.meeting-strip-history'))`)
       await until(async () => (await strip()).details, 'history open')
+      // Removing one of two: its button goes away under the keyboard, which stays in the details.
+      await ui(`(button => { button.focus(); button.click() })(document.querySelector('.meeting-strip-details [aria-label="Remove Meeting YYYY from the strip"]'))`)
+      await set({ meetings: [ended('ZZZZ')] })
+      assert.equal(await ui(`document.querySelector('.meeting-strip-details')?.contains(document.activeElement) ?? false`), true, 'focus stays in the details when its button goes')
       await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting ZZZZ from the strip"]').click()`)
       await until(async () => !(await strip()).shown, 'the strip goes when its last item is removed')
-      assert.deepEqual((await ui('window.calls.filter(call => call[0] === "hide")'))[0][1], { meetings: ['ZZZZ'], groups: [] })
+      assert.deepEqual((await ui('window.calls.filter(call => call[0] === "hide").map(call => call[1])')), [{ meetings: ['YYYY'], groups: [] }, { meetings: ['ZZZZ'], groups: [] }])
       await settle()
       assert.equal(await sizeChanges(), 1, 'removing the last item is the one resize the person chose')
       done.push('clearing the last item releases the strip')
