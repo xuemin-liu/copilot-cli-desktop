@@ -590,7 +590,9 @@ up to 5 matches, each with visible (as the visible condition means it), hiddenRe
 when not visible (display-none, visibility-hidden, hidden-attribute, closed-details,
 content-visibility, aria-hidden, no-box), enabled and disabledReason (disabled, inert,
 aria-disabled), bounds, zeroSize, inViewport, transparent, hit self|covered|not-tested
-with coveredBy, tag, role and a masked name. It is an observation, not an assertion.
+with coveredBy, tag, role and a masked name. scope is page, or frame in a child frame:
+there inViewport and hit are the frame's own, and embedding is not-tested (the
+embedding page may still cover the frame). It is an observation, not an assertion.
 capture stores up to 256 characters from one public attribute, with at most 20 unique names per run. Navigation invalidates captures; removed/replaced/private sources cannot be reused.
 attribute accepts a number with tolerance, or exact string equality. attribute/numericValue expected may be {captured:"name",op:"equal"|"changed"|"greater"|"within",numeric:true} or {selector:"#other",attribute:"data-value",numeric:true}; selector can be targetRef. Numeric mode rejects blank/nonfinite values; greater is strict and takes no tolerance. Live references stay in the same document. Existing numeric assertions do not export raw values; capture reports filter credentials and supplied inputs.
 wheel optionally takes intervalMs:0..1000, skipping per-event paint waits while retaining hit tests; repeat stays 1..20. Actual dispatch intervals are reported, not guaranteed. A final rendered-frame check needs the viewer's load/decode/commit idle barrier and intended request identity; network completion and visual stability alone are insufficient.

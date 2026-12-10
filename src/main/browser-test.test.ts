@@ -478,7 +478,7 @@ test('a popup handoff keeps the running step\'s deadline and the plan\'s, and ne
     const report = await runBrowserTest(plan(steps, extra), 1, { active: () => true, progress: () => {}, stopReason: () => popupStop,
       popupBranch: async (_step, _number, deadline) => { deadlines.push(deadline - started); while (Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10)); return { passed: false, reason: 'No popup opened.' } },
       execute: execute ? step => execute(step, cancelled) : async step => {
-        if (step.action === 'click') { cancelled.abort(); throw Object.assign(new Error('Stopped'), { delivery: 'delivered', dialogHandled: false }) }
+        if (step.action === 'click') { cancelled.abort(); throw Object.assign(new Error('Stopped'), step.dialog ? { delivery: 'delivered', unverified: 'the page dialog the step expects was not verified' } : { delivery: 'delivered' }) }
         return { passed: true }
       } }, cancelled.signal)
     return report

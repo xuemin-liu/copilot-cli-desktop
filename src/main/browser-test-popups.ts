@@ -22,7 +22,7 @@ export function defaultPopupSince(steps: readonly BrowserTestStep[], results: re
   return 0
 }
 
-interface PopupRecord { seq: number; pageId: number; openerId: number; addresses: string[] }
+interface PopupRecord { seq: number; pageId: number; openerId: number; at: number; addresses: { address: string; at: number }[] }
 export interface PopupMatch { pageId: number; openerId: number; origin: string | null }
 
 /**
@@ -40,23 +40,27 @@ export class TestPopups {
   markStep(step: number): void { this.marks.set(step, this.seq) }
   add(pageId: number, openerId: number): void {
     if (this.records.length >= 20) return
-    this.records.push({ seq: ++this.seq, pageId, openerId, addresses: [] })
+    this.records.push({ seq: ++this.seq, pageId, openerId, at: Date.now(), addresses: [] })
   }
   committed(pageId: number, url: string): void {
     const record = this.records.find(record => record.pageId === pageId), address = popupAddress(url)
-    if (record && address && record.addresses.length < 20 && record.addresses.at(-1) !== address) record.addresses.push(address)
+    if (record && address && record.addresses.length < 20 && record.addresses.at(-1)?.address !== address) record.addresses.push({ address, at: Date.now() })
   }
   has(pageId: number): boolean { return this.records.some(record => record.pageId === pageId) }
 
-  /** The first popup the opener created since step `since` started (0: the run's start) whose committed address matches. */
-  match(condition: BrowserTestCondition, openerId: number, since: number, only?: number): { passed: true; popup: PopupMatch } | { passed: false; reason: string } {
+  /**
+   * The first popup the opener created since step `since` started (0: the run's start) whose committed address matches. With
+   * `before`, only popups created and addresses committed by then count: evidence that arrived after a deadline is too late.
+   */
+  match(condition: BrowserTestCondition, openerId: number, since: number, only?: number, before = Infinity): { passed: true; popup: PopupMatch } | { passed: false; reason: string } {
     const floor = this.marks.get(since) ?? Infinity
-    const candidates = this.records.filter(record => record.openerId === openerId && record.seq > floor && (only === undefined || record.pageId === only))
+    const candidates = this.records.filter(record => record.openerId === openerId && record.seq > floor && record.at <= before && (only === undefined || record.pageId === only))
     const from = since ? `since step ${since} started` : 'during this run'
     if (!candidates.length) return { passed: false, reason: `No popup opened by the test page ${from}.` }
     const expected = typeof condition.expected === 'string' ? condition.expected : undefined
     for (const record of candidates) {
-      const address = expected === undefined ? record.addresses.at(-1) ?? null : record.addresses.find(address => globMatches(expected, address))
+      const addresses = record.addresses.filter(entry => entry.at <= before).map(entry => entry.address)
+      const address = expected === undefined ? addresses.at(-1) ?? null : addresses.find(address => globMatches(expected, address))
       if (expected === undefined || address) return { passed: true, popup: { pageId: record.pageId, openerId: record.openerId, origin: address ? new URL(address).origin : null } }
     }
     return { passed: false, reason: `A popup opened ${from}, but none of its committed addresses matches the expected one.` }

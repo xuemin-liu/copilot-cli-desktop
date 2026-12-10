@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { BrowserTestStep, BrowserTestStepResult } from './browser-test-plan.js'
+import type { BrowserTestCondition, BrowserTestStep, BrowserTestStepResult } from './browser-test-plan.js'
 import { defaultPopupSince, popupAddress, TestPopups } from './browser-test-popups.js'
 
 test('popup addresses keep only an HTTP(S) origin and path', () => {
@@ -43,4 +43,15 @@ test('popups match by opener, start step and committed address, the same way sel
   assert.equal(popups.has(99), false)
   popups.reset()
   assert.equal(popups.match({ condition: 'popupOpened' }, 1, 0).passed, false)
+})
+
+test('a popup address committed after the deadline does not match', async () => {
+  const popups = new TestPopups(); popups.reset(); popups.markStep(1)
+  popups.add(5, 1)
+  const deadline = Date.now()
+  await new Promise(resolve => setTimeout(resolve, 5))
+  popups.committed(5, 'https://example.test/viewer/1')
+  const condition = { condition: 'popupOpened', expected: 'https://example.test/viewer/*' } as BrowserTestCondition
+  assert.equal(popups.match(condition, 1, 1, 5, deadline).passed, false)
+  assert.equal(popups.match(condition, 1, 1, 5).passed, true)
 })

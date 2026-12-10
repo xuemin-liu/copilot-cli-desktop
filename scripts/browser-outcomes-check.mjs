@@ -42,7 +42,7 @@ if (!process.versions.electron) {
       if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
       if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
       response.end(`<!doctype html><style>#cover{position:fixed;left:0;top:200px;width:300px;height:60px;background:#fff}</style>
-        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button>
+        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button>
         <button id="warn">Show warning</button><section id="warning" hidden><p>Study warning</p></section>
         <a id="same-origin" href="/next">Next</a>
         <div id="hidden-parent" style="display:none"><button id="hidden-button">Hidden</button></div>
@@ -53,6 +53,7 @@ if (!process.versions.electron) {
           document.querySelector('#open').onclick = () => window.open('/viewer/1?study=secret')
           document.querySelector('#open-later').onclick = () => setTimeout(() => window.open('/viewer/2'), 300)
           document.querySelector('#open-redirect').onclick = () => window.open('/redirect')
+          document.querySelector('#alert-open').onclick = () => { alert('Unexpected'); window.open('/viewer/1') }
           document.querySelector('#warn').onclick = () => setTimeout(() => { document.querySelector('#warning').hidden = false }, 300)
         </script>`)
     })
@@ -121,6 +122,13 @@ if (!process.versions.electron) {
       assert.notEqual(unverified.status, 'passed', JSON.stringify(unverified))
       assert.deepEqual([unverified.steps[0].status, unverified.steps[0].delivery], ['failed', 'delivered'])
       results.unverifiedDialogBlocksHandoff = true
+
+      // An unexpected dialog before the popup opened is a failed check: the click stays delivered and the plan cannot pass.
+      await fresh()
+      const alerted = await execute([{ action: 'click', selector: '#alert-open' }, popupOrWarning()])
+      assert.notEqual(alerted.status, 'passed', JSON.stringify(alerted))
+      assert.deepEqual([alerted.steps[0].status, alerted.steps[0].delivery], ['failed', 'delivered'], JSON.stringify(alerted.steps[0]))
+      results.unexpectedDialogBlocksHandoff = true
 
       // A popup opened a moment after the click, while the wait runs.
       opener = await fresh()
@@ -198,6 +206,7 @@ if (!process.versions.electron) {
       assert.equal(element(4).matches[0].name, '[private]')
       assert.ok(!JSON.stringify(inspected).includes('Secret'), 'private names stay masked')
       assert.deepEqual([element(5).count, element(5).matches.length], [0, 0])
+      assert.equal(element(0).scope, 'page')
       assert.ok(inspected.steps.slice(0, 6).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
       results.inspect = true
 

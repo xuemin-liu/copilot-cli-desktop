@@ -220,11 +220,13 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
         // Input fully acknowledged before the run stopped stays a delivered action; the stop is the run's, not the step's.
         const deliveredBeforeStop = cancelled && failure.delivery === 'delivered' && !latch()
         // A dialog the step expects is its own check: stopped before it was seen, the step is delivered but not verified.
-        // A step that returned passed has already seen its dialog: only a step stopped inside its own dialog wait is unverified.
-        if (deliveredBeforeStop && step.dialog && !result?.passed && !(error as { dialogHandled?: boolean }).dialogHandled) {
+        // A step stopped before its own checks passed (an expected dialog, readiness, a drop's receipt) or after an unexpected dialog
+        // is delivered but not verified: it fails, and the run never hands off. A step that returned passed has passed them all.
+        const unverified = result?.passed ? undefined : (error as { unverified?: string }).unverified
+        if (deliveredBeforeStop && unverified) {
           report.steps.push({ id, action: step.action, label, status: 'failed', outcome: 'failed', delivery: 'delivered',
             ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart,
-            reason: safe(`${testStopMessage(stop!)} The input was delivered, but the page dialog the step expects was not verified before the stop.`), ...stepConsole(consoleStart) })
+            reason: safe(`${testStopMessage(stop!)} The input was delivered, but ${unverified} before the stop.`), ...stepConsole(consoleStart) })
           skipRest(index + 1)
           executor.checkpoint?.(report, null)
           break

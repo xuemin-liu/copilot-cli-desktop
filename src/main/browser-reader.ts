@@ -135,6 +135,8 @@ export class BrowserReader {
   private testRunSteps: BrowserTestStepResult[] = []
   /** Set once the current step's input is fully acknowledged; later errors are inspections, not delivery failures. */
   private testDelivered = false
+  /** A check the step must pass after its input was delivered, while it runs: a stop then leaves the step unverified. */
+  private testPendingCheck: string | null = null
   /** The current step's acknowledgment boundary: releases held modifiers, then records delivery. */
   private markDelivered: () => Promise<void> = async () => {}
   /** The test page's top document was replaced within its origin during the current step. */
@@ -748,7 +750,7 @@ export class BrowserReader {
   }
 
   private async testStep(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
-    this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.stepNavigated = false
+    this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.testPendingCheck = null; this.stepNavigated = false
     const rule: DialogRule = { ...(step.dialog ? { spec: step.dialog } : {}), handled: null }
     page.dialogRule = rule
     const held: { key: string; code: number; bit: number }[] = []
@@ -800,7 +802,7 @@ export class BrowserReader {
       const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) ? { navigation: { occurred: true, sameOrigin: true } } : {}
       const carried = error as { delivery?: TestDelivery }
       throw Object.assign(new Error(this.testUnexpectedDialog ?? (error instanceof Error ? error.message : 'Test step failed.')),
-        { delivery: carried.delivery === 'uncertain' ? 'uncertain' : this.testDelivery, data: { ...this.testDiagnostics, ...navigation }, dialogHandled: rule.handled !== null })
+        { delivery: carried.delivery === 'uncertain' ? 'uncertain' : this.testDelivery, data: { ...this.testDiagnostics, ...navigation }, unverified: this.unverifiedCheck(step, rule.handled !== null) })
     } finally {
       // The safety net for paths that never reached the boundary: held modifiers are always released.
       const pending = held.length > 0
@@ -1115,6 +1117,14 @@ export class BrowserReader {
     return result.passed ? { passed: true, data: { popup: result.popup } } : { passed: false, reason: result.reason }
   }
 
+  /** What a step that threw after delivery still owed: a required check it had not passed, or an unexpected dialog. */
+  private unverifiedCheck(step: BrowserTestStep, dialogHandled: boolean): string | undefined {
+    if (this.testUnexpectedDialog) return `the page opened a dialog the step did not expect (${this.testUnexpectedDialog})`
+    if (this.testPendingCheck) return this.testPendingCheck
+    if (step.dialog && !dialogHandled) return 'the page dialog the step expects was not verified'
+    return undefined
+  }
+
   /**
    * A popupOpened step judged after the run stopped because the popup it waits for was selected. Reads only the popup records,
    * never the stopped page, and waits within the step's deadline for an expected address to commit. Null when the run did not stop
@@ -1127,7 +1137,7 @@ export class BrowserReader {
     let reason = 'No popup matched.'
     while (true) {
       for (const [condition, index] of alternatives) {
-        const result = this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId)
+        const result = this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline)
         if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' } } : {}), popup: result.popup } }
         reason = result.reason
       }
@@ -1265,6 +1275,7 @@ export class BrowserReader {
         this.testDiagnostics.navigation = cancelled ? 'cancelled' : 'completed'
         if (!cancelled) await this.markDelivered()
         if (!cancelled && step.all) {
+          this.testPendingCheck = 'application readiness was not confirmed'
           // Readiness is the step's own check: a probe that times out here fails the step, it is not an inspection result.
           const contract = (error: unknown): never => { throw Object.assign(error instanceof Error ? error : new Error('Application readiness could not be checked.'), { contract: true }) }
           while (!(await this.testStepAction(page, { action: 'waitFor', label: 'Reload application readiness', all: step.all }, signal, 'readiness').catch(contract)).passed) {
@@ -1272,6 +1283,7 @@ export class BrowserReader {
             if (Date.now() >= end) { this.testDiagnostics.applicationReadiness = 'timed out'; throw Object.assign(new Error('Reload completed but application readiness timed out.'), { contract: true }) }
             await abortable(new Promise<void>(resolve => setTimeout(resolve, 100)), signal)
           }
+          this.testPendingCheck = null
         }
         check()
         const summary = { navigation: cancelled ? 'cancelled' : 'completed', loading: page.contents.isLoading(), testingEnabled: this.testState.enabled,
@@ -1357,7 +1369,9 @@ export class BrowserReader {
     }
     if (step.action === 'inspect') {
       const { error: _error, ...element } = await evaluate('inspectElement')
-      return { passed: true, data: { element } }
+      // In a child frame, viewport and hit are the frame's own: whether the embedding page covers the frame is not tested.
+      const scope = frame?.parentId ? { scope: 'frame', embedding: 'not-tested' } : { scope: 'page' }
+      return { passed: true, data: { element: { ...element, ...scope } } }
     }
     if (step.action === 'capture') {
       const result = await evaluate('capture')
@@ -1607,6 +1621,7 @@ export class BrowserReader {
         if (watching && !dropped) await this.evaluate(page, frame.id, 'dragReport', { reference, stop: true }, true).catch(() => {})
       }
       await this.markDelivered()
+      this.testPendingCheck = 'whether the target received the drop was not verified'
       // dragend reaches the source after the drop is handled.
       const reportBy = Date.now() + 1000
       // The report is the drop's own check: if it cannot be read, the drop is not verified, so the step fails (delivery stays delivered).
@@ -1621,6 +1636,7 @@ export class BrowserReader {
       if (!report.dropFired) throw Object.assign(new Error(report.dragoverAccepted ? 'The drop was delivered but no drop event fired.'
         : 'The drop target did not accept the drop: no dragover handler called preventDefault, so no drop event fired.'), { contract: true })
       if (report.dropOnTarget === false) throw Object.assign(new Error('The drop event reached an element outside the drop target.'), { contract: true })
+      this.testPendingCheck = null
       return { passed: true, data: { dragAndDrop: result } }
     }
     // A key that opens a popup (Enter on a link or button) is activated on keyDown: the popup this page opened, selected while the
