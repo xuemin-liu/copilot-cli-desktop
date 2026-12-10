@@ -509,12 +509,15 @@ export function MeetingStrip({
     takeoverRef.current = dock.takeover
   }, [dock.takeover])
 
+  // The chip, +N or history chip that stands for an item now: an open item can move into +N while its details are open.
   const anchorOf = (key: string | null): HTMLElement | null => {
     if (!key) return null
     if (key === HISTORY_KEY) return historyRef.current
     if (key === OVERFLOW_KEY) return moreRef.current
     return chipRefs.current.get(key) ?? (overflow.some((item) => item.key === key) ? moreRef.current : historyRef.current)
   }
+  const anchorOfRef = useRef(anchorOf)
+  anchorOfRef.current = anchorOf
   // The overlay's place: under the strip, inside the session column, over the terminal.
   const [placement, setPlacement] = useState<CSSProperties | null>(null)
   useLayoutEffect(() => {
@@ -549,7 +552,7 @@ export function MeetingStrip({
       const lost = !focused || focused === document.body
       if (!lost && !(detailsRef.current?.contains(focused) || stripRef.current?.contains(focused))) return
       event.preventDefault()
-      const anchor = anchorOf(openKey)
+      const anchor = anchorOfRef.current(openKey)
       setOpenKey(null)
       anchor?.focus()
     }
@@ -623,12 +626,13 @@ export function MeetingStrip({
       clearError(key)
       const request = stripHideRequest(items)
       const removing = new Set(items.map((item) => item.key))
-      // Removing the last thing in the strip releases it now: the person is clicking here, not typing.
-      if (itemKeys.every((itemKey) => removing.has(itemKey))) setReleased({ mountKey, keys: new Set(itemKeys) })
-      void window.copilotDesktop.hideStripItems(request).catch((error: unknown) => {
-        setReleased(null)
-        fail(key)(error)
-      })
+      // Removing the last thing in the strip releases it once that succeeded: the person is clicking here, not typing.
+      // Until then the strip and its details stay, so a refusal is shown where they clicked and the terminal keeps its size.
+      const last = itemKeys.every((itemKey) => removing.has(itemKey))
+      const releasing = { mountKey, keys: new Set(itemKeys) }
+      void window.copilotDesktop.hideStripItems(request).then(() => {
+        if (last) setReleased(releasing)
+      }, fail(key))
     },
   })
 

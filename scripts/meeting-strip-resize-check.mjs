@@ -34,7 +34,10 @@ if (!process.versions.electron) {
         writeTab: async () => ({}),
         meetingAction: async (...args) => { window.calls.push(['meeting', ...args]); if (window.failActions) throw new Error('The meeting is no longer listed.'); },
         tempReviewerAction: async (...args) => { window.calls.push(['run', ...args]); },
-        hideStripItems: async (request) => { window.calls.push(['hide', request]); },
+        hideStripItems: async (request) => {
+          window.calls.push(['hide', request]);
+          if (window.failHide) { await new Promise(wait => setTimeout(wait, 300)); throw new Error('Only a closed meeting can be removed from the strip.'); }
+        },
       };
       window.copilotDesktop = new Proxy(api, { get: (target, name) => target[name]
         ?? (String(name).startsWith('on') ? () => () => {} : () => new Promise(() => {})) });
@@ -248,6 +251,17 @@ if (!process.versions.electron) {
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
       await until(async () => !(await strip()).details, 'Escape closes details opened from +N')
       assert.equal(await ui(`document.activeElement?.textContent?.startsWith('+') ?? false`), true, 'focus goes back to +N')
+      // An open item that moves into +N while its details are open: Esc gives focus to +N, where it now is.
+      await ui(`(chip => { chip.focus(); chip.click() })([...document.querySelectorAll('.meeting-strip-chips .meeting-strip-chip')].find(chip => chip.textContent.includes('AAAA')))`)
+      await until(async () => /Meeting AAAA/.test((await strip()).details?.text ?? ''), 'AAAA open')
+      const paused = { stage: 'paused', pauseReason: 'round-limit' }
+      await set({ meetings: ['AAAA', 'BBBB', 'CCCC', 'DDDD', 'EEEE', 'FFFF'].map(id => meeting(id, id === 'AAAA' ? {} : paused)) })
+      assert.ok(!(await strip()).chips.some(chip => chip.includes('AAAA')), 'AAAA moved into +N')
+      assert.match((await strip()).details?.text ?? '', /Meeting AAAA/, 'its details stay open')
+      window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+      window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+      await until(async () => !(await strip()).details, 'Escape closes them')
+      assert.equal(await ui(`document.activeElement?.textContent?.startsWith('+') ?? false`), true, 'focus goes to +N, where the item now is')
       done.push('narrow window: +N, height unchanged, keyboard follows the chosen item')
 
       // 8. Takeover: the tools panel fills a narrow window. Details show in flow under the strip and the browser keeps a
@@ -305,9 +319,18 @@ if (!process.versions.electron) {
       await ui(`(button => { button.focus(); button.click() })(document.querySelector('.meeting-strip-details [aria-label="Remove Meeting YYYY from the strip"]'))`)
       await set({ meetings: [ended('ZZZZ')] })
       assert.equal(await ui(`document.querySelector('.meeting-strip-details')?.contains(document.activeElement) ?? false`), true, 'focus stays in the details when its button goes')
+      // A refused removal of the last item keeps the strip, the details and the terminal's size, and says why there.
+      await sizeChanges()
+      await ui('window.failHide = true')
+      await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting ZZZZ from the strip"]').click()`)
+      await until(async () => /Only a closed meeting/.test((await strip()).details?.text ?? ''), 'the refusal shown in the details')
+      assert.equal((await strip()).shown, true, 'the strip stays while the removal is refused')
+      await settle()
+      assert.equal(await sizeChanges(), 0, 'a refused removal does not resize the terminal')
+      await ui('window.failHide = false')
       await ui(`document.querySelector('.meeting-strip-details [aria-label="Remove Meeting ZZZZ from the strip"]').click()`)
       await until(async () => !(await strip()).shown, 'the strip goes when its last item is removed')
-      assert.deepEqual((await ui('window.calls.filter(call => call[0] === "hide").map(call => call[1])')), [{ meetings: ['YYYY'], groups: [] }, { meetings: ['ZZZZ'], groups: [] }])
+      assert.deepEqual((await ui('window.calls.filter(call => call[0] === "hide").map(call => call[1])')), [{ meetings: ['YYYY'], groups: [] }, { meetings: ['ZZZZ'], groups: [] }, { meetings: ['ZZZZ'], groups: [] }])
       await settle()
       assert.equal(await sizeChanges(), 1, 'removing the last item is the one resize the person chose')
       done.push('clearing the last item releases the strip')
