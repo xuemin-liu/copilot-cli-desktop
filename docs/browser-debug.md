@@ -447,6 +447,28 @@ remounted canvas later in the run. The crop starts at the canvas content box, in
 padding, and excludes one display pixel along each edge to avoid compositor blending at fractional
 display scales. The canvas image must fill its content box. A letterboxed image is unavailable.
 
+For a canvas with annotations near its edges, set `relativeRegion` on `captureCanvas`. The four numbers
+are fractions of the canvas content box. The origin is the top-left corner, the width and height must
+be positive, and the rectangle must stay within the box. The corresponding `compareCanvas` inherits it
+from `baselineStep`. The whole canvas still needs to be visible and supported. The helper checks covers
+and privacy masks in the selected region and trims the crop to a stable count of interior display pixels.
+
+```json
+{ "action": "captureCanvas", "selector": "#viewport-canvas", "relativeRegion": { "x": 0.2, "y": 0.15, "width": 0.6, "height": 0.7 } }
+```
+
+For `covered-canvas`, `data.canvasCover` reports one source and its before or after phase. It may also
+include a standard element tag or generated-box kind, a hit sample point, and CSS-pixel bounds and
+overlap. The ratio estimates rectangular overlap with the checked area. Small coverings can fall between
+samples. Private covering elements report only the source, phase and protected status.
+
+Set `onUnavailable: "continue"` on a canvas step to let later actions run if that step reports
+`covered-canvas`, `privacy-mask`, `uniform-baseline`, `size-changed`, `insufficient-coverage`, or
+`missing-baseline`. Add the option separately to a comparison whose baseline may be unavailable. The
+step stays failed and reports `continued: true`. The run stays failed even when later assertions pass.
+A later cancellation takes precedence. A mismatch, document change during capture, exception, or other
+stopping condition still ends the run. Keep independent readiness and layout assertions in the plan.
+
 By default the crops need matching size. `normalizeSize: true` allows at most 5% width or height change and
 2% aspect ratio change. `imageTolerance` uses the usual per-channel and differing-pixel limits. Optional
 `ignore` rectangles are measured in the baseline crop's CSS pixels and must leave at least 80% available

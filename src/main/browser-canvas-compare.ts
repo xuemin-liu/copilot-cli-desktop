@@ -1,4 +1,5 @@
 import { compareBitmaps, ignorePixels, type PixelRectangle } from './browser-image-compare.js'
+import type { Rectangle } from './browser-screenshot-mask.js'
 
 export const MAX_CANVAS_PIXELS = 2_000_000
 export const MAX_CANVAS_VIEWPORT_PIXELS = 8_000_000
@@ -8,6 +9,32 @@ export interface CanvasCapture {
   bitmap: Buffer
   size: { width: number; height: number }
   css: { width: number; height: number }
+  contentCss?: { width: number; height: number }
+  relativeRegion?: Rectangle
+}
+
+export interface CanvasCover {
+  source: 'hit-stack' | 'pointer-transparent' | 'generated-box'
+  protected?: true
+  tag?: string
+  pseudo?: 'before' | 'after' | 'backdrop'
+  bounds?: Rectangle
+  point?: { x: number; y: number }
+}
+
+export function canvasCoverEvidence(cover: CanvasCover, area: Rectangle | undefined, phase: 'before' | 'after') {
+  const { source, protected: concealed, bounds, point, tag, pseudo } = cover
+  if (concealed) return { source, phase, protected: true }
+  const bounded = (values: number[]): boolean => values.every(value => Number.isFinite(value) && Math.abs(value) <= 10_000_000)
+  const measured = bounds && bounded([bounds.x, bounds.y, bounds.width, bounds.height]) && bounds.width >= 0 && bounds.height >= 0
+  const evidence = { source, phase, ...(tag ? { tag } : {}), ...(pseudo ? { pseudo } : {}),
+    ...(point && bounded([point.x, point.y]) ? { samplePoint: { x: point.x, y: point.y } } : {}) }
+  if (!measured || !area) return evidence
+  const x = Math.max(area.x, bounds.x), y = Math.max(area.y, bounds.y)
+  const width = Math.max(0, Math.min(area.x + area.width, bounds.x + bounds.width) - x)
+  const height = Math.max(0, Math.min(area.y + area.height, bounds.y + bounds.height) - y)
+  return { ...evidence, bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }, ...(width && height ? { overlap: { x, y, width, height } } : {}),
+    boxOverlapRatio: Number((width * height / (area.width * area.height)).toFixed(4)) }
 }
 
 export function uniformCanvas(bitmap: Buffer, mask?: Uint8Array): boolean {
@@ -42,12 +69,13 @@ export function compareCanvasPresentation(actual: CanvasCapture, baseline: Canva
 }) {
   const within = (actualValue: number, reference: number, fraction: number): boolean =>
     actualValue >= reference * (1 - fraction) && actualValue <= reference * (1 + fraction)
+  const actualBox = actual.contentCss ?? actual.css, baselineBox = baseline.contentCss ?? baseline.css
   const fits = options.normalizeSize
-    ? within(actual.css.width, baseline.css.width, 0.05) && within(actual.css.height, baseline.css.height, 0.05)
-      && within(actual.css.width / actual.css.height, baseline.css.width / baseline.css.height, 0.02)
+    ? within(actualBox.width, baselineBox.width, 0.05) && within(actualBox.height, baselineBox.height, 0.05)
+      && within(actualBox.width / actualBox.height, baselineBox.width / baselineBox.height, 0.02)
       && within(actual.size.width, baseline.size.width, 0.05) && within(actual.size.height, baseline.size.height, 0.05)
     : actual.size.width === baseline.size.width && actual.size.height === baseline.size.height
-      && Math.abs(actual.css.width - baseline.css.width) < 0.5 && Math.abs(actual.css.height - baseline.css.height) < 0.5
+      && Math.abs(actualBox.width - baselineBox.width) < 0.5 && Math.abs(actualBox.height - baselineBox.height) < 0.5
   if (!fits) return { state: 'unavailable' as const, code: 'size-changed' }
   const size = baseline.size
   const ignores = ignorePixels(options.ignore ?? [], size, { x: size.width / baseline.css.width, y: size.height / baseline.css.height })

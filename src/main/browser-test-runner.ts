@@ -4,6 +4,8 @@ import type { BrowserTestPlan, BrowserTestReport, BrowserTestStep, TestDelivery,
 import type { ConsoleErrorRecord } from './browser-test-console.js'
 
 export interface TestObservation { passed: boolean; skipped?: boolean; delivery?: TestDelivery; reason?: string; detail?: string; data?: Record<string, unknown>; screenshot?: BrowserTestReport['screenshots'][number]
+  /** Returned by canvas inspection only when its unavailability did not interrupt the run. */
+  canvasUnavailable?: true
   /** Evidence images kept whether the step passes or fails, such as a comparison's capture and diff. */
   screenshots?: BrowserTestReport['screenshots'] }
 /** The plan's fill and select values, longest first. */
@@ -125,17 +127,20 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
           throw Object.assign(new Error(`Console error during this step: ${errors[0]!.message}${errors.length + more > 1 ? ` (and ${errors.length + more - 1} more)` : ''}`),
             { delivery: result.delivery, data: { ...result.data, consoleErrors: { errors, more } } })
         }
-        if (!result.passed) throw Object.assign(new Error(result.reason ?? 'Expected condition was not met before the timeout.'), { delivery: result.delivery, data: result.data })
+        const continued = !result.passed && result.canvasUnavailable && step.onUnavailable === 'continue'
+          && (step.action === 'captureCanvas' || step.action === 'compareCanvas') && (result.delivery ?? 'not-attempted') === 'not-attempted'
+        if (!result.passed && !continued) throw Object.assign(new Error(result.reason ?? 'Expected condition was not met before the timeout.'), { delivery: result.delivery, data: result.data })
+        if (continued) report.status = 'failed'
         if (result.screenshot) report.screenshots.push({ ...result.screenshot, step: index + 1 })
         for (const image of result.screenshots ?? []) report.screenshots.push({ ...image, step: index + 1 })
         imagesKept = true
         measured(result)
         const observation = ['discover', 'capture', 'captureCanvas', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics'].includes(step.action)
         const assertion = assertionStep(step)
-        report.steps.push({ id, action: step.action, label, status: result.skipped ? 'skipped' : 'passed',
-          outcome: result.skipped ? 'skipped' : assertion ? 'assertion-passed' : observation ? 'observed' : 'delivered',
+        report.steps.push({ id, action: step.action, label, status: continued ? 'failed' : result.skipped ? 'skipped' : 'passed',
+          outcome: continued ? (assertion ? 'assertion-failed' : 'failed') : result.skipped ? 'skipped' : assertion ? 'assertion-passed' : observation ? 'observed' : 'delivered',
           delivery: result.delivery ?? 'not-attempted', durationMs: Date.now() - stepStart,
-          ...(result.skipped && result.reason ? { reason: safe(result.reason) } : {}),
+          ...(continued ? { continued: true as const } : {}), ...((result.skipped || continued) && result.reason ? { reason: safe(result.reason) } : {}),
           ...(result.detail ? { detail: safe(result.detail) } : {}), ...(result.data ? { data: clean(result.data) } : {}), ...stepConsole(consoleStart) })
         executor.checkpoint?.(report, null)
       } catch (error) {

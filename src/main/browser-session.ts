@@ -705,6 +705,20 @@ only evidence counts and a status, including mismatch or unavailable. A discarde
 does not prevent a compositor comparison. A changed image, an opaque cover or a masked area can prevent
 a match. normalizeSize:true permits a small resize. This compares presentation; use the app's state or
 frame events to verify series or frame identity.
+
+When annotations are near a pane's edges, set relativeRegion:{x:0.2,y:0.15,width:0.6,height:0.7}
+on captureCanvas. Use fractions of the canvas content box, with positive size and the whole rectangle
+inside [0,1]. compareCanvas inherits the region from baselineStep. The whole canvas must still be fully
+visible and supported. Cover and privacy-mask checks use the selected region. data.canvasCover describes
+one detected cover's source, phase, and available bounds. Its box overlap estimates rectangular coverage.
+Hit sampling can miss small covers. A private cover reports only source, phase, and protected status.
+
+For optional canvas verification, set onUnavailable:"continue" on each capture or comparison that
+may continue after covered-canvas, privacy-mask, uniform-baseline, size-changed, insufficient-coverage,
+or missing-baseline. Use an independent option on a comparison with a potentially unavailable baseline.
+The step and overall run remain failed and the step reports continued:true. A mismatch, a document
+change during capture, an exception, or any other failure still stops execution. A later cancellation
+takes precedence and keeps earlier evidence. Assert the necessary viewer state before later inputs.
 `
 
 /** The instructions with the commands for this platform's shell: `sh` and the helper's path outside Windows. */

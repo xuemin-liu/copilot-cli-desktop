@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { reservedTestImages, validateBrowserTestPlan } from './browser-test-plan.js'
-import { redactTestEvidence, runBrowserTest } from './browser-test-runner.js'
+import { redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 
 const assertion = { action: 'assert', label: 'Result visible', selector: '#result', condition: 'visible' }
 const plan = (steps: unknown[] = [assertion], extra = {}) => validateBrowserTestPlan({ description: 'Test the app', expected: 'The result is visible', steps, ...extra })
@@ -32,6 +32,90 @@ test('canvas comparison uses only a prior in-memory canvas baseline and reserves
   }
   assert.throws(() => plan([{ action: 'screenshot' }, compare]), /earlier captureCanvas/)
   assert.throws(() => plan([capture, compare, compare, compare, compare]), /at most four canvas/)
+})
+
+test('canvas regions are bounded fractions carried by the capture only', () => {
+  const relativeRegion = { x: 0.2, y: 0.1, width: 0.8, height: 0.6 }
+  const capture = { action: 'captureCanvas', selector: '#canvas', relativeRegion, onUnavailable: 'continue' }
+  const compare = { action: 'compareCanvas', selector: '#remounted', baselineStep: 1, onUnavailable: 'continue' }
+  const verified = plan([capture, compare])
+  assert.deepEqual(verified.steps[0]?.relativeRegion, relativeRegion)
+  assert.equal(reservedTestImages(verified.steps), 0)
+  for (const invalid of [{ x: -1 }, { width: 0 }, { y: 1 }, { height: Infinity }, { width: 0.81 }, { x: '0.2' }, { name: 'unexpected' }]) {
+    assert.throws(() => plan([{ ...capture, relativeRegion: { ...relativeRegion, ...invalid } }, compare]), /Invalid browser test/)
+  }
+  assert.throws(() => plan([capture, { ...compare, relativeRegion }]), /unsupported field/)
+  assert.throws(() => plan([{ ...capture, onUnavailable: false }, compare]), /onUnavailable/)
+  assert.throws(() => plan([{ ...assertion, onUnavailable: 'continue' }]), /unsupported field/)
+})
+
+test('an opted-in unavailable canvas observation keeps the run failed while later steps execute', async () => {
+  const capture = { action: 'captureCanvas', selector: '#canvas', onUnavailable: 'continue' }
+  const compare = { action: 'compareCanvas', selector: '#canvas', baselineStep: 1 }
+  const click = { action: 'click', selector: '#mpr' }
+  const unavailable = (code: string): TestObservation => ({ passed: false, canvasUnavailable: true, reason: code,
+    data: { canvas: { state: 'unavailable', code } } })
+  const run = async (compareOptions = {}) => {
+    const checkpoint: number[] = []
+    const report = await runBrowserTest(plan([capture, click, { ...compare, ...compareOptions }, assertion]), 1, {
+      active: () => true, progress: () => {}, checkpoint: (report, current) => { if (!current) checkpoint.push(report.steps.length) },
+      execute: async step => step.action === 'captureCanvas' ? unavailable('covered-canvas') : step.action === 'compareCanvas'
+        ? unavailable('missing-baseline') : step.action === 'click' ? { passed: true, delivery: 'delivered' } : { passed: true },
+    }, new AbortController().signal)
+    return { report, checkpoint }
+  }
+  const strictCompare = await run()
+  assert.equal(strictCompare.report.steps[3]?.status, 'skipped')
+  const { report, checkpoint } = await run({ onUnavailable: 'continue' })
+  assert.equal(report.completed, true)
+  assert.equal(report.status, 'failed')
+  assert.deepEqual(checkpoint, [1, 2, 3, 4])
+  assert.deepEqual(report.steps.map(({ status, delivery, continued }) => [status, delivery, continued]),
+    [['failed', 'not-attempted', true], ['passed', 'delivered', undefined], ['failed', 'not-attempted', true], ['passed', 'not-attempted', undefined]])
+})
+
+test('mismatch, interruption, uncertain delivery, and thrown failures cannot opt into canvas continuation', async () => {
+  const capture = { action: 'captureCanvas', selector: '#canvas' }
+  const compare = { action: 'compareCanvas', selector: '#canvas', baselineStep: 1, onUnavailable: 'continue' }
+  for (const execute of [
+    (): TestObservation => ({ passed: false, data: { canvas: { state: 'mismatch' } } }),
+    (): TestObservation => ({ passed: false, data: { canvas: { state: 'unavailable', code: 'canvas-replaced' } } }),
+    (): TestObservation => ({ passed: false, canvasUnavailable: true, delivery: 'uncertain' }),
+    (): TestObservation => { throw new Error('Read failed') },
+  ]) {
+    const report = await runBrowserTest(plan([capture, compare, assertion]), 1, { active: () => true, progress: () => {},
+      execute: async step => step.action === 'captureCanvas' ? { passed: true } : execute(),
+    }, new AbortController().signal)
+    assert.equal(report.status, 'failed')
+    assert.equal(report.steps[1]?.continued, undefined)
+    assert.equal(report.steps[2]?.status, 'skipped')
+  }
+})
+
+test('console errors stop unavailable canvas checks and cancellation after continuation takes precedence', async () => {
+  const capture = { action: 'captureCanvas', selector: '#canvas', onUnavailable: 'continue' }
+  const unavailable: TestObservation = { passed: false, canvasUnavailable: true, reason: 'covered' }
+  const hitError = await runBrowserTest(plan([capture, assertion]), 1, {
+    active: () => true, progress: () => {}, execute: async () => unavailable,
+    console: { mark: () => 0, slice: () => ({ entries: [], total: 0, truncated: false, complete: true }),
+      takeErrors: () => ({ errors: [{ message: 'fixture error', source: 'fixture', line: 1, count: 1 }], more: 0 }) },
+  }, new AbortController().signal)
+  assert.match(hitError.steps[0]?.reason ?? '', /Console error/)
+  assert.equal(hitError.steps[1]?.status, 'skipped')
+  const cancelled = new AbortController()
+  const aborted = await runBrowserTest(plan([capture, assertion]), 1, {
+    active: () => true, progress: () => {},
+    execute: async step => { if (step.action === 'captureCanvas') return unavailable; cancelled.abort(); return { passed: true } },
+  }, cancelled.signal)
+  assert.equal(aborted.status, 'cancelled')
+  assert.equal(aborted.steps[0]?.continued, true)
+  const timedOut = await runBrowserTest(plan([capture, assertion], { timeoutMs: 100 }), 1, {
+    active: () => true, progress: () => {}, execute: (step, signal) => step.action === 'captureCanvas' ? Promise.resolve(unavailable)
+      : new Promise(resolve => signal.addEventListener('abort', () => resolve({ passed: false }), { once: true })),
+  }, new AbortController().signal)
+  assert.equal(timedOut.status, 'failed')
+  assert.equal(timedOut.steps[0]?.continued, true)
+  assert.match(timedOut.steps[1]?.reason ?? '', /timed out/)
 })
 
 test('drag plans accept bounded CSS-pixel paths and reject malformed input', () => {

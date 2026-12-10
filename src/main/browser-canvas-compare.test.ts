@@ -24,3 +24,10 @@ test('compares canvas presentation with a bounded optional normalization', () =>
   assert.deepEqual(compareCanvasPresentation(baseline, baseline, { ignore: [{ x: 0, y: 0, width: 21, height: 80 }] }),
     { state: 'unavailable', code: 'insufficient-coverage' })
 })
+
+test('a narrow crop cannot hide a resize of its full canvas', () => {
+  const before = { ...capture(4, 80), contentCss: { width: 100, height: 80 } }
+  const after = { ...before, css: { width: 4.4, height: 80 }, contentCss: { width: 110, height: 80 } }
+  assert.deepEqual(compareCanvasPresentation(after, before, {}), { state: 'unavailable', code: 'size-changed' })
+  assert.deepEqual(compareCanvasPresentation(after, before, { normalizeSize: true }), { state: 'unavailable', code: 'size-changed' })
+})

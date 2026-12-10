@@ -74,6 +74,9 @@ export interface BrowserTestStep extends BrowserTestCondition {
   action: 'navigate' | 'reload' | 'discover' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'captureCanvas' | 'compareCanvas' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
   label: string
   onlyIf?: 'visible' | 'unchecked'
+  /** Fractional rectangle in the canvas content box. A comparison inherits the reference region. */
+  relativeRegion?: { x: number; y: number; width: number; height: number }
+  onUnavailable?: 'continue'
   normalizeSize?: boolean
   sequence?: FrameSequenceSpec
   viewport?: TestViewport
@@ -160,6 +163,7 @@ export interface BrowserTestStepResult {
   id?: string; action: string; label: string; status: 'passed' | 'failed' | 'skipped'; durationMs: number
   outcome?: 'delivered' | 'assertion-passed' | 'assertion-failed' | 'observed' | 'skipped' | 'cancelled' | 'uncertain' | 'failed'
   delivery?: TestDelivery; reason?: string; detail?: string; data?: Record<string, unknown>
+  continued?: true
   console?: TestStepConsole
 }
 export interface BrowserTestReport {
@@ -381,8 +385,8 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs'],
       waitFor: [...conditionFields, 'all', 'timeoutMs'], assert: [...conditionFields, 'all', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
       compareScreenshot: ['region', 'selector', 'targetRef', 'text', 'baseline', 'baselineStep', 'baselineImage', 'ignore', 'imageTolerance'],
-      captureCanvas: ['selector', 'targetRef'],
-      compareCanvas: ['selector', 'targetRef', 'baselineStep', 'ignore', 'imageTolerance', 'normalizeSize'],
+      captureCanvas: ['selector', 'targetRef', 'relativeRegion', 'onUnavailable'],
+      compareCanvas: ['selector', 'targetRef', 'baselineStep', 'ignore', 'imageTolerance', 'normalizeSize', 'onUnavailable'],
       measure: ['name', 'from', 'to', 'maxMs', 'timeoutMs', 'rateOf', 'windowMs', 'minPerSecond', 'maxPerSecond'],
       metrics: ['collectGarbage', 'since', 'maxHeapGrowthMb', 'maxNodeGrowth'],
     }
@@ -397,6 +401,16 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if (step.action === 'captureCanvas' || step.action === 'compareCanvas') {
       if (++canvases > MAX_CANVAS_CAPTURES) fail('use at most four canvas captures and comparisons together.')
       target(step, true)
+      if (step.onUnavailable !== undefined && step.onUnavailable !== 'continue') fail('onUnavailable must be continue.')
+      if (step.relativeRegion !== undefined) {
+        const crop = object(step.relativeRegion); fields(crop, ['x', 'y', 'width', 'height'])
+        const { x, y, width, height } = crop
+        if (typeof x !== 'number' || typeof y !== 'number' || typeof width !== 'number' || typeof height !== 'number'
+          || ![x, y, width, height].every(Number.isFinite) || x < 0 || x >= 1 || y < 0 || y >= 1
+          || width <= 0 || height <= 0 || x + width > 1 || y + height > 1) {
+          fail('relativeRegion must be a positive rectangle contained within the canvas content-box fractions 0–1.')
+        }
+      }
       if (step.action === 'compareCanvas') {
         if (typeof step.baselineStep !== 'number' || !Number.isInteger(step.baselineStep) || step.baselineStep < 1 || step.baselineStep > index
           || (plan.steps as Record<string, unknown>[])[step.baselineStep - 1]?.action !== 'captureCanvas') fail('baselineStep must name an earlier captureCanvas step.')
