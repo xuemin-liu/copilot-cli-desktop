@@ -194,7 +194,7 @@ function checkPoint(value: unknown): RecordedPoint | undefined {
   const raw = value as Record<string, unknown>
   const x = pixels(raw.x), y = pixels(raw.y), vx = boundedFraction(raw.vx), vy = boundedFraction(raw.vy)
   if (x === undefined || y === undefined || vx === undefined || vy === undefined) return undefined
-  return defined<RecordedPoint>({ x, y, rx: fraction(raw.rx), ry: fraction(raw.ry), vx, vy })
+  return defined<RecordedPoint>({ x, y, rx: boundedFraction(raw.rx), ry: boundedFraction(raw.ry), vx, vy })
 }
 
 /** Checks one action a page's world sent: known type, bounded fields, page strings filtered again. Anything else is null. */

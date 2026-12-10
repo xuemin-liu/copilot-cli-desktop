@@ -399,6 +399,9 @@ inputSelector or inputRef; a click/hover overlay requires an explicit coordinate
 click and doubleClick can take viewportPoint:{x,y} instead of point. Each fraction must be
 at least 0 and less than 1, relative to the selected frame's current CSS viewport.
 The point must be within the target and hit its input surface without scrolling.
+They also accept relativePoint:{x,y} as fractions of the current selector or targetRef
+box. Choose one of point, relativePoint or viewportPoint. The hit test still checks the
+intended inputSelector/inputRef when supplied.
 Pointer actions support button left/middle/right (default left), and pointer
 actions and press support modifiers:["Shift","Control","Alt","Meta"] (unique
 entries). Drag is a bounded down/move/up sequence; buttons/modifiers are always
@@ -585,6 +588,8 @@ dragTo is HTML5 drag-and-drop from one element onto another in the same frame:
 {action:"dragTo",selector:"li[data-container]",text:"Ball Phantom",dropSelector:"#D_3",
 dropPoint:{x:200,y:150}} (dropRef instead of dropSelector; dropText filters it;
 point/dropPoint are CSS pixels inside each element, default its visible center).
+Use relativePoint for the source or dropRelativePoint for the destination to express
+that endpoint as box fractions in [0,1). Each endpoint chooses its own coordinate mode.
 The page's own dragstart data goes to dragenter/dragover/drop and dragend fires on
 the source. Both ends are hit-tested, the drop target again just before the drop.
 It fails when no dragstart fires or the target never accepts (no dragover
@@ -659,12 +664,29 @@ is a clue about the surface under the recorded pointer. The browser delivers the
 under the point, even if the plan keeps the original shared selector. Stop replay at that step if the
 intended recipient cannot be verified.
 
-When the recorded point is valid for the verified live surface, carry point.vx and point.vy into click or
-doubleClick as viewportPoint:{x:vx,y:vy}. Use frames to resolve a recorded frame alias to the live frame ID.
-Each fraction must be at least 0 and less than 1. When the layout has changed or a fraction is invalid
-(for example, rounded to 1), locate and verify a point in the live frame before replay. Add a waitFor or
-assert for the intended pane's active state or the resulting control becoming visible or enabled before
-its next click. A delivered click inside a shared element alone does not verify the application result.
+For a click or doubleClick, copy usable point.rx and point.ry as relativePoint:{x:rx,y:ry}.
+Keep the recorded target as the coordinate anchor. A verified hitSelector can become inputSelector to
+check the actual input surface. If you change the anchor, recompute the point against its box.
+Use viewportPoint:{x:vx,y:vy} when the live frame viewport still matches. Resolve frame aliases with frames.
+Inspect the live target when fractions are missing, redacted or outside [0,1), including a value rounded to 1.
+Older recordings rounded element fractions. Verify points near a boundary inside one element before replay.
+
+For a recorded series drop, carry point.rx/ry into dropRelativePoint with the recorded destination as
+the coordinate anchor. The dropSelector or dropRef must also hit the receiving surface. Recompute the
+point if you choose a different surface. The recording has no source point.
+Pin a positional series row to the intended series with a verified selector plus public text, or inspect a
+live targetRef. The source defaults to its visible center. An example for a synthetic viewer:
+{action:"dragTo",selector:"#series-list li",text:"Phantom axial series",dropSelector:"#viewer-input",dropRelativePoint:{x:0.525,y:0.418}}
+Wait for a public ready state and verify series identity before clicking. If the viewer publishes frame
+events, frameCommitted can verify the requested frame. For multiplanar reformation (MPR), verify the
+expected viewports and their application state. canvasPainted is best effort. WebGL drawing buffers
+may read as empty, and the probe caps the backing store at 4,000,000 pixels. A box fraction tracks the
+pane's layout. If it needs to correspond to anatomy, verify the image aspect ratio, zoom, pan and orientation.
+Wheel and pointer-drag paths still use CSS pixel input in test plans.
+
+Split replay at page changes, since a new popup tab stops the original run. Use tabs and select PAGE to
+check the next target and keep it visible for input. Each segment needs an assertion. Use the Desktop
+window controls for recorded pop-out and return actions.
 `
 
 /** The instructions with the commands for this platform's shell: `sh` and the helper's path outside Windows. */

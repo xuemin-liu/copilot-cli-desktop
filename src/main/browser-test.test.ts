@@ -52,6 +52,21 @@ test('only clicks accept a viewport point, with a target and an optional input s
   }
 })
 
+test('element-relative points accept a checked overlay and reject conflicting or invalid modes', () => {
+  const relativePoint = { x: 0, y: 0.75 }
+  const click = { action: 'click', selector: '#viewer', inputSelector: '#surface', relativePoint }
+  assert.deepEqual(plan([click, assertion]).steps[0]?.relativePoint, relativePoint)
+  assert.ok(plan([{ ...click, action: 'doubleClick', inputSelector: undefined, inputRef: `${'a'.repeat(32)}-t1` }, assertion]))
+  for (const point of [{ x: -0.1, y: 0 }, { x: 0, y: 1 }, { x: NaN, y: 0 }, { x: 0, y: Infinity }, { x: '0', y: 0 }, { x: 0 }]) {
+    assert.throws(() => plan([{ ...click, relativePoint: point }, assertion]), /relativePoint needs finite x and y/)
+  }
+  assert.throws(() => plan([{ ...click, relativePoint: { ...relativePoint, z: 1 } }, assertion]), /unsupported field/)
+  const pixelPoint = { x: 0, y: 0 }
+  assert.throws(() => plan([{ ...click, point: pixelPoint }, assertion]), /relativePoint cannot be combined/)
+  assert.throws(() => plan([{ ...click, viewportPoint: pixelPoint }, assertion]), /relativePoint cannot be combined/)
+  assert.throws(() => plan([{ ...click, action: 'hover' }, assertion]), /unsupported field/)
+})
+
 test('stable takes a target, a bounded window and tolerance, and must fit the step timeout; attribute accepts any data-* name', () => {
   const stable = { action: 'waitFor', label: 'Toolbar settled', selector: '#tool', condition: 'stable' }
   assert.ok(plan([stable, assertion]))

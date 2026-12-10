@@ -373,7 +373,8 @@ export function browserTestScript(operation: string, args: Record<string, any>):
     const dragging = args.action === 'drag' || args.action === 'dragTo'
     const pointer = ['drag', 'dragTo', 'click', 'doubleClick', 'hover', 'wheel'].includes(args.action)
     const viewportPoint = args.viewportPoint as { x: number; y: number } | undefined
-    const coordinate = dragging || Boolean(args.point || viewportPoint)
+    const relativeOffset = args.relativeOffset as { x: number; y: number } | null | undefined
+    const coordinate = dragging || Boolean(args.offset || relativeOffset || viewportPoint)
     if (matches.length !== 1 || (!pointer && !(matches[0] instanceof HTMLElement))) return { error: `${args.action === 'dragTo' ? `Drag ${args.dragPoint}: ` : ''}Action needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : found.length ? 'target is hidden' : 'no matching target exists'}. Refine the selector or discover a reference.` }
     const target = matches[0]!
     const inputs = coordinate && args.inputRef ? [fromRef(String(args.inputRef))].filter(visible) : coordinate && args.inputSelector ? find(String(args.inputSelector), false).filter(visible) : [target]
@@ -393,22 +394,32 @@ export function browserTestScript(operation: string, args: Record<string, any>):
     if ([target, input].some(disabled)) return { error: 'Target is disabled or inert.' }
     if (operation === 'focused') return (target.getRootNode() as Document | ShadowRoot).activeElement === target
       ? { passed: true } : { error: 'Input focus changed during the action.' }
-    const pointAt = (rect: DOMRect): { x: number; y: number } => ({
-      x: args.offset ? rect.left + args.offset.x : Math.max(0, rect.left) + Math.min(rect.width, innerWidth - Math.max(0, rect.left)) / 2,
-      y: args.offset ? rect.top + args.offset.y : Math.max(0, rect.top) + Math.min(rect.height, innerHeight - Math.max(0, rect.top)) / 2,
-    })
+    const pointAt = (rect: DOMRect): { x: number; y: number } => {
+      if (viewportPoint) return { x: viewportPoint.x * innerWidth, y: viewportPoint.y * innerHeight }
+      if (relativeOffset) return { x: rect.left + relativeOffset.x * rect.width, y: rect.top + relativeOffset.y * rect.height }
+      if (args.offset) return { x: rect.left + args.offset.x, y: rect.top + args.offset.y }
+      return { x: Math.max(0, rect.left) + Math.min(rect.width, innerWidth - Math.max(0, rect.left)) / 2,
+        y: Math.max(0, rect.top) + Math.min(rect.height, innerHeight - Math.max(0, rect.top)) / 2 }
+    }
     let rect = target.getBoundingClientRect()
-    let { x, y } = viewportPoint ? { x: viewportPoint.x * innerWidth, y: viewportPoint.y * innerHeight } : pointAt(rect)
-    let hit = hitAt(x, y)
-    const pointVisible = coordinate && args.offset && x >= 0 && x < innerWidth && y >= 0 && y < innerHeight && contains(input, hit)
-    // A target-relative offset can be exposed by nearest scrolling. Scrolling
+    let { x, y } = pointAt(rect)
+    let hit: Element | null = null
+    const failPoint = (error: string): Record<string, any> => ({ error:
+      `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${x}, ${y}): ${error} Hit element: ${JSON.stringify(metadata(hit))}.` })
+    // Fractional arithmetic can round a point onto the excluded right or bottom edge.
+    const relativeOutside = (): boolean => Boolean(relativeOffset)
+      && !(Number.isFinite(x) && Number.isFinite(y) && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)
+    if (relativeOutside()) return failPoint('Relative point is outside the target bounds.')
+    hit = hitAt(x, y)
+    const pointVisible = (args.offset || relativeOffset) && x >= 0 && x < innerWidth && y >= 0 && y < innerHeight && contains(input, hit)
+    // A target-relative point can be exposed by nearest scrolling. Scrolling
     // would change the hit under a fixed viewport fraction.
     if (!viewportPoint && args.scroll !== false && !pointVisible) {
       target.scrollIntoView({ block: coordinate ? 'nearest' : 'center', inline: coordinate ? 'nearest' : 'center', behavior: 'instant' })
-      rect = target.getBoundingClientRect(); ({ x, y } = pointAt(rect)); hit = hitAt(x, y)
+      rect = target.getBoundingClientRect(); ({ x, y } = pointAt(rect)); hit = null
+      if (relativeOutside()) return failPoint('Relative point is outside the target bounds.')
+      hit = hitAt(x, y)
     }
-    const failPoint = (error: string): Record<string, any> => ({ error:
-      `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${x}, ${y}): ${error} Hit element: ${JSON.stringify(metadata(hit))}.` })
     if (args.offset && (![args.offset.x, args.offset.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)
       || args.offset.x >= rect.width || args.offset.y >= rect.height)) return failPoint('Drag point is outside the target bounds.')
     if (viewportPoint && (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom)) {

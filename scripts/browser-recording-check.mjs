@@ -363,6 +363,34 @@ if (!process.versions.electron) {
 
       // The recorder runs in its own isolated world: the page's scripts never saw its binding.
       assert.equal(await contents.executeJavaScript("Object.keys(globalThis).some(name => name.startsWith('__cdr'))"), false, 'nothing in the page world')
+      // Both sides of this boundary share one canvas, so a successful hit test cannot detect a rounded point crossing it.
+      await contents.executeJavaScript(`(${function () {
+        const canvas = document.createElement('canvas')
+        canvas.id = 'wide-pane'
+        canvas.style.cssText = 'position:fixed;left:-1000px;top:100px;width:3000px;height:150px;z-index:10000'
+        canvas.addEventListener('click', event => {
+          const x = event.clientX - canvas.getBoundingClientRect().left
+          canvas.dataset.pane = x < 1500 ? 'left' : 'right'
+        })
+        document.body.append(canvas)
+      }.toString()})()`)
+      await browser.startRecording({ owner: 's4', eligible: () => true, includeText: false, labels: false })
+      await click(contents, [499, 160])
+      const widePane = await browser.stopRecording('s4')
+      const recordedClick = JSON.parse(JSON.stringify(widePane.export(Date.now()))).actions
+        .find(action => action.type === 'click' && action.target?.selector === '#wide-pane')
+      assert.equal(recordedClick?.point?.rx, 1499 / 3000)
+      assert.equal(await contents.executeJavaScript('document.querySelector("#wide-pane").dataset.pane'), 'left')
+      await contents.executeJavaScript('document.querySelector("#wide-pane").dataset.pane = "reset"')
+      const replayed = await reader.test({
+        description: 'Replay the point just left of an internal canvas boundary',
+        expected: 'The left pane receives the click',
+        steps: [
+          { action: 'click', selector: recordedClick.target.selector, relativePoint: { x: recordedClick.point.rx, y: recordedClick.point.ry } },
+          { action: 'assert', selector: '#wide-pane', condition: 'attribute', attribute: 'data-pane', expected: 'left' },
+        ],
+      }, new AbortController().signal)
+      assert.equal(replayed.status, 'passed', JSON.stringify(replayed.steps))
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, actions: actions.length }))
       console.log(`browser recording check passed: ${actions.length} actions`)
     } finally {

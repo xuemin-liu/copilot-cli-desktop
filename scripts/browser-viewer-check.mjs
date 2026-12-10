@@ -89,6 +89,108 @@ if (!process.versions.electron) {
       const pass = report => assert.equal(report.status, 'passed', JSON.stringify(report.steps))
       const fail = (report, reason) => { assert.equal(report.status, 'failed'); assert.match(report.steps.find(step => step.status === 'failed').reason, reason) }
       const visible = { action: 'assert', selector: '#canvas', condition: 'visible' }
+      const checkRelativeReplay = async () => {
+        await wc.executeJavaScript(`(${function () {
+          const source = document.querySelector('#source')
+          const drop = document.querySelector('#drop')
+          const pane = document.querySelector('#canvas')
+          drop.style.left = '600px'
+          const frame = document.createElement('div')
+          frame.id = 'relative-pane'
+          frame.style.cssText = 'position:absolute;left:20px;top:100px;width:300px;height:150px;pointer-events:none'
+          pane.after(frame)
+          const overlay = document.createElement('div')
+          overlay.id = 'relative-overlay'
+          overlay.style.cssText = 'position:absolute;left:30px;top:20px;width:230px;height:135px;pointer-events:auto'
+          frame.append(overlay)
+          const cover = document.createElement('div')
+          cover.id = 'relative-cover'
+          cover.style.cssText = overlay.style.cssText
+          cover.hidden = true
+          frame.append(cover)
+          window.relativeEvidence = {}
+          const record = (key, event, target) => {
+            const box = target.getBoundingClientRect()
+            window.relativeEvidence[key] = { trusted: event.isTrusted,
+              x: (event.clientX - box.left) / box.width, y: (event.clientY - box.top) / box.height }
+          }
+          source.addEventListener('pointerdown', event => record('source', event, source))
+          drop.addEventListener('drop', event => record('drop', event, drop))
+          overlay.addEventListener('click', event => record('click', event, pane))
+          overlay.addEventListener('dblclick', event => record('double', event, pane))
+        }.toString()})()`)
+        const sourceFraction = { x: 0.75, y: 0.25 }, dropFraction = { x: 0.2, y: 0.65 }, clickFraction = { x: 0.4, y: 0.4 }
+        const center = { x: 0.5, y: 0.5 }
+        const drag = { action: 'dragTo', selector: '#source', dropSelector: '#drop' }
+        const dropped = { action: 'assert', selector: '#drop', condition: 'attribute', attribute: 'data-dropped', expected: 'yes' }
+        const click = { action: 'click', selector: '#canvas', inputSelector: '#relative-overlay', relativePoint: clickFraction }
+        const evidence = () => wc.executeJavaScript('window.relativeEvidence')
+        const expectPoint = (actual, expected) => {
+          assert.ok(actual?.trusted, JSON.stringify(actual))
+          for (const axis of ['x', 'y']) assert.ok(Math.abs(actual[axis] - expected[axis]) < 0.04, JSON.stringify({ actual, expected, axis }))
+        }
+        for (const size of [1, 1.5]) {
+          await wc.executeJavaScript(`window.relativeEvidence = {}; drop.dataset.dropped='no';
+            source.style.width='${96 * size}px';source.style.height='${40 * size}px';
+            drop.style.width='${100 * size}px';drop.style.height='${80 * size}px';
+            canvas.style.width='${300 * size}px';canvas.style.height='${150 * size}px'`)
+          const report = await execute([{ ...drag, relativePoint: sourceFraction, dropRelativePoint: dropFraction }, dropped, click, visible])
+          pass(report)
+          assert.match(report.steps[0].data.pointer.coordinateSystem, /Element box fractions/)
+          assert.equal(report.steps[2].data.pointer.hit.id, 'relative-overlay')
+          const observed = await evidence()
+          expectPoint(observed.source, sourceFraction); expectPoint(observed.drop, dropFraction); expectPoint(observed.click, clickFraction)
+        }
+        for (const [sourcePoint, dropPoint] of [[sourceFraction, undefined], [undefined, dropFraction]]) {
+          await wc.executeJavaScript('window.relativeEvidence = {}; drop.dataset.dropped="no"')
+          pass(await execute([{ ...drag, relativePoint: sourcePoint, dropRelativePoint: dropPoint }, dropped]))
+          const observed = await evidence()
+          expectPoint(observed.source, sourcePoint ?? center); expectPoint(observed.drop, dropPoint ?? center)
+        }
+        pass(await execute([{ ...click, action: 'doubleClick' }, visible]))
+        expectPoint((await evidence()).double, clickFraction)
+        await wc.executeJavaScript('window.relativeEvidence = {}; document.querySelector("#relative-cover").hidden=false')
+        const covered = await execute([{ ...click, selector: '#relative-pane' }, visible])
+        fail(covered, /covered.*relative-cover/)
+        assert.deepEqual(await evidence(), {}, 'the sibling covering the input surface receives no click')
+        await wc.executeJavaScript(`document.querySelector('#relative-cover').hidden=true;
+          document.querySelector('#relative-overlay').addEventListener('pointerdown', () => { canvas.style.width='480px' }, {once:true})`)
+        const resizedDuringPress = await execute([click, visible])
+        fail(resizedDuringPress, /geometry changed/)
+        assert.equal(resizedDuringPress.steps[0].data.geometry.phase, 'after press')
+        assert.deepEqual(await evidence(), {}, 'a resize during press does not complete the click')
+        await wc.executeJavaScript(`(${function () {
+          const pane = document.querySelector('#canvas')
+          const overlay = document.querySelector('#relative-overlay')
+          let moves = 0
+          const resizeAroundCenter = () => {
+            if (++moves !== 1) return
+            pane.style.width = '500px'
+            pane.style.left = '10px'
+          }
+          overlay.addEventListener('mousemove', resizeAroundCenter)
+          overlay.addEventListener('pointerdown', () => {
+            window.relativeEvidence.movesBeforePress = moves
+            overlay.removeEventListener('mousemove', resizeAroundCenter)
+          }, { once: true })
+        }.toString()})()`)
+        pass(await execute([{ ...click, relativePoint: { x: 0.5, y: 0.4 } }, visible]))
+        assert.ok((await evidence()).movesBeforePress >= 2, 'the runner rechecks geometry even when resizing leaves the fractional point fixed')
+        await wc.executeJavaScript('canvas.style.left="20px"')
+        await wc.executeJavaScript('canvas.style.width="1300px";canvas.style.height="1200px"')
+        pass(await execute([{ action: 'click', selector: '#canvas', inputSelector: '#relative-overlay', relativePoint: { x: 0.1, y: 0.1 } }, visible]))
+        assert.deepEqual(await wc.executeJavaScript('({x:scrollX,y:scrollY})'), { x: 0, y: 0 }, 'an already reachable point does not scroll the oversized pane')
+        await wc.executeJavaScript('canvas.style.top="900px";canvas.style.width="300px";canvas.style.height="150px"')
+        pass(await execute([{ action: 'click', selector: '#canvas', relativePoint: center }, visible]))
+        assert.ok(await wc.executeJavaScript('scrollY > 0'), 'nearest scrolling exposes an offscreen fractional point')
+        await wc.executeJavaScript('canvas.style.top="100px";window.scrollTo(0,0)')
+        await wc.executeJavaScript('canvas.style.left="800px";canvas.style.width="400px";canvas.style.height="150px"')
+        fail(await execute([{ action: 'click', selector: '#canvas', relativePoint: { x: 1 - Number.EPSILON / 2, y: 0.5 } }, visible]), /Relative point is outside the target bounds/)
+        await wc.executeJavaScript('canvas.style.width="0"')
+        fail(await execute([{ action: 'click', selector: '#canvas', relativePoint: center }, visible]), /Relative point is outside the target bounds/)
+        await load()
+      }
+      await checkRelativeReplay()
       const frameSteps = id => [{ action: 'click', selector: id }, { action: 'waitFor', condition: 'consoleMessage', expected: 'frames complete' },
         { action: 'frameSequence', sequence: { viewport: 'v1', epoch: 'fixture1', since: 1, minFrames: 3 } }]
       pass(await execute(frameSteps('#good')))

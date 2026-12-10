@@ -174,7 +174,7 @@ test('page actions are checked: unknown types, bad fields and long text are drop
   assert.equal(action.target!.label, 'Open [redacted] study')
   assert.equal(action.target!.selector!.length, 300)
   assert.ok(!('extra' in action.target!))
-  assert.deepEqual(action.point, { x: 10, y: 20, vx: 0.5, vy: 2, rx: 0.123 })
+  assert.deepEqual(action.point, { x: 10, y: 20, vx: 0.5, vy: 2, rx: 0.123456 })
   assert.deepEqual(action.path, [[0.1, 0.2]])
   assert.equal(action.menu, undefined)
   assert.equal(action.code, undefined)
@@ -182,17 +182,19 @@ test('page actions are checked: unknown types, bad fields and long text are drop
   assert.equal(checkPageAction({ type: 'click', time: 1, target: { tag: '<script>' } }, redact)!.target, undefined)
 })
 
-test('recorded viewport fractions preserve the pointer position at pane boundaries', () => {
+test('recorded viewport and element fractions preserve the pointer position at pane boundaries', () => {
   const width = 2400
   const x = 1201
   const action = checkPageAction({
     type: 'click', time: 1, target: { tag: 'div', selector: '#viewer' },
-    hitSelector: '#pane-fixture', point: { x, y: 9, vx: x / width, vy: 0.99975 },
+    hitSelector: '#pane-fixture', point: { x, y: 9, vx: x / width, vy: 0.99975, rx: 1499 / 3000, ry: 0.99975 },
   }, value => value.replace('fixture', '[redacted]'))!
   assert.equal(action.target?.selector, '#viewer')
   assert.equal(action.hitSelector, '#pane-[redacted]')
   assert.equal(action.point!.vx * width, x)
   assert.equal(action.point!.vy, 0.99975)
+  assert.equal(action.point!.rx! * 3000, 1499)
+  assert.equal(action.point!.ry, 0.99975)
   assert.equal(checkPageAction({ type: 'wheel', time: 1, hitSelector: '#pane' }, value => value)?.hitSelector, undefined)
 })
 
