@@ -111,8 +111,10 @@ interface WindowChrome {
   addressError: string | null
   /** A Record or Stop from this window still under way: further ones are ignored until it settles. */
   pending: 'starting' | 'stopping' | null
-  /** What the last Record or Stop came to, until the next one or a navigation from the toolbar. */
+  /** What the last Record or Stop came to, until the next one, a navigation from the toolbar, or a change of the
+   * recording state it was about (`noticeState`). */
   notice: string | null
+  noticeState: ToolbarRecording | null
   fit(): void
   /** Remove what the window added to its page, once. */
   dispose(): void
@@ -682,7 +684,7 @@ export class BrowserDebug {
     }
     const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
     let disposed = false
-    const chrome: WindowChrome = { window, toolbar, addressError: null, pending: null, notice: null, fit, dispose: () => {
+    const chrome: WindowChrome = { window, toolbar, addressError: null, pending: null, notice: null, noticeState: null, fit, dispose: () => {
       if (disposed) return
       disposed = true
       // The page outlives a window it returns from, so it keeps none of this window's listeners.
@@ -755,6 +757,7 @@ export class BrowserDebug {
     const settle = (notice: string | null): void => {
       chrome.pending = null
       chrome.notice = notice
+      chrome.noticeState = this.windowRecordingState(pageId)
       this.syncWindow(page)
     }
     void (start ? control.start(pageId) : control.stop(pageId)).then(() => {
@@ -811,9 +814,12 @@ export class BrowserDebug {
     if (!chrome || page.contents.isDestroyed() || chrome.window.isDestroyed()) return
     const history = page.contents.navigationHistory
     const warning = page.certificateWarning
+    const recording = chrome.pending ?? this.windowRecordingState(page.contents.id)
+    // A notice is about the state it settled in: once the run starts, ends or changes hands elsewhere, it no longer applies.
+    if (chrome.notice && !chrome.pending && recording !== chrome.noticeState) chrome.notice = null
     chrome.toolbar.update({ url: shownUrl(page), canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
       loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
-      recording: chrome.pending ?? this.windowRecordingState(page.contents.id), notice: chrome.notice,
+      recording, notice: chrome.notice,
       error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
   }
 

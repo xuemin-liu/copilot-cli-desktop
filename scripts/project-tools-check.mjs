@@ -351,8 +351,12 @@ if (!process.versions.electron) {
     // A run started anywhere (here from the panel) clears what an earlier Record or Stop in a page window came to.
     const windowChrome = browser.pages.get(reopened.pageId).chrome
     windowChrome.notice = 'Recording stopped. Review it in a Browser tab of this session (Return to panel).'
+    windowChrome.noticeState = 'idle'
+    browser.syncWindows()
+    await until(() => shows(reopened.pageId, 'notice'), 'the window shows its notice')
     await tools.startRecording(reopened.resource, { includeText: false, labels: true })
     assert.equal(windowChrome.notice, null, 'no stale notice beside REC')
+    await until(async () => !await shows(reopened.pageId, 'notice') && await shows(reopened.pageId, 'stop-form'), 'the notice is hidden while REC shows')
     tools.closeRecordingReview(reopened.resource, (await tools.stopRecording(reopened.resource)).id, true)
     // A workspace page whose workspace is not in front would record for no session, and Return to panel would bring one
     // of its sessions to the front without that review: its window does not offer Record then.
