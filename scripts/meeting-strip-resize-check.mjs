@@ -545,6 +545,27 @@ if (!process.versions.electron) {
       await set({ meetings: [meeting('CCC3', { stage: 'closed', outcome: 'agreed' }), elsewhere('CCC4')], focusedPeekTabId: 'peeked' })
       assert.equal((await strip()).history, '2 ended', 'once its entries are gone, it does not come back on a later history')
       await set({ meetings: [], focusedPeekTabId: null })
+
+      // A second refusal sharing an entry with an undismissed one, answered after History closed, is announced too.
+      const refuseClearAll = async (label) => {
+        await ui(`(chip => { chip.focus(); chip.click() })(document.querySelector('.meeting-strip-history'))`)
+        await until(async () => (await strip()).details, `history open: ${label}`)
+        await ui('window.holdHide = true')
+        await ui(`[...document.querySelectorAll('.meeting-strip-details button')].find(button => button.textContent === 'Clear all').click()`)
+        await until(() => ui('window.heldHides.length === 1'), `Clear all asked for: ${label}`)
+        window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' })
+        window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' })
+        await until(async () => !(await strip()).details, `closed: ${label}`)
+        await ui(`window.holdHide = false; window.heldHides.splice(0)[0].refuse(new Error('Only a closed meeting can be removed from the strip.'))`)
+      }
+      await set({ meetings: [here('DDD1'), here('DDD2')] })
+      await refuseClearAll('first')
+      await until(async () => (await strip()).announced === 'Clearing the finished list failed.', 'the first refusal announced')
+      await set({ meetings: [here('DDD1'), here('DDD3')] })
+      await refuseClearAll('second, sharing DDD1')
+      await until(async () => /failed 2 times/.test((await strip()).announced), 'the second refusal changes the announcement')
+      assert.match(await ui(`document.querySelector('.meeting-strip-history').getAttribute('aria-label')`), /2 actions failed/)
+      await set({ meetings: [] })
       assert.equal(await sizeChanges(), 0, 'none of it resizes the terminal')
       done.push('a failure after the details close is told: on its chip, its history row and the live region, kept while out of view')
 

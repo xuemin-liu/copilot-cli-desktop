@@ -470,7 +470,12 @@ export function MeetingStrip({
     errorAboutRef.current[key] = about
     setErrors((previous) => ({ ...previous, [key]: error instanceof Error ? error.message : String(error) }))
   }, [])
-  const clearError = (key: string): void => setErrors((previous) => {
+  const clearError = (key: string): void => {
+    // Its entries go with its message, here rather than in the updater, which may run after a new failure recorded them.
+    delete errorAboutRef.current[key]
+    dropError(key)
+  }
+  const dropError = (key: string): void => setErrors((previous) => {
     if (!(key in previous)) return previous
     const { [key]: _removed, ...rest } = previous
     return rest
@@ -509,8 +514,9 @@ export function MeetingStrip({
     const exists = (itemKey: string): boolean => meetings.some((meeting) => itemKey === `meeting:${meeting.id}`)
       || groups.some((group) => itemKey === `group:${group.id}`)
     const kept = (key: string): boolean => (errorAboutRef.current[key] ?? [key]).some(exists)
-    if (Object.keys(errors).every(kept)) return
+    // (Only by record: a failure recorded since this render has its entries here before its message is in `errors`.)
     for (const key of Object.keys(errorAboutRef.current)) if (!kept(key)) delete errorAboutRef.current[key]
+    if (Object.keys(errors).every(kept)) return
     setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => kept(key))))
   })
 
@@ -731,8 +737,10 @@ export function MeetingStrip({
   // A failed action on a finished entry (opened from History) stays told on the history chip and in the live region
   // after its details close, like one on a live chip.
   const historyFailed = history.filter((item) => errors[item.key])
-  const historyFailures = historyFailed.length + (listError ? 1 : 0)
-  const announcement = [stripAnnouncement([...live, ...historyFailed], now, chipAttention), listError ? 'Clearing the finished list failed.' : '']
+  const historyFailures = historyFailed.length + listErrorKeys.length
+  const listAnnouncement = listErrorKeys.length === 0 ? ''
+    : listErrorKeys.length === 1 ? 'Clearing the finished list failed.' : `Clearing the finished list failed ${listErrorKeys.length} times.`
+  const announcement = [stripAnnouncement([...live, ...historyFailed], now, chipAttention), listAnnouncement]
     .filter(Boolean).join(' ')
   const toggle = (key: string): void => setOpenKey((current) => current === key ? null : key)
   const panel = details && (dock.takeover
