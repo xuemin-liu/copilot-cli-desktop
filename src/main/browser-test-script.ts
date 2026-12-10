@@ -300,27 +300,30 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const exhaustsBox = objectFit === 'fill' || objectFit === 'cover'
         || (objectFit === 'contain' && Math.abs(r.width * canvas.height - r.height * canvas.width) / Math.max(canvas.width, canvas.height) <= 0.01)
       if (!exhaustsBox || !insidePosition) return unavailable('unsupported-canvas-fit')
+      const topLayer = ':modal,:popover-open,:fullscreen'
+      let canvasTopLayer: Element | null = null
       for (let node: Element | null = canvas; node; node = parent(node)) {
         const style = styleOf(node)
         if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
           || style.clipPath !== 'none' || style.maskImage !== 'none') return unavailable('unsupported-canvas')
-        if (node === canvas || node === document.documentElement || node === document.body) continue
-        const bounds = node.getBoundingClientRect()
-        const zoom = node.currentCSSZoom ?? 1
-        // Allow rounding in client metrics without extending past the fractional inner border edge.
-        const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
-        const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
-        const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
-        const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
-        if ((style.overflowX !== 'visible' && (r.left < clipLeft || r.right > clipRight))
-          || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return unavailable('clipped-canvas')
+        if (node !== canvas && node !== document.documentElement && node !== document.body) {
+          const bounds = node.getBoundingClientRect()
+          const zoom = node.currentCSSZoom ?? 1
+          // Allow rounding in client metrics without extending past the fractional inner border edge.
+          const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
+          const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
+          const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
+          const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
+          if ((style.overflowX !== 'visible' && (r.left < clipLeft || r.right > clipRight))
+            || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return unavailable('clipped-canvas')
+        }
+        if (node.matches(topLayer)) { canvasTopLayer = node; break }
       }
       const paintedSurface = (style: CSSStyleDeclaration): boolean => style.backgroundImage !== 'none' || style.backdropFilter !== 'none'
         || /\binset\b/.test(style.boxShadow)
         || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
       const paintedCover = (element: Element, style: CSSStyleDeclaration): boolean => Number(style.opacity) > 0
         && (paintedSurface(style) || element.matches('canvas, img, video, iframe, object, embed'))
-      const topLayer = ':modal,:popover-open,:fullscreen'
       const stackingLevel = (node: Element): number | null => {
         const style = styleOf(node)
         const container = parent(node)
@@ -344,6 +347,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const canvasOrder = paintOrder(canvas)
       const behind = (cover: Element, pseudo?: CSSStyleDeclaration): boolean => {
         const coverOrder = paintOrder(cover)
+        if (canvasTopLayer && coverOrder) return true
         if (!canvasOrder || !coverOrder) return false
         const divergence = coverOrder.findIndex(({ node }, index) => canvasOrder[index]?.node !== node)
         if (divergence >= 0) return canvasOrder[divergence] !== undefined && coverOrder[divergence]!.level < canvasOrder[divergence]!.level
@@ -408,19 +412,20 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         if (node === canvas) continue
         const style = styleOf(node)
         const ancestor = contains(node, canvas)
-        if (style.contentVisibility !== 'hidden') {
-          const pseudos = (node.matches(topLayer) ? ['before', 'after', 'backdrop'] : ['before', 'after']).filter(kind => {
-            const pseudo = getComputedStyle(node, `::${kind}`)
-            return (kind === 'backdrop' || pseudo.content !== 'none' && pseudo.content !== 'normal')
-              && pseudo.display !== 'none' && pseudo.visibility === 'visible'
-              && Number(pseudo.opacity) > 0 && (paintedSurface(pseudo) || pseudo.content.includes('url(')) && !behind(node, pseudo)
-              && (kind === 'backdrop' || !clippedOutsideCrop(node, pseudo))
-          })
-          if (pseudos.length && paintVisible(node)) {
-            if (generated.length >= 256) return unavailable('inspection-limit')
-            canvasReference.hosts.push(node)
-            generated.push(pseudos)
-          }
+        const kinds = node.matches(topLayer) && node !== canvasTopLayer ? ['before', 'after', 'backdrop'] : ['before', 'after']
+        const pseudos = kinds.filter(kind => {
+          const pseudo = getComputedStyle(node, `::${kind}`)
+          if (pseudo.display === 'none' || pseudo.visibility !== 'visible' || Number(pseudo.opacity) === 0
+            || !(paintedSurface(pseudo) || pseudo.content.includes('url('))) return false
+          // A top-layer backdrop has its own opacity and renders separately from its originating element.
+          if (kind === 'backdrop') return true
+          return pseudo.content !== 'none' && pseudo.content !== 'normal' && style.contentVisibility !== 'hidden'
+            && paintVisible(node) && !behind(node, pseudo) && !clippedOutsideCrop(node, pseudo)
+        })
+        if (pseudos.length) {
+          if (generated.length >= 256) return unavailable('inspection-limit')
+          canvasReference.hosts.push(node)
+          generated.push(pseudos)
         }
         if (ancestor || style.pointerEvents !== 'none' || style.visibility !== 'visible' || !paintedCover(node, style)
           || !overlaps(node.getBoundingClientRect()) || !paintVisible(node)) continue

@@ -391,6 +391,24 @@ if (!process.versions.electron) {
         await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent = '#viewer-test-popover::backdrop{background:blue;pointer-events:none}'`)
         const backdropCover = await execute([capture, layout('viewer')])
         assert.deepEqual(backdropCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#viewer-test-popover").style.opacity="0"')
+        const transparentHost = await execute([capture, layout('viewer')])
+        assert.deepEqual(transparentHost.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const popover = document.querySelector('#viewer-test-popover')
+          popover.style.opacity = '1'; popover.style.overflow = 'hidden'
+          const target = document.createElement('canvas')
+          target.id = 'top-layer-image'; target.width = 300; target.height = 160
+          target.style.cssText = 'display:block;width:100%;height:100%;pointer-events:auto'
+          popover.append(target)
+          const context = target.getContext('2d')
+          context.fillRect(0, 0, 150, 160); context.fillStyle = 'red'; context.fillRect(150, 0, 150, 160)
+        })()`)
+        const topLayerCapture = { ...capture, selector: '#top-layer-image' }
+        pass(await execute([topLayerCapture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#top-layer-image").style.width="calc(100% + 20px)"')
+        const clippedInTopLayer = await execute([topLayerCapture, layout('viewer')])
+        assert.deepEqual(clippedInTopLayer.steps[0].data.canvas, { state: 'unavailable', code: 'clipped-canvas' })
         await wc.executeJavaScript('document.querySelector("#popover-clip").remove()')
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
