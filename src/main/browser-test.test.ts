@@ -513,3 +513,20 @@ test('a popup handoff keeps the running step\'s deadline and the plan\'s, and ne
   assert.deepEqual([seen.steps[0]!.status, seen.steps[0]!.delivery], ['passed', 'delivered'])
   assert.equal(deadlines.length, 1, 'the popup step is judged on the popup')
 })
+
+test('an unexpected dialog during a popup wait fails that step instead of handing off', async () => {
+  let dialog: string | null = null, branches = 0, polls = 0
+  const cancelled = new AbortController()
+  const report = await runBrowserTest(plan([launch, { ...popupAssert, action: 'waitFor' }, assertion]), 1, { active: () => true, progress: () => {},
+    stopReason: () => ({ reason: 'popup-selected', pageId: 12, openerId: 1 }), unexpectedDialog: () => dialog,
+    popupBranch: async () => { branches++; return { passed: true } },
+    execute: async step => {
+      if (step.action === 'click') return { passed: true, delivery: 'delivered' }
+      if (++polls === 2) { dialog = 'The page opened a alert dialog (“Late”) that no step expected, so it was dismissed.'; cancelled.abort() }
+      return { passed: false }
+    } }, cancelled.signal)
+  assert.equal(report.status, 'failed')
+  assert.equal(branches, 0)
+  assert.equal(report.continuation, undefined)
+  assert.match(report.steps[1]!.reason!, /no step expected/)
+})

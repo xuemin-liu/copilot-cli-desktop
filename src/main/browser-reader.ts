@@ -361,6 +361,7 @@ export class BrowserReader {
           return { reason: 'unknown' }
         },
         popupBranch: (step, stepNumber, deadline) => this.popupBranch(pageId, step, stepNumber, deadline, signal),
+        unexpectedDialog: () => this.testUnexpectedDialog,
         checkpoint: (report, currentAction) => {
           this.testRunSteps = report.steps
           // A checkpoint without a current action follows a finished step.
@@ -1136,6 +1137,8 @@ export class BrowserReader {
     const alternatives: [BrowserTestCondition, number][] = step.any ? step.any.flatMap((condition, index) => condition.condition === 'popupOpened' ? [[condition, index] as [BrowserTestCondition, number]] : []) : [[step, 0]]
     let reason = 'No popup matched.'
     while (true) {
+      // The run continues in the popup, so it must still be open: its recorded addresses alone are not enough.
+      if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return { passed: false, reason: `Popup page ${stop.pageId} was closed, so the test cannot continue in it.` }
       for (const [condition, index] of alternatives) {
         const result = this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline)
         if (result.passed) return { passed: true, data: { ...(step.any ? { matched: { index, condition: 'popupOpened' } } : {}), popup: result.popup } }
@@ -1144,7 +1147,6 @@ export class BrowserReader {
       // The popup can no longer commit an address once it is closed; a client that disconnected is not waiting for the answer.
       if (request.aborted) return { passed: false, reason: testStopMessage({ reason: 'client-disconnected' }) }
       if (this.disposed) return { passed: false, reason: testStopMessage({ reason: 'disposed' }) }
-      if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return { passed: false, reason: `${reason} Popup page ${stop.pageId} was closed.` }
       if (Date.now() >= deadline) return { passed: false, reason }
       await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))))
     }
@@ -1163,11 +1165,16 @@ export class BrowserReader {
       ...(results[index]!.data?.popup ? { popup: results[index]!.data!.popup } : {}) } })
     const branch = (condition: BrowserTestCondition): BrowserTestStep => ({ action: step.action, label: step.label, ...condition })
     const recorded = ['popupOpened', 'consoleMessage', 'requestComplete', 'frameCommitted']
-    for (const [index, condition] of alternatives.entries()) {
-      if (!recorded.includes(String(condition.condition))) continue
-      results[index] = await this.testStepAction(page, branch(condition), signal, `any:${index + 1}`)
-      if (results[index]!.passed) return won(index)
+    const readRecorded = async (): Promise<number | null> => {
+      for (const [index, condition] of alternatives.entries()) {
+        if (!recorded.includes(String(condition.condition))) continue
+        results[index] = await this.testStepAction(page, branch(condition), signal, `any:${index + 1}`)
+        if (results[index]!.passed) return index
+      }
+      return null
     }
+    const first = await readRecorded()
+    if (first !== null) return won(first)
     const probed = [...alternatives.entries()].filter(([, condition]) => !recorded.includes(String(condition.condition)))
     if (probed.length) {
       // Create each frame's isolated world before probing at once: two probes creating it together would make two worlds, and the
@@ -1182,12 +1189,23 @@ export class BrowserReader {
       const probeSignal = AbortSignal.any([signal, branches.signal])
       try {
         const winner = await new Promise<number | null>(resolve => {
-          let pending = probed.length
+          let pending = probed.length, settled = false
+          const finish = (index: number | null): void => { if (!settled) { settled = true; resolve(index) } }
           for (const [index, condition] of probed) {
             void this.testStepAction(page, branch(condition), probeSignal, `any:${index + 1}`)
               .catch((error: unknown): TestObservation => ({ passed: false, reason: `unavailable: ${error instanceof Error ? error.message : 'the condition could not be read.'}` }))
-              .then(result => { results[index] ??= result; if (result.passed) resolve(index); if (--pending === 0) resolve(null) })
+              .then(result => { if (settled) return; results[index] ??= result; if (result.passed) finish(index); if (--pending === 0) finish(null) })
           }
+          // A recorded alternative (a console message, a request, a frame, a popup) can arrive while slow probes run: keep reading
+          // it, so a probe that takes the whole step cannot keep it from winning.
+          if (probed.length < alternatives.length) void (async () => {
+            while (!settled && !probeSignal.aborted) {
+              await new Promise(resolve => setTimeout(resolve, 100))
+              if (settled || probeSignal.aborted) return
+              const index = await readRecorded().catch(() => null)
+              if (index !== null) finish(index)
+            }
+          })()
         })
         if (winner !== null && results[winner]?.passed) return won(winner)
       } finally { branches.abort() }

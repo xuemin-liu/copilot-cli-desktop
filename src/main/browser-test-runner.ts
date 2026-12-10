@@ -86,6 +86,8 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
   /** After a stop that selected a popup the test page opened: judges a popupOpened step without the stopped page.
    * Resolves null when the stop was not such a popup; never sends input. `deadline` is the step's end, in epoch ms. */
   popupBranch?: (step: BrowserTestStep, stepNumber: number, deadline: number) => Promise<TestObservation | null>
+  /** A dialog the run did not expect, once the page opened one: it fails the step it arrived in, even after the run stopped. */
+  unexpectedDialog?: () => string | null
   /** The test page's console: sequence marks, per-step slices, and errors latched by failOnConsoleError. */
   console?: { mark: () => number; slice: (after: number) => TestStepConsole; takeErrors: () => { errors: ConsoleErrorRecord[]; more: number } }
 }, cancelled: AbortSignal): Promise<BrowserTestReport> {
@@ -215,6 +217,17 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
         // A failed comparison keeps its capture and diff: they are the evidence of what differed.
         if (!imagesKept) { for (const image of result?.screenshots ?? []) report.screenshots.push({ ...image, step: index + 1 }); measured(result) }
         const failure = { delivery: result?.delivery, data: result?.data, ...error as { delivery?: TestDelivery; data?: Record<string, unknown> } }
+        // An unexpected dialog the page opened before the stop fails the step it arrived in, whatever stopped the run afterwards.
+        const dialogFailure = cancelled ? executor.unexpectedDialog?.() ?? null : null
+        if (dialogFailure) {
+          report.status = 'failed'
+          report.steps.push({ id, action: step.action, label, status: 'failed', outcome: assertionStep(step) ? 'assertion-failed' : 'failed',
+            delivery: failure.delivery ?? 'not-attempted', ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart,
+            reason: safe(`${dialogFailure} ${testStopMessage(stop!)}`), ...stepConsole(consoleStart) })
+          skipRest(index + 1)
+          executor.checkpoint?.(report, null)
+          break
+        }
         // A popup selected while its own wait was running: that wait is judged on the popup instead of being cancelled.
         if (cancelled && earlierPassed && stop && !latch() && await popupHandoff(index, stop, stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000)))) break
         // Input fully acknowledged before the run stopped stays a delivered action; the stop is the run's, not the step's.

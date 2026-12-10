@@ -42,7 +42,7 @@ if (!process.versions.electron) {
       if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
       if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
       response.end(`<!doctype html><style>#cover{position:fixed;left:0;top:200px;width:300px;height:60px;background:#fff}</style>
-        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button>
+        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button><button id="late-alert-open">Late alert then open</button>
         <button id="warn">Show warning</button><section id="warning" hidden><p>Study warning</p></section>
         <a id="same-origin" href="/next">Next</a>
         <div id="hidden-parent" style="display:none"><button id="hidden-button">Hidden</button></div>
@@ -54,6 +54,7 @@ if (!process.versions.electron) {
           document.querySelector('#open-later').onclick = () => setTimeout(() => window.open('/viewer/2'), 300)
           document.querySelector('#open-redirect').onclick = () => window.open('/redirect')
           document.querySelector('#alert-open').onclick = () => { alert('Unexpected'); window.open('/viewer/1') }
+          document.querySelector('#late-alert-open').onclick = () => setTimeout(() => { alert('Late'); window.open('/viewer/1') }, 400)
           document.querySelector('#warn').onclick = () => setTimeout(() => { document.querySelector('#warning').hidden = false }, 300)
         </script>`)
     })
@@ -128,6 +129,12 @@ if (!process.versions.electron) {
       const alerted = await execute([{ action: 'click', selector: '#alert-open' }, popupOrWarning()])
       assert.notEqual(alerted.status, 'passed', JSON.stringify(alerted))
       assert.deepEqual([alerted.steps[0].status, alerted.steps[0].delivery], ['failed', 'delivered'], JSON.stringify(alerted.steps[0]))
+      // The same when the alert comes while the popup wait is already running.
+      await fresh()
+      const late = await execute([{ action: 'click', selector: '#late-alert-open' }, { ...popupOrWarning(), action: 'waitFor' }, { action: 'assert', selector: 'body', condition: 'visible' }])
+      assert.equal(late.status, 'failed', JSON.stringify(late))
+      assert.equal(late.continuation, undefined)
+      assert.equal(late.steps[1].status, 'failed')
       results.unexpectedDialogBlocksHandoff = true
 
       // A popup opened a moment after the click, while the wait runs.
