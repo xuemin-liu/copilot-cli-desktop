@@ -358,13 +358,17 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         // A fixed box can escape overflow. An absolute box can escape until its containing block.
         if (pseudo.position === 'fixed' || pseudo.position === 'absolute'
           && (styleOf(host).position === 'static' || styleOf(host).display === 'contents')) return false
+        const blocksOverflow = (value: string): boolean => /^(?:hidden|scroll|auto)$/.test(value)
+        const clipDisplays = ['block', 'flow-root', 'flex', 'grid', 'inline-block', 'inline-flex', 'inline-grid']
         for (let node: Element | null = host; node; node = parent(node)) {
-          if (node === document.body || node === document.documentElement) continue
           const style = styleOf(node)
-          const blocksOverflow = (value: string): boolean => /^(?:hidden|scroll|auto)$/.test(value)
-          if (!blocksOverflow(style.overflowX) || !blocksOverflow(style.overflowY) || ['inline', 'contents'].includes(style.display)) continue
-          const box = node.getBoundingClientRect()
-          if (box.right <= r.left || box.left >= r.right || box.bottom <= r.top || box.top >= r.bottom) return true
+          if (node !== document.body && node !== document.documentElement && clipDisplays.includes(style.display)
+            && blocksOverflow(style.overflowX) && blocksOverflow(style.overflowY)) {
+            const box = node.getBoundingClientRect()
+            if (box.right <= r.left || box.left >= r.right || box.bottom <= r.top || box.top >= r.bottom) return true
+          }
+          // This node can clip its own subtree and still escape clipping further out.
+          if (style.position === 'absolute' || style.position === 'fixed' || node.matches(topLayer)) break
         }
         return false
       }
@@ -372,6 +376,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         for (let node: Element | null = element; node; node = parent(node)) {
           const style = styleOf(node)
           if (style.display === 'none' || Number(style.opacity) === 0 || node !== element && style.contentVisibility === 'hidden') return false
+          if (node.matches(topLayer)) break
         }
         return true
       }
@@ -404,11 +409,12 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         const style = styleOf(node)
         const ancestor = contains(node, canvas)
         if (style.contentVisibility !== 'hidden') {
-          const pseudos = ['before', 'after'].filter(kind => {
+          const pseudos = (node.matches(topLayer) ? ['before', 'after', 'backdrop'] : ['before', 'after']).filter(kind => {
             const pseudo = getComputedStyle(node, `::${kind}`)
-            return pseudo.content !== 'none' && pseudo.content !== 'normal' && pseudo.display !== 'none' && pseudo.visibility === 'visible'
+            return (kind === 'backdrop' || pseudo.content !== 'none' && pseudo.content !== 'normal')
+              && pseudo.display !== 'none' && pseudo.visibility === 'visible'
               && Number(pseudo.opacity) > 0 && (paintedSurface(pseudo) || pseudo.content.includes('url(')) && !behind(node, pseudo)
-              && !clippedOutsideCrop(node, pseudo)
+              && (kind === 'backdrop' || !clippedOutsideCrop(node, pseudo))
           })
           if (pseudos.length && paintVisible(node)) {
             if (generated.length >= 256) return unavailable('inspection-limit')

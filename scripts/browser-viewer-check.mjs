@@ -343,6 +343,55 @@ if (!process.versions.electron) {
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.overflow="visible"')
         const unclippedCover = await execute([capture, layout('viewer')])
         assert.deepEqual(unclippedCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          const clip = document.createElement('aside')
+          clip.id = 'static-clip'; clip.style.cssText = 'overflow:hidden;width:28px;height:28px;margin-left:-100px'
+          overlay.before(clip); clip.append(overlay)
+          overlay.style.cssText = 'position:absolute;inset:0;z-index:2;pointer-events:none'
+          document.querySelector('#pseudo-cover-style').textContent = '#canvas-overlay::before{content:"";display:block;height:100%;background:blue}'
+        })()`)
+        const escapingCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(escapingCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const box = document.querySelector('#presented-image').getBoundingClientRect()
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.cssText = 'position:fixed;z-index:2;pointer-events:none;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+        })()`)
+        const fixedEscapingCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(fixedEscapingCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#static-clip").replaceWith(document.querySelector("#canvas-overlay"))')
+        await wc.executeJavaScript(`(() => {
+          const table = document.createElement('table')
+          table.id = 'overlay-table'; table.style.cssText = 'position:absolute;top:0;left:0;width:30px;height:30px;z-index:4'
+          table.innerHTML = '<tbody><tr id="overlay-row" style="position:relative;overflow:hidden;pointer-events:none"><td></td></tr></tbody>'
+          document.body.append(table)
+          const box = document.querySelector('#presented-image').getBoundingClientRect(), row = table.querySelector('tr').getBoundingClientRect()
+          document.querySelector('#pseudo-cover-style').textContent = '#overlay-row::before{content:"";position:absolute;background:blue;'
+            + 'left:' + (box.x - row.x) + 'px;top:' + (box.y - row.y) + 'px;width:' + box.width + 'px;height:' + box.height + 'px}'
+        })()`)
+        const tableRowCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(tableRowCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          document.querySelector('#overlay-table').remove()
+          const clip = document.createElement('div'), popover = document.createElement('div')
+          clip.id = 'popover-clip'; clip.style.cssText = 'position:absolute;top:0;left:0;width:30px;height:30px;overflow:hidden'
+          popover.id = 'viewer-test-popover'; popover.popover = 'manual'
+          const box = document.querySelector('#presented-image').getBoundingClientRect()
+          popover.style.cssText = 'position:relative;inset:0;margin:0;padding:0;border:0;background:transparent;pointer-events:none;'
+            + 'width:' + box.width + 'px;height:' + box.height + 'px'
+          document.body.append(clip); clip.append(popover); popover.showPopover()
+          const placed = popover.getBoundingClientRect()
+          popover.style.left = (box.left - placed.left) + 'px'; popover.style.top = (box.top - placed.top) + 'px'
+          document.querySelector('#pseudo-cover-style').textContent = '#viewer-test-popover::before{content:"";position:absolute;inset:0;background:blue}'
+        })()`)
+        const topLayerCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(topLayerCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent = '#viewer-test-popover::backdrop{background:blue;pointer-events:none}'`)
+        const backdropCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(backdropCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#popover-clip").remove()')
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
         await wc.executeJavaScript(`(() => {
