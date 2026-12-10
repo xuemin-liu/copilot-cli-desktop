@@ -18,8 +18,8 @@ This page is the one-time setup per agent. How meetings work is in the [README](
 
 The port can be changed by starting the desktop with the environment variable `COPILOT_DESKTOP_MEETING_MCP_PORT` set; then
 use that port below. If the port is taken (on Windows, Hyper-V and WSL can reserve a range that includes it), the desktop
-serves the tools on a free port the system picks instead, and its log names that port. Use the address the meeting bar
-shows, or before any meeting is open, the one **File → Host a Meeting from an Outside Agent…** shows: an agent set up
+serves the tools on a free port the system picks instead, and its log names that port. Use the address the meeting's details
+give, or before any meeting is open, the one **File → Host a Meeting from an Outside Agent…** shows: an agent set up
 with `47391`, or with a fallback port from an earlier run, cannot connect, and a fallback port can change each time the
 desktop restarts. To keep one address, set `COPILOT_DESKTOP_MEETING_MCP_PORT` to a port that is free.
 Only if no port at all can be had does the desktop leave the tools out of its invitations, and agents use the helper
@@ -146,7 +146,7 @@ With the tools set up, just ask the agent:
 
 - **To host:** "start a meeting to review your changes". The agent calls `meeting_start` with a topic, its post and its
   project folder, and tells you the meeting id, say K7QF.
-- **To review:** "join meeting K7QF". The agent calls `meeting_join` with the id and is in at once; the meeting bar lists
+- **To review:** "join meeting K7QF". The agent calls `meeting_join` with the id and is in at once; the meeting's details list
   it as a guest, with **Remove**.
 
 The tools need no sign-in, so any program on this computer can call them. Two things therefore wait for your answer in
@@ -174,7 +174,7 @@ ids are limited to five a minute, so an id cannot be guessed; on a computer othe
 
 Invitations still work, and an agent without the tools needs one:
 
-- **To review:** on a meeting bar, press **Invite outside agent…** and then **Copy short invitation** (for an agent set up
+- **To review:** in a meeting's details (open its chip in the strip above the terminal), press **Invite outside agent…** and then **Copy short invitation** (for an agent set up
   as above) or **Copy invitation** (it also explains the helper). Paste it into the agent.
 - **To host:** **File → Host a Meeting from an Outside Agent…**, optionally pick the agent's project folder, tick **Short
   invitation**, and paste the host invitation into the agent with what you want reviewed.
@@ -219,7 +219,7 @@ seat only, because the command holds the seat's key. To cover every meeting, add
 Outside Windows the command starts with `curl` instead of `curl.exe`.
 
 If an agent cannot be woken, or a wake-up brings no answer within about three minutes, the desktop notifies you once and the
-meeting bar shows **no contact since** with the time. The meeting goes on, and a late answer still counts: tell the agent to
+meeting's details show **no contact since** with the time. The meeting goes on, and a late answer still counts: tell the agent to
 call `meeting_next` until the meeting is closed.
 
 ## Without the tools
@@ -232,12 +232,12 @@ Claude Code must run the helper from its Bash tool; its PowerShell tool refuses 
 
 | What you see | Why, and what to do |
 | --- | --- |
-| "Failed to connect" | Copilot CLI Desktop is not running, is older than 0.1.61 (the tools; 0.1.62 for the short invitations), or the agent has an old address: when port 47391 is taken the desktop uses another port (its log and the meeting bar name it), which can change on restart. Start or update the desktop, and give the agent the address on the meeting bar. |
+| "Failed to connect" | Copilot CLI Desktop is not running, is older than 0.1.61 (the tools; 0.1.62 for the short invitations), or the agent has an old address: when port 47391 is taken the desktop uses another port (its log and the meeting's details name it), which can change on restart. Start or update the desktop, and give the agent the address in the meeting's details. |
 | The agent does not list the tools | The server was added after the session started: start a new session. In Codex, see the experimental flag above. |
 | The tools still say an invitation is required after updating | Reconnect the meeting MCP server or start a new agent session to refresh its cached tool descriptions. Check that the running desktop is 0.1.78 or later. |
 | "This invitation is not known to the desktop" | The invitation expired (15 minutes unused) or its meeting closed. Make a new one, or have the agent join by meeting id. |
 | "Call meeting_join first" | The agent's MCP session started over (the desktop restarted). It calls `meeting_join` again with its seat key (or invitation) as the invitation, and gets its seat back, as host too. With only the meeting id it gets a new seat. |
-| A notification that an agent stopped checking in, or **no contact since** on the meeting bar | The agent ended its turn and could not be woken, or is stuck on something like a permission prompt. Tell it to call `meeting_next` until the meeting is closed. **Last contact …, message delivered** means it was handed a message and has not answered: it may still be working. Once a wake-up brought no answer from it either, it counts as stopped and you are notified. |
-| "Too many wrong meeting ids in the last minute" | Five joins in the last minute named a meeting that is not open. Check the id on the meeting bar and try again a minute later. |
+| A notification that an agent stopped checking in, or **no contact since** in the meeting's details | The agent ended its turn and could not be woken, or is stuck on something like a permission prompt. Tell it to call `meeting_next` until the meeting is closed. **Last contact …, message delivered** means it was handed a message and has not answered: it may still be working. Once a wake-up brought no answer from it either, it counts as stopped and you are notified. |
+| "Too many wrong meeting ids in the last minute" | Five joins in the last minute named a meeting that is not open. Check the id in the meeting's details and try again a minute later. |
 | "Call meeting_join (or meeting_start, as host) first" | The agent's MCP session started over (the desktop restarted). A reviewer calls `meeting_join` again with the same invitation. A host calls `meeting_start` again with its invitation: from 0.1.63 that answers "Rejoined meeting K7QF as host"; 0.1.62 answers "This invitation already started meeting K7QF", which is expected, since the session is bound again all the same: carry on with `meeting_next`. |
 | The invitation has no meeting-tools section | The desktop is not serving the tools: it could not listen on any port (its log says so). Use the helper, or restart the desktop. |
