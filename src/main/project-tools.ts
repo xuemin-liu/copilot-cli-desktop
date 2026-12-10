@@ -97,8 +97,9 @@ export class ProjectToolService {
   private readonly recordings = new RecordingRegistry()
   /** Recordings already handed to review: a run that both a Stop and a sweep end goes to review once. */
   private readonly handedOff = new WeakSet<RecordingLog>()
-  /** Stops under way by project and owner: a second Stop waits for the first, which alone hands the log to review. */
-  private readonly stoppingRecordings = new Map<string, Promise<RecordingSummary>>()
+  /** Stops under way, by the run they stop: a second Stop of that run waits for the first, which alone hands it to
+   * review. A new run of the same owner is not that run. */
+  private readonly stoppingRecordings = new WeakMap<RecordingLog, Promise<RecordingSummary>>()
   private readonly bridges = new Map<string, Bridge>()
   private readonly preparedBridges = new Set<Bridge>()
   private readonly closingBridges = new Map<string, Promise<void>>()
@@ -689,16 +690,18 @@ export class ProjectToolService {
   }
   async stopRecording(id: string): Promise<RecordingSummary> {
     const { browser, profileId, owner } = this.recordingOwner(id)
-    const key = `${profileId}\u0000${owner}`
-    const running = this.stoppingRecordings.get(key)
+    // The owner's running recording; for anyone else BrowserDebug refuses the stop.
+    const active = browser.activeRecording
+    const target = active && active.owner === owner ? active.log : null
+    const running = target ? this.stoppingRecordings.get(target) : undefined
     if (running) return running
     const work = (async () => {
       const log = await browser.stopRecording(owner)
       this.handOffRecording(profileId, owner, log)
       return log.summary(Date.now())
     })()
-    this.stoppingRecordings.set(key, work)
-    try { return await work } finally { if (this.stoppingRecordings.get(key) === work) this.stoppingRecordings.delete(key) }
+    if (target) this.stoppingRecordings.set(target, work)
+    return work
   }
   /**
    * A workspace page of a workspace that is not in front records for no session, and Return to panel brings one of its

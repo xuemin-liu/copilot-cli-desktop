@@ -389,6 +389,27 @@ if (!process.versions.electron) {
     tools.closeRecordingReview(windowedWorkspace.resource, sweptLog.id, true)
     await explicitStop
     assert.equal(tools.recordingState(windowedWorkspace.resource).review, null, 'the closed review stays closed after the Stop settles')
+    // A new run started after a sweep ended the old one, while the old run's Stop is still flushing, is stopped by its own
+    // Stop: Stops are shared per run, not per owner.
+    await control.start(windowedWorkspace.pageId)
+    const oldRun = browser.recording
+    const oldStop = oldRun.recorder.stop.bind(oldRun.recorder)
+    let releaseOld
+    oldRun.recorder.stop = () => new Promise(resolve => { releaseOld = resolve }).then(oldStop)
+    const oldStopping = tools.stopRecording(windowedWorkspace.resource)
+    await until(() => releaseOld, 'the old Stop is flushing')
+    const swept = await browser.discardRecording(sweptOwner)
+    tools.handOffRecording('p1', sweptOwner, swept)
+    await tools.startRecording(windowedWorkspace.resource, { includeText: false, labels: true })
+    const newRun = browser.activeRecording.log
+    assert.notEqual(newRun, swept)
+    const newStopped = await tools.stopRecording(windowedWorkspace.resource)
+    assert.equal(newStopped.id, newRun.id, 'the Stop of the new run returns the new run')
+    assert.equal(browser.activeRecording, null, 'the new run stopped')
+    releaseOld()
+    assert.equal((await oldStopping).id, swept.id)
+    tools.closeRecordingReview(windowedWorkspace.resource, swept.id, true)
+    tools.closeRecordingReview(windowedWorkspace.resource, newRun.id, true)
     const firstReview = await stopFromWindow()
     assert.ok(firstReview, 'the stop waits for review')
     currentSession = 's1'; tools.refreshConnections()
