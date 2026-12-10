@@ -263,14 +263,20 @@ export interface StripMountState {
 
 /**
  * Whether the strip shows. Once it has shown for a workspace and tab it stays, even when everything in it expires, so
- * the terminal is never resized at a moment the person did not choose; it goes on a switch, or at once when the person
- * clears the last of it. A focus change inside the same tab (a peeked reviewer) never removes it, but may show it the
- * first time.
+ * the terminal is never resized at a moment the person did not choose; it goes on a switch to a tab with nothing in it,
+ * or at once when the person clears the last of it. A focus change inside the same tab (a peeked reviewer) never removes
+ * it, but may show it the first time.
+ *
+ * The person's clear is kept only while it is pending (every item still listed is one they removed): once the items are
+ * gone, or anything else arrives, it is dropped, so a later expiry on this tab keeps the strip like any other.
  */
-export function stripMount(current: StripMountState, mountKey: string, itemKeys: readonly string[]): { mounted: boolean; sticky: string | null } {
-  const released = current.released
-  const releasedHere = released !== null && released.mountKey === mountKey && itemKeys.every((key) => released.keys.has(key))
+export function stripMount(current: StripMountState, mountKey: string, itemKeys: readonly string[]): { mounted: boolean } & StripMountState {
+  const pending = current.released
   const hasItems = itemKeys.length > 0
-  const sticky = releasedHere ? (current.sticky === mountKey ? null : current.sticky) : hasItems ? mountKey : current.sticky
-  return { mounted: (hasItems && !releasedHere) || sticky === mountKey, sticky }
+  const releasedHere = pending !== null && pending.mountKey === mountKey && itemKeys.every((key) => pending.keys.has(key))
+  const released = releasedHere && hasItems ? pending : null
+  const sticky = releasedHere ? (current.sticky === mountKey ? null : current.sticky)
+    : hasItems ? mountKey
+    : current.sticky === mountKey ? current.sticky : null
+  return { mounted: (hasItems && !releasedHere) || sticky === mountKey, sticky, released }
 }

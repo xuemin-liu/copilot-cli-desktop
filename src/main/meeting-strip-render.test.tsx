@@ -402,20 +402,36 @@ test('removing a history entry takes the meeting with all its finished runs, or 
 test('the strip stays for its tab once shown, goes on a switch or when the person clears it, and a peek can show it first', () => {
   const none: StripMountState = { sticky: null, released: null }
   // Nothing yet on this tab: no strip, so no row taken from the terminal.
-  assert.deepEqual(stripMount(none, 'p|tab-a', []), { mounted: false, sticky: null })
+  assert.deepEqual(stripMount(none, 'p|tab-a', []), { mounted: false, sticky: null, released: null })
   // Its first item (a peeked reviewer's meeting counts) shows it.
   const shown = stripMount(none, 'p|tab-a', ['meeting:K7QF'])
-  assert.deepEqual(shown, { mounted: true, sticky: 'p|tab-a' })
+  assert.deepEqual(shown, { mounted: true, sticky: 'p|tab-a', released: null })
   // Everything expires: it stays, empty, so the terminal is not resized at a random moment.
-  assert.deepEqual(stripMount({ sticky: shown.sticky, released: null }, 'p|tab-a', []), { mounted: true, sticky: 'p|tab-a' })
-  // A switch to a tab with nothing shows no strip.
-  assert.deepEqual(stripMount({ sticky: 'p|tab-a', released: null }, 'p|tab-b', []), { mounted: false, sticky: 'p|tab-a' })
+  assert.deepEqual(stripMount({ sticky: shown.sticky, released: null }, 'p|tab-a', []), { mounted: true, sticky: 'p|tab-a', released: null })
+  // A switch to a tab with nothing shows no strip, and the empty strip is not waiting on the first tab to come back to.
+  const away = stripMount({ sticky: 'p|tab-a', released: null }, 'p|tab-b', [])
+  assert.deepEqual(away, { mounted: false, sticky: null, released: null })
+  assert.deepEqual(stripMount({ sticky: away.sticky, released: null }, 'p|tab-a', []), { mounted: false, sticky: null, released: null })
+  // A switch to a tab with items keeps the strip; the first tab's is not needed then.
+  assert.deepEqual(stripMount({ sticky: 'p|tab-a', released: null }, 'p|tab-b', ['group:b']), { mounted: true, sticky: 'p|tab-b', released: null })
+})
+
+test('clearing the last of the strip releases it at once, and only that once', () => {
   // Clearing the last of it releases it at once, before the state even catches up.
   const released = { mountKey: 'p|tab-a', keys: new Set(['meeting:K7QF']) }
-  assert.deepEqual(stripMount({ sticky: 'p|tab-a', released }, 'p|tab-a', ['meeting:K7QF']), { mounted: false, sticky: null })
-  assert.deepEqual(stripMount({ sticky: null, released }, 'p|tab-a', []), { mounted: false, sticky: null })
-  // Something new arriving after a clear shows it again.
-  assert.deepEqual(stripMount({ sticky: null, released }, 'p|tab-a', ['meeting:K7QF', 'group:new']), { mounted: true, sticky: 'p|tab-a' })
+  const pending = stripMount({ sticky: 'p|tab-a', released }, 'p|tab-a', ['meeting:K7QF'])
+  assert.deepEqual(pending, { mounted: false, sticky: null, released }, 'kept while the removed item is still listed')
+  // The state catches up: the clear is done, and dropped.
+  const done = stripMount({ sticky: pending.sticky, released: pending.released }, 'p|tab-a', [])
+  assert.deepEqual(done, { mounted: false, sticky: null, released: null })
+  // A later run on the same tab shows the strip, and its expiry keeps it like any other.
+  const later = stripMount(done, 'p|tab-a', ['group:later'])
+  assert.deepEqual(later, { mounted: true, sticky: 'p|tab-a', released: null })
+  assert.deepEqual(stripMount(later, 'p|tab-a', []), { mounted: true, sticky: 'p|tab-a', released: null }, 'an expiry after an earlier clear does not resize')
+  // Something new arriving while a clear is pending shows it again, and the clear is dropped.
+  assert.deepEqual(stripMount({ sticky: null, released }, 'p|tab-a', ['meeting:K7QF', 'group:new']), { mounted: true, sticky: 'p|tab-a', released: null })
+  // A clear on another tab does not apply here.
+  assert.deepEqual(stripMount({ sticky: 'p|tab-b', released }, 'p|tab-b', ['meeting:K7QF']), { mounted: true, sticky: 'p|tab-b', released: null })
 })
 
 test('the strip renders one line of chips with the history behind one chip, and no details until one is opened', () => {

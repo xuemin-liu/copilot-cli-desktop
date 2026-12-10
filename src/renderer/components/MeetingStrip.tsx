@@ -474,8 +474,9 @@ export function MeetingStrip({
   const itemKeys = [...live, ...history].map((item) => item.key)
   const [sticky, setSticky] = useState<string | null>(null)
   const [released, setReleased] = useState<StripMountState['released']>(null)
-  const { mounted, sticky: nextSticky } = stripMount({ sticky, released }, mountKey, itemKeys)
+  const { mounted, sticky: nextSticky, released: nextReleased } = stripMount({ sticky, released }, mountKey, itemKeys)
   useEffect(() => { if (nextSticky !== sticky) setSticky(nextSticky) }, [nextSticky, sticky])
+  useEffect(() => { if (nextReleased !== released) setReleased(nextReleased) }, [nextReleased, released])
 
   // Which chips fit is measured off-row: it changes which chips show, never the strip's height.
   const [fitCount, setFitCount] = useState<number>(Number.POSITIVE_INFINITY)

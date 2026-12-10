@@ -307,6 +307,14 @@ if (!process.versions.electron) {
       assert.equal(await sizeChanges(), 1, 'removing the last item is the one resize the person chose')
       done.push('clearing the last item releases the strip')
 
+      // 11. After that clear, a later run on the same tab shows the strip once, and its expiry keeps it.
+      await set({ meetings: [], groups: [run('g2', { meetingId: undefined, prLabel: 'PR #7', prNumber: 7 })] })
+      assert.equal(await sizeChanges(), 1, 'the new run shows the strip: one resize')
+      await set({ groups: [] })
+      assert.equal((await strip()).shown, true, 'an expiry after an earlier clear keeps the strip')
+      assert.equal(await sizeChanges(), 0, 'and does not resize the terminal')
+      done.push('an earlier clear does not make a later expiry resize')
+
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, done }, null, 2))
       console.log(`[meeting-strip] ${done.length} checks passed:\n- ${done.join('\n- ')}`)
       app.exit(0)
