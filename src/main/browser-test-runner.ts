@@ -147,6 +147,17 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
     let observed = await executor.popupBranch(step, index + 1, Math.min(planDeadline, stepDeadline ?? stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000))))
     if (!observed) return false
     if (!observed.passed && Date.now() >= planDeadline) { observed = { ...observed, reason: testStopMessage({ reason: 'timed-out' }) }; report.stop = { reason: 'timed-out' } }
+    // failOnConsoleError still holds while the popup is validated: an error the opener logged meanwhile fails this step.
+    if (latch() && latched) {
+      const { errors, more } = latched as { errors: ConsoleErrorRecord[]; more: number }
+      report.steps.push({ id, action: step.action, label: safe(step.label), status: 'failed', outcome: assertionStep(step) ? 'assertion-failed' : 'failed', delivery: 'not-attempted',
+        durationMs: Date.now() - stepStart, reason: safe(`Console error during this step: ${errors[0]!.message}${errors.length + more > 1 ? ` (and ${errors.length + more - 1} more)` : ''}`),
+        data: clean({ ...observed.data, consoleErrors: { errors, more } }) })
+      report.status = 'failed'
+      skipRest(index + 1)
+      executor.checkpoint?.(report, null)
+      return true
+    }
     const assertion = assertionStep(step)
     report.steps.push({ id, action: step.action, label: safe(step.label), status: observed.passed ? 'passed' : 'failed',
       outcome: observed.passed ? assertion ? 'assertion-passed' : 'observed' : assertion ? 'assertion-failed' : 'failed', delivery: 'not-attempted', durationMs: Date.now() - stepStart,

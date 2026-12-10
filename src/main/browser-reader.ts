@@ -1177,38 +1177,44 @@ export class BrowserReader {
     if (first !== null) return won(first)
     const probed = [...alternatives.entries()].filter(([, condition]) => !recorded.includes(String(condition.condition)))
     if (probed.length) {
-      // Create each frame's isolated world before probing at once: two probes creating it together would make two worlds, and the
-      // run's references live in one.
-      const frames = await this.frames(page, signal)
-      check()
-      for (const frameId of new Set(probed.map(([, condition]) => condition.frame ?? frames[0]?.id))) {
-        // A frame that detaches meanwhile fails only the alternatives in it, when they are probed.
-        if (frameId && frames.some(frame => frame.id === frameId)) await this.isolatedContext(page, frameId, signal).catch((error: unknown) => { if (signal.aborted) throw error })
-      }
       const branches = new AbortController()
       const probeSignal = AbortSignal.any([signal, branches.signal])
-      try {
-        const winner = await new Promise<number | null>(resolve => {
-          let pending = probed.length, settled = false
-          const finish = (index: number | null): void => { if (!settled) { settled = true; resolve(index) } }
+      let settled = false
+      // A recorded alternative (a console message, a request, a frame, a popup) can arrive while the DOM branch prepares its frames
+      // or slow probes run: keep reading it, so neither can keep it from winning. When it wins, the DOM branch is cancelled.
+      const recordedWinner = probed.length < alternatives.length ? (async (): Promise<number | null> => {
+        while (!settled && !probeSignal.aborted) {
+          await new Promise(resolve => setTimeout(resolve, 100))
+          if (settled || probeSignal.aborted) return null
+          const index = await readRecorded().catch(() => null)
+          if (index !== null) return index
+        }
+        return null
+      })() : new Promise<null>(() => {})
+      const probes = async (): Promise<number | null> => {
+        // Create each frame's isolated world before probing at once: two probes creating it together would make two worlds, and the
+        // run's references live in one.
+        const frames = await this.frames(page, probeSignal)
+        check()
+        for (const frameId of new Set(probed.map(([, condition]) => condition.frame ?? frames[0]?.id))) {
+          // A frame that detaches meanwhile fails only the alternatives in it, when they are probed.
+          if (frameId && frames.some(frame => frame.id === frameId)) await this.isolatedContext(page, frameId, probeSignal).catch((error: unknown) => { if (probeSignal.aborted) throw error })
+        }
+        return await new Promise<number | null>(resolve => {
+          let pending = probed.length
           for (const [index, condition] of probed) {
             void this.testStepAction(page, branch(condition), probeSignal, `any:${index + 1}`)
               .catch((error: unknown): TestObservation => ({ passed: false, reason: `unavailable: ${error instanceof Error ? error.message : 'the condition could not be read.'}` }))
-              .then(result => { if (settled) return; results[index] ??= result; if (result.passed) finish(index); if (--pending === 0) finish(null) })
+              .then(result => { if (settled) return; results[index] ??= result; if (result.passed) resolve(index); if (--pending === 0) resolve(null) })
           }
-          // A recorded alternative (a console message, a request, a frame, a popup) can arrive while slow probes run: keep reading
-          // it, so a probe that takes the whole step cannot keep it from winning.
-          if (probed.length < alternatives.length) void (async () => {
-            while (!settled && !probeSignal.aborted) {
-              await new Promise(resolve => setTimeout(resolve, 100))
-              if (settled || probeSignal.aborted) return
-              const index = await readRecorded().catch(() => null)
-              if (index !== null) finish(index)
-            }
-          })()
         })
+      }
+      try {
+        // The DOM branch's own errors (the step stopped, the page changed) still end the step, unless a recorded alternative won first.
+        const winner = await Promise.race([probes(), recordedWinner.then(index => index === null ? new Promise<never>(() => {}) : index)])
+        settled = true
         if (winner !== null && results[winner]?.passed) return won(winner)
-      } finally { branches.abort() }
+      } finally { settled = true; branches.abort() }
     }
     check()
     return { passed: false, reason: results.find(result => result && !result.passed)?.reason ?? 'None of the alternative conditions holds.', data: { conditions: summary() } }

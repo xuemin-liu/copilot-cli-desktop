@@ -49,6 +49,8 @@ if (!process.versions.electron) {
         <button id="aria-hidden" aria-hidden="true">Aria hidden</button><button id="disabled" disabled>Disabled</button>
         <button id="covered" style="position:fixed;left:10px;top:210px">Covered</button><div id="cover"></div>
         <div data-private><button id="private-button" title="Secret">Secret name</button></div>
+        <details><summary id="summary">More</summary><button id="in-details">Inside details</button></details>
+        <div style="content-visibility:hidden"><button id="in-skipped">Skipped</button></div>
         <script>
           document.querySelector('#open').onclick = () => window.open('/viewer/1?study=secret')
           document.querySelector('#open-later').onclick = () => setTimeout(() => window.open('/viewer/2'), 300)
@@ -203,6 +205,7 @@ if (!process.versions.electron) {
       const inspected = await execute([
         { action: 'inspect', selector: '#hidden-button' }, { action: 'inspect', selector: '#aria-hidden' }, { action: 'inspect', selector: '#disabled' },
         { action: 'inspect', selector: '#covered' }, { action: 'inspect', selector: '#private-button' }, { action: 'inspect', selector: '#missing' },
+        { action: 'inspect', selector: '#in-details' }, { action: 'inspect', selector: '#summary' }, { action: 'inspect', selector: '#in-skipped' },
         { action: 'assert', selector: 'body', condition: 'visible' }])
       assert.equal(inspected.status, 'passed', JSON.stringify(inspected))
       const element = index => inspected.steps[index].data.element
@@ -214,7 +217,10 @@ if (!process.versions.electron) {
       assert.ok(!JSON.stringify(inspected).includes('Secret'), 'private names stay masked')
       assert.deepEqual([element(5).count, element(5).matches.length], [0, 0])
       assert.equal(element(0).scope, 'page')
-      assert.ok(inspected.steps.slice(0, 6).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
+      assert.deepEqual([element(6).matches[0].visible, element(6).matches[0].hiddenReason, element(6).visibleCount], [false, 'closed-details', 0])
+      assert.equal(element(7).matches[0].visible, true, 'a closed details keeps its summary shown')
+      assert.deepEqual([element(8).matches[0].visible, element(8).matches[0].hiddenReason], [false, 'content-visibility'])
+      assert.ok(inspected.steps.slice(0, 9).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
       results.inspect = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))

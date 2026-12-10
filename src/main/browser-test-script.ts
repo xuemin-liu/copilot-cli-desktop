@@ -253,6 +253,15 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     if (operation === 'inspectElement') {
       // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
       // (viewport, opacity, the element at the centre) are reported beside it, since they do not make an element hidden.
+      // Content the page does not render although it keeps boxes: inside a closed details (its summary stays shown) or under an
+      // ancestor with content-visibility: hidden (the ancestor's own box stays shown).
+      const skipped = (element: Element): string | null => {
+        const closed = element.parentElement?.closest('details:not([open])')
+        if (closed && !(element.localName === 'summary' && element.parentElement === closed)) return 'closed-details'
+        for (let node = parent(element); node; node = parent(node)) if (styleOf(node).contentVisibility === 'hidden') return 'content-visibility'
+        return null
+      }
+      const seen = (element: Element): boolean => visible(element) && !skipped(element)
       const hiddenReason = (element: Element): string | null => {
         if (element.getAttribute('aria-hidden') === 'true') return 'aria-hidden'
         for (let node: Element | null = element; node; node = parent(node)) {
@@ -261,14 +270,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           if (node.hasAttribute('hidden')) return 'hidden-attribute'
           if (style.visibility === 'hidden') return 'visibility-hidden'
           if (node.getAttribute('aria-hidden') === 'true') return 'aria-hidden'
-          if (style.contentVisibility === 'hidden') return 'content-visibility'
         }
-        const closed = element.parentElement?.closest('details:not([open])')
-        if (closed && !(element.localName === 'summary' && element.parentElement === closed)) return 'closed-details'
-        return element.getClientRects().length ? null : 'no-box'
+        return skipped(element) ?? (element.getClientRects().length ? null : 'no-box')
       }
       const describe = (element: Element): Record<string, any> => {
-        const rect = element.getBoundingClientRect(), shown = visible(element), protectedContent = privateRegion(element)
+        const rect = element.getBoundingClientRect(), shown = seen(element), protectedContent = privateRegion(element)
         let transparent = false
         for (let node: Element | null = element; node; node = parent(node)) if (Number(styleOf(node).opacity) === 0) { transparent = true; break }
         const left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom)
@@ -293,7 +299,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           tag: element.localName, role: protectedContent ? null : element.getAttribute('role'), name: name(element),
         }
       }
-      const shown = found.filter(visible)
+      const shown = found.filter(seen)
       return { count: found.length, visibleCount: shown.length, unique: found.length === 1, matches: found.slice(0, 5).map(describe), truncated: found.length > 5 }
     }
     const matches = found.filter(visible)

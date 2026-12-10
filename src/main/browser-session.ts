@@ -586,7 +586,8 @@ assert(condition,selector,optional expected), capture(name,selector,attribute), 
 compareScreenshot(baseline OR baselineStep,optional selector,region,ignore,imageTolerance). baselineStep names an earlier successful screenshot/comparison's actual capture, never a diff. No baseline file is read for it.
 inspect reads one selector or targetRef without input, scrolling or focus, also in a
 hidden page or a cross-origin frame. data.element gives count, visibleCount, unique and
-up to 5 matches, each with visible (as the visible condition means it), hiddenReason
+up to 5 matches, each with visible (as the visible condition means it, except that
+content a closed details or a content-visibility:hidden ancestor skips is not visible), hiddenReason
 when not visible (display-none, visibility-hidden, hidden-attribute, closed-details,
 content-visibility, aria-hidden, no-box), enabled and disabledReason (disabled, inert,
 aria-disabled), bounds, zeroSize, inViewport, transparent, hit self|covered|not-tested

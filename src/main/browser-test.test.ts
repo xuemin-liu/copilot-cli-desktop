@@ -530,3 +530,17 @@ test('an unexpected dialog during a popup wait fails that step instead of handin
   assert.equal(report.continuation, undefined)
   assert.match(report.steps[1]!.reason!, /no step expected/)
 })
+
+test('a console error logged while the popup is validated fails the popup step', async () => {
+  let errors = false
+  const cancelled = new AbortController()
+  const report = await runBrowserTest(plan([launch, popupAssert]), 1, { active: () => true, progress: () => {},
+    stopReason: () => ({ reason: 'popup-selected', pageId: 12, openerId: 1 }),
+    console: { mark: () => 0, slice: () => ({ entries: [], total: 0, truncated: false, complete: true }),
+      takeErrors: () => errors ? { errors: [{ level: 'error', message: 'late boom', source: 'javascript', line: 1, timestamp: 0 } as never], more: 0 } : { errors: [], more: 0 } } as never,
+    popupBranch: async () => { errors = true; return { passed: true, data: { popup: { pageId: 12, openerId: 1, origin: 'https://app.example' } } } },
+    execute: async step => { if (step.action === 'click') { cancelled.abort(); return { passed: true, delivery: 'delivered' } } return { passed: true } } }, cancelled.signal)
+  assert.equal(report.status, 'failed')
+  assert.equal(report.continuation, undefined)
+  assert.match(report.steps[1]!.reason!, /late boom/)
+})
