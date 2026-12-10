@@ -33,7 +33,7 @@ A model call that fails (a provider's error, an exhausted balance) ends its turn
 `session.error`, with the CLI back at its prompt. In real logs (CLI 1.0.104 to 1.0.106) it never went on by itself after
 one. Desktop reads that as the turn's end: the delivery is settled because it arrived, and the failure is neither a reply
 nor a host's silence. What the session still owes goes in again 15 seconds later, at most twice, as a new delivery. After
-that the person gets a notification, the meeting's chip and details show the model's error, a host's meeting pauses, and a reviewer's round
+that the person gets a notification, the meeting's chip flags the problem and its details show the model's error, a host's meeting pauses, and a reviewer's round
 runs out as usual. A host that posted its round before its model failed owes nothing, so the replies reach it as usual.
 
 The new delivery's identity is saved in the meeting before the old receipt is settled, since a restart drops a settled

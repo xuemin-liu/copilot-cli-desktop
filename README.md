@@ -359,8 +359,9 @@ A meeting lets several sessions review one session's plan or local changes witho
 
 - The desktop types a meeting message only when that session is idle and its prompt box is empty, the same moment it uses
   for `/rename`. Type into any session at any time; the meeting waits for it.
-- **The strip above the terminal** is one fixed-height row of chips, one per meeting or reviewer run of that session, so
-  it never resizes the terminal as meetings come and go. A chip shows the meeting and its round, and why it needs you
+- **The strip above the terminal** is one fixed-height row of chips, one per meeting or reviewer run of that session.
+  The terminal resizes only when the strip first appears or you clear its last entry; updates and expiry leave its size
+  alone. A chip shows the meeting and its round, and why it needs you
   (paused, a reviewer failed, an action failed); a narrow window folds the rest into **+N**, and **N ended** keeps
   finished meetings and runs for 30 minutes, or until you remove them. Click a chip for its details: the round, whom it waits for, each
   reviewer's role, and what the meeting has cost so far (the AI credits, and premium requests if any, its sessions used
