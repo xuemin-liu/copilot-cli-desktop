@@ -129,7 +129,8 @@ export interface WindowRecordControl {
   /** Whom the window records for and the review waiting for them: a notice about one no longer applies to another. */
   context(pageId: number): string
   start(pageId: number): Promise<void>
-  stop(pageId: number): Promise<void>
+  /** Resolves with the `context` the window has while the review this stop created is the one it points at. */
+  stop(pageId: number): Promise<string>
 }
 
 /** DevTools takes this share of a page window below its toolbar, as Chrome docks it at the bottom. */
@@ -762,8 +763,12 @@ export class BrowserDebug {
       chrome.noticeContext = this.windowNoticeContext(pageId)
       this.syncWindow(page)
     }
-    void (start ? control.start(pageId) : control.stop(pageId)).then(() => {
-      settle(start ? null : 'Recording stopped. Review it in a Browser tab of this session (Return to panel).')
+    void (start ? control.start(pageId).then(() => null) : control.stop(pageId)).then(stopped => {
+      // The window may act for another session by the time the stop settles: say where to review only if it still
+      // points at the review this stop created.
+      let current: string | null = null
+      try { current = control.context(pageId) } catch {}
+      settle(stopped !== null && stopped === current ? 'Recording stopped. Review it in a Browser tab of this session (Return to panel).' : null)
       if (start && page.chrome === chrome && !page.contents.isDestroyed()) page.contents.focus()
     }, error => settle(sanitizedText(error instanceof Error ? error.message : String(error))))
   }

@@ -367,6 +367,18 @@ if (!process.versions.electron) {
       await until(() => shows(windowedWorkspace.pageId, 'notice'), 'the window says where to review')
       return tools.recordingState(windowedWorkspace.resource).review
     }
+    // A session switch while Stop is still flushing: the review is the stopping session's, so the window, now acting for
+    // the other session, does not point at it.
+    await control.start(windowedWorkspace.pageId)
+    browser.windowCommand(workspacePage, { type: 'stop-recording' })
+    currentSession = 's1'; tools.refreshConnections()
+    await until(() => !workspacePage.chrome.pending, 'the stop settles')
+    assert.equal(workspacePage.chrome.notice, null, "no notice for another session's review")
+    assert.equal(await shows(windowedWorkspace.pageId, 'notice'), false)
+    currentSession = 's2'; tools.refreshConnections()
+    const switchedReview = tools.recordingState(windowedWorkspace.resource).review
+    assert.ok(switchedReview, 'the review waits for the session that stopped it')
+    tools.closeRecordingReview(windowedWorkspace.resource, switchedReview.id, true)
     const firstReview = await stopFromWindow()
     assert.ok(firstReview, 'the stop waits for review')
     currentSession = 's1'; tools.refreshConnections()

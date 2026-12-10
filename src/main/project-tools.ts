@@ -732,7 +732,11 @@ export class ProjectToolService {
         if (this.reviewUnreachable(profileId, this.recordingOwner(id).owner)) throw new Error("Show this page's workspace to record from its window.")
         await this.startRecording(id, { labels: true, includeText: false })
       },
-      stop: async pageId => { await this.stopRecording(resource(pageId)) },
+      stop: async pageId => {
+        const id = resource(pageId)
+        const { owner } = this.recordingOwner(id)
+        return `${owner}\u0000${(await this.stopRecording(id)).id}`
+      },
     }
   }
   /** The recording as the review panel shows it, with or without element labels. */
