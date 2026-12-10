@@ -292,6 +292,13 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const bottom = inset(canvasStyle.borderBottomWidth, canvasStyle.paddingBottom)
       const r = new DOMRect(box.x + left, box.y + top, box.width - left - right, box.height - top - bottom)
       if (r.width < 1 || r.height < 1 || r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return unavailable('clipped-canvas')
+      const objectFit = canvasStyle.objectFit
+      const position = canvasStyle.objectPosition.split(' ')
+      const insidePosition = position.length === 2 && position.every(value => value === '0px'
+        || /^\d+(?:\.\d+)?%$/.test(value) && parseFloat(value) <= 100)
+      const exhaustsBox = objectFit === 'fill' || objectFit === 'cover'
+        || (objectFit === 'contain' && Math.abs(r.width * canvas.height - r.height * canvas.width) / Math.max(canvas.width, canvas.height) <= 0.01)
+      if (!exhaustsBox || !insidePosition) return unavailable('unsupported-canvas-fit')
       for (let node: Element | null = canvas; node; node = parent(node)) {
         const style = styleOf(node)
         if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
@@ -310,6 +317,38 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       const paintedCover = (element: Element, style: CSSStyleDeclaration): boolean => Number(style.opacity) > 0
         && (style.backgroundImage !== 'none' || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
           || element.matches('canvas, img, video, iframe, object, embed'))
+      const topLayer = ':modal,:popover-open,:fullscreen'
+      const stackingLevel = (node: Element): number | null => {
+        const style = styleOf(node)
+        const container = parent(node)
+        if (style.zIndex !== 'auto' && (style.position !== 'static' || container && /\b(?:flex|grid)\b/.test(styleOf(container).display))) return Number(style.zIndex)
+        if (style.position === 'fixed' || style.position === 'sticky' || Number(style.opacity) < 1 || style.isolation === 'isolate'
+          || style.mixBlendMode !== 'normal' || style.containerType !== 'normal' || /\b(?:layout|paint|strict|content)\b/.test(style.contain)
+          || style.transformStyle === 'preserve-3d' || [style.transform, style.rotate, style.scale, style.translate, style.filter,
+            style.backdropFilter, style.perspective, style.clipPath, style.maskImage].some(value => value !== 'none')
+          || /\b(?:opacity|transform|rotate|scale|translate|filter|backdrop-filter|perspective|clip-path|mask|mask-image|mix-blend-mode|contain|z-index)\b/.test(style.willChange)) return 0
+        return null
+      }
+      const paintOrder = (element: Element): { node: Element; level: number }[] | null => {
+        const order: { node: Element; level: number }[] = []
+        for (let node: Element | null = element; node; node = parent(node)) {
+          if (node.matches(topLayer)) return null
+          const level = stackingLevel(node)
+          if (level !== null) order.push({ node, level })
+        }
+        return order.reverse()
+      }
+      const canvasOrder = paintOrder(canvas)
+      const behind = (cover: Element): boolean => {
+        const coverOrder = paintOrder(cover)
+        if (!canvasOrder || !coverOrder) return false
+        const divergence = coverOrder.findIndex(({ node }, index) => canvasOrder[index]?.node !== node)
+        return divergence >= 0 && canvasOrder[divergence] !== undefined && coverOrder[divergence]!.level < canvasOrder[divergence]!.level
+      }
+      const overlaps = (element: Element): boolean => {
+        const b = element.getBoundingClientRect()
+        return b.width > 0 && b.height > 0 && b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top
+      }
       // Hit tests retarget at a shadow host. Check the painted stack on both sides of each boundary.
       const layers: { root: Document | ShadowRoot; target: Element }[] = []
       for (let target: Element | null = canvas; target;) {
@@ -317,37 +356,30 @@ export function browserTestScript(operation: string, args: Record<string, any>):
         layers.push({ root, target })
         target = root instanceof ShadowRoot ? root.host : null
       }
-      for (const fy of [0.1, 0.3, 0.5, 0.7, 0.9]) for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) {
-        for (const { root, target } of layers) {
-          for (const element of root.elementsFromPoint(r.left + r.width * fx, r.top + r.height * fy)) {
-            if (element.getRootNode() !== root) continue
-            if (contains(element, target)) break
-            if (paintedCover(element, styleOf(element))) return unavailable('covered-canvas')
-          }
+      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element): boolean => {
+        for (const element of root.elementsFromPoint(x, y)) {
+          if (element.getRootNode() !== root) continue
+          if (target && contains(element, target)) break
+          if (paintedCover(element, styleOf(element)) || element.shadowRoot && paintedAt(element.shadowRoot, x, y)) return true
         }
+        return false
       }
-      // Pointer-transparent curtains are absent from the hit stack. Inspect painted elements and their nearest positioned layer.
-      const canvasLayers = new Map<Element, number>()
-      for (let node: Element | null = canvas; node?.parentElement; node = node.parentElement) {
-        const style = styleOf(node)
-        if (style.position !== 'static' && style.zIndex !== 'auto') canvasLayers.set(node.parentElement, Number(style.zIndex))
+      for (const fy of [0.1, 0.3, 0.5, 0.7, 0.9]) for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+        if (layers.some(({ root, target }) => paintedAt(root, r.left + r.width * fx, r.top + r.height * fy, target))) return unavailable('covered-canvas')
       }
+      // Pointer-transparent curtains are absent from the hit stack. Include shadow trees of neighboring components.
+      const roots: (Document | ShadowRoot)[] = [document]
       let inspected = 0
-      for (const { root } of layers) for (const node of root.querySelectorAll('*')) {
+      for (const root of roots) for (const node of root.querySelectorAll('*')) {
         if (++inspected > 30000) return unavailable('inspection-limit')
+        if (node.shadowRoot) roots.push(node.shadowRoot)
         if (node === canvas || contains(node, canvas)) continue
         const style = styleOf(node)
-        if (style.pointerEvents !== 'none' || !paintedCover(node, style) || !visible(node)) continue
-        const b = node.getBoundingClientRect()
-        if (b.width <= 0 || b.height <= 0 || b.left >= r.right || b.right <= r.left || b.top >= r.bottom || b.bottom <= r.top) continue
+        if (style.pointerEvents !== 'none' || !paintedCover(node, style) || !visible(node) || !overlaps(node)) continue
         let layer: Element | null = node
-        while (layer && styleOf(layer).position === 'static' && !contains(layer, canvas)) layer = parent(layer)
+        while (layer && styleOf(layer).position === 'static' && stackingLevel(layer) === null && !contains(layer, canvas)) layer = parent(layer)
         if (!layer || contains(layer, canvas)) continue
-        const canvasLayer = layer.parentElement && canvasLayers.get(layer.parentElement)
-        const zIndex = styleOf(layer).zIndex
-        if (typeof canvasLayer === 'number' && zIndex !== 'auto' && Number(zIndex) < canvasLayer
-          && !node.closest(':modal,:popover-open,:fullscreen')) continue
-        return unavailable('covered-canvas')
+        if (!behind(node)) return unavailable('covered-canvas')
       }
       return { x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
     }

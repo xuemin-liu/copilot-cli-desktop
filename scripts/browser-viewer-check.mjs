@@ -255,6 +255,11 @@ if (!process.versions.electron) {
         })()`)
         const blankWithBorder = await execute([capture, layout('viewer')])
         assert.deepEqual(blankWithBorder.steps[0].data.canvas, { state: 'unavailable', code: 'uniform-baseline' })
+        await wc.executeJavaScript(`void Object.assign(document.querySelector('#presented-image').style, {
+          width: '240px', objectFit: 'contain', backgroundImage: 'linear-gradient(red, blue)'
+        })`)
+        const letterboxed = await execute([capture, layout('viewer')])
+        assert.deepEqual(letterboxed.steps[0].data.canvas, { state: 'unavailable', code: 'unsupported-canvas-fit' })
         pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
         await wc.executeJavaScript(`void Object.assign(document.querySelector('#presentation').style, { width: '300.4px', height: '160.4px', overflow: 'hidden' })`)
         pass(await execute([capture, layout('viewer')]))
@@ -272,6 +277,13 @@ if (!process.versions.electron) {
           const presentation = document.querySelector('#presentation')
           const overlay = document.querySelector('#canvas-overlay')
           presentation.style.zIndex = '1'; overlay.style.zIndex = '0'; overlay.style.background = 'black'
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const pane = document.querySelector('#presentation')
+          const wrapper = document.createElement('div')
+          wrapper.style.position = 'relative'
+          pane.before(wrapper); wrapper.append(pane)
         })()`)
         pass(await execute([capture, layout('viewer')]))
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.zIndex="2"')
@@ -311,6 +323,17 @@ if (!process.versions.electron) {
         })()`)
         const outsideShadow = await execute([shadowCapture, layout('viewer')])
         assert.deepEqual(outsideShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.replaceChildren()
+          overlay.style.pointerEvents = 'auto'
+          overlay.attachShadow({ mode: 'open' }).innerHTML = '<div style="height:100%;background:linear-gradient(red, blue)"></div>'
+        })()`)
+        const siblingShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(siblingShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.pointerEvents="none"')
+        const passiveSiblingShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(passiveSiblingShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
         await load()
       }
       await checkCompositedCanvas()
