@@ -238,8 +238,9 @@ export class BrowserDebug {
     }
     this.reader = new BrowserReader({ pages: () => [...this.pages.values()].map(page => page.contents),
       panelAllowsPage: this.panelAllowsPage,
+      opener: id => this.pages.get(id)?.opener ?? null,
       active: () => this.activePageId, select: id => { this.selectPage(id) }, owner: id => this.pages.get(id)?.window ?? this.owner,
-      recording: () => this.state.recordingNetwork, visible: id => { const page = this.pages.get(id); return Boolean(page && (page.window || page.attached && this.bounds) && page.view.getVisible()) },
+      recording: () => this.state.recordingNetwork, visible: id => this.pageVisible(id),
       evidence: (pageId, startedAt, after) => {
         const slice = after === undefined ? null : this.consoleBuffer.slice(pageId, after)
         return { console: slice ? slice.entries : this.state.console.filter(entry => entry.pageId === pageId && entry.timestamp >= startedAt).slice(-100),
@@ -354,6 +355,22 @@ export class BrowserDebug {
     this.pendingClose.set(id, operation)
     try { return await operation } finally { this.pendingClose.delete(id) }
   }
+  private pageVisible(id: number): boolean {
+    const page = this.pages.get(id)
+    return Boolean(page && (page.window || page.attached && this.bounds) && page.view.getVisible())
+  }
+
+  windowState(id: number): { window: boolean; ready: boolean } {
+    const page = this.pages.get(id)
+    if (!page || page.contents.isDestroyed()) throw new Error('Browser page closed')
+    const host = page.window ?? this.owner
+    return { window: page.window !== null, ready: this.pageVisible(id) && host.isVisible() && !host.isMinimized() }
+  }
+
+  get windowMoveBusy(): boolean {
+    return this.recording !== null || this.pendingClose.size > 0 || this.reader.windowMoveBusy
+  }
+
   popOutPage(id: number): void {
     const page = this.pages.get(id); if (!page) throw new Error('Browser page closed')
     if (page.window) {

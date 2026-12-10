@@ -387,10 +387,66 @@ that can read empty pixels from WebGL and refuses backing stores above 4,000,000
 aspect ratio, zoom, pan and orientation when the replay point must correspond to anatomy. Pointer drag
 paths and wheel input still take CSS pixels in test plans.
 
-Run a separate test segment after a popup changes the selected page. Use `tabs` to find it and
-`select PAGE` to target it. Show the page for input if it is hidden, since command selection only
-changes the helper's target. Include an assertion in each segment. Use the Desktop window controls
-to reproduce a recorded pop-out or return to the panel.
+Before clicking the worklist entry, record the current tab IDs and the opener ID. Observe the known
+confirmation on that page or a new tab with the expected origin, pathname and `openerId`. Use bounded
+observation so a delayed viewer is distinct from one that was already open. A popup that takes selection
+can stop the opener segment. Verify that the opener click was delivered and assert readiness independently
+on the new page. A failed or uncertain click needs investigation before proceeding.
+
+If the known confirmation appears, test its controls on the opener. Each of these optional clicks checks
+its own target in the current frame.
+
+```json
+[
+  { "action": "click", "selector": "#open-confirmation #remember", "onlyIf": "unchecked" },
+  { "action": "click", "selector": "#open-confirmation #yes", "onlyIf": "visible" }
+]
+```
+
+An absent or hidden control skips without sending input. The unchecked guard also skips a checkbox
+that is already checked. Duplicate matches, a stale reference or a wrong control type fail the step.
+Attach an independent assertion to every test segment. The viewer opens directly when the app suppresses
+the confirmation.
+
+Use `select PAGE` and `window PAGE pop-out` for the live viewer before starting its test segment.
+Use `window PAGE return` afterwards. Window changes require an exclusively owned page in the active session.
+The reply says `changed` and `ready`. After return, if `ready` is false, poll `status` boundedly until
+`testing.enabled` is true. Choose the page in the panel if it is hidden.
+
+Within a single viewer test segment, wait for the known series to render and capture its displayed canvas
+before entering MPR. Assert the MPR layout, leave MPR, assert the normal layout, then compare the viewport
+to the captured reference. This example starts after the series has been loaded by the preceding input steps.
+
+```json
+[
+  { "action": "waitFor", "condition": "attribute", "selector": "#viewer", "attribute": "data-render", "expected": "ready" },
+  { "action": "captureCanvas", "selector": "#viewport-canvas" },
+  { "action": "click", "selector": "#open-mpr" },
+  { "action": "assert", "condition": "count", "selector": "#mpr canvas", "expected": 3 },
+  { "action": "click", "selector": "#leave-mpr" },
+  { "action": "assert", "condition": "count", "selector": "#viewer .pane", "expected": 4 },
+  { "action": "waitFor", "condition": "attribute", "selector": "#viewer", "attribute": "data-render", "expected": "ready" },
+  { "action": "compareCanvas", "selector": "#viewport-canvas", "baselineStep": 2 }
+]
+```
+
+Count `baselineStep` from the start of the complete test plan if you add earlier steps.
+
+The comparison uses Chromium's composited presentation, including WebGL images displayed after the
+drawing buffer was discarded. It reports `match`, `mismatch` or `unavailable` without writing image
+files. A uniform baseline is unavailable. A uniform comparison image with a usable nonuniform reference
+is a mismatch. A crop is unavailable when the helper detects clipping, a covering layer, or an
+intersection with a privacy mask.
+Canvas identity and geometry must be stable during each capture. The same selector can resolve to a
+remounted canvas later in the run. The crop starts at the canvas content box, inside its border and
+padding, and excludes one display pixel along each edge to avoid compositor blending at fractional
+display scales. The canvas image must fill its content box. A letterboxed image is unavailable.
+
+By default the crops need matching size. `normalizeSize: true` allows at most 5% width or height change and
+2% aspect ratio change. `imageTolerance` uses the usual per-channel and differing-pixel limits. Optional
+`ignore` rectangles are measured in the baseline crop's CSS pixels and must leave at least 80% available
+for comparison. Use them for known changing annotations. This checks what the viewport displays. Use
+public viewer state or frame-commit evidence to verify series or frame identity.
 
 ## Sharing between projects
 

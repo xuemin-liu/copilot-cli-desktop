@@ -471,6 +471,27 @@ export class ProjectToolService {
     group.browser.popOutPage(bridge.pageId)
     return true
   }
+
+  private async moveSessionPage(sessionId: string, bridge: Bridge, group: Group, pageId: number, action: 'pop-out' | 'return') {
+    const profileId = bridge.profileId
+    const session = this.options.session(sessionId)
+    const owner = this.ownerFor(sessionId, profileId)
+    const project = this.projects.get(profileId)
+    const tab = project?.tabs.find(entry => entry.pageId === pageId)
+    if (this.stopping || this.bridges.get(sessionId) !== bridge || !bridge.connected || !this.bridgeAllowed(session) || !liveSession(session?.status)
+      || this.options.currentSession() !== sessionId || this.shownProject !== profileId || this.groups.get(profileId) !== group
+      || !owner || project?.ownerId !== owner || this.releasing.has(owner) || this.options.ownerPanelShown?.(profileId, owner) === false
+      || bridge.pageId !== pageId || tab?.ownerId !== owner || tab.kind !== 'browser' || !tab.resource) {
+      throw new Error('Select an exclusively owned browser page in its active session before moving its window.')
+    }
+    if (group.browser.windowMoveBusy) throw new Error('Finish browser activity before moving the page window.')
+    const before = group.browser.windowState(pageId)
+    const window = action === 'pop-out'
+    if (before.window === window) return { pageId, ...before, changed: false }
+    await this.action(profileId, { type: action, id: tab.id, expectedOwnerId: owner })
+    const state = group.browser.hasPage(pageId) ? group.browser.windowState(pageId) : { window, ready: false }
+    return { pageId, ...state, ready: state.ready && bridge.pageId === pageId && this.bridges.get(sessionId) === bridge, changed: true }
+  }
   private project(id: string, width?: number): PanelProject {
     if (this.removedProjects.has(id)) throw new Error('Workspace no longer exists')
     if (!this.options.project(id)) throw new Error('Workspace no longer exists')
@@ -1297,6 +1318,18 @@ export class ProjectToolService {
       // Recordings the user added to this session's prompt stay readable after the project's last browser page closes.
       if (/^\/read\/recordings?(?:\?|$)/.test(request.url ?? '')) { this.serveRecordings(request, response, sessionId, profileId, port); return }
       if (!group) { fail(409, 'No browser pages open. Add a Browser tab, then run tabs and select a page ID.'); return }
+      if (/^\/read\/window(?:\?|$)/.test(request.url ?? '')) {
+        if (request.method !== 'POST') { fail(405, 'Browser window changes require POST.'); return }
+        const args = new URL(request.url!, `http://127.0.0.1:${port}`).searchParams.getAll('arg')
+        try { validateBrowserReadCommand('window', args) }
+        catch (error) { fail(400, (error as Error).message); return }
+        void this.moveSessionPage(sessionId, bridge, group, Number(args[0]), args[1] as 'pop-out' | 'return').then(result => {
+          if (response.destroyed) return
+          response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+          response.end(JSON.stringify(result))
+        }, error => { if (!response.destroyed) fail(409, error instanceof Error ? error.message : 'Browser window unavailable.') })
+        return
+      }
       const allowsPage = (id: number): boolean => {
         const tab = this.projects.get(profileId)?.tabs.find(tab => tab.pageId === id)
         const owner = this.ownerFor(sessionId, profileId)

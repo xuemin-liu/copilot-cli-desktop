@@ -8,6 +8,7 @@ export const MAX_BASELINE_BYTES = 2 * 1024 * 1024
 export const MAX_BASELINE_BASE64 = Math.ceil(MAX_BASELINE_BYTES / 3) * 4
 /** Screenshots and comparisons together. Each comparison can keep two images: the capture and a diff. */
 export const MAX_TEST_IMAGES = 5
+export const MAX_CANVAS_CAPTURES = 4
 /** The largest test request: the plan plus one reference image per allowed comparison. */
 export const MAX_TEST_REQUEST_BYTES = MAX_TEST_BYTES + MAX_TEST_IMAGES * (MAX_BASELINE_BASE64 + 64)
 /** How many image files a helper reserves for a plan: one per screenshot, two per comparison. */
@@ -70,8 +71,10 @@ export interface BrowserTestCondition {
 /** compareScreenshot: per-channel difference allowed for a pixel to match, and the share of pixels allowed to differ. */
 export interface TestImageTolerance { channel?: number; maxDiffRatio?: number }
 export interface BrowserTestStep extends BrowserTestCondition {
-  action: 'navigate' | 'reload' | 'discover' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
+  action: 'navigate' | 'reload' | 'discover' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'captureCanvas' | 'compareCanvas' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
   label: string
+  onlyIf?: 'visible' | 'unchecked'
+  normalizeSize?: boolean
   sequence?: FrameSequenceSpec
   viewport?: TestViewport
   networkMatch?: TestRequestMatch
@@ -359,7 +362,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if (conditions.offline === true && plan.allowNetworkFailures !== true) fail('an offline network requires explicit allowNetworkFailures: true.')
   }
   if (!Array.isArray(plan.steps) || plan.steps.length < 1 || plan.steps.length > 50) fail('use 1–50 steps.')
-  let assertions = 0; let screenshots = 0
+  let assertions = 0; let screenshots = 0; let canvases = 0
   for (const [index, raw] of (plan.steps as unknown[]).entries()) {
     const step = object(raw)
     const pointer = ['selector', 'targetRef', 'inputSelector', 'inputRef', 'point', 'text', 'frame', 'modifiers']
@@ -370,7 +373,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       networkSummary: ['networkMatch', 'minRequests', 'maxRequests', 'maxBytes', 'minCacheHits', 'maxFailures'],
       sampleMetrics: ['selector', 'targetRef', 'frame', 'samples', 'since'],
       assertMeasurement: ['selector', 'targetRef', 'frame', 'expected', 'tolerance', 'unit'],
-      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog'], doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog'], hover: pointer,
+      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'onlyIf'], doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog'], hover: pointer,
       drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs'],
       dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'relativePoint', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'dropRelativePoint', 'durationMs', 'dialog'],
       fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'], select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'],
@@ -378,6 +381,8 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs'],
       waitFor: [...conditionFields, 'all', 'timeoutMs'], assert: [...conditionFields, 'all', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
       compareScreenshot: ['region', 'selector', 'targetRef', 'text', 'baseline', 'baselineStep', 'baselineImage', 'ignore', 'imageTolerance'],
+      captureCanvas: ['selector', 'targetRef'],
+      compareCanvas: ['selector', 'targetRef', 'baselineStep', 'ignore', 'imageTolerance', 'normalizeSize'],
       measure: ['name', 'from', 'to', 'maxMs', 'timeoutMs', 'rateOf', 'windowMs', 'minPerSecond', 'maxPerSecond'],
       metrics: ['collectGarbage', 'since', 'maxHeapGrowthMb', 'maxNodeGrowth'],
     }
@@ -385,6 +390,21 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     fields(step, ['action', 'label', ...extra[String(step.action)]!])
     if (step.label === undefined) step.label = `${step.action} step ${index + 1}`
     string(step.label, 200)
+    if (step.onlyIf !== undefined) {
+      if (step.onlyIf !== 'visible' && step.onlyIf !== 'unchecked') fail('onlyIf is visible or unchecked.')
+      if (step.modifiers !== undefined || step.dialog !== undefined || step.button !== undefined) fail('a guarded click uses the left button without modifiers or a native dialog expectation.')
+    }
+    if (step.action === 'captureCanvas' || step.action === 'compareCanvas') {
+      if (++canvases > MAX_CANVAS_CAPTURES) fail('use at most four canvas captures and comparisons together.')
+      target(step, true)
+      if (step.action === 'compareCanvas') {
+        if (typeof step.baselineStep !== 'number' || !Number.isInteger(step.baselineStep) || step.baselineStep < 1 || step.baselineStep > index
+          || (plan.steps as Record<string, unknown>[])[step.baselineStep - 1]?.action !== 'captureCanvas') fail('baselineStep must name an earlier captureCanvas step.')
+        if (step.normalizeSize !== undefined && typeof step.normalizeSize !== 'boolean') fail('normalizeSize must be true or false.')
+        imageOptions(step)
+        assertions++
+      }
+    }
     if (step.action === 'resizeViewport') viewport(step.viewport)
     if (step.action === 'frameSequence') {
       const spec = object(step.sequence); fields(spec, ['viewport', 'epoch', 'since', 'minFrames', 'order', 'wrapAt', 'maxRepeats', 'maxSkipped', 'maxStallMs', 'maxLatencyMs'])

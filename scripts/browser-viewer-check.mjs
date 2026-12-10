@@ -191,6 +191,296 @@ if (!process.versions.electron) {
         await load()
       }
       await checkRelativeReplay()
+      const checkCompositedCanvas = async () => {
+        await wc.executeJavaScript(`(${function () {
+          const fixture = document.createElement('section')
+          fixture.style.cssText = 'position:absolute;top:240px;left:180px;width:380px;height:220px'
+          fixture.innerHTML = '<div id="presentation" data-ready="no" style="position:relative;width:300px;height:160px"></div>'
+            + '<div id="canvas-overlay" style="position:absolute;inset:0 80px 60px 0;pointer-events:none"></div>'
+            + '<button id="layout-mpr">MPR</button><button id="layout-restore">Restore</button>'
+            + '<button id="restore-blank">Blank</button><button id="restore-wrong">Other series</button><button id="restore-small">Resize</button>'
+          document.body.append(fixture)
+          const presentation = fixture.querySelector('#presentation')
+          const render = mode => {
+            presentation.dataset.ready = 'no'
+            presentation.dataset.layout = mode === 'mpr' ? 'mpr' : 'viewer'
+            presentation.style.width = mode === 'resize' ? '306px' : '300px'
+            presentation.style.height = mode === 'resize' ? '163px' : '160px'
+            const canvas = document.createElement('canvas')
+            canvas.id = 'presented-image'
+            canvas.width = 300
+            canvas.height = 160
+            canvas.style.cssText = 'display:block;width:100%;height:100%'
+            presentation.replaceChildren(canvas)
+            const gl = canvas.getContext('webgl', { antialias: false, preserveDrawingBuffer: false })
+            requestAnimationFrame(() => {
+              gl.clearColor(0, 0, 0, 1)
+              gl.clear(gl.COLOR_BUFFER_BIT)
+              if (mode !== 'blank') {
+                gl.enable(gl.SCISSOR_TEST)
+                gl.scissor(mode === 'wrong' || mode === 'mpr' ? 150 : 0, 0, 150, 160)
+                gl.clearColor(1, 0.4, 0.2, 1)
+                gl.clear(gl.COLOR_BUFFER_BIT)
+              }
+              presentation.dataset.ready = 'yes'
+            })
+          }
+          for (const [id, mode] of [['layout-mpr', 'mpr'], ['layout-restore', 'same'], ['restore-blank', 'blank'], ['restore-wrong', 'wrong'], ['restore-small', 'resize']]) {
+            fixture.querySelector('#' + id).onclick = () => render(mode)
+          }
+          render('same')
+        }.toString()})()`)
+        const ready = { action: 'waitFor', condition: 'attribute', selector: '#presentation', attribute: 'data-ready', expected: 'yes' }
+        const layout = expected => ({ action: 'assert', condition: 'attribute', selector: '#presentation', attribute: 'data-layout', expected })
+        const click = selector => ({ action: 'click', selector })
+        const capture = { action: 'captureCanvas', selector: '#presented-image' }
+        const compare = { action: 'compareCanvas', selector: '#presented-image', baselineStep: 2 }
+        const replay = await execute([ready, capture, click('#layout-mpr'), ready, layout('mpr'), click('#layout-restore'), ready, layout('viewer'), compare])
+        pass(replay)
+        assert.equal(replay.steps.at(-1).data.canvas.state, 'match')
+        assert.deepEqual(replay.screenshots, [])
+        assert.doesNotMatch(JSON.stringify(reader.testState.journal), /imageBase64|bitmap/)
+        for (const [selector, uniform] of [['#restore-blank', true], ['#restore-wrong', false]]) {
+          pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
+          const report = await execute([ready, capture, click(selector), ready, compare])
+          fail(report, /differs from the captured reference/)
+          assert.equal(report.steps.at(-1).data.canvas.state, 'mismatch')
+          assert.equal(report.steps.at(-1).data.canvas.uniform, uniform, JSON.stringify(report.steps.at(-1)))
+          assert.deepEqual(report.screenshots, [])
+        }
+        pass(await execute([click('#restore-blank'), ready, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const canvas = document.querySelector('#presented-image')
+          canvas.style.border = '4px solid red'; canvas.style.padding = '5px'; canvas.style.boxSizing = 'border-box'
+        })()`)
+        const blankWithBorder = await execute([capture, layout('viewer')])
+        assert.deepEqual(blankWithBorder.steps[0].data.canvas, { state: 'unavailable', code: 'uniform-baseline' })
+        await wc.executeJavaScript(`void Object.assign(document.querySelector('#presented-image').style, {
+          width: '240px', objectFit: 'contain', backgroundImage: 'linear-gradient(red, blue)'
+        })`)
+        const letterboxed = await execute([capture, layout('viewer')])
+        assert.deepEqual(letterboxed.steps[0].data.canvas, { state: 'unavailable', code: 'unsupported-canvas-fit' })
+        pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
+        await wc.executeJavaScript(`void Object.assign(document.querySelector('#presentation').style, { width: '300.4px', height: '160.4px', overflow: 'hidden' })`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`void Object.assign(document.querySelector('#presentation').style, { width: '300px', height: '160px', overflow: '' })`)
+        const resized = [ready, capture, click('#restore-small'), ready]
+        fail(await execute([...resized, compare]), /size-changed/)
+        pass(await execute([click('#layout-restore'), ready, layout('viewer')]))
+        pass(await execute([...resized, { ...compare, normalizeSize: true, imageTolerance: { channel: 40, maxDiffRatio: 0.02 } }]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").setAttribute("data-private", "")')
+        const masked = await execute([capture, layout('viewer')])
+        assert.deepEqual(masked.steps[0].data.canvas, { state: 'unavailable', code: 'privacy-mask' })
+        assert.deepEqual(masked.screenshots, [])
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("data-private")')
+        await wc.executeJavaScript(`(() => {
+          const presentation = document.querySelector('#presentation')
+          const overlay = document.querySelector('#canvas-overlay')
+          presentation.style.zIndex = '1'; overlay.style.zIndex = '0'; overlay.style.background = 'black'
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const pane = document.querySelector('#presentation')
+          const wrapper = document.createElement('div')
+          wrapper.style.position = 'relative'
+          pane.before(wrapper); wrapper.append(pane)
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.zIndex="2"')
+        const covered = await execute([capture, layout('viewer')])
+        assert.deepEqual(covered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").setAttribute("aria-hidden", "true")')
+        const accessibilityHiddenCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(accessibilityHiddenCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("aria-hidden")')
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          const wrapper = document.createElement('div')
+          wrapper.id = 'overlay-size-query'; wrapper.style.cssText = 'position:absolute;inset:0;container-type:inline-size'
+          overlay.before(wrapper); wrapper.append(overlay)
+        })()`)
+        const sizeQueryCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(sizeQueryCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const wrapper = document.querySelector('#overlay-size-query')
+          const overlay = document.querySelector('#canvas-overlay')
+          wrapper.replaceWith(overlay)
+          overlay.style.background = 'transparent'
+          const sheet = document.createElement('style')
+          sheet.id = 'pseudo-cover-style'
+          sheet.textContent = '#canvas-overlay::before { content:""; position:absolute; inset:0; background:linear-gradient(red, blue) }'
+          document.head.append(sheet)
+        })()`)
+        const pseudoCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(pseudoCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent += '#canvas-overlay::before{background:transparent;'
+          + 'box-shadow:inset 180px 0 red,inset -180px 0 blue}'`)
+        const insetShadowCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(insetShadowCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.width = '0'; overlay.style.height = '0'
+          document.querySelector('#pseudo-cover-style').textContent = '#canvas-overlay::before{content:"";position:absolute;left:0;top:0;'
+            + 'width:380px;height:220px;background:linear-gradient(red,blue)}'
+        })()`)
+        const emptyHostCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(emptyHostCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent += '#canvas-overlay::before{position:relative;display:block}'`)
+        const relativeGeneratedCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(relativeGeneratedCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.contentVisibility="hidden"')
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.contentVisibility="visible"')
+        await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").textContent += "#canvas-overlay::before{left:600px}"')
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.cssText = 'position:absolute;left:0;top:-60px;width:30px;height:30px;z-index:2;pointer-events:none;overflow:hidden'
+          document.querySelector('#pseudo-cover-style').textContent = '#canvas-overlay::before{content:"";position:absolute;left:0;top:60px;'
+            + 'width:380px;height:220px;background:linear-gradient(red,blue)}'
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.overflow="visible"')
+        const unclippedCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(unclippedCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          const clip = document.createElement('aside')
+          clip.id = 'static-clip'; clip.style.cssText = 'overflow:hidden;width:28px;height:28px;margin-left:-100px'
+          overlay.before(clip); clip.append(overlay)
+          overlay.style.cssText = 'position:absolute;inset:0;z-index:2;pointer-events:none'
+          document.querySelector('#pseudo-cover-style').textContent = '#canvas-overlay::before{content:"";display:block;height:100%;background:blue}'
+        })()`)
+        const escapingCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(escapingCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const box = document.querySelector('#presented-image').getBoundingClientRect()
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.cssText = 'position:fixed;z-index:2;pointer-events:none;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+        })()`)
+        const fixedEscapingCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(fixedEscapingCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#static-clip").replaceWith(document.querySelector("#canvas-overlay"))')
+        await wc.executeJavaScript(`(() => {
+          const table = document.createElement('table')
+          table.id = 'overlay-table'; table.style.cssText = 'position:absolute;top:0;left:0;width:30px;height:30px;z-index:4'
+          table.innerHTML = '<tbody><tr id="overlay-row" style="position:relative;overflow:hidden;pointer-events:none"><td></td></tr></tbody>'
+          document.body.append(table)
+          const box = document.querySelector('#presented-image').getBoundingClientRect(), row = table.querySelector('tr').getBoundingClientRect()
+          document.querySelector('#pseudo-cover-style').textContent = '#overlay-row::before{content:"";position:absolute;background:blue;'
+            + 'left:' + (box.x - row.x) + 'px;top:' + (box.y - row.y) + 'px;width:' + box.width + 'px;height:' + box.height + 'px}'
+        })()`)
+        const tableRowCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(tableRowCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          document.querySelector('#overlay-table').remove()
+          const clip = document.createElement('div'), popover = document.createElement('div')
+          clip.id = 'popover-clip'; clip.style.cssText = 'position:absolute;top:0;left:0;width:30px;height:30px;overflow:hidden'
+          popover.id = 'viewer-test-popover'; popover.popover = 'manual'
+          const box = document.querySelector('#presented-image').getBoundingClientRect()
+          popover.style.cssText = 'position:relative;inset:0;margin:0;padding:0;border:0;background:transparent;pointer-events:none;'
+            + 'width:' + box.width + 'px;height:' + box.height + 'px'
+          document.body.append(clip); clip.append(popover); popover.showPopover()
+          const placed = popover.getBoundingClientRect()
+          popover.style.left = (box.left - placed.left) + 'px'; popover.style.top = (box.top - placed.top) + 'px'
+          document.querySelector('#pseudo-cover-style').textContent = '#viewer-test-popover::before{content:"";position:absolute;inset:0;background:blue}'
+        })()`)
+        const topLayerCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(topLayerCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`document.querySelector('#pseudo-cover-style').textContent = '#viewer-test-popover::backdrop{background:blue;pointer-events:none}'`)
+        const backdropCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(backdropCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#viewer-test-popover").style.opacity="0"')
+        const transparentHost = await execute([capture, layout('viewer')])
+        assert.deepEqual(transparentHost.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const popover = document.querySelector('#viewer-test-popover')
+          popover.style.opacity = '1'; popover.style.overflow = 'hidden'
+          const target = document.createElement('canvas')
+          target.id = 'top-layer-image'; target.width = 300; target.height = 160
+          target.style.cssText = 'display:block;width:100%;height:100%;pointer-events:auto'
+          popover.append(target)
+          const context = target.getContext('2d')
+          context.fillRect(0, 0, 150, 160); context.fillStyle = 'red'; context.fillRect(150, 0, 150, 160)
+        })()`)
+        const topLayerCapture = { ...capture, selector: '#top-layer-image' }
+        pass(await execute([topLayerCapture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#top-layer-image").style.width="calc(100% + 20px)"')
+        const clippedInTopLayer = await execute([topLayerCapture, layout('viewer')])
+        assert.deepEqual(clippedInTopLayer.steps[0].data.canvas, { state: 'unavailable', code: 'clipped-canvas' })
+        await wc.executeJavaScript('document.querySelector("#popover-clip").remove()')
+        await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')
+        await wc.executeJavaScript(`(() => {
+          const badges = document.createElement('section')
+          badges.id = 'canvas-test-badges'; badges.style.cssText = 'position:absolute;top:70px;left:8px;z-index:2;width:110px'
+          badges.innerHTML = '<style>#canvas-test-badges i{position:relative;display:inline-block;width:10px;height:10px}'
+            + '#canvas-test-badges i::before{content:"";position:absolute;inset:0;background:blue}</style>' + '<i></i>'.repeat(65)
+          document.body.append(badges)
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#canvas-test-badges").remove()')
+        await wc.executeJavaScript(`(() => {
+          const sheet = document.createElement('style')
+          sheet.id = 'ancestor-pseudo-style'
+          sheet.textContent = 'body::before{content:"";position:fixed;inset:0;z-index:-1;background:linear-gradient(red,blue)}'
+            + '#presentation::before{content:"";display:block;height:8px;background:red}'
+          document.head.append(sheet)
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript(`document.querySelector('#ancestor-pseudo-style').textContent = '#presented-image{position:absolute;inset:0}'
+          + '#presentation::after{content:"";display:block;width:100%;height:100%;isolation:isolate;background:linear-gradient(red,blue)}'`)
+        const isolatedGeneratedCover = await execute([capture, layout('viewer')])
+        assert.deepEqual(isolatedGeneratedCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#ancestor-pseudo-style").remove()')
+        const capturePage = wc.capturePage
+        wc.capturePage = async (...args) => {
+          const image = await capturePage.apply(wc, args)
+          await wc.executeJavaScript('(() => { const target = document.querySelector("#presented-image"); target.replaceWith(target.cloneNode()) })()')
+          return image
+        }
+        try {
+          const replaced = await execute([capture, layout('viewer')])
+          assert.deepEqual(replaced.steps[0].data.canvas, { state: 'unavailable', code: 'canvas-replaced' })
+        } finally { wc.capturePage = capturePage }
+        await wc.executeJavaScript(`(() => {
+          const host = document.querySelector('#presentation')
+          host.replaceChildren()
+          host.attachShadow({ mode: 'open' }).innerHTML = '<canvas id="shadow-canvas" width="300" height="160"></canvas><div id="shadow-cover" hidden></div>'
+          const context = host.shadowRoot.querySelector('canvas').getContext('2d')
+          context.fillRect(0, 0, 150, 160); context.fillStyle = 'red'; context.fillRect(150, 0, 150, 160)
+        })()`)
+        const shadowCapture = { ...capture, selector: '#shadow-canvas' }
+        pass(await execute([shadowCapture, layout('viewer')]))
+        await wc.executeJavaScript(`(() => {
+          const cover = document.querySelector('#presentation').shadowRoot.querySelector('#shadow-cover')
+          cover.hidden = false; cover.style.cssText = 'position:absolute;inset:0;background:#000'
+        })()`)
+        const insideShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(insideShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          document.querySelector('#presentation').shadowRoot.querySelector('#shadow-cover').hidden = true
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.style.cssText = 'position:absolute;inset:0;z-index:3;pointer-events:none'
+          overlay.innerHTML = '<div style="height:100%;background:#000"></div>'
+        })()`)
+        const outsideShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(outsideShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const overlay = document.querySelector('#canvas-overlay')
+          overlay.replaceChildren()
+          overlay.style.pointerEvents = 'auto'
+          overlay.attachShadow({ mode: 'open' }).innerHTML = '<div style="height:100%;background:linear-gradient(red, blue)"></div>'
+        })()`)
+        const siblingShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(siblingShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#canvas-overlay").style.pointerEvents="none"')
+        const passiveSiblingShadow = await execute([shadowCapture, layout('viewer')])
+        assert.deepEqual(passiveSiblingShadow.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await load()
+      }
+      await checkCompositedCanvas()
       const frameSteps = id => [{ action: 'click', selector: id }, { action: 'waitFor', condition: 'consoleMessage', expected: 'frames complete' },
         { action: 'frameSequence', sequence: { viewport: 'v1', epoch: 'fixture1', since: 1, minFrames: 3 } }]
       pass(await execute(frameSteps('#good')))

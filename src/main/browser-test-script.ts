@@ -70,7 +70,10 @@ export function browserTestScript(operation: string, args: Record<string, any>):
     return matches.filter(element => !filterText || !args.text
       || !privateContent(element) && (element as HTMLElement).innerText?.includes(args.text))
   }
-  const scope = globalThis as typeof globalThis & { __desktopTestDiscovery?: { generation: string; nodes: Map<string, Element> } }
+  const scope = globalThis as typeof globalThis & {
+    __desktopTestDiscovery?: { generation: string; nodes: Map<string, Element> }
+    __desktopTestCanvas?: { key: string; element: Element; hosts: Element[] }
+  }
   const fromRef = (ref: string): Element => {
     const element = scope.__desktopTestDiscovery?.nodes.get(ref)
     if (!element || !element.isConnected || element.ownerDocument !== document) throw new Error('Target reference is stale, replaced, or belongs to another page, frame, document or discovery generation. Discover targets again.')
@@ -92,7 +95,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
   try {
     if (operation === 'invalidate') { delete scope.__desktopTestDiscovery; return { passed: true } }
     const scalarScope = globalThis as typeof globalThis & { __desktopTestScalars?: { run: string; values: Map<string, { value: string; element: Element; attribute: string; step: number }>; filled: WeakSet<Element> } }
-    if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; return { passed: true } }
+    if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; delete scope.__desktopTestCanvas; return { passed: true } }
     const scalarState = (): NonNullable<typeof scalarScope.__desktopTestScalars> => {
       if (!scalarScope.__desktopTestScalars || scalarScope.__desktopTestScalars.run !== args.runScope) scalarScope.__desktopTestScalars = { run: args.runScope, values: new Map(), filled: new WeakSet() }
       return scalarScope.__desktopTestScalars
@@ -272,6 +275,167 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       state.values.set(args.name, { value, element: matches[0]!, attribute: args.attribute, step: args.stepNumber })
       return { passed: true, value }
     }
+    if (operation === 'canvasBounds') {
+      const unavailable = (code: string): Record<string, string> => ({ code })
+      if (matches.length !== 1) return unavailable(matches.length > 1 ? 'ambiguous-canvas' : 'hidden-canvas')
+      const canvas = matches[0]!
+      if (!(canvas instanceof HTMLCanvasElement) || !canvas.width || !canvas.height || privateContent(canvas)) return unavailable('unsupported-canvas')
+      if (args.requireReference && (scope.__desktopTestCanvas?.key !== args.reference || scope.__desktopTestCanvas?.element !== canvas)) return unavailable('canvas-replaced')
+      const canvasReference = { key: String(args.reference), element: canvas, hosts: [] as Element[] }
+      scope.__desktopTestCanvas = canvasReference
+      const box = canvas.getBoundingClientRect()
+      const canvasStyle = styleOf(canvas)
+      const zoom = canvas.currentCSSZoom ?? 1
+      const inset = (border: string, padding: string): number => (parseFloat(border) + parseFloat(padding)) * zoom
+      const left = inset(canvasStyle.borderLeftWidth, canvasStyle.paddingLeft)
+      const right = inset(canvasStyle.borderRightWidth, canvasStyle.paddingRight)
+      const top = inset(canvasStyle.borderTopWidth, canvasStyle.paddingTop)
+      const bottom = inset(canvasStyle.borderBottomWidth, canvasStyle.paddingBottom)
+      const r = new DOMRect(box.x + left, box.y + top, box.width - left - right, box.height - top - bottom)
+      if (r.width < 1 || r.height < 1 || r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return unavailable('clipped-canvas')
+      const objectFit = canvasStyle.objectFit
+      const position = canvasStyle.objectPosition.split(' ')
+      const insidePosition = position.length === 2 && position.every(value => value === '0px'
+        || /^\d+(?:\.\d+)?%$/.test(value) && parseFloat(value) <= 100)
+      const exhaustsBox = objectFit === 'fill' || objectFit === 'cover'
+        || (objectFit === 'contain' && Math.abs(r.width * canvas.height - r.height * canvas.width) / Math.max(canvas.width, canvas.height) <= 0.01)
+      if (!exhaustsBox || !insidePosition) return unavailable('unsupported-canvas-fit')
+      const topLayer = ':modal,:popover-open,:fullscreen'
+      let canvasTopLayer: Element | null = null
+      for (let node: Element | null = canvas; node; node = parent(node)) {
+        const style = styleOf(node)
+        if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
+          || style.clipPath !== 'none' || style.maskImage !== 'none') return unavailable('unsupported-canvas')
+        if (node !== canvas && node !== document.documentElement && node !== document.body) {
+          const bounds = node.getBoundingClientRect()
+          const zoom = node.currentCSSZoom ?? 1
+          // Allow rounding in client metrics without extending past the fractional inner border edge.
+          const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
+          const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
+          const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
+          const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
+          if ((style.overflowX !== 'visible' && (r.left < clipLeft || r.right > clipRight))
+            || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return unavailable('clipped-canvas')
+        }
+        if (node.matches(topLayer)) { canvasTopLayer = node; break }
+      }
+      const paintedSurface = (style: CSSStyleDeclaration): boolean => style.backgroundImage !== 'none' || style.backdropFilter !== 'none'
+        || /\binset\b/.test(style.boxShadow)
+        || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
+      const paintedCover = (element: Element, style: CSSStyleDeclaration): boolean => Number(style.opacity) > 0
+        && (paintedSurface(style) || element.matches('canvas, img, video, iframe, object, embed'))
+      const stackingLevel = (node: Element): number | null => {
+        const style = styleOf(node)
+        const container = parent(node)
+        if (style.zIndex !== 'auto' && (style.position !== 'static' || container && /\b(?:flex|grid)\b/.test(styleOf(container).display))) return Number(style.zIndex)
+        if (style.position === 'fixed' || style.position === 'sticky' || Number(style.opacity) < 1 || style.isolation === 'isolate'
+          || style.mixBlendMode !== 'normal' || /\b(?:layout|paint|strict|content)\b/.test(style.contain)
+          || style.transformStyle === 'preserve-3d' || [style.transform, style.rotate, style.scale, style.translate, style.filter,
+            style.backdropFilter, style.perspective, style.clipPath, style.maskImage].some(value => value !== 'none')
+          || /\b(?:opacity|transform|rotate|scale|translate|filter|backdrop-filter|perspective|clip-path|mask|mask-image|mix-blend-mode|contain|z-index)\b/.test(style.willChange)) return 0
+        return null
+      }
+      const paintOrder = (element: Element): { node: Element; level: number }[] | null => {
+        const order: { node: Element; level: number }[] = []
+        for (let node: Element | null = element; node; node = parent(node)) {
+          if (node.matches(topLayer)) return null
+          const level = stackingLevel(node)
+          if (level !== null) order.push({ node, level })
+        }
+        return order.reverse()
+      }
+      const canvasOrder = paintOrder(canvas)
+      const behind = (cover: Element, pseudo?: CSSStyleDeclaration): boolean => {
+        const coverOrder = paintOrder(cover)
+        if (canvasTopLayer && coverOrder) return true
+        if (!canvasOrder || !coverOrder) return false
+        const divergence = coverOrder.findIndex(({ node }, index) => canvasOrder[index]?.node !== node)
+        if (divergence >= 0) return canvasOrder[divergence] !== undefined && coverOrder[divergence]!.level < canvasOrder[divergence]!.level
+        if (!pseudo || !contains(cover, canvas)) return false
+        const explicitLevel = pseudo.position !== 'static' || /\b(?:flex|grid)\b/.test(styleOf(cover).display)
+        return explicitLevel && Number(pseudo.zIndex) < (canvasOrder[coverOrder.length]?.level ?? 0)
+      }
+      const overlaps = (box: DOMRect): boolean => {
+        return box.width > 0 && box.height > 0 && box.left < r.right && box.right > r.left && box.top < r.bottom && box.bottom > r.top
+      }
+      const clippedOutsideCrop = (host: Element, pseudo: CSSStyleDeclaration): boolean => {
+        // A fixed box can escape overflow. An absolute box can escape until its containing block.
+        if (pseudo.position === 'fixed' || pseudo.position === 'absolute'
+          && (styleOf(host).position === 'static' || styleOf(host).display === 'contents')) return false
+        const blocksOverflow = (value: string): boolean => /^(?:hidden|scroll|auto)$/.test(value)
+        const clipDisplays = ['block', 'flow-root', 'flex', 'grid', 'inline-block', 'inline-flex', 'inline-grid']
+        for (let node: Element | null = host; node; node = parent(node)) {
+          const style = styleOf(node)
+          if (node !== document.body && node !== document.documentElement && clipDisplays.includes(style.display)
+            && blocksOverflow(style.overflowX) && blocksOverflow(style.overflowY)) {
+            const box = node.getBoundingClientRect()
+            if (box.right <= r.left || box.left >= r.right || box.bottom <= r.top || box.top >= r.bottom) return true
+          }
+          // This node can clip its own subtree and still escape clipping further out.
+          if (style.position === 'absolute' || style.position === 'fixed' || node.matches(topLayer)) break
+        }
+        return false
+      }
+      const paintVisible = (element: Element): boolean => {
+        for (let node: Element | null = element; node; node = parent(node)) {
+          const style = styleOf(node)
+          if (style.display === 'none' || Number(style.opacity) === 0 || node !== element && style.contentVisibility === 'hidden') return false
+          if (node.matches(topLayer)) break
+        }
+        return true
+      }
+      // Hit tests retarget at a shadow host. Check the painted stack on both sides of each boundary.
+      const layers: { root: Document | ShadowRoot; target: Element }[] = []
+      for (let target: Element | null = canvas; target;) {
+        const root = target.getRootNode() as Document | ShadowRoot
+        layers.push({ root, target })
+        target = root instanceof ShadowRoot ? root.host : null
+      }
+      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element): boolean => {
+        for (const element of root.elementsFromPoint(x, y)) {
+          if (element.getRootNode() !== root) continue
+          if (target && contains(element, target)) break
+          if (paintedCover(element, styleOf(element)) || element.shadowRoot && paintedAt(element.shadowRoot, x, y)) return true
+        }
+        return false
+      }
+      for (const fy of [0.1, 0.3, 0.5, 0.7, 0.9]) for (const fx of [0.1, 0.3, 0.5, 0.7, 0.9]) {
+        if (layers.some(({ root, target }) => paintedAt(root, r.left + r.width * fx, r.top + r.height * fy, target))) return unavailable('covered-canvas')
+      }
+      // Pointer-transparent curtains are absent from the hit stack. Include shadow trees of neighboring components.
+      const roots: (Document | ShadowRoot)[] = [document]
+      const generated: string[][] = []
+      let inspected = 0
+      for (const root of roots) for (const node of root.querySelectorAll('*')) {
+        if (++inspected > 30000) return unavailable('inspection-limit')
+        if (node.shadowRoot) roots.push(node.shadowRoot)
+        if (node === canvas) continue
+        const style = styleOf(node)
+        const ancestor = contains(node, canvas)
+        const kinds = node.matches(topLayer) && node !== canvasTopLayer ? ['before', 'after', 'backdrop'] : ['before', 'after']
+        const pseudos = kinds.filter(kind => {
+          const pseudo = getComputedStyle(node, `::${kind}`)
+          if (pseudo.display === 'none' || pseudo.visibility !== 'visible' || Number(pseudo.opacity) === 0
+            || !(paintedSurface(pseudo) || pseudo.content.includes('url('))) return false
+          // A top-layer backdrop has its own opacity and renders separately from its originating element.
+          if (kind === 'backdrop') return true
+          return pseudo.content !== 'none' && pseudo.content !== 'normal' && style.contentVisibility !== 'hidden'
+            && paintVisible(node) && !behind(node, pseudo) && !clippedOutsideCrop(node, pseudo)
+        })
+        if (pseudos.length) {
+          if (generated.length >= 256) return unavailable('inspection-limit')
+          canvasReference.hosts.push(node)
+          generated.push(pseudos)
+        }
+        if (ancestor || style.pointerEvents !== 'none' || style.visibility !== 'visible' || !paintedCover(node, style)
+          || !overlaps(node.getBoundingClientRect()) || !paintVisible(node)) continue
+        let layer: Element | null = node
+        while (layer && styleOf(layer).position === 'static' && stackingLevel(layer) === null && !contains(layer, canvas)) layer = parent(layer)
+        if (!layer || contains(layer, canvas)) continue
+        if (!behind(node)) return unavailable('covered-canvas')
+      }
+      return { x: r.x, y: r.y, width: r.width, height: r.height, viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio, generated }
+    }
     if (operation === 'bounds') {
       if (matches.length !== 1) return { error: `Screenshot target needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : 'no visible match'}.` }
       const r = matches[0]!.getBoundingClientRect()
@@ -375,6 +539,7 @@ export function browserTestScript(operation: string, args: Record<string, any>):
     const viewportPoint = args.viewportPoint as { x: number; y: number } | undefined
     const relativeOffset = args.relativeOffset as { x: number; y: number } | null | undefined
     const coordinate = dragging || Boolean(args.offset || relativeOffset || viewportPoint)
+    if (operation === 'guardClick' && matches.length === 0) return { skip: 'The optional click target did not appear.' }
     if (matches.length !== 1 || (!pointer && !(matches[0] instanceof HTMLElement))) return { error: `${args.action === 'dragTo' ? `Drag ${args.dragPoint}: ` : ''}Action needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : found.length ? 'target is hidden' : 'no matching target exists'}. Refine the selector or discover a reference.` }
     const target = matches[0]!
     const inputs = coordinate && args.inputRef ? [fromRef(String(args.inputRef))].filter(visible) : coordinate && args.inputSelector ? find(String(args.inputSelector), false).filter(visible) : [target]
@@ -391,7 +556,12 @@ export function browserTestScript(operation: string, args: Record<string, any>):
       if (previous && previous.input !== input) return { error: 'Drag input surface was replaced during the action. Inspect the page again.' }
       if (!previous) { if (records.size >= 4) records.delete(records.keys().next().value!); records.set(String(args.reference), { element: target, input }) }
     }
+    if (args.onlyIf === 'unchecked') {
+      if (!(target instanceof HTMLInputElement) || target.type !== 'checkbox' || privateContent(target)) return { error: 'An unchecked guard needs a public checkbox.' }
+      if (target.checked) return operation === 'guardClick' ? { skip: 'The optional checkbox is already checked.' } : { error: 'The optional checkbox changed before the click completed.' }
+    }
     if ([target, input].some(disabled)) return { error: 'Target is disabled or inert.' }
+    if (operation === 'guardClick') return { passed: true }
     if (operation === 'focused') return (target.getRootNode() as Document | ShadowRoot).activeElement === target
       ? { passed: true } : { error: 'Input focus changed during the action.' }
     const pointAt = (rect: DOMRect): { x: number; y: number } => {

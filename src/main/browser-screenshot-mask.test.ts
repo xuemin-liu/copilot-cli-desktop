@@ -37,6 +37,7 @@ test('layout checks ignore CDP key ordering but reject scrolling, resizing, move
 test('a CSS-pixel crop rounds outwards to physical pixels and is clipped to the image', () => {
   const size = { width: 1250, height: 875 }; const viewport = { width: 1000, height: 700 }
   assert.deepEqual(screenshotCrop(size, viewport, { x: 100, y: 50, width: 200, height: 100 }), { x: 125, y: 62, width: 250, height: 126 })
+  assert.deepEqual(screenshotCrop(size, viewport, { x: 100, y: 50, width: 200, height: 100 }, true), { x: 126, y: 64, width: 248, height: 122 })
   assert.deepEqual(screenshotCrop(size, viewport, { x: 900, y: 650, width: 400, height: 400 }), { x: 1125, y: 812, width: 125, height: 63 }, 'clipped at the edge')
   assert.deepEqual(screenshotCrop(size, viewport, { x: -50, y: -50, width: 100, height: 100 }), { x: 0, y: 0, width: 63, height: 63 }, 'partly above and left of the viewport')
   for (const region of [{ x: 1000, y: 0, width: 10, height: 10 }, { x: 0, y: 700, width: 10, height: 10 }, { x: -20, y: 0, width: 10, height: 10 },

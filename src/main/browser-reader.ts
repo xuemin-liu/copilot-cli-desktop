@@ -6,7 +6,7 @@ import { browserReadScript } from './browser-read-script.js'
 import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
 import { SENSITIVE_ELEMENT_SOURCE } from './browser-record-privacy.js'
 import { RuntimeHolds, type RuntimeRelease } from './browser-recorder.js'
-import { maskAndCrop, sameScreenshotLayout, type Rectangle } from './browser-screenshot-mask.js'
+import { maskAndCrop, sameScreenshotLayout, screenshotCrop, type Rectangle } from './browser-screenshot-mask.js'
 import type { ScreenshotMaskGeometry, ScreenshotLayout } from './browser-screenshot-mask.js'
 import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, redactBrowserValue } from './browser-read-privacy.js'
 import { browserTestScript } from './browser-test-script.js'
@@ -19,7 +19,8 @@ import { capturedActivePage } from './browser-active-page.js'
 import { redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 import { TestConsoleWatch, type ConsoleSource } from './browser-test-console.js'
 import { compareCapture, type TestCapture } from './browser-test-compare.js'
-import { compareBitmaps, everyPixelIgnored, ignorePixels } from './browser-image-compare.js'
+import { compareBitmaps, everyPixelIgnored, ignorePixels, pngSize } from './browser-image-compare.js'
+import { compareCanvasPresentation, MAX_CANVAS_PIXELS, MAX_CANVAS_VIEWPORT_PIXELS, uniformCanvas, type CanvasCapture } from './browser-canvas-compare.js'
 import { testKey, type KeyInfo } from './browser-test-keys.js'
 import { sanitizedText } from './browser-privacy.js'
 import { BrowserTestViewport } from './browser-test-viewport.js'
@@ -90,6 +91,7 @@ export interface BrowserReaderOptions {
   pages: () => WebContents[]
   active: () => number
   select: (id: number) => void
+  opener?: (pageId: number) => number | null
   /** The window that shows a page: its own popup window, or the one the browser is in. */
   owner: (pageId: number) => BaseWindow
   recording: () => boolean
@@ -250,6 +252,7 @@ export class BrowserReader {
   private visualSamples: { scope: string; samples: Map<string, VisualSample> } | null = null
   /** Only successful actual captures, never diff images; bounded by MAX_TEST_IMAGES. */
   private testCaptures = new Map<number, TestCapture>()
+  private readonly canvasCaptures = new Map<number, CanvasCapture>()
   private captureEpoch = 0
   private testViewport: BrowserTestViewport | null = null
   private frameMarks = new Map<number, number>()
@@ -347,6 +350,7 @@ export class BrowserReader {
         if (!page.contents.isDestroyed()) await this.evaluate(page, frameId, 'clearCaptures', {}, true).catch(() => {})
       }
       this.testCaptures.clear()
+      this.canvasCaptures.clear()
       this.frameMarks.clear(); this.resourceSamples.clear()
       await page.testNetwork?.stop()
       if (page.testNetwork && !page.testNetwork.cleanedUp() && !page.contents.isDestroyed() && page.contents.debugger.isAttached()) page.contents.debugger.detach()
@@ -372,7 +376,10 @@ export class BrowserReader {
     })
     contents.on('did-start-navigation', details => {
       if (!details.isSameDocument && this.testPageId === contents.id) this.captureEpoch++
-      if (details.isMainFrame && !details.isSameDocument) page.contexts.clear()
+      if (details.isMainFrame && !details.isSameDocument) {
+        page.contexts.clear()
+        if (this.testPageId === contents.id) this.canvasCaptures.clear()
+      }
     })
     // Main-page navigation must obey the origin grant. Embedded pages may load
     // other origins; the separate frame and focus guards still reject their input.
@@ -591,6 +598,10 @@ export class BrowserReader {
     return page?.dialog ? { type: page.dialog.type, message: page.dialog.message, pageId: page.contents.id } : null
   }
 
+  get windowMoveBusy(): boolean {
+    return this.busy || this.testState.running || this.picking || [...this.readers.values()].some(page => page.dialog !== null)
+  }
+
   async answerDialog(accept: boolean, pageId?: number): Promise<void> {
     const page = this.dialogPage()
     if (!page?.dialog) throw new Error('No page dialog is waiting.')
@@ -693,7 +704,7 @@ export class BrowserReader {
       }
       if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
       if (step.dialog && !rule.handled) throw new Error('The step was expected to open a page dialog, but none opened within 1.5 seconds.')
-      const observation = ['assert', 'waitFor', 'discover', 'capture', 'screenshot', 'compareScreenshot', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
+      const observation = result.skipped || ['assert', 'waitFor', 'discover', 'capture', 'captureCanvas', 'compareCanvas', 'screenshot', 'compareScreenshot', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
       const output = { ...result, delivery: observation ? 'not-attempted' as const : result.passed ? 'delivered' as const : this.testDelivery,
         data: { ...this.testDiagnostics, ...result.data } }
       return rule.handled ? { ...output, detail: [result.detail, `${rule.handled.type} dialog “${rule.handled.message}” was ${rule.handled.accepted ? 'accepted' : 'dismissed'}.`].filter(Boolean).join(' ') } : output
@@ -767,6 +778,97 @@ export class BrowserReader {
     samples.set(key, { ...previous, bitmap, lastAt: now, captures: previous.captures + 1, longest: Math.max(longest, stretch) })
     const data = { visualStable: { stableMs: windowMs, captures: previous.captures + 1, stillForMs: stretch, tolerance: { channel, maxDiffRatio }, ...(previous.lastChange.kind !== 'first capture' ? { lastChange: previous.lastChange } : {}) } }
     return stretch >= windowMs ? { passed: true, data } : { passed: false, data, reason: `The image has been unchanged for ${stretch} of ${windowMs} ms.` }
+  }
+
+  private async generatedCanvasCover(page: PageReader, frameId: string, reference: string, area: Rectangle,
+    generated: string[][], signal: AbortSignal): Promise<'covered-canvas' | 'generated-bounds-unavailable' | undefined> {
+    if (!generated.length) return undefined
+    const sessionId = page.sessions.get(frameId)
+    const objectGroup = `desktop-canvas-${reference}`
+    try {
+      const contextId = await this.isolatedContext(page, frameId, signal)
+      const { result } = await this.command(page, 'Runtime.evaluate', {
+        expression: `globalThis.__desktopTestCanvas?.key === ${JSON.stringify(reference)} ? globalThis.__desktopTestCanvas.hosts : null`,
+        contextId, objectGroup,
+      }, sessionId, 10000, signal)
+      if (!result?.objectId) return 'generated-bounds-unavailable'
+      const properties = await this.command(page, 'Runtime.getProperties', { objectId: result.objectId, ownProperties: true }, sessionId, 10000, signal)
+      const hosts = new Map<string, string>(properties.result.map((property: Params) => [property.name, property.value?.objectId]))
+      const inspectHost = async (index: number, kinds: string[]): Promise<'covered-canvas' | 'generated-bounds-unavailable' | undefined> => {
+        const objectId = hosts.get(String(index))
+        if (!objectId) return 'generated-bounds-unavailable'
+        const { node } = await this.command(page, 'DOM.describeNode', { objectId, depth: 0 }, sessionId, 10000, signal)
+        for (const kind of kinds) {
+          const pseudo = node?.pseudoElements?.find((element: Params) => element.pseudoType === kind)
+          if (!pseudo?.backendNodeId) return 'generated-bounds-unavailable'
+          const { model } = await this.command(page, 'DOM.getBoxModel', { backendNodeId: pseudo.backendNodeId }, sessionId, 10000, signal)
+          const border = model?.border as number[] | undefined
+          if (border?.length !== 8 || !border.every(Number.isFinite)) return 'generated-bounds-unavailable'
+          const xs = [border[0]!, border[2]!, border[4]!, border[6]!], ys = [border[1]!, border[3]!, border[5]!, border[7]!]
+          const left = Math.min(...xs), right = Math.max(...xs), top = Math.min(...ys), bottom = Math.max(...ys)
+          if (right > left && bottom > top && left < area.x + area.width && right > area.x && top < area.y + area.height && bottom > area.y) {
+            return 'covered-canvas'
+          }
+        }
+      }
+      for (let start = 0; start < generated.length; start += 8) {
+        const batch = await Promise.allSettled(generated.slice(start, start + 8).map((kinds, index) => inspectHost(start + index, kinds)))
+        for (const item of batch) {
+          if (item.status === 'rejected') throw item.reason
+          if (item.value) return item.value
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) throw error
+      return 'generated-bounds-unavailable'
+    } finally {
+      await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
+    }
+  }
+
+  private async testCanvas(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
+    const unavailable = (code: string, reason: string): TestObservation => ({ passed: false, reason, data: { canvas: { state: 'unavailable', code } } })
+    const comparing = step.action === 'compareCanvas'
+    const baseline = comparing ? this.canvasCaptures.get(step.baselineStep!) : undefined
+    if (comparing && !baseline) return unavailable('missing-baseline', 'The canvas baseline is unavailable in this run and document.')
+    const top = (await this.frames(page, signal))[0]?.id
+    if (!top) return unavailable('missing-frame', 'The viewer document is unavailable.')
+    const epoch = this.captureEpoch
+    const reference = randomBytes(16).toString('hex')
+    const bounds = (requireReference: boolean): Promise<Params> => this.evaluate(page, top, 'canvasBounds', {
+      selector: step.selector, targetRef: step.targetRef, reference, requireReference,
+    }, true, signal) as Promise<Params>
+    const before = await bounds(false)
+    if (before.error || !Number.isFinite(before.width)) {
+      return unavailable(String(before.code ?? 'invalid-canvas'), 'Capture requires one visible, supported and unobscured canvas.')
+    }
+    const area: Rectangle = { x: before.x, y: before.y, width: before.width, height: before.height }
+    const estimatedPixels = (width: number, height: number): number => Math.ceil(width * before.devicePixelRatio) * Math.ceil(height * before.devicePixelRatio)
+    if (estimatedPixels(area.width, area.height) > MAX_CANVAS_PIXELS || estimatedPixels(before.viewportWidth, before.viewportHeight) > MAX_CANVAS_VIEWPORT_PIXELS) {
+      return unavailable('capture-limit', 'The canvas or viewport exceeds the presentation capture budget.')
+    }
+    const generatedCover = await this.generatedCanvasCover(page, top, reference, area, before.generated, signal)
+    if (generatedCover) return unavailable(generatedCover, 'The canvas may be obscured by generated content.')
+    const image = await this.run('screenshot', [String(page.contents.id)], signal, true, area, true) as Params
+    if (this.captureEpoch !== epoch) return unavailable('canvas-replaced', 'The canvas document changed while capturing.')
+    const after = await bounds(true)
+    if (this.captureEpoch !== epoch || after.error || after.code || (['x', 'y', 'width', 'height', 'viewportWidth', 'viewportHeight', 'devicePixelRatio'] as const)
+      .some(key => Math.abs(after[key] - before[key]) >= (key === 'devicePixelRatio' ? 0.001 : 0.5))) {
+      return unavailable(String(after.code ?? 'canvas-moved'), 'The canvas or its geometry changed while capturing.')
+    }
+    if (image.state !== 'available') return unavailable(String(image.code ?? 'capture-unavailable'), String(image.reason ?? 'The presented canvas is unavailable.'))
+    const afterCover = await this.generatedCanvasCover(page, top, reference, area, after.generated, signal)
+    if (afterCover) return unavailable(afterCover, 'The canvas may be obscured by generated content.')
+    const captured: CanvasCapture = { bitmap: image.bitmap, size: image.size, css: { width: area.width, height: area.height } }
+    if (!baseline) {
+      if (uniformCanvas(captured.bitmap)) return unavailable('uniform-baseline', 'The canvas baseline is uniform. Verify that the reference series has rendered first.')
+      this.canvasCaptures.set(this.testProgress.step, captured)
+      return { passed: true, data: { canvas: { state: 'captured', size: captured.size, uniform: false } } }
+    }
+    const result = compareCanvasPresentation(captured, baseline, step)
+    const reason = result.state === 'unavailable' ? `Canvas comparison unavailable (${result.code}).`
+      : result.state === 'mismatch' ? 'The presented canvas differs from the captured reference.' : ''
+    return { passed: result.state === 'match', ...(reason ? { reason } : {}), data: { canvas: result } }
   }
 
   /** Waits ms unless the run stops first. */
@@ -975,6 +1077,11 @@ export class BrowserReader {
       })
       check(); this.testDelivery = 'partial'; return { passed: true }
     }
+    if (step.action === 'captureCanvas' || step.action === 'compareCanvas') {
+      const result = await this.testCanvas(page, step, signal)
+      check()
+      return result
+    }
     if (step.action === 'screenshot' || step.action === 'compareScreenshot') {
       // An element crop reads its bounds in the top frame before and after the capture.
       const targeted = step.selector !== undefined || step.targetRef !== undefined
@@ -1066,6 +1173,11 @@ export class BrowserReader {
     let prepared = false
     // A second target (dragTo's drop target) keeps its own reference, so replacing either element is detected.
     interface OtherTarget { args: Params; reference: string; prepared: boolean; relativePoint: BrowserTestStep['dropRelativePoint'] }
+    if (step.onlyIf) {
+      const guard = await evaluate('guardClick', { requireReference: false, offset: step.point, relativeOffset: step.relativePoint })
+      if (guard.skip) return { passed: true, skipped: true, reason: String(guard.skip) }
+      prepared = true
+    }
     const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget): Promise<Params> => {
       const relativeOffset = (other ? other.relativePoint : step.relativePoint) ?? null
       const point = await evaluate('target', { ...(other ? { ...other.args, reference: other.reference } : step.targetRef ? {} : { selector: step.selector ?? 'html' }),
@@ -1522,7 +1634,7 @@ export class BrowserReader {
       targets: (redactBrowserValue(result.targets).value as Params[]).map(target => ({ ...target, pageId: page.contents.id, frameId })) }
   }
 
-  private async run(command: string, args: string[], signal?: AbortSignal, testScreenshot = false, crop?: Rectangle): Promise<unknown> {
+  private async run(command: string, args: string[], signal?: AbortSignal, testScreenshot = false, crop?: Rectangle, canvasOnly = false): Promise<unknown> {
     if (command === 'test-targets') {
       const page = this.page()
       const frames = await this.frames(page, signal)
@@ -1530,8 +1642,14 @@ export class BrowserReader {
       if (!frame) throw new Error('Test frame is unavailable.')
       return this.discoverTargets(page, frame.id, signal)
     }
-    if (command === 'tabs') return { tabs: this.availablePages().map(contents => ({ id: contents.id,
-      url: readableUrl(contents.getURL()), active: contents.id === this.activeId(), loading: contents.isLoading() })), timestamp: new Date().toISOString() }
+    if (command === 'tabs') {
+      const pages = this.availablePages()
+      return { tabs: pages.map(contents => {
+        const opener = this.options.opener?.(contents.id)
+        return { id: contents.id, url: readableUrl(contents.getURL()), active: contents.id === this.activeId(), loading: contents.isLoading(),
+          ...(opener && pages.some(page => page.id === opener) ? { openerId: opener } : {}) }
+      }), timestamp: new Date().toISOString() }
+    }
     if (command === 'responses') {
       const pageId = this.page(args[0]).contents.id
       return { recording: this.options.recording(), limit: MAX_RESPONSES, timestamp: new Date().toISOString(),
@@ -1617,7 +1735,12 @@ export class BrowserReader {
             if (testScreenshot && this.testViewport?.current) {
               const result = await this.command(page, 'Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false }, undefined, 10000, signal)
               if (typeof result.data !== 'string' || result.data.length > 24 * 1024 * 1024) throw new Error('Viewport capture exceeds the bounded bitmap budget.')
-              image = nativeImage.createFromBuffer(Buffer.from(result.data, 'base64'))
+              const encoded = Buffer.from(result.data, 'base64')
+              if (canvasOnly) {
+                const decodedSize = pngSize(encoded)
+                if (!decodedSize || decodedSize.width * decodedSize.height > MAX_CANVAS_VIEWPORT_PIXELS) return { state: 'unavailable', code: 'capture-limit' }
+              }
+              image = nativeImage.createFromBuffer(encoded)
             } else image = await page.contents.capturePage(undefined, { stayHidden: true, stayAwake: true })
             break
           }
@@ -1632,6 +1755,25 @@ export class BrowserReader {
         const requested = testScreenshot ? this.testViewport?.current : undefined
         if (requested && (size.width !== Math.round(requested.width * requested.dpr) || size.height !== Math.round(requested.height * requested.dpr)
           || mask.viewport.width !== requested.width || mask.viewport.height !== requested.height)) return { ...metadata, state: 'unavailable', reason: 'Viewport capture dimensions differ from the configured CSS size/DPR; no image was exported.' }
+        if (canvasOnly) {
+          const geometry = mask as ScreenshotMaskGeometry
+          if (!crop || crop.x < 0 || crop.y < 0 || crop.x + crop.width > geometry.viewport.width || crop.y + crop.height > geometry.viewport.height) {
+            return { state: 'unavailable', code: 'clipped-canvas', reason: 'The canvas crop extends outside the captured viewport.' }
+          }
+          const pixels = screenshotCrop(size, geometry.viewport, crop, true)
+          if (!pixels) return { state: 'unavailable', code: 'invalid-crop', reason: 'No full display pixel is inside the canvas crop.' }
+          if (pixels.width * pixels.height > MAX_CANVAS_PIXELS || size.width * size.height > MAX_CANVAS_VIEWPORT_PIXELS) {
+            return { state: 'unavailable', code: 'capture-limit', reason: 'The canvas or viewport exceeds the presentation capture budget.' }
+          }
+          const sx = size.width / geometry.viewport.width, sy = size.height / geometry.viewport.height
+          const overlapsMask = geometry.rectangles.some(rect => {
+            return Math.floor(rect.x * sx) - 1 < pixels.x + pixels.width && Math.ceil((rect.x + rect.width) * sx) + 1 > pixels.x
+              && Math.floor(rect.y * sy) - 1 < pixels.y + pixels.height && Math.ceil((rect.y + rect.height) * sy) + 1 > pixels.y
+          })
+          if (overlapsMask) return { state: 'unavailable', code: 'privacy-mask', reason: 'A privacy mask intersects the canvas comparison crop.' }
+          const captured = maskAndCrop(image.toBitmap({ scaleFactor: 1 }), size, geometry, crop, true)
+          return captured ? { state: 'available', size: captured.size, bitmap: captured.bitmap } : { state: 'unavailable', code: 'invalid-crop' }
+        }
         // Crop only after every mask is painted into the full bitmap.
         const cut = maskAndCrop(image.toBitmap({ scaleFactor: 1 }), size, mask as ScreenshotMaskGeometry, crop)
         if (!cut) return { ...metadata, state: 'unavailable', reason: 'Screenshot region is outside the visible viewport.' }

@@ -13,6 +13,12 @@ test('read command arguments cannot inject expressions, selectors, routes or an 
   assert.equal(browserReadMethod('activate'), 'POST')
   assert.equal(browserReadMethod('scroll'), 'POST')
   assert.equal(browserReadMethod('select'), 'POST')
+  assert.equal(browserReadMethod('window'), 'POST')
+  assert.doesNotThrow(() => validateBrowserReadCommand('window', ['12', 'pop-out']))
+  assert.doesNotThrow(() => validateBrowserReadCommand('window', ['12', 'return']))
+  for (const args of [['12'], ['0', 'return'], ['12', 'close'], ['12', 'return', 'foreign']]) {
+    assert.throws(() => validateBrowserReadCommand('window', args))
+  }
   assert.equal(browserReadMethod('snapshot'), 'GET')
 })
 

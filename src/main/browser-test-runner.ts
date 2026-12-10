@@ -3,13 +3,13 @@ import { randomUUID } from 'node:crypto'
 import type { BrowserTestPlan, BrowserTestReport, BrowserTestStep, TestDelivery, TestStepConsole } from './browser-test-plan.js'
 import type { ConsoleErrorRecord } from './browser-test-console.js'
 
-export interface TestObservation { passed: boolean; delivery?: TestDelivery; reason?: string; detail?: string; data?: Record<string, unknown>; screenshot?: BrowserTestReport['screenshots'][number]
+export interface TestObservation { passed: boolean; skipped?: boolean; delivery?: TestDelivery; reason?: string; detail?: string; data?: Record<string, unknown>; screenshot?: BrowserTestReport['screenshots'][number]
   /** Evidence images kept whether the step passes or fails, such as a comparison's capture and diff. */
   screenshots?: BrowserTestReport['screenshots'] }
 /** The plan's fill and select values, longest first. */
 /** Steps whose outcome is an assertion: assert, compareScreenshot, and measure or metrics steps with a limit. */
 export function assertionStep(step: BrowserTestStep): boolean {
-  return step.action === 'assert' || step.action === 'compareScreenshot'
+  return step.action === 'assert' || step.action === 'compareScreenshot' || step.action === 'compareCanvas'
     || step.action === 'frameSequence' || step.action === 'assertMeasurement'
     || step.action === 'networkSummary' && [step.minRequests, step.maxRequests, step.maxBytes, step.minCacheHits, step.maxFailures].some(value => value !== undefined)
     || step.action === 'sampleMetrics' && Boolean(step.samples?.some(sample => sample.max !== undefined || sample.maxGrowth !== undefined))
@@ -130,10 +130,12 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
         for (const image of result.screenshots ?? []) report.screenshots.push({ ...image, step: index + 1 })
         imagesKept = true
         measured(result)
-        const observation = ['discover', 'capture', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics'].includes(step.action)
+        const observation = ['discover', 'capture', 'captureCanvas', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics'].includes(step.action)
         const assertion = assertionStep(step)
-        report.steps.push({ id, action: step.action, label, status: 'passed', outcome: assertion ? 'assertion-passed' : observation ? 'observed' : 'delivered',
+        report.steps.push({ id, action: step.action, label, status: result.skipped ? 'skipped' : 'passed',
+          outcome: result.skipped ? 'skipped' : assertion ? 'assertion-passed' : observation ? 'observed' : 'delivered',
           delivery: result.delivery ?? 'not-attempted', durationMs: Date.now() - stepStart,
+          ...(result.skipped && result.reason ? { reason: safe(result.reason) } : {}),
           ...(result.detail ? { detail: safe(result.detail) } : {}), ...(result.data ? { data: clean(result.data) } : {}), ...stepConsole(consoleStart) })
         executor.checkpoint?.(report, null)
       } catch (error) {
