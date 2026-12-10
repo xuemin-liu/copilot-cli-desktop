@@ -469,7 +469,8 @@ test('history lists each finished item with its transcript or pull request, and 
   assert.match(withDetails, /aria-label="Details of PR #42"[^>]*>Details<\/button>/, 'a finished run keeps its seats and stop reason reachable')
   assert.match(withDetails, /aria-label="Details of Meeting K7QF"[^>]*>Details<\/button>/)
   assert.doesNotMatch(withDetails, /action failed/)
-  const flagged = renderToStaticMarkup(<HistoryDetails items={model.history} actions={actions} onOpen={() => undefined} failed={(item) => item.kind === 'meeting'} />)
+  const flagged = renderToStaticMarkup(<HistoryDetails items={model.history} actions={actions} onOpen={() => undefined}
+    errorOf={(item) => item.kind === 'meeting' ? 'The meeting is no longer listed.' : undefined} />)
   assert.equal(flagged.match(/action failed/g)?.length, 1, 'only the entry whose action failed is flagged')
-  assert.match(flagged, /Meeting K7QF<\/span>.*action failed.*<\/li>.*PR #42/s)
+  assert.match(flagged, /Meeting K7QF<\/span>.*action failed.*no longer listed.*Dismiss.*<\/li>.*PR #42/s, 'its error, with Dismiss, is on its own row')
 })

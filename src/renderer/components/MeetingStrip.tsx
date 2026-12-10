@@ -348,11 +348,15 @@ export function RunDetails({ group, peekTabId, busy, actions, inMeeting = false 
 
 export interface HistoryDetailsProps {
   items: readonly StripItem[]
+  /** For what concerns the whole list ("Clear all"). */
   actions: StripActions
+  /** For one entry's own controls, so a failure is kept with that entry; the list's actions when not given. */
+  actionsOf?: (item: StripItem) => StripActions
   /** Opens an entry's own details: its seats, verdicts and the reason a run stopped stay reachable after it ended. */
   onOpen?: (item: StripItem) => void
-  /** Entries with an action that failed and is not yet dismissed: flagged, so the person can find the failure. */
-  failed?: (item: StripItem) => boolean
+  /** An entry's failed action, not yet dismissed: told on its row, so the person can find it and dismiss it there. */
+  errorOf?: (item: StripItem) => string | undefined
+  onDismissError?: (item: StripItem) => void
 }
 
 function historyOutcome(item: StripItem): string {
@@ -361,24 +365,27 @@ function historyOutcome(item: StripItem): string {
 }
 
 /** Finished meetings and runs: one entry each, with its transcript or pull request, and removing it from the strip. */
-export function HistoryDetails({ items, actions, onOpen, failed }: HistoryDetailsProps): JSX.Element {
+export function HistoryDetails({ items, actions, actionsOf = () => actions, onOpen, errorOf, onDismissError }: HistoryDetailsProps): JSX.Element {
   return (
     <section className="meeting-strip-section" aria-label="Finished meetings and reviewers">
       <ul className="meeting-strip-history-list">
         {items.map((item) => {
           const name = item.kind === 'meeting' ? `${item.meeting.coWork ? 'Co-work' : 'Meeting'} ${item.meeting.id}` : item.group.prLabel
+          const own = actionsOf(item)
+          const error = errorOf?.(item)
           return (
             <li key={item.key}>
               <span className="meeting-strip-history-name">{name}</span>
               <span className="meeting-strip-history-outcome">{historyOutcome(item)}</span>
-              {failed?.(item) && <span className="meeting-strip-history-failed">action failed</span>}
+              {error && <span className="meeting-strip-history-failed">action failed</span>}
               {item.kind === 'meeting' && item.meeting.topic && <span className="meeting-strip-history-topic" title={item.meeting.topic}>{item.meeting.topic}</span>}
               {onOpen && <button type="button" className="meeting-bar-button" aria-label={`Details of ${name}`} onClick={() => onOpen(item)}>Details</button>}
-              {item.kind === 'meeting' && <button type="button" className="meeting-bar-button" onClick={() => actions.meeting(item.meeting, 'transcript')}>Transcript</button>}
+              {item.kind === 'meeting' && <button type="button" className="meeting-bar-button" onClick={() => own.meeting(item.meeting, 'transcript')}>Transcript</button>}
               {item.kind === 'run' && item.group.prUrl && (
-                <button type="button" className="meeting-bar-button" title={`Open ${item.group.prUrl}`} onClick={() => actions.openUrl(item.group.prUrl!)}>Open PR</button>
+                <button type="button" className="meeting-bar-button" title={`Open ${item.group.prUrl}`} onClick={() => own.openUrl(item.group.prUrl!)}>Open PR</button>
               )}
-              <button type="button" className="icon-button" aria-label={`Remove ${name} from the strip`} title="Remove from the strip" onClick={() => actions.hide([item])}>×</button>
+              <button type="button" className="icon-button" aria-label={`Remove ${name} from the strip`} title="Remove from the strip" onClick={() => own.hide([item])}>×</button>
+              {error && <DetailsError message={error} onDismiss={() => onDismissError?.(item)} />}
             </li>
           )
         })}
@@ -493,12 +500,13 @@ export function MeetingStrip({
   useEffect(() => {
     for (const itemKey of removedRef.current) if (!itemKeys.includes(itemKey)) removedRef.current.delete(itemKey)
   })
-  // An error goes with what it was about: once that entry (or the whole history) is gone, it is not brought back by a
-  // later entry under the same chip.
+  // An error is kept with its entry until it is dismissed, even while the entry is out of this view (another tab, a
+  // peek that lost focus); it goes only with the meeting or run itself.
   useEffect(() => {
-    const kept = (key: string): boolean => itemKeys.includes(key) || (key === HISTORY_KEY && history.length > 0) || (key === OVERFLOW_KEY && live.length > 0)
-    if (Object.keys(errors).every(kept)) return
-    setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => kept(key))))
+    const exists = (key: string): boolean => key === HISTORY_KEY || key === OVERFLOW_KEY
+      || meetings.some((meeting) => key === `meeting:${meeting.id}`) || groups.some((group) => key === `group:${group.id}`)
+    if (Object.keys(errors).every(exists)) return
+    setErrors((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => exists(key))))
   })
 
   // Which chips fit is measured off-row: it changes which chips show, never the strip's height.
@@ -679,7 +687,8 @@ export function MeetingStrip({
   if (openKey === HISTORY_KEY) {
     details = <>
       <DetailsError message={errors[HISTORY_KEY]} onDismiss={() => clearError(HISTORY_KEY)} />
-      <HistoryDetails items={history} actions={actions(HISTORY_KEY)} onOpen={(item) => setOpenKey(item.key)} failed={(item) => Boolean(errors[item.key])} />
+      <HistoryDetails items={history} actions={actions(HISTORY_KEY)} actionsOf={(item) => actions(item.key)} onOpen={(item) => setOpenKey(item.key)}
+        errorOf={(item) => errors[item.key]} onDismissError={(item) => clearError(item.key)} />
     </>
   } else if (openKey === OVERFLOW_KEY) {
     details = (

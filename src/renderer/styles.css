@@ -2084,6 +2084,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .meeting-strip-error { margin: 0; padding: 6px 8px; border: 1px solid #6e2c35; border-radius: 6px; background: #261217; color: #ffc0c7; }
 .meeting-strip-history-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .meeting-strip-history-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.meeting-strip-history-list li > .meeting-strip-error { flex-basis: 100%; }
 .meeting-strip-history-name { font-weight: 600; }
 .meeting-strip-history-outcome { color: #a9b2c0; }
 .meeting-strip-history-failed { color: #ffc0c7; }
