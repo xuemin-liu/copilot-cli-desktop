@@ -409,7 +409,7 @@ export function BrowserPanel({
       <span role="status" title={testingMessage}>{testingMessage || (state.loading ? 'Loading…' : independent ? 'Browser control follows tab ownership.' : 'This session’s browser activity is available to Copilot CLI.')}</span>
       {state.testing?.running && <button type="button" onClick={() => run(window.copilotDesktop.browserAction(tabId, 'testing:off'))}>Stop test</button>}
     </div>
-      {state.testing?.report && <details className="browser-test-report"><summary>Last test: {state.testing.report.status}</summary>
+      {state.testing?.report && <details className="browser-test-report"><summary>{state.testing.report.pageId !== state.activePageId ? `Last test on page ${state.testing.report.pageId}` : 'Last test'}: {state.testing.report.status}</summary>
         <p>{state.testing.report.description}</p><p>Expected: {state.testing.report.expected}</p>
         <ol>{state.testing.report.steps.map((step, index) => <li key={index}>{step.outcome?.replaceAll('-', ' ') ?? step.status}: {step.label}{step.reason ? ` — ${step.reason}` : ''}</li>)}</ol>
       </details>}

@@ -250,6 +250,52 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       return report
     }
     const found = args.targetRef ? [fromRef(String(args.targetRef))] : find(String(args.selector))
+    if (operation === 'inspectElement') {
+      // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
+      // (viewport, opacity, the element at the centre) are reported beside it, since they do not make an element hidden.
+      const hiddenReason = (element: Element): string | null => {
+        if (element.getAttribute('aria-hidden') === 'true') return 'aria-hidden'
+        for (let node: Element | null = element; node; node = parent(node)) {
+          const style = styleOf(node)
+          if (style.display === 'none') return 'display-none'
+          if (node.hasAttribute('hidden')) return 'hidden-attribute'
+          if (style.visibility === 'hidden') return 'visibility-hidden'
+          if (node.getAttribute('aria-hidden') === 'true') return 'aria-hidden'
+          if (style.contentVisibility === 'hidden') return 'content-visibility'
+        }
+        const closed = element.parentElement?.closest('details:not([open])')
+        if (closed && !(element.localName === 'summary' && element.parentElement === closed)) return 'closed-details'
+        return element.getClientRects().length ? null : 'no-box'
+      }
+      const describe = (element: Element): Record<string, any> => {
+        const rect = element.getBoundingClientRect(), shown = visible(element), protectedContent = privateRegion(element)
+        let transparent = false
+        for (let node: Element | null = element; node; node = parent(node)) if (Number(styleOf(node).opacity) === 0) { transparent = true; break }
+        const left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom)
+        const inViewport = shown && right > left && bottom > top
+        // The clamped visible centre, as a click without a point would use it.
+        const hit = inViewport ? hitAt((left + right) / 2, (top + bottom) / 2) : null
+        const covered = inViewport && !contains(element, hit)
+        const disabledReason = (() => {
+          for (let node: Element | null = element; node; node = parent(node)) {
+            if (node.matches(':disabled')) return 'disabled'
+            if (node.matches('[inert]')) return 'inert'
+            if (node.getAttribute('aria-disabled') === 'true') return 'aria-disabled'
+          }
+          return null
+        })()
+        return {
+          visible: shown, ...(shown ? {} : { hiddenReason: hiddenReason(element) ?? 'no-box' }),
+          enabled: disabledReason === null, ...(disabledReason ? { disabledReason } : {}),
+          bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }, zeroSize: rect.width === 0 || rect.height === 0,
+          inViewport, transparent, hit: !inViewport ? 'not-tested' : covered ? 'covered' : 'self',
+          ...(covered ? { coveredBy: hit && privateRegion(hit) ? { protected: true } : metadata(hit) } : {}),
+          tag: element.localName, role: protectedContent ? null : element.getAttribute('role'), name: name(element),
+        }
+      }
+      const shown = found.filter(visible)
+      return { count: found.length, visibleCount: shown.length, unique: found.length === 1, matches: found.slice(0, 5).map(describe), truncated: found.length > 5 }
+    }
     const matches = found.filter(visible)
     if (operation === 'sampleMetrics' || operation === 'assertMeasurement') {
       if (matches.length !== 1) return { error: 'Sampling needs exactly one visible public target.' }

@@ -443,15 +443,20 @@ export class BrowserDebug {
     return undefined
   }
 
-  private addPage(view: WebContentsView, activate: boolean, window: BaseWindow | null = null, opener: number | null = null): BrowserPage {
+  /** `popup`: the opener's page opened this one itself (window.open or a link with a target), not a person. */
+  private addPage(view: WebContentsView, activate: boolean, window: BaseWindow | null = null, opener: number | null = null, popup = false): BrowserPage {
     const contents = view.webContents
     const storage = contents.session
     const page: BrowserPage = { contents, view, tools: null, toolsHost: null, attached: false, loading: false, error: null, lastUrl: '', priming: false, devtools: false, panel: null, overrides: null, window, chrome: null, opener, activatedAt: 0, certificateFailure: null, certificateWarning: null, loadFailure: null }
     this.pages.set(contents.id, page)
     if (opener !== null) this.onPopup?.(contents.id, opener)
-    this.reader.add(contents)
+    this.reader.add(contents, popup && opener !== null ? opener : undefined)
     this.followRecording(contents.id)
-    if (activate) { this.endFind(); this.reader.stopTest(); this.activePageId = contents.id; this.state.view = 'page' }
+    if (activate) {
+      this.endFind()
+      this.reader.stopTest(popup && opener !== null ? { reason: 'popup-selected', pageId: contents.id, openerId: opener } : { reason: 'page-selected', pageId: contents.id })
+      this.activePageId = contents.id; this.state.view = 'page'
+    }
     if (window) this.showInWindow(page, window)
     contents.setWindowOpenHandler(details => {
       if (this.disposed) return { action: 'deny' }
@@ -489,7 +494,7 @@ export class BrowserDebug {
           const activated = Date.now() - page.activatedAt < ACTIVATION_MS
           const window = details.disposition === 'new-window' && activated && (this.projectMode ? page.window !== null : this.popupWindows()) ? this.popupWindow(options, page) : null
           if (window) page.activatedAt = 0
-          const childPage = this.addPage(child, !this.projectMode && details.disposition !== 'background-tab' && !window, window, page.contents.id)
+          const childPage = this.addPage(child, !this.projectMode && details.disposition !== 'background-tab' && !window, window, page.contents.id, true)
           this.startPopupOverrides(page, childPage)
           this.layout()
           // Electron supplies no guest for browser-initiated background links.
@@ -924,7 +929,7 @@ export class BrowserDebug {
   private selectPage(id: number, focus = false): void {
     const page = this.pages.get(id)
     if (!page) throw new Error('Unknown browser page')
-    if (id !== this.activePageId) { this.endFind(); this.reader.stopTest(); this.reader.cancelPick() }
+    if (id !== this.activePageId) { this.endFind(); this.reader.stopTest({ reason: 'page-selected', pageId: id }); this.reader.cancelPick() }
     this.activePageId = id
     this.showView(page.viewMode ?? 'page')
     if (focus && page.window && !page.window.isDestroyed()) {
@@ -1599,7 +1604,7 @@ export class BrowserDebug {
     if (action === 'testing:on' || action === 'testing:off') {
       if (this.disposed) throw new Error('Browser has closed')
       // Keep the old enable action harmless for older callers; tests now start automatically.
-      if (action === 'testing:off') this.reader.stopTest()
+      if (action === 'testing:off') this.reader.stopTest({ reason: 'user-stopped' })
       return this.snapshot
     }
     if (action === 'new-page') {
@@ -1672,7 +1677,7 @@ export class BrowserDebug {
   }
 
   private showView(view: BrowserViewMode): void {
-    if (view !== 'page') { this.reader.stopTest(); this.reader.cancelPick() }
+    if (view !== 'page') { this.reader.stopTest({ reason: 'page-hidden' }); this.reader.cancelPick() }
     this.state.view = view
     const page = this.activePage
     page.viewMode = view
@@ -1728,7 +1733,7 @@ export class BrowserDebug {
   }
 
   setBounds(bounds: BrowserBounds | null): void {
-    if (!bounds) { this.reader.stopTest(); this.reader.cancelPick() }
+    if (!bounds) { this.reader.stopTest({ reason: 'page-hidden' }); this.reader.cancelPick() }
     this.bounds = bounds
     this.layout()
   }
@@ -1772,6 +1777,8 @@ export class BrowserDebug {
   private removePage(id: number, storage: Session): void {
     const page = this.pages.get(id)
     if (!page) return
+    // Before any page replaces or follows it, so a run on this page reports the close.
+    this.reader.pageClosed(id)
     this.recording?.recorder.closed(id)
     const primary = page === this.firstTab
     this.detach(page)
@@ -1793,7 +1800,7 @@ export class BrowserDebug {
       this.addPage(new WebContentsView({ webPreferences: { session: storage,
         sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: true } }), this.activePageId === id)
     } else if (this.activePageId === id) {
-      this.endFind(); this.reader.stopTest()
+      this.endFind(); this.reader.stopTest({ reason: 'page-closed' })
       this.activePageId = page.window && page.opener !== null && this.pages.has(page.opener) ? page.opener : firstTab.contents.id
       this.showView('page')
     }
@@ -1952,6 +1959,8 @@ export class BrowserDebug {
   async dispose(): Promise<void> {
     if (this.disposed) return
     const storage = this.storage
+    // Before hiding the view below, which would otherwise be the reason a running test reports.
+    this.reader.stopTest({ reason: 'disposed' })
     if (this.pages.size) this.setBounds(null)
     for (const page of this.pages.values()) this.detach(page)
     this.disposed = true

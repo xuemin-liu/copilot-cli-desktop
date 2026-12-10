@@ -48,7 +48,9 @@ export interface BrowserTestCondition {
   targetRef?: string
   text?: string
   frame?: string
-  condition?: 'visible' | 'hidden' | 'enabled' | 'text' | 'count' | 'checked' | 'value' | 'numericValue' | 'attribute' | 'imageLoaded' | 'canvasPainted' | 'url' | 'requestComplete' | 'stable' | 'consoleMessage' | 'visualStable' | 'frameCommitted'
+  condition?: 'visible' | 'hidden' | 'enabled' | 'text' | 'count' | 'checked' | 'value' | 'numericValue' | 'attribute' | 'imageLoaded' | 'canvasPainted' | 'url' | 'requestComplete' | 'stable' | 'consoleMessage' | 'visualStable' | 'frameCommitted' | 'popupOpened'
+  /** popupOpened: popups created since this earlier step started (1-based). Default: the nearest earlier input step that ran. */
+  since?: number
   /** frameCommitted: the viewport, epoch and frame that must be the viewport's latest committed request. */
   commit?: FrameCommitSpec
   /** consoleMessage: only messages of this level. */
@@ -71,7 +73,7 @@ export interface BrowserTestCondition {
 /** compareScreenshot: per-channel difference allowed for a pixel to match, and the share of pixels allowed to differ. */
 export interface TestImageTolerance { channel?: number; maxDiffRatio?: number }
 export interface BrowserTestStep extends BrowserTestCondition {
-  action: 'navigate' | 'reload' | 'discover' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'captureCanvas' | 'compareCanvas' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
+  action: 'navigate' | 'reload' | 'discover' | 'inspect' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'captureCanvas' | 'compareCanvas' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
   label: string
   onlyIf?: 'visible' | 'unchecked'
   /** Fractional rectangle in the canvas content box. A comparison inherits the reference region. */
@@ -141,6 +143,8 @@ export interface BrowserTestStep extends BrowserTestCondition {
   timeoutMs?: number
   /** All conditions must hold in the same polling pass. No user code is evaluated. */
   all?: BrowserTestCondition[]
+  /** The first condition to hold ends the wait; data.matched says which. */
+  any?: BrowserTestCondition[]
   dialog?: { accept: boolean; message?: string }
 }
 export interface BrowserTestPlan {
@@ -166,8 +170,40 @@ export interface BrowserTestStepResult {
   continued?: true
   console?: TestStepConsole
 }
+/** Why a run stopped before its last step: recorded where the stop happened, never guessed from a message. */
+export interface TestStop {
+  reason: 'user-stopped' | 'page-selected' | 'popup-selected' | 'left-origin' | 'navigation-blocked' | 'page-closed' | 'page-hidden'
+    | 'disposed' | 'client-disconnected' | 'timed-out' | 'unknown'
+  /** The page selected instead (page-selected, popup-selected). */
+  pageId?: number
+  /** The page that opened the popup (popup-selected). */
+  openerId?: number
+  /** left-origin: the HTTP(S) origin the test page went to; nonHttp when it was not an HTTP(S) address (never reported). */
+  origin?: string
+  nonHttp?: true
+}
+/** The text a step reports for a stop. */
+export function testStopMessage(stop: TestStop): string {
+  switch (stop.reason) {
+    case 'user-stopped': return 'Stopped: the test was stopped in the browser.'
+    case 'page-selected': return stop.pageId === undefined ? 'Stopped: another page was selected.' : `Stopped: page ${stop.pageId} was selected instead of the test page.`
+    case 'popup-selected': return `Stopped: the test page opened popup page ${stop.pageId}, which was selected.`
+    case 'left-origin': return stop.origin ? `Stopped: the test page navigated to ${stop.origin}, outside the origin the run is bound to.` : 'Stopped: the test page navigated to a non-HTTP(S) address.'
+    case 'navigation-blocked': return 'Test navigation outside the enabled origin was blocked.'
+    case 'page-closed': return 'Stopped: the test page was closed.'
+    case 'page-hidden': return 'Stopped: the test page was hidden.'
+    case 'disposed': return 'Stopped: the browser closed.'
+    case 'client-disconnected': return 'Stopped: the helper that started the test disconnected.'
+    case 'timed-out': return 'Test timed out.'
+    default: return 'Stopped: the run ended for a reason that could not be determined.'
+  }
+}
 export interface BrowserTestReport {
   runId?: string; completed?: boolean; origin?: string; testingEnabled?: boolean
+  /** Set when the run stopped before its last step. */
+  stop?: TestStop
+  /** A popup branch matched: the test continues in pageId, opened by openerId; matchedStep is 1-based. */
+  continuation?: { pageId: number; openerId: number; matchedStep: number }
   description: string; expected: string; pageId: number; status: 'passed' | 'failed' | 'cancelled'; startedAt: string; durationMs: number
   steps: BrowserTestStepResult[]
   screenshots: { step: number; imageBase64?: string; redacted: boolean; path?: string; region?: { x: number; y: number; width: number; height: number }
@@ -268,12 +304,27 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
   const attribute = (v: unknown): void => {
     if (typeof v !== 'string' || !/^(data-[a-z0-9][a-z0-9-]{0,63}|aria-[a-z-]{1,64}|role|title|class)$/.test(v)) fail('use a public data-*, aria-*, role, title or class attribute.')
   }
-  const conditionFields = ['selector', 'targetRef', 'text', 'frame', 'condition', 'attribute', 'expected', 'tolerance', 'stableMs', 'level', 'request', 'region', 'ignore', 'imageTolerance', 'commit']
-  /** `index` is the step's 0-based position: a frameCommitted `since` must name an earlier step. */
-  const condition = (v: Record<string, unknown>, index: number, measureEnd = false): void => {
-    if (!['visible', 'hidden', 'enabled', 'text', 'count', 'checked', 'value', 'numericValue', 'attribute', 'imageLoaded', 'canvasPainted', 'url', 'requestComplete', 'stable', 'consoleMessage', 'visualStable', 'frameCommitted'].includes(String(v.condition))) fail('unsupported condition.')
-    const pageWide = ['url', 'requestComplete', 'consoleMessage', 'frameCommitted'].includes(String(v.condition))
+  const conditionFields = ['selector', 'targetRef', 'text', 'frame', 'condition', 'attribute', 'expected', 'tolerance', 'stableMs', 'level', 'request', 'region', 'ignore', 'imageTolerance', 'commit', 'since']
+  /** `index` is the step's 0-based position: a frameCommitted or popupOpened `since` must name an earlier step. `place` is
+   * where the condition stands: alone on a waitFor/assert, in `any`, in `all` (or reload readiness), or as a measure end. */
+  const condition = (v: Record<string, unknown>, index: number, place: 'single' | 'any' | 'all' | 'measure' = 'single'): void => {
+    if (!['visible', 'hidden', 'enabled', 'text', 'count', 'checked', 'value', 'numericValue', 'attribute', 'imageLoaded', 'canvasPainted', 'url', 'requestComplete', 'stable', 'consoleMessage', 'visualStable', 'frameCommitted', 'popupOpened'].includes(String(v.condition))) fail('unsupported condition.')
+    const pageWide = ['url', 'requestComplete', 'consoleMessage', 'frameCommitted', 'popupOpened'].includes(String(v.condition))
+    if (v.condition === 'popupOpened') {
+      // A popup can end the run by being selected, so it is a branch of its own: alone or one of `any`.
+      if (place !== 'single' && place !== 'any') fail('popupOpened is a waitFor or assert condition, alone or in any; not in all, reload readiness or a measure end.')
+      if (conditionFields.some(key => !['condition', 'expected', 'since'].includes(key) && v[key] !== undefined)) fail('popupOpened takes only expected and since.')
+      if (v.expected !== undefined) {
+        string(v.expected, 2048)
+        const glob = String(v.expected)
+        if (!/^https?:\/\/[^/?#\s]+(\/[^?#\s]*)?$/.test(glob)) fail('popupOpened expected is an http(s) origin and path glob with no query, fragment or spaces.')
+      }
+      if (v.since !== undefined && (typeof v.since !== 'number' || !Number.isInteger(v.since) || v.since < 1 || v.since > index)) fail('popupOpened since must name an earlier step.')
+      return
+    }
+    if (v.since !== undefined) fail('since requires the popupOpened condition.')
     if (v.condition === 'visualStable') {
+      if (place === 'any') fail('visualStable cannot be one of any: its captures cannot run beside other probes.')
       // The pixels of one top-frame element or of a viewport region, captured the way test screenshots are.
       if (v.frame !== undefined) fail('visualStable reads the top frame; it takes no frame.')
       if (v.region !== undefined) { region(v.region); if (v.selector !== undefined || v.targetRef !== undefined || v.text !== undefined) fail('use a region or a target, not both.') }
@@ -295,7 +346,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     } else if (v.request !== undefined) fail('request requires requestComplete.')
     if (v.condition === 'frameCommitted') {
       // Timing a commit needs its arrival relative to the start, which a polled wait does not have.
-      if (measureEnd) fail('frameCommitted is a waitFor or assert condition, not a measure end.')
+      if (place === 'measure') fail('frameCommitted is a waitFor or assert condition, not a measure end.')
       const commit = object(v.commit); fields(commit, ['viewport', 'epoch', 'frame', 'since'])
       if (!frameAlias(commit.viewport) || !frameAlias(commit.epoch)) fail('commit viewport and epoch must be 1–64 letters, digits, underscores or hyphens; use fixture aliases.')
       if (typeof commit.frame !== 'number' || !Number.isInteger(commit.frame) || commit.frame < 0 || commit.frame > 10_000_000) fail('commit frame must be an integer within 0–10,000,000.')
@@ -371,7 +422,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     const step = object(raw)
     const pointer = ['selector', 'targetRef', 'inputSelector', 'inputRef', 'point', 'text', 'frame', 'modifiers']
     const extra: Record<string, string[]> = {
-      navigate: ['url', 'dialog'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'],
+      navigate: ['url', 'dialog'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'], inspect: ['selector', 'targetRef', 'text', 'frame'],
       capture: ['name', 'selector', 'targetRef', 'text', 'frame', 'attribute'],
       frameSequence: ['sequence'], resizeViewport: ['viewport'],
       networkSummary: ['networkMatch', 'minRequests', 'maxRequests', 'maxBytes', 'minCacheHits', 'maxFailures'],
@@ -383,7 +434,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'], select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'],
       press: ['selector', 'targetRef', 'text', 'frame', 'key', 'modifiers', 'dialog', 'scope'], scroll: ['selector', 'targetRef', 'text', 'frame', 'pixels'],
       wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs'],
-      waitFor: [...conditionFields, 'all', 'timeoutMs'], assert: [...conditionFields, 'all', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
+      waitFor: [...conditionFields, 'all', 'any', 'timeoutMs'], assert: [...conditionFields, 'all', 'any', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
       compareScreenshot: ['region', 'selector', 'targetRef', 'text', 'baseline', 'baselineStep', 'baselineImage', 'ignore', 'imageTolerance'],
       captureCanvas: ['selector', 'targetRef', 'relativeRegion', 'onUnavailable'],
       compareCanvas: ['selector', 'targetRef', 'baselineStep', 'ignore', 'imageTolerance', 'normalizeSize', 'onUnavailable'],
@@ -471,7 +522,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
       if (step.action !== 'press' || step.scope !== 'page') fail('scope "page" is only for press.')
       if ([step.selector, step.targetRef, step.text, step.frame].some(x => x !== undefined)) fail('a page-level press takes no target, text or frame.')
     }
-    target(step, ['click', 'doubleClick', 'hover', 'drag', 'dragTo', 'fill', 'select', 'wheel'].includes(String(step.action)) || step.action === 'press' && step.scope === undefined)
+    target(step, ['click', 'doubleClick', 'hover', 'drag', 'dragTo', 'fill', 'select', 'wheel', 'inspect'].includes(String(step.action)) || step.action === 'press' && step.scope === undefined)
     if (step.inputSelector !== undefined) string(step.inputSelector, 512)
     if (step.inputRef !== undefined) target({ targetRef: step.inputRef }, true)
     if (step.inputSelector !== undefined && step.inputRef !== undefined) fail('use one inputSelector or inputRef.')
@@ -555,7 +606,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
           if (from.at !== undefined && from.at !== 'start' && from.at !== 'end') fail('from.at is start or end.')
           if (from.level !== undefined) fail('level is for a consoleMessage start.')
         } else { glob(from); if (from.at !== undefined) fail('at is for a step start.') }
-        const to = object(step.to); fields(to, conditionFields); condition(to, index, true)
+        const to = object(step.to); fields(to, conditionFields); condition(to, index, 'measure')
         timeout(step.timeoutMs, 60000)
         if (step.maxMs !== undefined) {
           if (typeof step.maxMs !== 'number' || !Number.isInteger(step.maxMs) || step.maxMs < 1 || step.maxMs > 600000) fail('maxMs must be an integer within 1–600000.')
@@ -593,12 +644,17 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if ((step.action === 'screenshot' || step.action === 'compareScreenshot') && step.text !== undefined && step.selector === undefined && step.targetRef === undefined) fail('screenshot text filters a selector or targetRef.')
     if (['waitFor', 'assert', 'reload'].includes(String(step.action))) {
       timeout(step.timeoutMs, 60000)
+      if (step.all !== undefined && step.any !== undefined) fail('use all or any, not both.')
       if (step.all !== undefined) {
         if (conditionFields.some(key => step[key] !== undefined)) fail('all cannot be combined with a single condition.')
         if (!Array.isArray(step.all) || step.all.length < 1 || step.all.length > 10) fail('use 1–10 readiness conditions.')
-        for (const rawCondition of step.all as unknown[]) { const c = object(rawCondition); fields(c, conditionFields); condition(c, index) }
+        for (const rawCondition of step.all as unknown[]) { const c = object(rawCondition); fields(c, conditionFields); condition(c, index, 'all') }
+      } else if (step.any !== undefined) {
+        if (conditionFields.some(key => step[key] !== undefined)) fail('any cannot be combined with a single condition.')
+        if (!Array.isArray(step.any) || step.any.length < 1 || step.any.length > 10) fail('use 1–10 alternative conditions.')
+        for (const rawCondition of step.any as unknown[]) { const c = object(rawCondition); fields(c, conditionFields); condition(c, index, 'any') }
       } else if (step.action !== 'reload') condition(step, index)
-      const stableWindow = Math.max(0, ...[step, ...(Array.isArray(step.all) ? step.all as Record<string, unknown>[] : [])]
+      const stableWindow = Math.max(0, ...[step, ...(Array.isArray(step.all) ? step.all as Record<string, unknown>[] : []), ...(Array.isArray(step.any) ? step.any as Record<string, unknown>[] : [])]
         .filter(c => c.condition === 'stable' || c.condition === 'visualStable').map(c => Number(c.stableMs ?? (c.condition === 'visualStable' ? 750 : 500))))
       if (stableWindow && stableWindow >= Number(step.timeoutMs ?? (step.action === 'assert' ? 5000 : 30000))) fail('the stable window must be shorter than the step timeout.')
       if (step.action === 'assert') assertions++

@@ -1,0 +1,195 @@
+// Popup-or-dialog waits, stop reasons, delivery versus inspection, and read-only inspection, in a real browser.
+// Isolated Electron profile and local fixture servers; no model calls and no PowerShell.
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const artifacts = resolve('test-results/browser-outcomes')
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+const until = async (read, name) => {
+  const end = Date.now() + 15000
+  while (Date.now() < end) { const value = await read(); if (value) return value; await delay(50) }
+  throw new Error(`Timed out: ${name}`)
+}
+if (!process.versions.electron) {
+  await mkdir(artifacts, { recursive: true })
+  await writeFile(join(artifacts, 'result.json'), '{"passed":false}')
+  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
+  const child = spawn((await import('electron')).default, [fileURLToPath(import.meta.url)], { env, stdio: 'inherit', windowsHide: true })
+  const timer = setTimeout(() => child.kill(), 150000)
+  try {
+    const code = await new Promise((accept, reject) => { child.once('error', reject); child.once('exit', accept) })
+    assert.equal(code, 0)
+    assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
+  } finally { clearTimeout(timer) }
+} else {
+  const { app, BrowserWindow } = await import('electron')
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+  app.setPath('userData', join(artifacts, `profile-${Date.now()}`))
+  void run().catch(error => { console.error(error); app.exit(1) })
+  async function run() {
+    await app.whenReady()
+    const { BrowserDebug } = await import('../dist/src/main/browser-debug.js')
+    const { browserCommand } = await import('../dist/src/cli/browser-control.js')
+    const site = createServer((request, response) => {
+      response.setHeader('content-type', 'text/html')
+      if (request.url === '/elsewhere') { response.end('<p id="other">Login</p>'); return }
+      if (request.url === '/redirect') { response.writeHead(302, { location: '/elsewhere' }); response.end(); return }
+      if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
+      if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
+      response.end(`<!doctype html><style>#cover{position:fixed;left:0;top:200px;width:300px;height:60px;background:#fff}</style>
+        <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button>
+        <button id="warn">Show warning</button><section id="warning" hidden><p>Study warning</p></section>
+        <a id="same-origin" href="/next">Next</a>
+        <div id="hidden-parent" style="display:none"><button id="hidden-button">Hidden</button></div>
+        <button id="aria-hidden" aria-hidden="true">Aria hidden</button><button id="disabled" disabled>Disabled</button>
+        <button id="covered" style="position:fixed;left:10px;top:210px">Covered</button><div id="cover"></div>
+        <div data-private><button id="private-button" title="Secret">Secret name</button></div>
+        <script>
+          document.querySelector('#open').onclick = () => window.open('/viewer/1?study=secret')
+          document.querySelector('#open-later').onclick = () => setTimeout(() => window.open('/viewer/2'), 300)
+          document.querySelector('#open-redirect').onclick = () => window.open('/redirect')
+          document.querySelector('#warn').onclick = () => setTimeout(() => { document.querySelector('#warning').hidden = false }, 300)
+        </script>`)
+    })
+    await new Promise(accept => site.listen(0, accept))
+    const url = `http://127.0.0.1:${site.address().port}/`
+    const window = new BrowserWindow({ show: false, width: 1000, height: 800 })
+    await window.loadURL('data:text/html,<title>Browser outcomes fixture</title>')
+    const endpoint = join(artifacts, 'control.json')
+    process.env.COPILOT_DESKTOP_BROWSER_STATE = endpoint
+    const browser = new BrowserDebug(window, join(artifacts, `settings-${Date.now()}.json`), { endpointPath: endpoint })
+    let sequence = 0
+    const plan = steps => ({ description: 'Outcome check', expected: 'Outcomes are reported', steps })
+    const execute = async steps => {
+      const input = join(artifacts, `plan-${++sequence}.json`)
+      await writeFile(input, JSON.stringify(plan(steps)))
+      return browserCommand(['test', input])
+    }
+    const request = async (value, signal) => {
+      const controller = JSON.parse(await readFile(endpoint, 'utf8'))
+      return fetch(`http://127.0.0.1:${controller.port}/test`, { method: 'POST', headers: { authorization: `Bearer ${controller.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify(value), ...(signal ? { signal } : {}) })
+    }
+    const fresh = async () => {
+      // One test page, selected, and nothing else open.
+      for (const page of browser.snapshot.pages) if (page.id !== browser.snapshot.activePageId) await browser.closePage(page.id)
+      await browser.navigate(url)
+      return browser.snapshot.activePageId
+    }
+    const popupOrWarning = (expected = `${url}viewer*`) => ({ action: 'assert', label: 'Popup or warning', timeoutMs: 5000,
+      any: [{ condition: 'popupOpened', expected }, { selector: '#warning', condition: 'visible' }] })
+    const results = {}
+    try {
+      browser.setBounds({ x: 0, y: 0, width: 1000, height: 700 }); window.showInactive()
+      await browser.open()
+
+      // A click that opens a popup: the click stays delivered, and the popup branch of the final assertion passes.
+      let opener = await fresh()
+      const popup = await execute([{ action: 'click', selector: '#open' }, popupOrWarning()])
+      assert.equal(popup.status, 'passed', JSON.stringify(popup))
+      assert.deepEqual(popup.steps.map(step => [step.status, step.outcome, step.delivery]), [['passed', 'delivered', 'delivered'], ['passed', 'assertion-passed', 'not-attempted']])
+      assert.equal(popup.stop.reason, 'popup-selected')
+      assert.equal(popup.stop.openerId, opener)
+      assert.equal(popup.continuation.pageId, browser.snapshot.activePageId)
+      assert.deepEqual(popup.steps[1].data.matched, { index: 0, condition: 'popupOpened' })
+      assert.equal(new URL(popup.steps[1].data.popup.origin).origin, new URL(url).origin)
+      assert.ok(!JSON.stringify(popup).includes('study=secret'), 'the popup query is never reported')
+      // The stopped run stays readable from the session's status and on the popup's panel, labelled with its page.
+      const status = await browserCommand(['status'])
+      assert.equal(status.testing.report?.continuation?.pageId, browser.snapshot.activePageId, JSON.stringify(status.testing))
+      assert.equal(browser.snapshot.testing.report?.pageId, opener)
+      results.popupBranch = true
+
+      // A popup opened a moment after the click, while the wait runs.
+      opener = await fresh()
+      const later = await execute([{ action: 'click', selector: '#open-later' }, { ...popupOrWarning(), action: 'waitFor' }, { action: 'assert', selector: '#viewer-ready', condition: 'visible' }])
+      assert.equal(later.status, 'cancelled', JSON.stringify(later))
+      assert.equal(later.continuation?.matchedStep, 2)
+      assert.equal(later.steps[2].status, 'skipped')
+      assert.match(later.steps[2].reason, /continue the test in page \d+/)
+      results.popupDuringWait = true
+      // An unrelated page does not show the handed-over report in the panel.
+      browser.action('new-page')
+      assert.equal(browser.snapshot.testing.report, null)
+      results.unrelatedPageHidesReport = true
+
+      // The in-page branch: no popup, the warning appears.
+      await fresh()
+      const warning = await execute([{ action: 'click', selector: '#warn' }, popupOrWarning()])
+      assert.equal(warning.status, 'passed', JSON.stringify(warning))
+      assert.deepEqual(warning.steps[1].data.matched, { index: 1, condition: 'visible' })
+      assert.equal(warning.stop, undefined)
+      assert.equal(warning.continuation, undefined)
+      results.dialogBranch = true
+
+      // A popup that commits somewhere else does not match an expected address.
+      await fresh()
+      const redirected = await execute([{ action: 'click', selector: '#open-redirect' }, popupOrWarning()])
+      assert.equal(redirected.status, 'failed', JSON.stringify(redirected))
+      assert.equal(redirected.steps[1].outcome, 'assertion-failed')
+      assert.match(redirected.steps[1].reason, /committed addresses/)
+      results.redirectNotMatched = true
+
+      // A page a person opens during a run is not a popup: the run stops as page-selected.
+      await fresh()
+      let pending = request(plan([{ action: 'waitFor', selector: '#never', condition: 'visible', timeoutMs: 10000 }, popupOrWarning()]))
+      await until(() => browser.snapshot.testing.running, 'test started')
+      browser.action('new-page')
+      const personal = await (await pending).json()
+      assert.equal(personal.status, 'cancelled')
+      assert.equal(personal.stop.reason, 'page-selected')
+      assert.match(personal.steps[0].reason, /page \d+ was selected/)
+      results.userPageIsNotPopup = true
+
+      // The Stop button and closing the test page each give their own reason.
+      await fresh()
+      pending = request(plan([{ action: 'waitFor', selector: '#never', condition: 'visible', timeoutMs: 10000 }, { action: 'assert', selector: 'body', condition: 'visible' }]))
+      await until(() => browser.snapshot.testing.running, 'test started for stop')
+      browser.action('testing:off')
+      assert.equal((await (await pending).json()).stop.reason, 'user-stopped')
+      browser.action('new-page'); const closing = await fresh()
+      pending = request(plan([{ action: 'waitFor', selector: '#never', condition: 'visible', timeoutMs: 10000 }, { action: 'assert', selector: 'body', condition: 'visible' }]))
+      await until(() => browser.snapshot.testing.running, 'test started for close')
+      await browser.closePage(closing)
+      assert.equal((await (await pending).json()).stop.reason, 'page-closed')
+      results.stopReasons = true
+
+      // A click that navigates within the origin is delivered, and says the page navigated.
+      await fresh()
+      const navigated = await execute([{ action: 'click', selector: '#same-origin' }, { action: 'waitFor', selector: '#next', condition: 'visible' }, { action: 'assert', selector: '#next', condition: 'visible' }])
+      assert.equal(navigated.status, 'passed', JSON.stringify(navigated))
+      assert.equal(navigated.steps[0].delivery, 'delivered')
+      results.sameOriginNavigationDelivered = true
+
+      // inspect reads without input and explains hidden, disabled and covered targets.
+      await fresh()
+      const inspected = await execute([
+        { action: 'inspect', selector: '#hidden-button' }, { action: 'inspect', selector: '#aria-hidden' }, { action: 'inspect', selector: '#disabled' },
+        { action: 'inspect', selector: '#covered' }, { action: 'inspect', selector: '#private-button' }, { action: 'inspect', selector: '#missing' },
+        { action: 'assert', selector: 'body', condition: 'visible' }])
+      assert.equal(inspected.status, 'passed', JSON.stringify(inspected))
+      const element = index => inspected.steps[index].data.element
+      assert.deepEqual([element(0).count, element(0).matches[0].visible, element(0).matches[0].hiddenReason], [1, false, 'display-none'])
+      assert.equal(element(1).matches[0].hiddenReason, 'aria-hidden')
+      assert.deepEqual([element(2).matches[0].enabled, element(2).matches[0].disabledReason], [false, 'disabled'])
+      assert.deepEqual([element(3).matches[0].visible, element(3).matches[0].hit, element(3).matches[0].coveredBy.id], [true, 'covered', 'cover'])
+      assert.equal(element(4).matches[0].name, '[private]')
+      assert.ok(!JSON.stringify(inspected).includes('Secret'), 'private names stay masked')
+      assert.deepEqual([element(5).count, element(5).matches.length], [0, 0])
+      assert.ok(inspected.steps.slice(0, 6).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
+      results.inspect = true
+
+      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
+      console.log('Browser outcomes check passed:', Object.keys(results).join(', '))
+    } finally {
+      await browser.dispose()
+      window.destroy(); site.closeAllConnections(); site.close()
+      app.quit()
+    }
+  }
+}

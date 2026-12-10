@@ -426,7 +426,23 @@ testingEnabled and fresh discovery. Declare dialog:{accept:false} to cancel a
 leave-page prompt. Old references are invalid even when reload is cancelled.
 Navigation completion alone is not application readiness.
 
-waitFor and assert accept all:[conditions] (1–10) instead of a single condition.
+waitFor and assert accept all:[conditions] (1–10) instead of a single condition, or
+any:[conditions] (1–10): the first alternative that holds ends the step, and
+data.matched {index,condition} says which (data.conditions gives each one's last
+state). Use any when either of two outcomes may follow an action, e.g. a popup or
+an in-page dialog: {action:"assert",any:[{condition:"popupOpened"},{selector:"#warning",
+condition:"visible"}]}. visualStable cannot be one of any.
+popupOpened (no target) holds once the test page itself has opened a popup (window.open
+or a link with a target; never a page a person opened) since step since (default: the
+nearest earlier input step that ran, so the click that opens it). Optional expected is
+an http(s) origin+path glob (no query or fragment), matched against the addresses the
+popup committed. It is a waitFor/assert condition, alone or in any; not in all. When
+the popup is selected the run on the opener stops; a popupOpened step at that point is
+judged on the popup, later steps are skipped with "continue the test in page N", and
+report.continuation {pageId,openerId,matchedStep} names the page to test next. The
+report passes only when that step is the plan's last step and an assertion held;
+otherwise it is cancelled with the continuation. data.popup gives pageId, openerId and
+the popup's origin.
 Additional conditions: enabled; attribute with attribute data-*, aria-*,
 role, title or class and string expected; numericValue with number expected and
 optional nonnegative tolerance (default zero); stable with optional stableMs
@@ -512,7 +528,18 @@ or broaden failure patterns beyond the user-authorized test.
 
 Report outcome separately from legacy status: delivered actions, passed/failed
 assertions, observed screenshots/discovery, skipped checks, cancelled or uncertain
-actions. A delivered drag is not a successful application-state assertion. Test
+actions. A run that stopped early has report.stop {reason,...}: user-stopped,
+page-selected (pageId), popup-selected (pageId, openerId), left-origin (origin, or
+nonHttp), navigation-blocked, page-closed, page-hidden, disposed, client-disconnected,
+timed-out or unknown. An action whose input was fully acknowledged before the stop
+stays delivered. After its input is acknowledged, a read that times out or finds the
+page replaced does not fail the action: the step passes as delivered with
+data.inspection {status timed-out|stale|page-navigated, phase, reason} and a detail
+such as "Click delivered. Inspection timed out." The step's own checks (an expected
+dialog, a drop that was not accepted, reload readiness, console errors) still fail it.
+If the check after a press fails, the reason says the press was delivered and whether
+the release was sent away from the target or could not be confirmed. A step during
+which the page navigated within its origin has data.navigation {occurred,sameOrigin}. A delivered drag is not a successful application-state assertion. Test
 plans must assert the intended outcome independently. The report includes bounded
 run-specific network metadata, console evidence, hit diagnostics and limitations.
 Known credentials and supplied inputs are filtered, but arbitrary app content can
@@ -552,11 +579,18 @@ timings vary by machine, so use generous limits.
 
 Write a local UTF-8 JSON plan with description, expected and steps. Each step has
 an action. label is optional and defaults to <action> step <n> in reports; provide
-a short label when the step's purpose is not obvious. Actions: navigate(url), click(selector), doubleClick(selector), hover(selector),
+a short label when the step's purpose is not obvious. Actions: navigate(url), inspect(selector|targetRef, optional text, frame), click(selector), doubleClick(selector), hover(selector),
 drag(selector,path,optional durationMs,inputSelector), dragTo(selector,dropSelector,optional point,dropPoint,dropText,durationMs), fill(selector,value), select(selector,value), press(selector,key),
 scroll(pixels,optional selector), waitFor(condition,selector,optional expected),
 assert(condition,selector,optional expected), capture(name,selector,attribute), screenshot(),
 compareScreenshot(baseline OR baselineStep,optional selector,region,ignore,imageTolerance). baselineStep names an earlier successful screenshot/comparison's actual capture, never a diff. No baseline file is read for it.
+inspect reads one selector or targetRef without input, scrolling or focus, also in a
+hidden page or a cross-origin frame. data.element gives count, visibleCount, unique and
+up to 5 matches, each with visible (as the visible condition means it), hiddenReason
+when not visible (display-none, visibility-hidden, hidden-attribute, closed-details,
+content-visibility, aria-hidden, no-box), enabled and disabledReason (disabled, inert,
+aria-disabled), bounds, zeroSize, inViewport, transparent, hit self|covered|not-tested
+with coveredBy, tag, role and a masked name. It is an observation, not an assertion.
 capture stores up to 256 characters from one public attribute, with at most 20 unique names per run. Navigation invalidates captures; removed/replaced/private sources cannot be reused.
 attribute accepts a number with tolerance, or exact string equality. attribute/numericValue expected may be {captured:"name",op:"equal"|"changed"|"greater"|"within",numeric:true} or {selector:"#other",attribute:"data-value",numeric:true}; selector can be targetRef. Numeric mode rejects blank/nonfinite values; greater is strict and takes no tolerance. Live references stay in the same document. Existing numeric assertions do not export raw values; capture reports filter credentials and supplied inputs.
 wheel optionally takes intervalMs:0..1000, skipping per-event paint waits while retaining hit tests; repeat stays 1..20. Actual dispatch intervals are reported, not guaranteed. A final rendered-frame check needs the viewer's load/decode/commit idle barrier and intended request identity; network completion and visual stability alone are insufficient.
@@ -684,10 +718,11 @@ may read as empty, and the probe caps the backing store at 4,000,000 pixels. A b
 pane's layout. If it needs to correspond to anatomy, verify the image aspect ratio, zoom, pan and orientation.
 Wheel and pointer-drag paths still use CSS pixel input in test plans.
 
-Split replay at page changes, since a new popup tab stops the original run. Use tabs and select PAGE to
-check the next target and keep it visible for input. Record the existing tab IDs and the opener ID
-before clicking. Wait boundedly for the known confirmation on the opener or one new tab with the expected
-origin, path and openerId. In the confirmation branch, use onlyIf:"unchecked" for the checkbox and
+Split replay at page changes, since a new popup tab stops the original run. End a segment with
+{action:"assert",any:[{condition:"popupOpened",expected:"ORIGIN/PATH*"},{selector:"#confirm",condition:"visible"}]}
+after the click that may open either; data.matched and report.continuation say which branch happened
+and which page to continue in. Use tabs and select PAGE to check the next target and keep it visible
+for input. In the confirmation branch, use onlyIf:"unchecked" for the checkbox and
 onlyIf:"visible" for the known Yes button. These guards skip an absent or hidden target; ambiguity or a
 wrong control type fails. Include an assertion in each segment and verify the new viewer independently.
 

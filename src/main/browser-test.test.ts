@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { reservedTestImages, validateBrowserTestPlan } from './browser-test-plan.js'
-import { redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
+import { reservedTestImages, validateBrowserTestPlan, type TestDelivery, type TestStop } from './browser-test-plan.js'
+import { inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 
 const assertion = { action: 'assert', label: 'Result visible', selector: '#result', condition: 'visible' }
 const plan = (steps: unknown[] = [assertion], extra = {}) => validateBrowserTestPlan({ description: 'Test the app', expected: 'The result is visible', steps, ...extra })
@@ -329,4 +329,143 @@ test('measure and metrics results are gathered in the report, and count as asser
     execute: async () => ({ passed: true, data: { metrics: { jsHeapUsedMb: 10, nodes: 100 } } }) }, new AbortController().signal)
   assert.deepEqual(metricsReport.steps.map(step => step.outcome), ['observed', 'assertion-passed'])
   assert.deepEqual(metricsReport.measurements?.map(item => [item.step, item.kind]), [[1, 'metrics'], [2, 'metrics']])
+})
+
+const popupAssert = { action: 'assert', any: [{ condition: 'popupOpened', expected: 'https://app.example/viewer*' }, { selector: '#warning', condition: 'visible' }] }
+const launch = { action: 'click', selector: '#launch' }
+
+test('any and popupOpened have closed shapes and popupOpened stands alone or in any', () => {
+  const verified = plan([launch, popupAssert])
+  assert.equal(verified.steps[1]?.any?.length, 2)
+  assert.ok(plan([launch, { action: 'waitFor', condition: 'popupOpened', since: 1 }, assertion]))
+  assert.ok(plan([launch, { action: 'assert', condition: 'popupOpened' }]))
+  const invalid: unknown[] = [
+    { ...popupAssert, all: [assertion] }, { ...popupAssert, selector: '#x' }, { action: 'assert', any: [] },
+    { action: 'assert', any: Array.from({ length: 11 }, () => ({ selector: '#a', condition: 'visible' })) },
+    { action: 'assert', any: [{ selector: '#a', condition: 'visualStable' }] },
+    { action: 'assert', all: [{ condition: 'popupOpened' }] },
+    { action: 'reload', all: [{ condition: 'popupOpened' }] },
+    { action: 'assert', condition: 'popupOpened', selector: '#a' },
+    { action: 'assert', condition: 'popupOpened', since: 2 },
+    { action: 'assert', condition: 'popupOpened', since: 0 },
+    { action: 'assert', condition: 'popupOpened', expected: 'https://app.example/viewer?study=1' },
+    { action: 'assert', condition: 'popupOpened', expected: 'https://app.example/viewer#top' },
+    { action: 'assert', condition: 'popupOpened', expected: 'file:///etc/passwd' },
+    { action: 'assert', selector: '#a', condition: 'visible', since: 1 },
+  ]
+  for (const step of invalid) assert.throws(() => plan([launch, step]), /Invalid browser test/, JSON.stringify(step))
+  assert.throws(() => plan([launch, { action: 'measure', name: 'popup', from: { step: 1 }, to: { condition: 'popupOpened' } }, assertion]), /measure end/)
+  assert.throws(() => plan([launch, { action: 'waitFor', any: [{ selector: '#a', condition: 'stable', stableMs: 1000 }], timeoutMs: 500 }, assertion]), /stable window/)
+})
+
+test('inspect reads one target and is an observation, never an assertion', async () => {
+  const inspect = { action: 'inspect', selector: '#toolbar button', text: 'MPR', frame: 'frame-1' }
+  assert.throws(() => plan([inspect]), /at least one assertion/)
+  assert.throws(() => plan([{ action: 'inspect' }, assertion]), /exactly one selector or targetRef/)
+  assert.throws(() => plan([{ ...inspect, point: { x: 1, y: 1 } }, assertion]), /unsupported field/)
+  const report = await runBrowserTest(plan([inspect, assertion]), 1, { active: () => true, progress: () => {},
+    execute: async step => step.action === 'inspect' ? { passed: true, data: { element: { count: 1 } } } : { passed: true } }, new AbortController().signal)
+  assert.deepEqual([report.steps[0]!.outcome, report.steps[0]!.delivery], ['observed', 'not-attempted'])
+})
+
+test('a stopped run reports the recorded reason, a derived one, or unknown, never a guess', async () => {
+  const stopAfterFirst = async (stopReason?: () => TestStop) => {
+    let active = true
+    return runBrowserTest(plan([{ action: 'waitFor', selector: '#a', condition: 'visible' }, assertion]), 3, { active: () => active, progress: () => {},
+      ...(stopReason ? { stopReason } : {}), execute: async () => { active = false; return { passed: false } } }, new AbortController().signal)
+  }
+  const left = await stopAfterFirst(() => ({ reason: 'left-origin', origin: 'https://other.example' }))
+  assert.equal(left.status, 'cancelled')
+  assert.deepEqual(left.stop, { reason: 'left-origin', origin: 'https://other.example' })
+  assert.match(left.steps[0]!.reason!, /navigated to https:\/\/other\.example/)
+  const unknown = await stopAfterFirst()
+  assert.deepEqual(unknown.stop, { reason: 'unknown' })
+  assert.doesNotMatch(unknown.steps[0]!.reason!, /stopped in the browser/)
+  const expired = await runBrowserTest(plan([assertion], { timeoutMs: 100 }), 3, { active: () => true, progress: () => {},
+    execute: async () => ({ passed: false }) }, new AbortController().signal)
+  assert.deepEqual([expired.status, expired.stop?.reason], ['failed', 'timed-out'])
+})
+
+test('an action acknowledged before a stop stays delivered; one stopped before its mark is cancelled', async () => {
+  const run = (delivery: TestDelivery) => {
+    const cancelled = new AbortController()
+    return runBrowserTest(plan([launch, assertion]), 1, { active: () => true, progress: () => {}, stopReason: () => ({ reason: 'page-selected', pageId: 9 }),
+      execute: async () => { cancelled.abort(); throw Object.assign(new Error('Stopped'), { delivery }) } }, cancelled.signal)
+  }
+  const delivered = await run('delivered')
+  assert.equal(delivered.status, 'cancelled')
+  assert.deepEqual([delivered.steps[0]!.status, delivered.steps[0]!.outcome, delivered.steps[0]!.delivery], ['passed', 'delivered', 'delivered'])
+  assert.match(delivered.steps[0]!.reason!, /page 9 was selected/)
+  assert.equal(delivered.steps[1]!.status, 'skipped')
+  const partial = await run('partial')
+  assert.deepEqual([partial.steps[0]!.status, partial.steps[0]!.outcome, partial.steps[0]!.delivery], ['failed', 'cancelled', 'partial'])
+})
+
+test('a selected popup is judged on its own record, and passes only as the plan\'s last step with an assertion', async () => {
+  const popupStop: TestStop = { reason: 'popup-selected', pageId: 12, openerId: 1 }
+  const handoff = async (steps: unknown[], branch: TestObservation | null, extra: { latched?: boolean } = {}) => {
+    const cancelled = new AbortController(); const judged: number[] = []
+    const report = await runBrowserTest(plan(steps), 1, { active: () => true, progress: () => {}, stopReason: () => popupStop,
+      ...(extra.latched ? { console: { mark: () => 0, slice: () => ({ entries: [], total: 0, truncated: false, complete: true }),
+        takeErrors: () => ({ errors: [{ level: 'error', message: 'boom', source: 'javascript', line: 1, timestamp: 0 } as never], more: 0 }) } } : {}),
+      popupBranch: async (_step, stepNumber) => { judged.push(stepNumber); return branch },
+      execute: async step => { if (step.action === 'click') { cancelled.abort(); return { passed: true, delivery: 'delivered' } } return { passed: true } } }, cancelled.signal)
+    return { report, judged }
+  }
+  const matched: TestObservation = { passed: true, data: { matched: { index: 0, condition: 'popupOpened' }, popup: { pageId: 12, openerId: 1, origin: 'https://app.example' } } }
+  const terminal = await handoff([launch, popupAssert], matched)
+  assert.equal(terminal.report.status, 'passed')
+  assert.deepEqual(terminal.judged, [2])
+  assert.deepEqual(terminal.report.continuation, { pageId: 12, openerId: 1, matchedStep: 2 })
+  assert.deepEqual(terminal.report.stop, popupStop)
+  assert.deepEqual(terminal.report.steps.map(step => [step.status, step.outcome]), [['passed', 'delivered'], ['passed', 'assertion-passed']])
+  const more = await handoff([launch, popupAssert, assertion], matched)
+  assert.equal(more.report.status, 'cancelled')
+  assert.equal(more.report.continuation?.matchedStep, 2)
+  assert.match(more.report.steps[2]!.reason!, /continue the test in page 12/)
+  const wrong = await handoff([launch, popupAssert], { passed: false, reason: 'A popup opened since step 1 started, but none of its committed addresses matches the expected one.' })
+  assert.equal(wrong.report.status, 'failed')
+  assert.equal(wrong.report.steps[1]!.outcome, 'assertion-failed')
+  assert.equal(wrong.report.continuation, undefined)
+  const notPopup = await handoff([launch, popupAssert], null)
+  assert.equal(notPopup.report.status, 'cancelled')
+  assert.equal(notPopup.report.steps[1]!.status, 'skipped')
+  const plainNext = await handoff([launch, assertion], matched)
+  assert.deepEqual(plainNext.judged, [])
+  assert.equal(plainNext.report.status, 'cancelled')
+  const consoleError = await handoff([launch, popupAssert], matched, { latched: true })
+  assert.deepEqual(consoleError.judged, [])
+  assert.equal(consoleError.report.status, 'failed')
+  assert.match(consoleError.report.steps[0]!.reason!, /Console error/)
+})
+
+test('a popup selected while its own wait runs is judged instead of cancelling the wait', async () => {
+  const cancelled = new AbortController(); let polls = 0
+  const report = await runBrowserTest(plan([launch, { ...popupAssert, action: 'waitFor' }, assertion]), 1, { active: () => true, progress: () => {},
+    stopReason: () => ({ reason: 'popup-selected', pageId: 12, openerId: 1 }),
+    popupBranch: async () => ({ passed: true, data: { matched: { index: 0, condition: 'popupOpened' } } }),
+    execute: async step => { if (step.action === 'waitFor' && ++polls === 2) cancelled.abort(); return step.action === 'click' ? { passed: true, delivery: 'delivered' } : { passed: false } } }, cancelled.signal)
+  assert.deepEqual(report.steps.map(step => step.status), ['passed', 'passed', 'skipped'])
+  assert.equal(report.steps[1]!.outcome, 'observed')
+  assert.equal(report.status, 'cancelled')
+  assert.equal(report.continuation?.matchedStep, 2)
+})
+
+test('a wait whose check outlives the step deadline fails the step, not the run', async () => {
+  const report = await runBrowserTest(plan([{ action: 'waitFor', selector: '#a', condition: 'visible', timeoutMs: 150 }, assertion]), 1, { active: () => true, progress: () => {},
+    execute: (step, signal) => step.action === 'waitFor' ? new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Test stopped.')))) : Promise.resolve({ passed: true }) },
+  new AbortController().signal)
+  assert.equal(report.status, 'failed')
+  assert.equal(report.stop, undefined)
+  assert.match(report.steps[0]!.reason!, /could not be checked before the step timeout/)
+})
+
+test('only transport errors after acknowledgment are inspection results', () => {
+  assert.equal(inspectionStatus(new Error('Browser inspection timed out. Content may not be loaded.'), false), 'timed-out')
+  assert.equal(inspectionStatus(new Error('Control or snapshot is stale or unavailable. Read the frame again.'), false), 'stale')
+  assert.equal(inspectionStatus(new Error('Target was replaced during the action. Inspect the page again.'), false), 'stale')
+  assert.equal(inspectionStatus(new Error('Control or snapshot is stale or unavailable. Read the frame again.'), true), 'page-navigated')
+  for (const message of ['The step was expected to open a page dialog, but none opened within 1.5 seconds.', 'The drop event reached an element outside the drop target.',
+    'Console error during this step: boom', 'Modifier release could not be confirmed; input delivery is uncertain.', 'Test stopped.']) assert.equal(inspectionStatus(new Error(message), true), null, message)
+  assert.equal(inspectionStatus(Object.assign(new Error('Browser inspection timed out. Content may not be loaded.'), { contract: true }), false), null)
 })
