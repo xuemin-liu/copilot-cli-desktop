@@ -924,24 +924,31 @@ export class BrowserReader {
   }
 
   private async readBodyScrollport(page: PageReader, sessionId: string | undefined, contextId: number, signal?: AbortSignal): Promise<Params | null> {
-    const objectGroup = `desktop-body-scrollport-${randomBytes(16).toString('hex')}`
-    try {
-      const body = await this.command(page, 'Runtime.evaluate', {
-        contextId, expression: 'document.body', objectGroup, userGesture: false,
-      }, sessionId, 10000, signal)
-      const objectId: unknown = body.result?.objectId
-      if (typeof objectId !== 'string') return null
-      const { model } = await this.command(page, 'DOM.getBoxModel', { objectId }, sessionId, 10000, signal)
-      const { border, content } = model ?? {}
-      if (![border, content].every(quad => Array.isArray(quad) && quad.length === 8 && quad.every(Number.isFinite))) return null
-      return { border: [border[0], border[1], border[2], border[5]],
-        contentWidth: content[2] - content[0], contentHeight: content[5] - content[1] }
-    } catch (error) {
-      if (signal?.aborted) throw error
-      return null
-    } finally {
-      await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
-    }
+    // IntersectionObserver reports the actual scrollport, including a scrollbar only while it is present.
+    const result = await this.command(page, 'Runtime.evaluate', {
+      contextId, returnByValue: true, awaitPromise: true, userGesture: false,
+      expression: `new Promise(resolve => {
+        const body = document.body;
+        const canvas = globalThis.__desktopBodyScrollportCanvas;
+        delete globalThis.__desktopBodyScrollportCanvas;
+        if (!body || !canvas?.isConnected) { resolve(null); return; }
+        const observer = new IntersectionObserver(([entry]) => {
+          const clip = entry.rootBounds;
+          const bounds = body.getBoundingClientRect();
+          const style = getComputedStyle(body), scrollbar = getComputedStyle(body, '::-webkit-scrollbar');
+          finish(clip ? {
+            border: [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            clip: [clip.left, clip.top, clip.right, clip.bottom],
+            metrics: [body.scrollWidth, body.scrollHeight, body.clientLeft, body.clientTop, style.overflowX, style.overflowY,
+              style.direction, style.writingMode, style.scrollbarGutter, style.scrollbarWidth, scrollbar.display, scrollbar.width, scrollbar.height],
+          } : null);
+        }, { root: body });
+        const finish = value => { observer.disconnect(); clearTimeout(timer); resolve(value); };
+        const timer = setTimeout(() => finish(null), 500);
+        observer.observe(canvas);
+      })`,
+    }, sessionId, 1500, signal)
+    return result.exceptionDetails ? null : result.result?.value ?? null
   }
 
   private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal): Promise<any> {

@@ -569,32 +569,29 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               }
               const margin = (parseFloat(components.find(component => component.endsWith('px')) ?? '0') || 0) * zoom
               clipLeft -= margin; clipTop -= margin; clipRight += margin; clipBottom += margin
-            } else if (node !== root) {
-              // In quirks mode the body's client dimensions also describe the viewport, even for a local clip.
-              let clientWidth = node.clientWidth + 1, clientHeight = node.clientHeight + 1
-              if (node === body && document.compatMode === 'BackCompat') {
-                clientWidth = (clipRight - clipLeft) / zoom
-                clientHeight = (clipBottom - clipTop) / zoom
-                if (style.boxSizing === 'content-box') {
-                  // Used content dimensions already exclude local scrollbars.
-                  const width = parseFloat(style.width) + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
-                  const height = parseFloat(style.height) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
-                  if (Number.isFinite(width)) clientWidth = width
-                  if (Number.isFinite(height)) clientHeight = height
-                } else if ([style.overflowX, style.overflowY].some(value => value === 'scroll' || value === 'auto')) {
-                  // Border-box resolved sizes still include local scrollbars. The DevTools content quad excludes them.
-                  if (args.bodyScrollport === undefined) return 'body-scrollport-needed'
-                  const measured = args.bodyScrollport as { border: number[]; contentWidth: number; contentHeight: number } | null
-                  if (!measured || [bounds.left, bounds.top, bounds.right, bounds.bottom]
-                    .some((edge, index) => Math.abs(edge - measured.border[index]!) > 0.01)) return 'clipped-region'
-                  clientWidth = measured.contentWidth / zoom + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
-                  clientHeight = measured.contentHeight / zoom + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+            } else if (node === body && document.compatMode === 'BackCompat') {
+              // A quirks-mode body's client dimensions describe the viewport, even for a local clip.
+              if ([style.overflowX, style.overflowY].some(value => value === 'scroll' || value === 'auto')) {
+                if (args.bodyScrollport === undefined) {
+                  Object.assign(globalThis, { __desktopBodyScrollportCanvas: canvas })
+                  return 'body-scrollport-needed'
                 }
+                const measured = args.bodyScrollport as { border: number[]; clip: [number, number, number, number]; metrics: (number | string)[] } | null
+                const scrollbar = getComputedStyle(body, '::-webkit-scrollbar')
+                const metrics = [body.scrollWidth, body.scrollHeight, body.clientLeft, body.clientTop, style.overflowX, style.overflowY,
+                  style.direction, style.writingMode, style.scrollbarGutter, style.scrollbarWidth, scrollbar.display, scrollbar.width, scrollbar.height]
+                if (!measured || metrics.some((value, index) => value !== measured.metrics[index])
+                  || [bounds.left, bounds.top, bounds.right, bounds.bottom]
+                    .some((edge, index) => Math.abs(edge - measured.border[index]!) > 0.01)) return 'clipped-region'
+                const [left, top, right, bottom] = measured.clip
+                clipLeft = Math.max(clipLeft, left); clipTop = Math.max(clipTop, top)
+                clipRight = Math.min(clipRight, right); clipBottom = Math.min(clipBottom, bottom)
               }
+            } else if (node !== root) {
               clipLeft = Math.max(clipLeft, bounds.left + (node.clientLeft - 0.5) * zoom)
               clipTop = Math.max(clipTop, bounds.top + (node.clientTop - 0.5) * zoom)
-              clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + clientWidth) * zoom)
-              clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + clientHeight) * zoom)
+              clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
+              clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
             }
             if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return 'clipped-region'
             const clip = bodyClipMargin ? { left: clipLeft, top: clipTop, right: clipRight, bottom: clipBottom } : undefined

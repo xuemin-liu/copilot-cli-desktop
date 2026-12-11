@@ -249,10 +249,10 @@ if (!process.versions.electron) {
       const rootCanvas = { selector: '#rootclip' }
       // Root overflow alone goes to the viewport, so a region may extend outside the root box.
       await js(`document.documentElement.style.cssText = 'width:300px;overflow:hidden'`)
-      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
-        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+      const viewportOverflow = await execute([{ action: 'inspect', ...rootCanvas, canvasRegion: 'all' }]); pass(viewportOverflow)
+      assert.equal(viewportOverflow.steps[0].data.canvasRegion.hit, 'self')
 
-      let rootPresses = 1
+      let rootPresses = 0
       for (const containment of ['contain:paint', 'content-visibility:auto']) {
         await js(`(async () => {
           document.documentElement.style.cssText = 'width:300px;${containment}'
@@ -361,6 +361,20 @@ if (!process.versions.electron) {
       assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '0')
       pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'inset' },
         { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
+      // A reserved gutter leaves the region hittable until content actually makes the scrollbar appear.
+      await js(`document.body.style.cssText = 'width:300px;height:1500px;box-sizing:border-box;overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable'`)
+      assert.equal(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
+      await js(`(() => {
+        const overflow = document.createElement('div')
+        overflow.style.cssText = 'position:absolute;top:1550px;left:0;width:1px;height:1px'
+        document.body.append(overflow)
+      })()`)
+      assert.notEqual(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '2')
 
       await load()
       const editor = { selector: '#editor' }
