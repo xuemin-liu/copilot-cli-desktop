@@ -1844,8 +1844,14 @@ export class BrowserReader {
         screenshot: { step: 0, imageBase64: image.imageBase64, redacted: Boolean(image.redacted), ...(region ? { region: image.region } : {}) } }
     }
     if (step.action === 'assertImage') {
+      // A same-origin navigation can leave the outgoing document live while the next one loads:
+      // recheck the epoch after every await so its pixels or bounds never decide the step.
+      const epochBefore = this.captureEpoch
+      const navigated = { passed: false, reason: 'Page navigated or reloaded during image capture; retry after it settles.' }
       const targeted = step.selector !== undefined || step.targetRef !== undefined
       const top = targeted ? (await this.frames(page, signal))[0]?.id : undefined
+      check()
+      if (this.captureEpoch !== epochBefore) return navigated
       if (targeted && !top) throw new Error('Frame is unavailable in the selected page.')
       const targetKey = targeted ? randomBytes(16).toString('hex') : undefined
       const bounds = async (requireReference: boolean, clearReference: boolean): Promise<Rectangle> => {
@@ -1856,26 +1862,29 @@ export class BrowserReader {
         if (!result || result.error) throw new Error(String(result?.error ?? 'Image assertion target is unavailable.'))
         return { x: Number(result.x), y: Number(result.y), width: Number(result.width), height: Number(result.height) }
       }
-      const epochBefore = this.captureEpoch
       let pinned = false
       try {
         const region = targeted ? await bounds(false, false) : step.region
-        if (targeted) pinned = true
+        if (targeted) {
+          pinned = true
+          check()
+          if (this.captureEpoch !== epochBefore) return navigated
+        }
         const image = await this.run('screenshot', [String(page.contents.id)], signal, true, region, 'image-measure') as Params
         check()
-        if (this.captureEpoch !== epochBefore) {
-          return { passed: false, reason: 'Page navigated or reloaded during image capture; retry after it settles.' }
-        }
+        if (this.captureEpoch !== epochBefore) return navigated
         if (image.state !== 'available') return { passed: false, reason: String(image.reason ?? 'Image capture is unavailable.') }
         if (targeted) {
           let after: Rectangle
           try { after = await bounds(true, true) }
           catch (error) {
             check()
+            if (this.captureEpoch !== epochBefore) return navigated
             return { passed: false, reason: error instanceof Error ? error.message : 'Image assertion target changed during capture.' }
           }
           pinned = false
           check()
+          if (this.captureEpoch !== epochBefore) return navigated
           if ((['x', 'y', 'width', 'height'] as const).some(key => Math.abs(after[key] - region![key]) >= 0.5)) {
             return { passed: false, reason: 'Image assertion target moved or resized during capture. Wait for it to settle (for example with a stable condition) and retry.' }
           }
@@ -1887,6 +1896,7 @@ export class BrowserReader {
           cssArea: image.cssArea as Rectangle,
           cropOffset: { x: (image.pixels as Rectangle).x, y: (image.pixels as Rectangle).y },
           scale: image.scale as { x: number; y: number },
+          imageSize: image.imageSize as { width: number; height: number },
           masks: image.masks as Rectangle[],
           checks: step.checks!,
         })
@@ -2687,12 +2697,14 @@ export class BrowserReader {
             || crop.x + crop.width > geometry.viewport.width + 1e-6 || crop.y + crop.height > geometry.viewport.height + 1e-6)) {
             return { ...metadata, state: 'unavailable', reason: 'Image assertion target or region extends outside the visible viewport.' }
           }
-          const cut = cropAndMask(image.toBitmap({ scaleFactor: 1 }), size, geometry, crop, 'outward')
+          // Snap near-integer boundaries as measureImageGeometry does, so float roundoff never adds
+          // a row or column outside the region that an edge check could then read.
+          const cut = cropAndMask(image.toBitmap({ scaleFactor: 1 }), size, geometry, crop, 'snapped-outward')
           if (!cut) return { ...metadata, state: 'unavailable', reason: 'Image assertion region is outside the visible viewport.' }
           return {
             ...metadata, frameId: top, state: 'available',
             bitmap: cut.bitmap, size: cut.size, pixels: cut.pixels, masks: cut.masks,
-            viewport: geometry.viewport,
+            viewport: geometry.viewport, imageSize: size,
             cssArea: crop ?? { x: 0, y: 0, width: geometry.viewport.width, height: geometry.viewport.height },
             scale: { x: size.width / geometry.viewport.width, y: size.height / geometry.viewport.height },
             redacted: Boolean(mask.redacted),

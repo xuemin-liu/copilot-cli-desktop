@@ -1,4 +1,4 @@
-import { visitMaskedSpans, type Rectangle } from './browser-screenshot-mask.js'
+import { snapBoundary, visitMaskedSpans, type Rectangle } from './browser-screenshot-mask.js'
 
 /** Pure local image geometry measurement for the assertImage test step. Zero Electron imports. */
 
@@ -90,6 +90,9 @@ export interface ImageMeasureInput {
   cropOffset: { x: number; y: number }
   /** Full-viewport physical-to-CSS pixel scale. */
   scale: { x: number; y: number }
+  /** Full-viewport physical image size the crop was cut from, whose dimensions set the crop's
+   * boundary snap tolerance. Defaults to the crop's own far edge (cropOffset + size). */
+  imageSize?: { width: number; height: number }
   /** Crop-local privacy mask rectangles in physical pixels. */
   masks: readonly Rectangle[]
   checks: readonly ImageCheck[]
@@ -117,9 +120,12 @@ export interface ImageMeasureOutput {
 }
 
 const round = (value: number, places: number): number => Math.round(value * 10 ** places) / 10 ** places
-const snapBoundary = (value: number, dimension: number): number => {
-  const integer = Math.round(value)
-  return Math.abs(value - integer) <= 16 * Number.EPSILON * Math.max(1, dimension, Math.abs(value)) ? integer : value
+/** Snaps with the crop's own (full-image) tolerance only when that lands exactly on the crop's
+ * leading or trailing edge, so a check on the edge agrees with where the crop was cut; elsewhere
+ * keeps the measurement's narrower legacy tolerance. */
+const snapToCrop = (value: number, cropStart: number, cropLength: number, imageDimension: number): number => {
+  const wide = snapBoundary(value, imageDimension)
+  return wide === cropStart || wide === cropStart + cropLength ? wide : snapBoundary(value, cropStart + cropLength)
 }
 
 class VisitBudgetExceeded extends Error {
@@ -130,8 +136,11 @@ class VisitBudgetExceeded extends Error {
 export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutput {
   const { bitmap, size, redIndex, cssArea, cropOffset, scale, masks, checks } = input
   const { width, height } = size
+  const imageSize = input.imageSize ?? { width: cropOffset.x + width, height: cropOffset.y + height }
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1
     || width * height > MAX_IMAGE_MEASURE_PIXELS || bitmap.length !== width * height * 4
+    || (input.imageSize !== undefined && (!Number.isInteger(imageSize.width) || !Number.isInteger(imageSize.height)
+      || imageSize.width < cropOffset.x + width || imageSize.height < cropOffset.y + height))
     || !Number.isFinite(scale.x) || !Number.isFinite(scale.y) || scale.x <= 0 || scale.y <= 0
     || !Number.isFinite(cssArea.width) || !Number.isFinite(cssArea.height) || cssArea.width <= 0 || cssArea.height <= 0) {
     throw new Error('Image bitmap or geometry is invalid.')
@@ -182,8 +191,8 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
         }
         const scaledX = (cssArea.x + check.x) * scale.x
         const scaledY = (cssArea.y + check.y) * scale.y
-        const snappedPx = Math.floor(snapBoundary(scaledX, width + cropOffset.x)) - cropOffset.x
-        const snappedPy = Math.floor(snapBoundary(scaledY, height + cropOffset.y)) - cropOffset.y
+        const snappedPx = Math.floor(snapToCrop(scaledX, cropOffset.x, width, imageSize.width)) - cropOffset.x
+        const snappedPy = Math.floor(snapToCrop(scaledY, cropOffset.y, height, imageSize.height)) - cropOffset.y
         // Strict CSS bounds check above guarantees check.x < cssArea.width and check.y < cssArea.height;
         // if float addition or boundary snapping lands on the exclusive outer device edge, clamp to the last pixel.
         const px = snappedPx === width ? width - 1 : snappedPx
@@ -241,6 +250,7 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
         const cropOffsetPerp = horizontal ? cropOffset.y : cropOffset.x
         const scalePerp = horizontal ? scale.y : scale.x
         const cropLenPerp = horizontal ? height : width
+        const imageLenPerp = horizontal ? imageSize.height : imageSize.width
 
         const cssOriginPar = horizontal ? cssArea.x : cssArea.y
         const cssLenPar = horizontal ? cssArea.width : cssArea.height
@@ -259,9 +269,9 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
           results.push({ ...base, passed: false, found: false, reason: 'span is empty' })
           continue
         }
-        const rawBandStart = Math.floor(snapBoundary((cssOriginPerp + check.position - searchRadius) * scalePerp, cropLenPerp + cropOffsetPerp)) - cropOffsetPerp
+        const rawBandStart = Math.floor(snapToCrop((cssOriginPerp + check.position - searchRadius) * scalePerp, cropOffsetPerp, cropLenPerp, imageLenPerp)) - cropOffsetPerp
         const bandStart = Math.max(0, rawBandStart === cropLenPerp && check.position - searchRadius <= cssLenPerp ? cropLenPerp - 1 : rawBandStart)
-        const bandEnd = Math.min(cropLenPerp - 1, Math.floor(snapBoundary((cssOriginPerp + check.position + searchRadius) * scalePerp, cropLenPerp + cropOffsetPerp)) - cropOffsetPerp)
+        const bandEnd = Math.min(cropLenPerp - 1, Math.floor(snapToCrop((cssOriginPerp + check.position + searchRadius) * scalePerp, cropOffsetPerp, cropLenPerp, imageLenPerp)) - cropOffsetPerp)
         if (bandEnd < bandStart) {
           results.push({ ...base, passed: false, found: false, reason: 'search band is empty' })
           continue

@@ -47,6 +47,27 @@ test('a CSS-pixel crop rounds outwards to physical pixels and is clipped to the 
   assert.equal(screenshotCrop(size, { width: 0, height: 700 }, { x: 0, y: 0, width: 10, height: 10 }), null)
 })
 
+test('snapped-outward crops snap near-integer boundaries before rounding outwards', () => {
+  // DPR 1.1: (90 + 10) * 1.1 === 110.00000000000001, so a plain ceil gains row/column 110.
+  const dpr11 = { width: 1100, height: 770 }; const viewport = { width: 1000, height: 700 }
+  assert.equal((90 + 10) * (770 / 700), 110.00000000000001)
+  assert.deepEqual(screenshotCrop(dpr11, viewport, { x: 0, y: 90, width: 50, height: 10 }, 'snapped-outward'), { x: 0, y: 99, width: 55, height: 11 })
+  assert.deepEqual(screenshotCrop(dpr11, viewport, { x: 0, y: 90, width: 50, height: 10 }), { x: 0, y: 99, width: 56, height: 12 }, 'outward is unchanged')
+  assert.deepEqual(screenshotCrop(dpr11, viewport, { x: 90, y: 0, width: 10, height: 50 }, 'snapped-outward'), { x: 99, y: 0, width: 11, height: 55 })
+  assert.deepEqual(screenshotCrop(dpr11, viewport, { x: 90, y: 0, width: 10, height: 50 }), { x: 99, y: 0, width: 12, height: 56 })
+  // DPR 1.15: 100 * (805 / 700) === 114.99999999999999, so a plain floor gains row/column 114.
+  const dpr115 = { width: 1150, height: 805 }
+  assert.equal(100 * (805 / 700), 114.99999999999999)
+  assert.deepEqual(screenshotCrop(dpr115, viewport, { x: 0, y: 100, width: 20, height: 20 }, 'snapped-outward'), { x: 0, y: 115, width: 23, height: 23 })
+  assert.deepEqual(screenshotCrop(dpr115, viewport, { x: 0, y: 100, width: 20, height: 20 }), { x: 0, y: 114, width: 23, height: 24 }, 'outward is unchanged')
+  assert.deepEqual(screenshotCrop({ width: 1150, height: 1150 }, { width: 1000, height: 1000 }, { x: 100, y: 0, width: 20, height: 20 }, 'snapped-outward'),
+    { x: 115, y: 0, width: 23, height: 23 })
+  // Boundaries that are genuinely fractional still round outwards.
+  const size = { width: 1250, height: 875 }
+  assert.deepEqual(screenshotCrop(size, viewport, { x: 100, y: 50, width: 200, height: 100 }, 'snapped-outward'), { x: 125, y: 62, width: 250, height: 126 })
+  assert.deepEqual(screenshotCrop(size, viewport, { x: 100.3, y: 50.3, width: 200, height: 100 }, 'snapped-outward'), { x: 125, y: 62, width: 251, height: 126 })
+})
+
 test('masks are painted on the whole viewport before the crop, so they stay over their elements', () => {
   // A 20×10 white image of a 10×5 CSS viewport (scale 2), with one masked field at CSS (4,1) 2×2.
   const size = { width: 20, height: 10 }

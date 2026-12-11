@@ -961,6 +961,42 @@ if (!process.versions.electron) {
         assert.deepEqual(hairlineReport.screenshots, [])
         assert.equal(hairlineReport.steps[0].data.image.checks[0].thickness, 0.8)
         assert.equal(hairlineReport.steps[0].data.image.checks[1].thickness, 0.8)
+        // At DPR 1.1 the region's far edges are 55.00000000000001 and 110.00000000000001 physical pixels:
+        // the measured crop must snap them (55×11), not gain a column and a row outside the region (56×12).
+        const snappedReport = await execute([{ action: 'assertImage', region: { x: 0, y: 90, width: 50, height: 10 },
+          checks: [{ kind: 'color', x: 1, y: 1, color: [0, 0, 0], tolerance: 255 }] }], { viewport: { width: 640, height: 480, dpr: 1.1 } })
+        pass(snappedReport)
+        assert.equal(snappedReport.steps[0].data.image.width, 55)
+        assert.equal(snappedReport.steps[0].data.image.height, 11)
+        // A same-origin navigation that starts while the final target bounds read is in flight leaves the
+        // outgoing document live (the /slow response takes 800 ms): its pixels must not decide the step.
+        let navigationTriggered = false
+        let navigationStarted
+        const started = new Promise(resolve => { navigationStarted = resolve })
+        const onNavigation = details => { if (details.isMainFrame && !details.isSameDocument) navigationStarted() }
+        wc.on('did-start-navigation', onNavigation)
+        wc.debugger.sendCommand = async function (method, params, ...rest) {
+          const result = await origSend.call(this, method, params, ...rest)
+          if (!navigationTriggered && method === 'Runtime.evaluate' && typeof params?.expression === 'string'
+            && params.expression.includes('("bounds",') && params.expression.includes('"requireReference":true')) {
+            const bounds = result?.result?.value
+            assert.ok(bounds && !bounds.error && [bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite), JSON.stringify(result))
+            navigationTriggered = true
+            wc.executeJavaScript("location.href = '/slow'").catch(() => {})
+            let timer
+            await Promise.race([started, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('navigation did not start')), 5000) })])
+              .finally(() => clearTimeout(timer))
+          }
+          return result
+        }
+        try {
+          const navigatedReport = await execute([{ action: 'assertImage', selector: '#crosshair-canvas', checks: [{ kind: 'color', x: 5, y: 5, color: [20, 20, 20], tolerance: 10 }] }])
+          assert.equal(navigationTriggered, true)
+          fail(navigatedReport, /navigated or reloaded during image capture/)
+        } finally {
+          wc.debugger.sendCommand = origSend
+          wc.off('did-start-navigation', onNavigation)
+        }
 
         await load()
       }
