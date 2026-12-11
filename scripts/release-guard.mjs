@@ -27,6 +27,7 @@ import {
   parseUpdateMetadata,
   platformFiles,
   platformState,
+  releaseForTag,
 } from './release-lib.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -144,7 +145,7 @@ async function platformStateCommand({ repo, tag, platform, githubOutput, allowMi
   const pkg = JSON.parse(await readFile('package.json', 'utf8'))
   if (`v${pkg.version}` !== tag) throw new Error(`package.json here is version ${pkg.version}, not ${tag}`)
   const expected = expectedInventory(pkg.version, pkg.build)[platform]
-  const release = (await listReleases(repo)).find((entry) => entry.tag_name === tag)
+  const release = releaseForTag(await listReleases(repo), tag)
   if (!release && !allowMissing) throw new Error(`No release for ${tag} is visible to this token`)
   const state = release ? platformState(release.assets, platform, expected) : 'empty'
   const label = !release ? 'missing' : release.draft ? 'draft' : 'published'
@@ -189,6 +190,10 @@ async function localCommand({ platform, dir }) {
     if (meta.version !== pkg.version) problems.push(`${metadata} is for version ${meta.version}, not ${pkg.version}`)
     if (meta.files.length === 0) problems.push(`${metadata} lists no files`)
     for (const file of meta.files) {
+      if (typeof file.url !== 'string' || !file.url) {
+        problems.push(`${metadata} has a file entry without a url`)
+        continue
+      }
       const local = path.join(dir, file.url)
       if (!present.includes(file.url)) {
         problems.push(`${metadata} names ${file.url}, which was not built`)

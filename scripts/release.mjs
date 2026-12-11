@@ -28,6 +28,7 @@ import {
   nextVersionTag,
   parseLsRemoteTags,
   pickRun,
+  releaseForTag,
   setPackageVersion,
   shouldBeLatest,
   verifyReleaseAssets,
@@ -130,9 +131,10 @@ async function tagCommand(options) {
     await git(['fetch', '--no-tags', '--quiet', 'origin', base], { cwd: root })
 
     const tags = await remoteTags(root)
-    const tag = nextVersionTag([...tags.keys()], options.version)
     const releases = await listReleases(repo)
     const releaseTags = releases.map((release) => release.tag_name)
+    // A release (a draft made by hand, say) can name a tag that does not exist yet: its number is taken too.
+    const tag = nextVersionTag([...tags.keys(), ...releaseTags], options.version)
     say(`next version ${tag}, from main ${base.slice(0, 12)}`)
 
     const baseOfTag = async (name) => {
@@ -305,7 +307,7 @@ async function publishCommand(tag, options) {
   if (!commit) throw new Error(`origin has no tag ${tag}`)
   await ensureCommit(commit, root)
   const build = JSON.parse(await git(['show', `${commit}:package.json`], { cwd: root })).build
-  const findRelease = async () => (await listReleases(repo)).find((release) => release.tag_name === tag)
+  const findRelease = async () => releaseForTag(await listReleases(repo), tag)
 
   const existing = await findRelease()
   if (existing && !existing.draft) {

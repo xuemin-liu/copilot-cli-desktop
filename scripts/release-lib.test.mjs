@@ -16,6 +16,7 @@ import {
   parseUpdateMetadata,
   pickRun,
   platformState,
+  releaseForTag,
   setPackageVersion,
   shouldBeLatest,
   verifyReleaseAssets,
@@ -181,6 +182,20 @@ test('a release commit changes only the package version, to the tag', () => {
   )
   const other = { filename: 'package.json', additions: 1, deletions: 1, patch: '-  "name": "a",\n+  "name": "b",\n' }
   assert.match(checkReleaseCommitShape({ tag: 'v0.1.199', parents: ['p'], files: [other] }).join(), /only the "version" field/)
+  // GitHub omits the patch of some diffs: that fails closed.
+  const noPatch = { filename: 'package.json', additions: 1, deletions: 1, patch: null }
+  assert.match(checkReleaseCommitShape({ tag: 'v0.1.199', parents: ['p'], files: [noPatch] }).join(), /could not be read/)
+})
+
+test('a tag named by more than one release is refused; one or none is returned', () => {
+  const releases = [{ tag_name: 'v0.1.198' }, { tag_name: 'v0.1.199' }, { tag_name: 'v0.1.199' }]
+  assert.throws(() => releaseForTag(releases, 'v0.1.199'), /2 releases use tag v0\.1\.199/)
+  assert.equal(releaseForTag(releases, 'v0.1.198').tag_name, 'v0.1.198')
+  assert.equal(releaseForTag(releases, 'v0.1.200'), null)
+})
+
+test('the next version skips a number a release already uses without a tag', () => {
+  assert.equal(nextVersionTag(['v0.1.198', 'v0.1.199']), 'v0.1.200')
 })
 
 test('setPackageVersion changes only the version line and keeps CRLF line endings', () => {
@@ -304,6 +319,12 @@ test('a release without checksum files (made by the old workflows) fails', () =>
   const problems = verifyReleaseAssets({ version: V, build, assets, texts: { ...yml } }).join('\n')
   assert.match(problems, /SHA256SUMS-win\.txt is missing/)
   assert.match(problems, /latest\.yml is not in SHA256SUMS-win\.txt/)
+})
+
+test('a metadata entry without a url is reported, not thrown', () => {
+  const { assets, texts } = completeRelease()
+  texts['latest.yml'] = texts['latest.yml'].replace('  - url: Copilot-CLI-Desktop-Setup-0.1.197.exe\n', '  - name: x\n')
+  assert.match(verifyReleaseAssets({ version: V, build, assets, texts }).join('\n'), /latest\.yml has a file entry without a url/)
 })
 
 test('an asset of no platform fails', () => {

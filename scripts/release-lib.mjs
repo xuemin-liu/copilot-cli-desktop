@@ -130,7 +130,9 @@ export function checkReleaseCommitShape({ tag, parents, files }) {
   if (file.additions !== 1 || file.deletions !== 1) {
     problems.push(`the release commit must change one line of package.json, not +${file.additions}/-${file.deletions}`)
   }
-  if (typeof file.patch === 'string') {
+  if (typeof file.patch !== 'string') {
+    problems.push('the release commit diff could not be read, so its change to package.json cannot be checked')
+  } else {
     const added = file.patch.split(/\r?\n/).filter((line) => line.startsWith('+') && !line.startsWith('+++'))
     const removed = file.patch.split(/\r?\n/).filter((line) => line.startsWith('-') && !line.startsWith('---'))
     const versionLine = /^[+-]\s*"version"\s*:\s*"([^"]*)",?\s*$/
@@ -202,6 +204,18 @@ export function platformState(assets, platform, expected) {
     expected.every((name) => names.includes(name)) &&
     mine.every((asset) => asset.state === 'uploaded')
   return complete ? 'complete' : 'partial'
+}
+
+/**
+ * The one release for a tag, or null. GitHub allows several releases (drafts) with the same tag; which of them a
+ * check or `gh release edit` would act on is not defined, so that is refused.
+ */
+export function releaseForTag(releases, tag) {
+  const matches = releases.filter((release) => release.tag_name === tag)
+  if (matches.length > 1) {
+    throw new Error(`${matches.length} releases use tag ${tag}; delete the extra drafts by hand so only one remains`)
+  }
+  return matches[0] ?? null
 }
 
 /** Parses the electron-builder update metadata (latest*.yml): { version, path, sha512, files: [{ url, sha512, size }] }. */
@@ -332,6 +346,10 @@ export function verifyReleaseAssets({ version, build, assets, texts }) {
     if (meta.version !== version) problems.push(`${metadata} is for version ${meta.version}, not ${version}`)
     if (meta.files.length === 0) problems.push(`${metadata} lists no files`)
     for (const file of meta.files) {
+      if (typeof file.url !== 'string' || !file.url) {
+        problems.push(`${metadata} has a file entry without a url`)
+        continue
+      }
       const asset = byName.get(file.url)
       if (!asset) problems.push(`${metadata} names ${file.url}, which is not in the release`)
       else if (classifyAsset(file.url) !== platform) problems.push(`${metadata} names ${file.url}, which is not a ${platform} file`)
