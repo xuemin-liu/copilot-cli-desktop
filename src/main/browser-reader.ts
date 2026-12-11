@@ -2070,14 +2070,15 @@ export class BrowserReader {
      * dispatch: the final lookup before a press or event, given the exact viewport point that will be sent. On a region step it
      * checks the named region against the step's baseline, its clipping, and that this point is inside it and hits the canvas.
      */
-    const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget, dispatch?: { x: number; y: number; release?: boolean }): Promise<Params> => {
+    const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget, dispatch?: { x: number; y: number; release?: boolean; acknowledgedHover?: boolean }): Promise<Params> => {
       const relativeOffset = (other ? other.relativePoint : step.relativePoint) ?? null
       // A region point is an offset from the canvas content box, fixed from the region resolved before any input.
       const canvasPoint = regionRun && !other ? regionCanvasPoint(regionRun.baseline, step, offset) : undefined
       const point = await evaluate('target', { ...(other ? { ...other.args, reference: other.reference } : step.targetRef ? {} : { selector: step.selector ?? 'html' }),
         requireReference: other ? other.prepared : prepared, ...(canvasPoint ? { canvasPoint, offset: null, relativeOffset: null, scroll: false } : { offset, relativeOffset, scroll }), dragPoint,
         ...(canvasPoint && dispatch ? dispatch.release ? { releaseAt: { x: dispatch.x, y: dispatch.y } }
-          : { region: { name: step.canvasRegion, bounds: regionRun!.baseline.bounds }, dispatch: { x: dispatch.x, y: dispatch.y } } : {}) })
+          : { region: { name: step.canvasRegion, bounds: regionRun!.baseline.bounds },
+            dispatch: { x: dispatch.x, y: dispatch.y, acknowledgedHover: dispatch.acknowledgedHover } } : {}) })
       if (other) other.prepared = true; else prepared = true
       let current = frame
       // Check every embedding frame for overlays. Coordinates from each frame's
@@ -2381,12 +2382,14 @@ export class BrowserReader {
     const settling = pressless ? 'pointer settling' : 'pre-press settling'
     const first = point; let samples = 0
     let lastMoved = point
+    let lastHoverPointer: Params | undefined
     const settlingGeometry = step.viewportPoint || step.relativePoint ? geometry : ['x', 'y']
     const stableUntil = Date.now() + 2000
     while (true) {
       check()
       await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: point.x, y: point.y }, undefined, 10000, signal)
       lastMoved = point
+      if (regionRun && step.action === 'hover') lastHoverPointer = this.testDiagnostics.pointer
       if (!(await evaluate('settle')).painted) notPainting()
       const fresh = await targetPoint(false, step.point, false); samples++
       if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
@@ -2396,16 +2399,23 @@ export class BrowserReader {
       }
       point = fresh
     }
-    await regionCheck(settling)
-    if (regionRun && step.action !== 'wheel') {
-      // A hover has already moved the pointer. A press will use the new sample.
-      const dispatched = step.action === 'hover' ? lastMoved : point
-      const final = await targetPoint(false, step.point, false, undefined, undefined, dispatched as { x: number; y: number })
-      const moved = changed(point, final, ['x', 'y'])
-      if (moved.length) {
-        geometryFailure(settling, point, final, moved)
-        throw new Error(`Target moved during ${settling}. Changed: ${moved.join(', ')}.${pressless ? '' : ' No button press was sent.'}`)
+    try {
+      await regionCheck(settling)
+      if (regionRun && step.action !== 'wheel') {
+        // A hover has already moved the pointer. A press will use the new sample.
+        const acknowledgedHover = step.action === 'hover'
+        const dispatchPoint = acknowledgedHover ? lastMoved : point
+        const final = await targetPoint(false, step.point, false, undefined, undefined, {
+          x: dispatchPoint.x, y: dispatchPoint.y, acknowledgedHover,
+        })
+        const moved = changed(point, final, ['x', 'y'])
+        if (moved.length) {
+          geometryFailure(settling, point, final, moved)
+          throw new Error(`Target moved during ${settling}. Changed: ${moved.join(', ')}.${pressless ? '' : ' No button press was sent.'}`)
+        }
       }
+    } finally {
+      if (lastHoverPointer) this.testDiagnostics.pointer = lastHoverPointer
     }
     if (step.action === 'hover') { await this.markDelivered(); check(); return { passed: true } }
     if (step.action === 'wheel') {

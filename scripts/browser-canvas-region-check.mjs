@@ -366,9 +366,26 @@ if (!process.versions.electron) {
       assert.equal(await js(`document.getElementById('hoveredge').dataset.entered`), '1')
       const missedRegion = code(hoverEdge, 'stale-geometry')
       assert.equal(missedRegion.delivery, 'partial')
-      assert.match(missedRegion.reason, /point to be dispatched is no longer inside the named region/)
-      pass(await execute([{ action: 'hover', selector: '#hoverinset', canvasRegion: 'middle' },
-        { action: 'assert', selector: '#hoverinset', condition: 'attribute', attribute: 'data-entered', expected: '1' }]))
+      assert.match(missedRegion.reason, /Dispatched hover point at viewport \(80, 570\): The point is no longer inside the named region/)
+      assert.equal(missedRegion.data.pointer.x, 80)
+      // The final sample may reach the inclusive region tolerance while the acknowledged inset point stays usable.
+      const sendHoverCommand = wc.debugger.sendCommand
+      let movedBeforeHoverCheck = false
+      wc.debugger.sendCommand = async function (method, params, ...rest) {
+        if (method === 'Runtime.callFunctionOn' && params.arguments?.[0]?.value === true
+          && params.functionDeclaration.includes('"acknowledgedHover":true')) {
+          await js(`document.getElementById('hoverinset').style.left = '160.5px'`)
+          movedBeforeHoverCheck = true
+        }
+        return sendHoverCommand.call(this, method, params, ...rest)
+      }
+      let hoverInset
+      try {
+        hoverInset = await execute([{ action: 'hover', selector: '#hoverinset', canvasRegion: 'middle' },
+          { action: 'assert', selector: '#hoverinset', condition: 'attribute', attribute: 'data-entered', expected: '1' }]); pass(hoverInset)
+      } finally { wc.debugger.sendCommand = sendHoverCommand }
+      assert.equal(movedBeforeHoverCheck, true)
+      assert.equal(hoverInset.steps[0].data.pointer.x, 200)
       // A canvas in an open popover escapes its transformed ancestor for both inspection and input.
       await js(`document.getElementById('pop').showPopover()`)
       const popped = await execute([{ action: 'inspect', selector: '#popcanvas', canvasRegion: 'all' }, { action: 'click', selector: '#popcanvas', canvasRegion: 'all' },

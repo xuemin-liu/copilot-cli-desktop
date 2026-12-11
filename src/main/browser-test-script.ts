@@ -1014,10 +1014,13 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       if (unsupported) return { code: unsupported, error: `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'}: the canvas no longer maps region offsets onto its bitmap (transformed, refitted or hidden).` }
       const content = canvasContent(target)
       const px = content.left + canvasPoint.x, py = content.top + canvasPoint.y
+      const dispatch = args.dispatch as { x: number; y: number; acknowledgedHover?: boolean } | undefined
+      const hoverPoint = dispatch?.acknowledgedHover ? dispatch : undefined
       const at = (code: string, message: string, extra: Record<string, any> = {}): Record<string, any> => ({ code, ...extra,
-        error: `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${px}, ${py}): ${message}` })
-      if (!(canvasPoint.x >= 0 && canvasPoint.y >= 0 && canvasPoint.x < content.width && canvasPoint.y < content.height)) return at('region-path-outside', 'The point is outside the canvas content box.')
-      if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) return at('clipped-region', 'The point is outside the viewport. Scroll first, then inspect the canvas region again.')
+        error: hoverPoint ? `Dispatched hover point at viewport (${hoverPoint.x}, ${hoverPoint.y}): ${message}`
+          : `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${px}, ${py}): ${message}` })
+      if (!hoverPoint && !(canvasPoint.x >= 0 && canvasPoint.y >= 0 && canvasPoint.x < content.width && canvasPoint.y < content.height)) return at('region-path-outside', 'The point is outside the canvas content box.')
+      if (!hoverPoint && (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight)) return at('clipped-region', 'The point is outside the viewport. Scroll first, then inspect the canvas region again.')
       // A release goes to coordinates frozen at the press: that exact point must still be in the live content box and hit the canvas.
       const releaseAt = args.releaseAt as { x: number; y: number } | undefined
       if (releaseAt) {
@@ -1040,12 +1043,12 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const r = new DOMRect(content.x + content.width * live.x, content.y + content.height * live.y, content.width * live.width, content.height * live.height)
         const before = expected.bounds, after = plainRect(r)
         if (['x', 'y', 'width', 'height'].some(key => Math.abs(after[key as 'x'] - before[key as 'x']) > 0.5)) return at('stale-geometry', 'The named region moved before the input.', { before, after })
-        // The exact coordinates that will be dispatched, frozen earlier, are what must lie in the live region and hit the canvas.
-        const dispatch = args.dispatch as { x: number; y: number } | undefined
+        // The exact event coordinates, including an acknowledged hover, must lie in the live region and hit the canvas.
         const [dx, dy] = dispatch ? [dispatch.x, dispatch.y] : [px, py]
         const epsilon = 1e-6
         if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx < r.left - epsilon || dx > r.right + epsilon || dy < r.top - epsilon || dy > r.bottom + epsilon) {
-          return at('stale-geometry', 'The point to be dispatched is no longer inside the named region.', { before, after })
+          return at('stale-geometry', hoverPoint ? 'The point is no longer inside the named region.'
+            : 'The point to be dispatched is no longer inside the named region.', { before, after })
         }
         if (regionClipped(target, r)) return at('clipped-region', 'Part of the named region is now clipped by the viewport, an ancestor or the canvas\'s rounded edge. Bring the region into view or choose an inset region, then inspect it again.', { bounds: after })
         if (dispatch && hitAt(dx, dy) !== target) {
@@ -1054,7 +1057,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           return at('covered-region', `The canvas is covered at the dispatch point; covers are never bypassed. Hit element: ${JSON.stringify(coveredBy)}.`, { coveredBy })
         }
       }
-      const pointHit = hitAt(px, py)
+      // For a completed hover, the strict lookup already hit-tested the acknowledged event coordinates.
+      const pointHit = hoverPoint && expected ? target : hitAt(px, py)
       if (pointHit !== target) {
         const coveredBy = pointHit && protectedElement(pointHit) ? { protected: true } : metadata(pointHit)
         return at('covered-region', `The canvas is covered at this point; covers are never bypassed. Hit element: ${JSON.stringify(coveredBy)}.`, { coveredBy })
