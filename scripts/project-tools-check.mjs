@@ -584,6 +584,8 @@ if (!process.versions.electron) {
     await click('review-close')
     await until(async () => !await reviewShown(), 'Close ends the window review')
     assert.equal(tools.recordingState(windowedWorkspace.resource).review, null, 'the panel review is closed too')
+    assert.throws(() => tools.recordingPromptFor(windowedWorkspace.resource, first.id, 's2', true), /review was closed/,
+      'a panel still showing the closed review gets no text to paste')
     // Discard in the window removes the recording.
     const discarded = await stopFromWindow()
     await click('review-discard')
@@ -622,6 +624,7 @@ if (!process.versions.electron) {
     await until(async () => (await reviewInfo()).notice === 'Recording stopped from another surface; review it in the Browser panel.', 'the window says where the review is')
     assert.equal(await reviewShown(), false)
     tools.closeRecordingReview(windowedWorkspace.resource, joined.id, true)
+    await until(async () => (await reviewInfo()).notice === null, 'the notice goes once that review is closed in the panel')
     // Add to prompt from the window: the session in front that owns the recording, after the person confirms there, and
     // only while the same review still waits for it.
     assert.equal(tools.recordingState(windowedWorkspace.resource).canShare, true, 's2 has a connected browser helper')
@@ -634,9 +637,16 @@ if (!process.versions.electron) {
     assert.equal(prompt.sessionId, 's2')
     assert.match(prompt.text, new RegExp(shared.id))
     assert.equal(prompt.current(), true)
+    // The page stays in its window until Add to prompt settles: from its toolbar or the panel's tab.
+    await until(() => workspaceToolbar().executeJavaScript('document.getElementById("return").disabled'), 'Return to panel waits')
+    browser.windowCommand(workspacePage, { type: 'return' })
+    await assert.rejects(action({ type: 'return', id: windowedWorkspace.id }), /Finish saving or adding the recording/)
+    assert.equal(browser.pages.get(windowedWorkspace.pageId).chrome, workspacePage.chrome, 'the page is still in its window')
+    assert.equal(prompt.current(), true, 'the pending paste still holds')
     prompt.resolve({ result: 'pasted' })
     await until(async () => (await reviewInfo()).notice?.startsWith('Recording added to the prompt'), 'the window says the recording was added')
     assert.equal(await reviewShown(), false, 'a shared review closes')
+    assert.equal(await workspaceToolbar().executeJavaScript('document.getElementById("return").disabled'), false, 'Return to panel is offered again')
     assert.deepEqual((await s2('/read/recordings')).body.recordings.map(entry => entry.id), [shared.id], 'the session can read the shared recording')
     // A review discarded in the panel while the window asks is not shared.
     const raced = await stopFromWindow()

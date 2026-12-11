@@ -149,6 +149,8 @@ export interface ToolbarState {
   recording: ToolbarRecording
   /** What the last Record or Stop came to (stopped, or why it failed); shown apart from the page's error. */
   notice: string | null
+  /** A Save JSON or Add to prompt from the window's review is under way: the page stays in this window until it settles. */
+  moveBusy: boolean
 }
 
 /**
@@ -163,7 +165,7 @@ export function toolbarUpdateScript(state: ToolbarState): string {
     error: state.error === null ? null : String(state.error).slice(0, 500),
     addressError: state.addressError === null ? null : String(state.addressError).slice(0, 500),
     recording: (TOOLBAR_RECORDING_STATES as readonly string[]).includes(state.recording) ? state.recording : 'unavailable',
-    notice: state.notice === null || state.notice === undefined ? null : String(state.notice).slice(0, 500) }
+    notice: state.notice === null || state.notice === undefined ? null : String(state.notice).slice(0, 500), moveBusy: Boolean(state.moveBusy) }
   return `globalThis.toolbarUpdate(${JSON.stringify(value)})`
 }
 
@@ -179,7 +181,7 @@ export const TOOLBAR_SCRIPT = `(()=>{
 const $=id=>document.getElementById(id),address=$('address'),go=$('go'),toolbar=$('toolbar'),error=$('error'),notice=$('notice')
 const more=$('more'),controls=$('window-controls'),tools=$('devtools'),warning=toolbar.querySelector('.browser-not-secure')
 const toolLabels=${JSON.stringify(BROWSER_TOOLBAR_DEVTOOLS)}
-let state={url:'',canGoBack:false,canGoForward:false,loading:false,devtools:false,controlsOpen:false,certificateBypass:false,zoomFactor:1,error:null,addressError:null,recording:'unavailable',notice:null}
+let state={url:'',canGoBack:false,canGoForward:false,loading:false,devtools:false,controlsOpen:false,certificateBypass:false,zoomFactor:1,error:null,addressError:null,recording:'unavailable',notice:null,moveBusy:false}
 let editing=false,refused=false
 $('reload').addEventListener('click',e=>{$('hard').value=e.shiftKey||e.ctrlKey||e.metaKey?'1':'0'})
 const show=()=>{
@@ -213,6 +215,7 @@ const show=()=>{
   $('stop-form').classList.toggle('browser-recording-paused',r==='paused')
   $('stop-form').classList.toggle('browser-recording-not-here',excluded)
   notice.textContent=state.notice||'';notice.title=state.notice||'';notice.hidden=!state.notice
+  $('return').disabled=Boolean(state.moveBusy)
 }
 address.addEventListener('focus',()=>{editing=true;address.select()})
 address.addEventListener('input',()=>{editing=true})

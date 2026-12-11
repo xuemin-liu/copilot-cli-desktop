@@ -6,7 +6,7 @@ import { MAX_TOOLBAR_ADDRESS, MAX_WINDOW_REVIEW_LINE, MAX_WINDOW_REVIEW_LINES, T
 
 const base = 'https://browser-popout.invalid'
 const defaultState: ToolbarState = { url: '', canGoBack: false, canGoForward: false, loading: false, devtools: false,
-  controlsOpen: false, certificateBypass: false, zoomFactor: 1, error: null, addressError: null, recording: 'unavailable', notice: null }
+  controlsOpen: false, certificateBypass: false, zoomFactor: 1, error: null, addressError: null, recording: 'unavailable', notice: null, moveBusy: false }
 
 test('toolbar commands are parsed from its own forms only', () => {
   for (const name of ['return', 'back', 'forward', 'devtools', 'more', 'zoom-reset', 'record', 'stop-recording'] as const) {
@@ -83,7 +83,7 @@ function fakeToolbar() {
     Object.defineProperty(node, 'innerHTML', { set: () => { throw new Error(`markup written to #${id}`) } })
     return node
   }
-  const elements: Record<string, ReturnType<typeof element>> = Object.fromEntries(['toolbar', 'back', 'forward', 'reload', 'hard', 'address', 'go', 'error', 'devtools', 'notice', 'record-form', 'record',
+  const elements: Record<string, ReturnType<typeof element>> = Object.fromEntries(['toolbar', 'return', 'back', 'forward', 'reload', 'hard', 'address', 'go', 'error', 'devtools', 'notice', 'record-form', 'record',
     'stop-form', 'stop', 'rec-dot', 'rec', 'more', 'window-controls', 'warning', 'zoom'].map(id => [id, element(id)]))
   // The review's elements: every id the toolbar markup has.
   for (const [, id] of TOOLBAR_HTML.matchAll(/ id="(review[^"]*)"/g)) elements[id!] ??= element(id!)
@@ -270,6 +270,13 @@ test('toolbar shows Record or Stop for the recording state, and its notice apart
   toolbar.update({ ...base, recording: 'idle' })
   assert.equal(notice!.hidden, true)
   assert.equal(notice!.textContent, '')
+  // While the review saves or adds to a prompt, the page stays in this window.
+  const returnButton = toolbar.elements.return as Node
+  assert.equal(returnButton.disabled, false)
+  toolbar.update({ ...base, recording: 'idle', moveBusy: true })
+  assert.equal(returnButton.disabled, true)
+  toolbar.update({ ...base, recording: 'idle' })
+  assert.equal(returnButton.disabled, false)
 })
 
 const sampleReview: ToolbarReview = { id: 'r100001', name: 'Checkout', meta: '3 actions · 0:05 · 1 page', labelsAvailable: true, labels: true,

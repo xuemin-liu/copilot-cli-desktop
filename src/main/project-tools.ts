@@ -873,6 +873,8 @@ export class ProjectToolService {
    * returns the text to put there. */
   recordingPromptFor(id: string, recordingId: string, target: unknown, labels: boolean): string {
     const { profileId, owner } = this.recordingOwner(id)
+    // Not for a review closed elsewhere (a page window) that this panel still shows: nothing is pasted for it.
+    if (!this.recordings.pendingById(profileId, owner, recordingId)) throw new Error('This recording review was closed.')
     this.checkShareTarget(profileId, owner, target)
     return recordingPrompt(this.recordings.get(profileId, owner, recordingId).export(Date.now(), { labels }), labels)
   }
@@ -1074,7 +1076,10 @@ export class ProjectToolService {
       } else if (tab.resource) {
         const { browser } = this.resource(tab.resource)
         if (action.type === 'pop-out') browser.popOutPage(tab.pageId!)
-        else if (action.type === 'return') browser.returnPage(tab.pageId!)
+        else if (action.type === 'return') {
+          if (browser.windowReviewBusy(tab.pageId!)) throw new Error('Finish saving or adding the recording in its window before returning the page.')
+          browser.returnPage(tab.pageId!)
+        }
         else throw new Error('Unknown tab action')
         // The agent stays on the page that moved, wherever the panel goes next.
         this.focusPage(project, tab.pageId!)

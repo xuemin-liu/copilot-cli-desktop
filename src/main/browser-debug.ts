@@ -122,6 +122,8 @@ interface WindowChrome {
   review: WindowReviewState | null
   /** A Save JSON or Add to prompt from this window's review still under way. */
   reviewBusy: boolean
+  /** The review a "stopped from another surface" notice is about: the notice goes once that review stops waiting. */
+  noticeReview: { owner: string; id: string } | null
   fit(): void
   /** Remove what the window added to its page, once. */
   dispose(): void
@@ -748,7 +750,7 @@ export class BrowserDebug {
     const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
     let disposed = false
     const chrome: WindowChrome = { window, toolbar, controlsOpen: false, height: BROWSER_POPOUT_TOOLBAR_HEIGHT,
-      addressError: null, pending: null, notice: null, noticeContext: null, review: null, reviewBusy: false, fit, dispose: () => {
+      addressError: null, pending: null, notice: null, noticeContext: null, review: null, reviewBusy: false, noticeReview: null, fit, dispose: () => {
       if (disposed) return
       disposed = true
       // The page outlives a window it returns from, so it keeps none of this window's listeners.
@@ -795,6 +797,8 @@ export class BrowserDebug {
     const history = contents.navigationHistory
     switch (command.type) {
       case 'return':
+        // Save JSON or Add to prompt from this window's review asks in this window and pastes for it: it stays until they settle.
+        if (page.chrome?.reviewBusy) return
         if (this.onReturnToPanel) void Promise.resolve(this.onReturnToPanel(contents.id)).catch(error => this.reportError(String(error)))
         else {
           this.selectPage(contents.id); this.returnPage(contents.id)
@@ -895,6 +899,7 @@ export class BrowserDebug {
       if (stopped) try { review = control.review(pageId, stopped.owner, stopped.reviewId) } catch {}
       if (review && stopped?.initiated) chrome.review = { owner: stopped.owner, id: stopped.reviewId, labels: review.labelsAvailable, lines: null }
       settle(review && !stopped?.initiated ? STOPPED_ELSEWHERE : null)
+      if (review && stopped && !stopped.initiated) chrome.noticeReview = { owner: stopped.owner, id: stopped.reviewId }
       if (start && !page.contents.isDestroyed()) page.contents.focus()
     }, error => { if (page.chrome === chrome) settle(sanitizedText(error instanceof Error ? error.message : String(error))) })
   }
@@ -962,6 +967,9 @@ export class BrowserDebug {
     const recording = chrome.pending ?? this.windowRecordingState(page.contents.id)
     // A notice is about the state it settled in: once the run starts, ends or changes hands elsewhere, it no longer applies.
     if (chrome.notice && !chrome.pending && !chrome.reviewBusy && this.windowNoticeContext(page.contents.id) !== chrome.noticeContext) chrome.notice = null
+    // Pointing at a review elsewhere is over once that review is.
+    if (chrome.notice !== STOPPED_ELSEWHERE) chrome.noticeReview = null
+    else if (chrome.noticeReview && !this.windowReviewPending(page.contents.id, chrome.noticeReview)) { chrome.notice = null; chrome.noticeReview = null }
     const review = this.windowReviewShown(page, chrome)
     const height = toolbarHeight(chrome.controlsOpen, recording, review !== null, chrome.notice !== null)
     if (height !== chrome.height) { chrome.height = height; chrome.fit() }
@@ -970,8 +978,16 @@ export class BrowserDebug {
     chrome.toolbar.update({ url, canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
       loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
       controlsOpen: chrome.controlsOpen, certificateBypass: !warning && certificateExceptions(page.contents.session).coversHost(url),
-      zoomFactor: page.contents.getZoomFactor(), recording, notice: chrome.notice,
+      zoomFactor: page.contents.getZoomFactor(), recording, notice: chrome.notice, moveBusy: chrome.reviewBusy,
       error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
+  }
+
+  private windowReviewPending(pageId: number, review: { owner: string; id: string }): boolean {
+    try { return this.recordControl?.review(pageId, review.owner, review.id) != null } catch { return false }
+  }
+  /** Whether a page window's review is saving or adding to a prompt: the page does not leave that window meanwhile. */
+  windowReviewBusy(pageId: number): boolean {
+    return this.pages.get(pageId)?.chrome?.reviewBusy === true
   }
 
   /** The review a page window shows now, or null: a review that no longer applies is dropped for good. */
