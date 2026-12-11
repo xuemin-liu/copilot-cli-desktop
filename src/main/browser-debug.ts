@@ -882,7 +882,7 @@ export class BrowserDebug {
     chrome.controlsOpen = false
     chrome.pending = start ? 'starting' : 'stopping'
     chrome.notice = null
-    if (start) chrome.review = null
+    // A review stays through a refused Record: the run that does start (startRecording) replaces it.
     this.syncWindow(page)
     const settle = (notice: string | null): void => {
       chrome.pending = null

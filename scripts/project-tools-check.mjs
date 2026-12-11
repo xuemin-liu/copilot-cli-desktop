@@ -592,6 +592,16 @@ if (!process.versions.electron) {
     await until(async () => !await reviewShown(), 'Discard ends the window review')
     assert.throws(() => tools.reviewRecording(windowedWorkspace.resource, discarded.id, true), /no longer available/)
     assert.equal((await reviewInfo()).notice, 'Recording discarded.')
+    // A refused Record from the window keeps the review it shows.
+    const refusedStart = await stopFromWindow()
+    const startRecording = tools.startRecording
+    tools.startRecording = async () => { throw new Error('Finish selecting elements before recording.') }
+    browser.windowCommand(workspacePage, { type: 'record' })
+    await until(async () => (await reviewInfo()).notice === 'Finish selecting elements before recording.', 'the window says why Record was refused')
+    tools.startRecording = startRecording
+    assert.equal(await reviewShown(), true, 'the review stays after a refused Record')
+    tools.closeRecordingReview(windowedWorkspace.resource, refusedStart.id, true)
+    await until(async () => !await reviewShown(), 'closing it in the panel ends it')
     // Another session in front: the review goes from the window for good, though it still waits in the panel.
     const switched = await stopFromWindow()
     currentSession = 's1'; tools.refreshConnections()
