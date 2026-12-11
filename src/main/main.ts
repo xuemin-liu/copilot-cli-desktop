@@ -2281,10 +2281,6 @@ function dockSessionTab(tabId: string): DesktopState {
  * is never written by another write.
  */
 async function persistConfig(change?: () => void, onFailure?: () => void): Promise<void> {
-  if (configWritesBlocked) {
-    change?.()
-    return
-  }
   const { operation, queue } = queueConfigWrite(
     configWriteQueue,
     async () => {
@@ -2296,11 +2292,13 @@ async function persistConfig(change?: () => void, onFailure?: () => void): Promi
       const nextConfig = structuredClone(desktopConfig)
       if (!pendingFallbackExclusiveCreate) {
         await writeDesktopConfig(configPath(), nextConfig)
+        legacyTabSanitizationUnflushed = false
         return
       }
       try {
         await writeDesktopConfigExclusive(configPath(), nextConfig)
         pendingFallbackExclusiveCreate = false
+        legacyTabSanitizationUnflushed = false
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
           pendingFallbackExclusiveCreate = false
@@ -2314,7 +2312,6 @@ async function persistConfig(change?: () => void, onFailure?: () => void): Promi
   )
   configWriteQueue = queue
   await operation
-  legacyTabSanitizationUnflushed = false
 }
 
 /**
@@ -9507,11 +9504,9 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
         }
         if (!confirmed || summarySaveFailed) {
           try {
-            const archive = editDesktopSessionArchive()
-            recordDesktopSessionClose(archive, catalogClose)
-            desktopConfig.sessionArchive = archive
+            await saveClosedSessionArchive(catalogClose, tabId)
           } catch (error) {
-            void writeAppLog(`Could not record the closed session: ${String(error)}`).catch(() => {})
+            void writeAppLog(`Could not save the closed session record: ${String(error)}`).catch(() => {})
           }
         }
       }
@@ -10519,6 +10514,16 @@ async function saveClosedSessionPreview(row: ClosedDesktopSession, request: Clos
     writeProfileTabsIntoConfig()
   }, () => {
     if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = fallback
+  })
+}
+
+async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string): Promise<void> {
+  await persistConfig(() => {
+    const archive = editDesktopSessionArchive()
+    recordDesktopSessionClose(archive, row)
+    desktopConfig.sessionArchive = archive
+    tabsState = closeTab(tabsState, tabId)
+    writeProfileTabsIntoConfig()
   })
 }
 
