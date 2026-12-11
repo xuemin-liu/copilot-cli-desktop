@@ -154,7 +154,7 @@ test('the order rule accepts a newer base and an equal base', async () => {
 test('the order rule refuses a base older than the newest release (a release would lose changes)', async () => {
   const problems = await order('v0.1.199', 'm1', { 'v0.1.198': 'm2', 'v0.1.197': 'm1' })
   assert.equal(problems.length, 1)
-  assert.match(problems[0], /does not contain the base of the newest release v0\.1\.198/)
+  assert.match(problems[0], /does not contain the base of the published release v0\.1\.198/)
 })
 
 test('the order rule refuses a tag lower than an existing release, but ignores its own release (reruns)', async () => {
@@ -165,9 +165,21 @@ test('the order rule refuses a tag lower than an existing release, but ignores i
 test('a draft without a tag reserves its number but is skipped for the base check', async () => {
   // v0.1.199 is a hand-made draft whose tag does not exist yet; v0.1.200 is checked against v0.1.198.
   assert.deepEqual(await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199']), [])
-  assert.match((await order('v0.1.200', 'm1', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199'])).join(), /newest release v0\.1\.198/)
+  assert.match((await order('v0.1.200', 'm1', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199'])).join(), /published release v0\.1\.198/)
   // A published release whose tag is gone fails closed.
-  assert.match((await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' })).join(), /published release v0\.1\.199 has no tag/)
+  const missing = (await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' })).join()
+  assert.match(missing, /published release v0\.1\.199 has no tag/)
+  assert.match(missing, /Restore tag v0\.1\.199 at its original release commit/)
+})
+
+test('a tagged draft from an old commit cannot hide the newest published release', async () => {
+  // v0.1.198 (published) is from m3; v0.1.199 is a draft from m1; v0.1.200 from m2 must not pass.
+  const problems = await order('v0.1.200', 'm2', { 'v0.1.199': 'm1', 'v0.1.198': 'm3', 'v0.1.197': 'm1' }, ['v0.1.199'])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /published release v0\.1\.198 \(m3\)/)
+  // A tagged draft newer than its base is checked too, and the walk stops at the published release.
+  assert.match((await order('v0.1.200', 'm2', { 'v0.1.199': 'm3', 'v0.1.198': 'm1' }, ['v0.1.199'])).join(), /the draft release v0\.1\.199/)
+  assert.deepEqual(await order('v0.1.200', 'm3', { 'v0.1.199': 'm2', 'v0.1.198': 'm1', 'v0.1.197': 'side' }, ['v0.1.199']), [])
 })
 
 test('a name a published release also uses is not draft-only, so the published release is still checked', async () => {

@@ -849,8 +849,10 @@ Several releases at about the same time are kept apart like this:
   the release workflow refuses a tag that is out of order.
 - A tag gets a draft only when it is higher than every release, its base (the commit the release commit sits on) is on
   main and contains the newest release's base, and its release commit changes only the version. Only releases count, so a
-  refused tag cannot block later ones. Do not delete or move tags: cut a new release from current main, which always
-  passes. The same applies to a broken or incomplete draft once a newer release exists.
+  refused tag cannot block later ones. A draft newer than the newest published release does not hide it: both are
+  checked. Do not delete or move tags: cut a new release from current main, which always passes, unless a published
+  release's tag was deleted (restore that tag at its original commit first). The same applies to a broken or incomplete
+  draft once a newer release exists.
 - Files of a release are never replaced. A rerun of either workflow adds a platform's files only when the release has
   none of them, does nothing when it has the complete set, and fails otherwise for a person to repair.
 - These checks apply to tags whose commit contains them. A release already in flight from an older commit, or published

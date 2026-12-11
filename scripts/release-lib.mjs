@@ -74,7 +74,8 @@ export function parseLsRemoteTags(text) {
  * The order rule. A tag may get a release only when
  *   (a) it is higher than every other release (draft or published; its own release is ignored, so a rerun can pass),
  *   (b) its base (the first parent of its release commit) is on main, and
- *   (c) the base of the highest other release is contained in its base.
+ *   (c) the base of the newest other release is contained in its base, and so is the base of the newest published
+ *       release when a draft is newer than it (a draft cut from an old commit must not hide a published release).
  * Only releases count: a tag that never got a release cannot block later ones. Because every release passing (b) has its
  * base on main, a new tag cut from current main always passes, which is the recovery for any refusal here.
  *
@@ -96,20 +97,24 @@ export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, ba
     problems.push(`the base of ${tag} (${tagBase}) is not on main`)
   }
   if (higher.length === 0) {
+    // Newest first: every tagged draft down to, and including, the newest published release.
     for (const other of [...others].sort(compareVersionTags).reverse()) {
       const otherBase = await baseOf(other)
       if (otherBase === null) {
         if (isDraft(other)) continue
-        problems.push(`the published release ${other} has no tag, so ${tag} cannot be checked against it`)
+        problems.push(
+          `the published release ${other} has no tag, so ${tag} cannot be checked against it. Restore tag ${other} at ` +
+            'its original release commit (the commit its release was built from) and retry; a new tag cannot pass until then',
+        )
         break
       }
       if (!(await isAncestorOrEqual(otherBase, tagBase))) {
         problems.push(
-          `the base of ${tag} (${tagBase}) does not contain the base of the newest release ${other} (${otherBase}), ` +
-            `so ${tag} would ship without changes ${other} already has`,
+          `the base of ${tag} (${tagBase}) does not contain the base of ${isDraft(other) ? 'the draft' : 'the published'} ` +
+            `release ${other} (${otherBase}), so ${tag} would ship without changes ${other} already has`,
         )
       }
-      break
+      if (!isDraft(other)) break
     }
   }
   return problems
@@ -117,7 +122,8 @@ export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, ba
 
 /** How to recover from an order refusal, printed with it. */
 export const ORDER_RECOVERY =
-  'Do not delete or move tags. Cut a new release from current main (pnpm release tag), which is always in order.'
+  'Do not delete or move tags. Unless a problem above says otherwise, cut a new release from current main ' +
+  '(pnpm release tag), which is always in order.'
 
 /**
  * The release commit shape: one parent, and the only change is the "version" line of package.json, set to the tag's
