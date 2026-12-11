@@ -74,15 +74,16 @@ export function maskPixelRects(size: Size, geometry: ScreenshotMaskGeometry): Re
  * rectangles overlap. Overlapping sets whose aggregate area exceeds the image use a scanline
  * difference sweep so each pixel is visited at most once. */
 export function visitMaskedSpans(size: Size, rects: readonly Rectangle[], onSpan: (y: number, left: number, right: number) => void): void {
-  if (size.width < 1 || size.height < 1 || !rects.length) return
+  if (!(size.width >= 1 && size.height >= 1) || !Number.isInteger(size.width) || !Number.isInteger(size.height) || !rects.length) return
   const clipped: { left: number; top: number; right: number; bottom: number }[] = []
   let totalArea = 0
   for (const rect of rects) {
+    if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.y) || !Number.isFinite(rect.width) || !Number.isFinite(rect.height)) continue
     const left = Math.max(0, Math.floor(rect.x))
     const top = Math.max(0, Math.floor(rect.y))
     const right = Math.min(size.width, Math.ceil(rect.x + rect.width))
     const bottom = Math.min(size.height, Math.ceil(rect.y + rect.height))
-    if (right <= left || bottom <= top) continue
+    if (!(right > left && bottom > top)) continue
     clipped.push({ left, top, right, bottom })
     totalArea += (right - left) * (bottom - top)
   }

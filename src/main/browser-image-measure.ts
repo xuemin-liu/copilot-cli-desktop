@@ -333,10 +333,12 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
         })
         candidates.sort((a, b) => a.delta - b.delta || b.coverage - a.coverage || a.first - b.first)
         const best = candidates[0]!
+        const posEps = 16 * Number.EPSILON * Math.max(1, Math.abs(cssOriginPerp) + Math.abs(check.position), Math.abs(best.measuredPosition))
+        const thickEps = 16 * Number.EPSILON * Math.max(1, best.thickness)
         const failures: string[] = []
-        if (best.delta > posTol) failures.push(`position ${round(best.measuredPosition, 2)} differed from ${check.position} by ${round(best.delta, 2)} > ${posTol} CSS px`)
-        if (check.minThickness !== undefined && best.thickness < check.minThickness) failures.push(`thickness ${round(best.thickness, 2)} < minThickness ${check.minThickness} CSS px`)
-        if (check.maxThickness !== undefined && best.thickness > check.maxThickness) failures.push(`thickness ${round(best.thickness, 2)} > maxThickness ${check.maxThickness} CSS px`)
+        if (best.delta > posTol + posEps) failures.push(`position ${round(best.measuredPosition, 2)} differed from ${check.position} by ${round(best.delta, 2)} > ${posTol} CSS px`)
+        if (check.minThickness !== undefined && best.thickness + thickEps < check.minThickness) failures.push(`thickness ${round(best.thickness, 2)} < minThickness ${check.minThickness} CSS px`)
+        if (check.maxThickness !== undefined && best.thickness - thickEps > check.maxThickness) failures.push(`thickness ${round(best.thickness, 2)} > maxThickness ${check.maxThickness} CSS px`)
         const passed = failures.length === 0
         results.push({
           ...base, passed, found: true,

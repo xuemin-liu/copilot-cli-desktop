@@ -42,7 +42,11 @@ if (!process.versions.electron) {
       if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
       if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
       if (request.url === '/discover-child') {
-        response.end('<!doctype html><button id="child-go" onclick="location.href=\'/discover-child-next\'">Child Go</button><button id="child-stay">Child Stay</button>')
+        response.end('<!doctype html><button id="child-go" onclick="location.href=\'/discover-child-next\'">Child Go</button><button id="child-go-slow" onclick="location.href=\'/discover-child-slow\'">Child Go Slow</button><button id="child-stay">Child Stay</button>')
+        return
+      }
+      if (request.url === '/discover-child-slow') {
+        setTimeout(() => response.end('<!doctype html><button id="child-slow-arrived">Child Slow Arrived</button>'), 250)
         return
       }
       if (request.url === '/discover-child-next') {
@@ -587,6 +591,35 @@ if (!process.versions.electron) {
         assert.equal(childNavMid.steps[0].data?.inspection?.status, 'stale')
         assert.equal(childNavMid.steps[0].data?.inspection?.refsInvalidated, true)
       } finally { discoverPage.debugger.sendCommand = origSendChildB }
+
+      // Slow same-origin child navigation already pending when settle runs, committing before discovery returns ->
+      // must NOT return the outgoing document's targets as fresh.
+      discoverPage = await loadDiscoverAfter()
+      const childFrameC = await until(async () => (await browserCommand(['frames'])).frames.find(f => f.url === `${url}discover-child`), 'discover child frame C')
+      const origSendChildC = discoverPage.debugger.sendCommand
+      let heldDiscovery = false
+      discoverPage.debugger.sendCommand = async function (method, params, ...rest) {
+        const res = await origSendChildC.call(this, method, params, ...rest)
+        if (!heldDiscovery && method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('"requireSettleToken":')) {
+          heldDiscovery = true
+          // Hold the old document's inspect response until the pending slow child navigation commits.
+          await delay(350)
+        }
+        return res
+      }
+      try {
+        const slowChildCommit = await execute([
+          { action: 'click', frame: childFrameC.id, selector: '#child-go-slow', discoverAfter: true },
+          { action: 'waitFor', frame: childFrameC.id, selector: '#child-slow-arrived', condition: 'visible' },
+          { action: 'assert', frame: childFrameC.id, selector: '#child-slow-arrived', condition: 'visible' },
+        ])
+        assert.equal(heldDiscovery, true)
+        assert.equal(slowChildCommit.status, 'passed', JSON.stringify(slowChildCommit))
+        assert.equal(slowChildCommit.steps[0].delivery, 'delivered')
+        assert.equal(slowChildCommit.steps[0].data?.discovery, undefined, 'outgoing document refs must not be returned after commit')
+        assert.equal(slowChildCommit.steps[0].data?.inspection?.status, 'stale')
+        assert.equal(slowChildCommit.steps[0].data?.inspection?.refsInvalidated, true)
+      } finally { discoverPage.debugger.sendCommand = origSendChildC }
       results.discoverAfter = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))

@@ -99,6 +99,7 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
 
   // Paint a 1-device-pixel horizontal green line at crop py = 50 -> full py = 75 -> centre 75.5 / 1.25 = 60.4 -> relative y = 40.0 CSS px!
   fillRect(bitmap, width, 0, 50, width, 1, 2, [0, 240, 0])
+  // Paint a 1-device-pixel horizontal magenta line at crop py = 0 (full py = 25) on y=10.4 crop below to test ULP rounding with tolerance 0.
   // Paint a 1-device-pixel vertical red line at crop px = 37 -> full px = 50 -> centre 50.5 / 1.25 = 40.4 -> relative x = 30.0 CSS px!
   fillRect(bitmap, width, 37, 0, 1, height, 2, [240, 0, 0])
   // Intersection at (37, 50) painted blue.
@@ -125,6 +126,20 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
     assert.equal(vLine.measuredPosition, 30)
     assert.equal(vLine.thickness, 0.8)
   }
+
+  // Exact-match fractional crop (y=10.4, scale=1.25, cropOffset.y=13, row 0 -> 13.5/1.25 - 10.4 = 0.40000000000000036)
+  // must pass positionTolerance: 0 despite IEEE-754 rounding.
+  const exactBitmap = makeBitmap(40, 20, 0, [0, 0, 0])
+  fillRect(exactBitmap, 40, 0, 0, 40, 1, 0, [255, 0, 255])
+  const exactFrac = measureImageGeometry({
+    bitmap: exactBitmap, size: { width: 40, height: 20 }, redIndex: 0,
+    cssArea: { x: 0, y: 10.4, width: 32, height: 16 },
+    cropOffset: { x: 0, y: 13 },
+    scale: { x: 1.25, y: 1.25 },
+    masks: [{ x: Number.NaN, y: 0, width: 10, height: 10 }],
+    checks: [{ kind: 'line', orientation: 'horizontal', color: [255, 0, 255], position: 0.4, positionTolerance: 0, minThickness: 0.8, maxThickness: 0.8 }],
+  })
+  assert.equal(exactFrac.passed, true, JSON.stringify(exactFrac))
 })
 
 test('line checks keep masked pixels in denominator and expand thick stripes past narrow searchRadius', () => {

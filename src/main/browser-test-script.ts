@@ -99,6 +99,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
   try {
     if (operation === 'invalidate') { delete scope.__desktopTestDiscovery; delete scope.__desktopTestSettle; delete scope.__desktopTestImageTarget; return { passed: true } }
     if (operation === 'clearImageTarget') { delete scope.__desktopTestImageTarget; return { passed: true } }
+    if (operation === 'verifyDiscovery') return scope.__desktopTestDiscovery?.generation === String(args.generation)
+      ? { passed: true } : { error: 'Target document changed during follow-up discovery. Read the frame again.' }
     const scalarScope = globalThis as typeof globalThis & { __desktopTestScalars?: { run: string; values: Map<string, { value: string; element: Element; attribute: string; step: number }>; filled: WeakSet<Element> } }
     if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; delete scope.__desktopTestCanvas; delete scope.__desktopTestImageTarget; delete scope.__desktopTestSettle; return { passed: true } }
     const scalarState = (): NonNullable<typeof scalarScope.__desktopTestScalars> => {
