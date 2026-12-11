@@ -264,9 +264,6 @@ export function measureAngledLine(
   const offsetAt = (guide: FittedGuide, position: number): number => dot(guide.center, normal)
     + (position - dot(guide.center, axis)) * dot(guide.direction, normal) / dot(guide.direction, axis)
   const separation = (position: number): number => offsetAt(second, position) - offsetAt(first, position)
-  const midpoint = (dot(first.center, axis) + dot(second.center, axis)) / 2
-  const spacing = Math.abs(separation(midpoint))
-
   const extent = (guide: FittedGuide): [number, number] => {
     const center = dot(guide.center, axis), projection = dot(guide.direction, axis)
     const start = center + guide.start * projection, end = center + guide.end * projection
@@ -274,14 +271,17 @@ export function measureAngledLine(
   }
   const [start1, end1] = extent(first), [start2, end2] = extent(second)
   const sharedStart = Math.max(start1, start2), sharedEnd = Math.min(end1, end2)
+  const sharedSupport = sharedStart <= sharedEnd
+  const midpoint = sharedSupport ? (sharedStart + sharedEnd) / 2 : (dot(first.center, axis) + dot(second.center, axis)) / 2
+  const spacing = Math.abs(separation(midpoint))
   const halfWidths = (first.measurement.thickness / Math.abs(dot(first.direction, axis))
     + second.measurement.thickness / Math.abs(dot(second.direction, axis))) / 2
-  const overlaps = sharedStart <= sharedEnd
+  const overlaps = sharedSupport
     && (separation(sharedStart) * separation(sharedEnd) <= 0
       || Math.min(Math.abs(separation(sharedStart)), Math.abs(separation(sharedEnd))) <= halfWidths)
   if (spacing <= halfWidths || overlaps) return { ...base, passed: false, reason: 'guides do not form two distinct line bands' }
   let spacingRange: [number, number] | undefined
-  if (sharedStart > sharedEnd) {
+  if (!sharedSupport) {
     const possibleOffsets = (guide: FittedGuide, start: number, end: number) => {
       const projection = dot(guide.direction, axis)
       const edge1 = guide.band[0] / projection, edge2 = guide.band[1] / projection

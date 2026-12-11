@@ -1745,9 +1745,10 @@ Angles are undirected in degrees, with x increasing right and y increasing down.
 An expected angle is in `[0, 180)`, and angle differences wrap at 180°. Supply
 `angleTolerance` for angle checks and both `spacingTolerance` and
 `parallelTolerance` for spacing checks. The angular tolerances accept 0–45°.
-Spacing and its tolerance are in CSS pixels. Spacing is measured perpendicular
-to the guides' common direction, midway between the two fitted sample centers
-along that direction.
+Spacing and its tolerance are in CSS pixels. The measurement is perpendicular
+to the guides' common direction. It uses the midpoint of the shared observed
+span when the guides overlap, or the midpoint between fitted sample centers
+when their spans are separate.
 
 The matching color uses the same per-channel `colorTolerance` as `line`.
 `minCoverage` defaults to 0.6 over the full fitted span through the rectangle.

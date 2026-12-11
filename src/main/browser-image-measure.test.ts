@@ -270,6 +270,33 @@ test('short, distant guide samples cannot establish precise spacing', () => {
   assert.ok(check.spacingRange![1] >= 95 / Math.hypot(1, 0.1))
 })
 
+test('spacing uses the shared span when one guide is measured much farther along the line', () => {
+  const width = 850, height = 250, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    for (const intercept of [50, 145]) {
+      const lineY = 0.1 * (x + 0.5) + intercept
+      for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+        if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+      }
+    }
+  }
+  const check: ImageCheck = {
+    kind: 'lineSpacing', color, spacing: 92.83, spacingTolerance: 0.1, parallelTolerance: 1,
+    regions: [{ x: 20, y: 49, width: 12, height: 12 }, { x: 18, y: 140, width: 800, height: 95 }],
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, spacing: 95 / Math.hypot(1, 0.1), spacingTolerance: 0.5 }],
+  })
+  const [wrong, correct] = result.image.checks
+  assert.equal(wrong?.kind, 'lineSpacing')
+  assert.equal(wrong.passed, false)
+  assert.equal(wrong.spacingRange, undefined)
+  assert.equal(correct?.passed, true, JSON.stringify(result))
+})
+
 test('guide search excludes color in outward-rounded crop padding', () => {
   const size = { width: 25, height: 13 }, color: [number, number, number] = [31, 210, 52]
   const bitmap = makeBitmap(size.width, size.height, 0)
