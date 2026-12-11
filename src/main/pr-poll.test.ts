@@ -711,6 +711,8 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
   let redirectMode = false
   let targetBranchTipSha = BASE_1
   let sourceBranchTipSha = HEAD_1
+  let mrTargetBranch = 'main'
+  let retargetOnBranchRead = false
 
   const gitlabServer = createServer(async (req, res) => {
     if (redirectMode) {
@@ -729,6 +731,10 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
       return
     }
     if (url.pathname === '/api/v4/projects/team%2Fsub%2Fapp/repository/branches/main') {
+      if (retargetOnBranchRead) {
+        mrTargetBranch = 'release'
+        retargetOnBranchRead = false
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ name: 'main', commit: { id: targetBranchTipSha } }))
       return
@@ -747,7 +753,7 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
         target_project_id: 55,
         source_project_id: 55,
         source_branch: 'feat/gl',
-        target_branch: 'main',
+        target_branch: mrTargetBranch,
         // Merge-base (`diff_refs.base_sha`) stays at BASE_1 even when target branch `main` advances to BASE_2!
         diff_refs: { head_sha: HEAD_1, base_sha: BASE_1 },
       }))
@@ -886,8 +892,16 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
       assert.equal(hasPrReviewLimitRecord(refreshed, String(noteId), heading), false, 'the note for the previous tip is stale')
       sourceBranchTipSha = ''
       await assert.rejects(fetchForgePullEvidence(handoffOptions), /did not return both live branch tips/)
-      notes.pop()
       sourceBranchTipSha = HEAD_1
+
+      retargetOnBranchRead = true
+      await assert.rejects(
+        fetchForgePullEvidence({ ...handoffOptions, metadataOnly: true }),
+        /merge request state or branches changed while checking the branch tips/,
+      )
+      assert.equal(mrTargetBranch, 'release')
+      mrTargetBranch = 'main'
+      notes.pop()
     } finally {
       if (prevGlTok === undefined) delete process.env.GITLAB_TOKEN
       else process.env.GITLAB_TOKEN = prevGlTok

@@ -1010,8 +1010,16 @@ export async function fetchForgePullEvidence(options: {
       ? readBranchTip(String(sourceProject), mrRaw.source_branch)
       : '',
   ])
-  if (verifyTips && (!sourceBranchTipSha || !targetBranchTipSha)) {
-    throw new Error('GitLab did not return both live branch tips. Check the merge request and retry.')
+  if (verifyTips) {
+    if (!sourceBranchTipSha || !targetBranchTipSha) {
+      throw new Error('GitLab did not return both live branch tips. Check the merge request and retry.')
+    }
+    // A branch lookup can complete after a merge request is closed or retargeted.
+    const current = await safeForgeGetJson(endpoint.httpOrigin, mrApi, authHeaders) as Record<string, unknown> | null
+    const reviewedFields = ['state', 'source_project_id', 'source_branch', 'target_project_id', 'target_branch']
+    if (!current || reviewedFields.some((field) => current[field] !== mrRaw[field])) {
+      throw new Error('The GitLab merge request state or branches changed while checking the branch tips. Check the merge request and retry.')
+    }
   }
   const items: ForgeEvidenceItem[] = []
   for (const n of notesRaw) {
