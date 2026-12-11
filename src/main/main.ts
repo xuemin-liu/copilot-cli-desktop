@@ -10389,7 +10389,6 @@ interface CloseSummaryRequest {
   noteRevision: number | undefined
   catalogNoteRevision: number | undefined
   controller: AbortController
-  expiresAt: number
   preview?: CloseSummaryPreview
 }
 
@@ -10406,7 +10405,7 @@ function takeCloseSummary(tabId: string, token: string | undefined): (CloseSumma
   const request = closeSummaryRequest
   if (request?.tabId !== tabId) return undefined
   cancelCloseSummary(request)
-  if (!request.preview || request.preview.token !== token || request.expiresAt < Date.now()) return undefined
+  if (!request.preview || request.preview.token !== token) return undefined
   return { ...request, preview: request.preview }
 }
 
@@ -10436,7 +10435,7 @@ async function prepareCloseSummary(tabId: string, requestId: string): Promise<Cl
   const request: CloseSummaryRequest = {
     tabId, requestId, catalogId, nativeKey, sessionId, session,
     noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
-    controller: new AbortController(), expiresAt: Date.now() + 5 * 60_000,
+    controller: new AbortController(),
   }
   closeSummaryRequest = request
   const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)])
