@@ -671,6 +671,24 @@ if (!process.versions.electron) {
         assert.equal(detachedChild.steps[0].data?.inspection?.status, 'stale')
         assert.equal(detachedChild.steps[0].data?.inspection?.refsInvalidated, true)
       } finally { discoverPage.debugger.sendCommand = origSendDetach }
+
+      // Repeated same-process iframe creation and removal retires detached frames cleanly without disrupting follow-up discovery.
+      discoverPage = await loadDiscoverAfter()
+      await discoverPage.executeJavaScript(`(async () => {
+        for (let i = 0; i < 10; i++) {
+          const f = document.createElement('iframe')
+          f.src = '/discover-child'
+          await new Promise(resolve => { f.addEventListener('load', resolve, { once: true }); document.body.append(f) })
+          f.remove()
+        }
+      })()`)
+      await delay(100)
+      const afterChurn = await execute([
+        { action: 'click', selector: '#reveal-raf', discoverAfter: true },
+        { action: 'assert', selector: '#raf-created', condition: 'visible' },
+      ])
+      assert.equal(afterChurn.status, 'passed', JSON.stringify(afterChurn))
+      assert.ok(afterChurn.steps[0].data?.discovery?.targets?.some(t => t.selector === '#raf-created'))
       results.discoverAfter = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))

@@ -165,6 +165,30 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
     ],
   })
   assert.equal(boundaryCheck.passed, true, JSON.stringify(boundaryCheck))
+
+  // Coordinate rounding to the exclusive outer edge BEFORE snapping (10 + 1.9999999999999998 === 12 -> 15 === cropRight):
+  // the in-bounds local coordinate must sample the last device pixel, while x: 2 must still fail out of bounds.
+  const preSnapFull = makeBitmap(20, 20, 0, [0, 0, 0])
+  fillRect(preSnapFull, 20, 14, 0, 1, 20, 0, [0, 180, 255])
+  const preSnapRegion = { x: 10, y: 0, width: 2, height: 8 }
+  const preSnapCropped = cropAndMask(preSnapFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, preSnapRegion, 'outward')
+  assert.ok(preSnapCropped)
+  assert.deepEqual(preSnapCropped.pixels, { x: 12, y: 0, width: 3, height: 10 })
+  const preSnapResult = measureImageGeometry({
+    bitmap: preSnapCropped.bitmap, size: preSnapCropped.size, redIndex: 0,
+    cssArea: preSnapRegion,
+    cropOffset: { x: preSnapCropped.pixels.x, y: preSnapCropped.pixels.y },
+    scale: { x: 1.25, y: 1.25 },
+    masks: preSnapCropped.masks,
+    checks: [
+      { kind: 'color', label: 'last-in-bounds', x: 1.9999999999999998, y: 1, color: [0, 180, 255] },
+      { kind: 'color', label: 'exact-oob', x: 2, y: 1, color: [0, 180, 255] },
+    ],
+  })
+  assert.equal(preSnapResult.passed, false)
+  assert.equal(preSnapResult.image.checks[0]?.passed, true, JSON.stringify(preSnapResult))
+  assert.equal(preSnapResult.image.checks[1]?.passed, false)
+  assert.equal(preSnapResult.image.checks[1]?.reason, 'point is out of bounds')
 })
 
 test('line checks keep masked pixels in denominator and expand thick stripes past narrow searchRadius', () => {

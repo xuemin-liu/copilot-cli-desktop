@@ -75,7 +75,8 @@ interface PageReader {
   /** Set while a test drag intercepts HTML5 drag-and-drop, so no OS drag follows the real cursor. */
   dragIntercepted: ((data: Params) => void) | null
   contents: WebContents; sessions: Map<string, string>; contexts: Map<string, number>; ready: Promise<void> | null
-  frameCommits: Map<string, number>; sessionCommits: Map<string, number>; mainCommits: number
+  /** Active watchers notified when a frame or session navigates or detaches; empty while idle. */
+  frameWatchers: Set<(frameId: string | null, sessionId?: string) => void>
   capture: 'starting' | 'ready' | 'unavailable'
   requests: Map<string, { requestId: string; sessionId?: string; resourceType: string; response: ResponseRecord }>
   /** How many recorders use Runtime on each debugger session ('' is the page's own). The reader owns enabling it, so a
@@ -297,9 +298,8 @@ export class BrowserReader {
   private testCaptures = new Map<number, TestCapture>()
   private readonly canvasCaptures = new Map<number, CanvasCapture>()
   private captureEpoch = 0
-  private frameEpochKey(page: PageReader, frameId: string): string {
-    const session = page.sessions.get(frameId)
-    return `${page.frameCommits.get(frameId) ?? 0}:${session ? page.sessionCommits.get(session) ?? 0 : page.mainCommits}`
+  private notifyFrameChange(page: PageReader, frameId: string | null, sessionId?: string): void {
+    for (const watcher of page.frameWatchers) watcher(frameId, sessionId)
   }
   private testViewport: BrowserTestViewport | null = null
   private frameMarks = new Map<number, number>()
@@ -432,14 +432,15 @@ export class BrowserReader {
       this.testPopups.add(contents.id, popupOpener)
       contents.on('did-navigate', (_event, url) => this.testPopups.committed(contents.id, url))
     }
-    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), frameCommits: new Map(), sessionCommits: new Map(), mainCommits: 0, requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
+    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), frameWatchers: new Set(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
     this.readers.set(contents.id, page)
     contents.debugger.on('detach', (_event: unknown, reason: string) => {
       // The page is closing: a run on it stops as closed, even before Electron reports the page destroyed.
       if (reason === 'target closed') { page.targetClosed = true; this.pageClosed(contents.id) }
       this.recorder?.detached(contents.id)
       page.testNetwork?.detached()
-      page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.frameCommits.clear(); page.sessionCommits.clear(); page.runtimeUsers.clear()
+      page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.runtimeUsers.clear()
+      this.notifyFrameChange(page, null)
       for (const pending of page.requests.values()) { pending.response.state = 'unavailable'; pending.response.reason = 'Debugger disconnected before the body was captured.' }
       page.requests.clear()
     })
@@ -450,8 +451,7 @@ export class BrowserReader {
       if (!details.isSameDocument && this.testPageId === contents.id) this.captureEpoch++
       if (details.isMainFrame && !details.isSameDocument) {
         page.contexts.clear()
-        page.frameCommits.clear()
-        page.mainCommits++
+        this.notifyFrameChange(page, null)
         if (this.testPageId === contents.id) this.canvasCaptures.clear()
       }
     })
@@ -466,7 +466,7 @@ export class BrowserReader {
     contents.on('did-navigate', (_event, url) => {
       // The top document is replaced here, not when its navigation starts: until then the outgoing document can still log
       // events, and they must not count for the new one. A frame's own navigation leaves the top document's evidence alone.
-      page.mainCommits++
+      this.notifyFrameChange(page, null)
       if (this.testPageId === contents.id) this.frameDocumentMark = this.testConsole?.frames.mark() ?? 0
       if (this.testPageId !== contents.id) return
       const target = this.httpOrigin(url)
@@ -580,11 +580,12 @@ export class BrowserReader {
     }
     if (method === 'Target.detachedFromTarget') {
       const detached = String(params.sessionId)
+      const detachedFrames: string[] = []
       for (const [frameId, session] of page.sessions) if (session === detached) {
-        page.sessions.delete(frameId); page.contexts.delete(frameId)
-        page.frameCommits.set(frameId, (page.frameCommits.get(frameId) ?? 0) + 1)
+        page.sessions.delete(frameId); page.contexts.delete(frameId); detachedFrames.push(frameId)
       }
-      page.sessionCommits.delete(detached)
+      for (const frameId of detachedFrames) this.notifyFrameChange(page, frameId)
+      this.notifyFrameChange(page, null, detached)
       page.runtimeUsers.forget(detached)
       this.recorder?.sessionDetached(page.contents.id, detached)
       return
@@ -601,26 +602,26 @@ export class BrowserReader {
       const frameId = typeof params.frameId === 'string' ? params.frameId : null
       if (frameId) {
         page.contexts.delete(frameId)
-        page.frameCommits.set(frameId, (page.frameCommits.get(frameId) ?? 0) + 1)
+        this.notifyFrameChange(page, frameId)
       }
     }
     if (method === 'Page.frameNavigated') {
       const frameId = typeof params.frame?.id === 'string' ? params.frame.id : null
       if (frameId) {
         page.contexts.delete(frameId)
-        page.frameCommits.set(frameId, (page.frameCommits.get(frameId) ?? 0) + 1)
+        this.notifyFrameChange(page, frameId)
       } else {
         page.contexts.clear()
-        page.mainCommits++
+        this.notifyFrameChange(page, null)
       }
     }
     if (method === 'Runtime.executionContextsCleared') {
       if (sessionId) {
         for (const [frameId, session] of page.sessions) if (session === sessionId) page.contexts.delete(frameId)
-        page.sessionCommits.set(sessionId, (page.sessionCommits.get(sessionId) ?? 0) + 1)
+        this.notifyFrameChange(page, null, sessionId)
       } else {
         for (const frameId of [...page.contexts.keys()]) if (!page.sessions.has(frameId)) page.contexts.delete(frameId)
-        page.mainCommits++
+        this.notifyFrameChange(page, null, '')
       }
     }
     const key = `${sessionId ?? ''}:${String(params.requestId)}`
@@ -919,7 +920,15 @@ export class BrowserReader {
     return result.result?.value
   }
 
-  private async runDiscoverAfter(page: PageReader, step: BrowserTestStep, result: TestObservation, signal: AbortSignal, stepCaptureEpoch: number, initialFrameEpochs: Map<string, string>, initialContexts: Map<string, number>): Promise<TestObservation> {
+  private async runDiscoverAfter(
+    page: PageReader,
+    step: BrowserTestStep,
+    result: TestObservation,
+    signal: AbortSignal,
+    stepCaptureEpoch: number,
+    stepFrameChanged: (frameId: string) => boolean,
+    initialContexts: Map<string, number>,
+  ): Promise<TestObservation> {
     if (result.data?.inspection && typeof result.data.inspection === 'object') {
       return {
         ...result,
@@ -939,6 +948,7 @@ export class BrowserReader {
     let isTopFrame = step.frame === undefined
     let frameVanished = false
     let discoverInvoked = false
+    let settleWatcher: ((frameId: string | null, sessionId?: string) => void) | null = null
     try {
       checkRunState()
       const frames = await this.frames(page, signal)
@@ -950,15 +960,21 @@ export class BrowserReader {
       }
       targetFrameId = frame.id
       isTopFrame = frame.id === frames[0]?.id
-      const settleFrameEpoch = this.frameEpochKey(page, frame.id)
+      const targetSession = page.sessions.get(frame.id) ?? ''
+      let targetChangedAfterSettle = false
+      settleWatcher = (changedFrameId, changedSessionId) => {
+        if (changedFrameId === frame.id || changedFrameId === null && (changedSessionId === undefined || changedSessionId === targetSession)) {
+          targetChangedAfterSettle = true
+        }
+      }
+      page.frameWatchers.add(settleWatcher)
       const settleToken = randomBytes(16).toString('hex')
       const settled = await this.evaluate(page, frame.id, 'settle', { settleToken }, true, signal) as Params
       checkRunState()
       const settledContextId = page.contexts.get(frame.id)
       if (!settled?.painted) {
         const contextChanged = initialContexts.has(frame.id) && settledContextId !== initialContexts.get(frame.id)
-        const targetCommitChanged = initialFrameEpochs.has(frame.id) && this.frameEpochKey(page, frame.id) !== initialFrameEpochs.get(frame.id)
-        const refsInvalidated = this.stepNavigated || targetCommitChanged || contextChanged || (!isTopFrame && this.captureEpoch !== stepCaptureEpoch)
+        const refsInvalidated = this.stepNavigated || stepFrameChanged(frame.id) || contextChanged || (!isTopFrame && this.captureEpoch !== stepCaptureEpoch)
         return {
           ...result,
           passed: true,
@@ -974,7 +990,7 @@ export class BrowserReader {
           },
         }
       }
-      const documentChanged = (): boolean => this.frameEpochKey(page, frame.id) !== settleFrameEpoch
+      const documentChanged = (): boolean => targetChangedAfterSettle
         || settledContextId === undefined || page.contexts.get(frame.id) !== settledContextId
       if (documentChanged()) throw new Error('Target document changed during follow-up discovery. Read the frame again.')
       discoverInvoked = true
@@ -997,7 +1013,7 @@ export class BrowserReader {
         checkRunState()
       }
       const contextChanged = targetFrameId !== undefined && initialContexts.has(targetFrameId) && page.contexts.get(targetFrameId) !== initialContexts.get(targetFrameId)
-      const targetCommitChanged = targetFrameId !== undefined && initialFrameEpochs.has(targetFrameId) && this.frameEpochKey(page, targetFrameId) !== initialFrameEpochs.get(targetFrameId)
+      const targetCommitChanged = targetFrameId !== undefined && stepFrameChanged(targetFrameId)
       const refsInvalidated = discoverInvoked || this.stepNavigated || targetCommitChanged || frameVanished || contextChanged || (!isTopFrame && this.captureEpoch !== stepCaptureEpoch)
       const reason = error instanceof Error ? error.message : 'Follow-up discovery failed.'
       const suffix = status === 'timed-out' ? 'Follow-up discovery timed out.'
@@ -1010,16 +1026,29 @@ export class BrowserReader {
         detail: [result.detail || `${ACTION_NOUNS[step.action] ?? 'Input'} delivered.`, suffix].filter(Boolean).join(' '),
         data: { ...result.data, inspection: { status, phase: 'after delivery (discoverAfter)', reason, refsInvalidated } },
       }
+    } finally {
+      if (settleWatcher) page.frameWatchers.delete(settleWatcher)
     }
   }
 
   private async testStep(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
     this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.testPendingCheck = null; this.stepNavigated = false
     const stepCaptureEpoch = this.captureEpoch
-    const initialContexts = new Map(page.contexts)
-    const initialFrameEpochs = new Map<string, string>()
-    for (const frameId of new Set([...page.contexts.keys(), ...page.frameCommits.keys(), ...(step.frame ? [step.frame] : [])])) {
-      initialFrameEpochs.set(frameId, this.frameEpochKey(page, frameId))
+    const initialContexts = step.discoverAfter ? new Map(page.contexts) : null
+    const initialSessions = step.discoverAfter ? new Map(page.sessions) : null
+    let stepMainChanged = false
+    const stepChangedFrames = step.discoverAfter ? new Set<string>() : null
+    const stepChangedSessions = step.discoverAfter ? new Set<string>() : null
+    const stepWatcher: ((frameId: string | null, sessionId?: string) => void) | null = step.discoverAfter ? (frameId, sessionId) => {
+      if (frameId === null && sessionId === undefined) stepMainChanged = true
+      else if (frameId === null) stepChangedSessions!.add(sessionId!)
+      else stepChangedFrames!.add(frameId)
+    } : null
+    if (stepWatcher) page.frameWatchers.add(stepWatcher)
+    const stepFrameChanged = (frameId: string): boolean => {
+      if (stepMainChanged || stepChangedFrames?.has(frameId)) return true
+      const session = initialSessions?.get(frameId) ?? page.sessions.get(frameId) ?? ''
+      return Boolean(stepChangedSessions?.has(session))
     }
     const rule: DialogRule = { ...(step.dialog ? { spec: step.dialog } : {}), handled: null }
     page.dialogRule = rule
@@ -1065,7 +1094,7 @@ export class BrowserReader {
       if (step.dialog && !rule.handled) throw new Error('The step was expected to open a page dialog, but none opened within 1.5 seconds.')
       page.dialogRule = null
       if (step.discoverAfter && !result.skipped) {
-        result = await this.runDiscoverAfter(page, step, result, signal, stepCaptureEpoch, initialFrameEpochs, initialContexts)
+        result = await this.runDiscoverAfter(page, step, result, signal, stepCaptureEpoch, stepFrameChanged, initialContexts!)
       }
       const observation = result.skipped || ['assert', 'waitFor', 'discover', 'inspect', 'capture', 'captureCanvas', 'compareCanvas', 'screenshot', 'compareScreenshot', 'assertImage', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
       const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) && !observation ? { navigation: { occurred: true, sameOrigin: true } } : {}
@@ -1079,6 +1108,7 @@ export class BrowserReader {
       throw Object.assign(new Error(this.testUnexpectedDialog ?? (error instanceof Error ? error.message : 'Test step failed.')),
         { delivery: carried.delivery === 'uncertain' ? 'uncertain' : this.testDelivery, data: { ...this.testDiagnostics, ...navigation }, unverified: this.unverifiedCheck(step, rule.handled !== null) })
     } finally {
+      if (stepWatcher) page.frameWatchers.delete(stepWatcher)
       // The safety net for paths that never reached the boundary: held modifiers are always released.
       const pending = held.length > 0
       await release().catch(() => {})
