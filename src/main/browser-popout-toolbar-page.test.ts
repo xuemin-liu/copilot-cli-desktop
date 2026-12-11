@@ -48,12 +48,20 @@ function fakeToolbar() {
   const listeners = new Map<string, (event: unknown) => void>()
   const element = (id: string) => {
     const attributes = new Map<string, string>()
+    const classes = new Set<string>()
     const node = {
       id, value: '', disabled: false, hidden: false, title: '', textContent: '',
       setAttribute: (name: string, value: string) => { attributes.set(name, value) },
       getAttribute: (name: string) => attributes.get(name) ?? null,
       contains: () => false,
-      classList: { toggle: () => {} },
+      classList: {
+        toggle: (name: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(name) : Boolean(force)
+          if (on) classes.add(name); else classes.delete(name)
+          return on
+        },
+        contains: (name: string) => classes.has(name),
+      },
       querySelector: () => elements.warning,
       addEventListener: (type: string, listener: (event: unknown) => void) => { listeners.set(`${id}:${type}`, listener) },
       focus: () => { listeners.get(`${id}:focus`)?.({}) },
@@ -65,7 +73,7 @@ function fakeToolbar() {
     return node
   }
   const elements: Record<string, ReturnType<typeof element>> = Object.fromEntries(['toolbar', 'back', 'forward', 'reload', 'hard', 'address', 'go', 'error', 'devtools', 'notice', 'record-form', 'record',
-    'stop-form', 'stop', 'rec', 'more', 'window-controls', 'warning', 'zoom'].map(id => [id, element(id)]))
+    'stop-form', 'stop', 'rec-dot', 'rec', 'more', 'window-controls', 'warning', 'zoom'].map(id => [id, element(id)]))
   const document = { getElementById: (id: string) => elements[id], hasFocus: () => false }
   const context: Record<string, unknown> = { document }
   context.globalThis = context
@@ -148,6 +156,8 @@ test('window controls disclose the page zoom and reserve rows only when needed',
   assert.equal(toolbarHeight(false, 'idle'), 40)
   assert.equal(toolbarHeight(true, 'idle'), 76)
   assert.equal(toolbarHeight(false, 'paused'), 76)
+  assert.equal(toolbarHeight(false, 'not-recording-here'), 76)
+  assert.equal(toolbarHeight(true, 'not-recording-here'), 112)
   assert.equal(toolbarHeight(true, 'stopping'), 112)
 })
 
@@ -163,7 +173,7 @@ test('toolbar document allows only its own script and command forms', () => {
   assert.ok(TOOLBAR_HTML.includes('aria-label="Reload browser"'))
   // Author display rules on forms must not override hiding the Record or Stop control.
   assert.ok(TOOLBAR_HTML.includes('[hidden]{display:none!important}'))
-  assert.ok(TOOLBAR_HTML.includes('id="record-form"') && TOOLBAR_HTML.includes('id="stop-form"') && TOOLBAR_HTML.includes('id="notice"'))
+  assert.ok(TOOLBAR_HTML.includes('id="record-form"') && TOOLBAR_HTML.includes('id="stop-form"') && TOOLBAR_HTML.includes('id="rec-dot"') && TOOLBAR_HTML.includes('id="notice"'))
 })
 
 test('toolbar update clamps the recording state and notice', () => {
@@ -173,7 +183,7 @@ test('toolbar update clamps the recording state and notice', () => {
     const script = toolbarUpdateScript(next)
     return JSON.parse(script.slice('globalThis.toolbarUpdate('.length, -1)) as ToolbarState
   }
-  for (const recording of ['unavailable', 'idle', 'busy', 'elsewhere', 'starting', 'recording', 'paused', 'stopping'] as const) {
+  for (const recording of ['unavailable', 'idle', 'busy', 'elsewhere', 'starting', 'recording', 'paused', 'not-recording-here', 'stopping'] as const) {
     assert.equal(read({ ...state, recording }).recording, recording)
   }
   assert.equal(read({ ...state, recording: 'stopped' as never }).recording, 'unavailable', 'an unknown state offers no control')
@@ -185,8 +195,9 @@ test('toolbar update clamps the recording state and notice', () => {
 
 test('toolbar shows Record or Stop for the recording state, and its notice apart from the page error', () => {
   const toolbar = fakeToolbar()
-  type Node = { hidden: boolean; disabled: boolean; textContent: string; title: string }
+  type Node = { hidden: boolean; disabled: boolean; textContent: string; title: string; classList: { contains(name: string): boolean } }
   const { error, notice, record, stop, rec } = toolbar.elements as Record<string, Node>
+  const recDot = toolbar.elements['rec-dot'] as Node
   const recordForm = toolbar.elements['record-form'] as Node
   const stopForm = toolbar.elements['stop-form'] as Node
   const base: ToolbarState = { ...defaultState, url: 'https://example.com/' }
@@ -211,12 +222,27 @@ test('toolbar shows Record or Stop for the recording state, and its notice apart
   toolbar.update({ ...base, recording: 'starting' })
   assert.equal(record!.disabled, true, 'a start under way cannot be clicked again')
   assert.equal(stopForm.hidden, true)
+  toolbar.update({ ...base, recording: 'not-recording-here' })
+  assert.equal(recordForm.hidden, true)
+  assert.equal(stopForm.hidden, false)
+  assert.equal(stopForm.classList.contains('browser-recording-not-here'), true)
+  assert.equal(stopForm.classList.contains('browser-recording-paused'), false)
+  assert.equal(recDot.hidden, true)
+  assert.equal(rec!.hidden, false)
+  assert.equal(rec!.textContent, 'Not recording here')
+  assert.match(rec!.title, /not part of the active recording/)
+  assert.equal(stop!.disabled, false)
+  assert.match(stop!.title, /not recorded/)
   for (const [recording, label] of [['recording', 'REC'], ['paused', 'Paused'], ['stopping', 'Stopping…']] as const) {
     toolbar.update({ ...base, recording })
     assert.equal(recordForm.hidden, true, recording)
     assert.equal(stopForm.hidden, false, recording)
+    assert.equal(stopForm.classList.contains('browser-recording-not-here'), false, recording)
+    assert.equal(stopForm.classList.contains('browser-recording-paused'), recording === 'paused', recording)
+    assert.equal(recDot.hidden, false, recording)
     assert.equal(rec!.hidden, false)
     assert.equal(rec!.textContent, label)
+    assert.equal(rec!.title, '', `${recording} clears the excluded tooltip`)
     assert.equal(stop!.disabled, recording === 'stopping', 'a stop under way cannot be clicked again')
     assert.ok(stop!.title.includes(label), 'narrow windows hide the label, so Stop names the state')
   }
