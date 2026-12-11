@@ -12,11 +12,12 @@ import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, reda
 import { browserTestScript } from './browser-test-script.js'
 import { browserPickScript } from './browser-pick-script.js'
 import { formatPickedElement } from './browser-pick-format.js'
-import { validateBrowserTestPlan } from './browser-test-plan.js'
-import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, TestDelivery } from './browser-test-plan.js'
+import { testStopMessage, validateBrowserTestPlan } from './browser-test-plan.js'
+import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, BrowserTestStepResult, TestDelivery, TestStop } from './browser-test-plan.js'
+import { defaultPopupSince, PopupAlternatives, TestPopups } from './browser-test-popups.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
 import { capturedActivePage } from './browser-active-page.js'
-import { redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
+import { inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 import { TestConsoleWatch, type ConsoleSource } from './browser-test-console.js'
 import { compareCapture, type TestCapture } from './browser-test-compare.js'
 import { compareBitmaps, everyPixelIgnored, ignorePixels, pngSize } from './browser-image-compare.js'
@@ -54,6 +55,9 @@ interface ResponseRecord {
   id: string; pageId: number; frameId: string; url: string; status: number; mimeType: string; timestamp: string
   state: string; reason?: string; redacted: boolean; truncated: boolean; data?: unknown
 }
+/** How a delivered step names its input in a report. */
+const ACTION_NOUNS: Record<string, string> = { click: 'Click', doubleClick: 'Double-click', hover: 'Hover', drag: 'Drag', dragTo: 'Drop', fill: 'Text', select: 'Selection',
+  press: 'Key press', scroll: 'Scroll', wheel: 'Wheel input', navigate: 'Navigation', reload: 'Reload' }
 /** A JavaScript dialog (alert, confirm, prompt, beforeunload) that is holding the page until someone answers it. */
 export interface PendingDialog { type: string; message: string; sessionId?: string }
 /** What restarted a visualStable window. */
@@ -63,6 +67,8 @@ interface VisualSample { bitmap: Buffer; size: { width: number; height: number }
 interface TestPageMetrics { jsHeapUsedMb: number; jsHeapTotalMb: number; nodes: number; documents: number; listeners: number; garbageCollected: boolean }
 interface DialogRule { spec?: NonNullable<BrowserTestStep['dialog']>; handled: { type: string; message: string; accepted: boolean } | null }
 interface PageReader {
+  /** Chromium closed the target: the debugger detached because the page is going away. */
+  targetClosed?: boolean
   testNetwork: BrowserTestNetwork | null
   dialog: PendingDialog | null; dialogRule: DialogRule | null
   /** Set while a test drag intercepts HTML5 drag-and-drop, so no OS drag follows the real cursor. */
@@ -123,6 +129,20 @@ export class BrowserReader {
   private testUnexpectedDialog: string | null = null
   private testAbort: AbortController | null = null
   private testDelivery: TestDelivery = 'not-attempted'
+  /** Why the open run stopped: the first reason recorded while it was open. */
+  private testStop: TestStop | null = null
+  /** Popups the test page opened during the run. */
+  private readonly testPopups = new TestPopups()
+  private testPlanSteps: BrowserTestStep[] = []
+  private testRunSteps: BrowserTestStepResult[] = []
+  /** Set once the current step's input is fully acknowledged; later errors are inspections, not delivery failures. */
+  private testDelivered = false
+  /** A check the step must pass after its input was delivered, while it runs: a stop then leaves the step unverified. */
+  private testPendingCheck: string | null = null
+  /** The current step's acknowledgment boundary: releases held modifiers, then records delivery. */
+  private markDelivered: () => Promise<void> = async () => {}
+  /** The test page's top document was replaced within its origin during the current step. */
+  private stepNavigated = false
   private testConsole: TestConsoleWatch | null = null
   /** When each step of the current run started and ended, by 1-based step number, for measure steps. */
   private stepTimes = new Map<number, { start: number; end?: number }>()
@@ -233,11 +253,28 @@ export class BrowserReader {
   get testState(): BrowserTestState {
     const id = this.activeId(), page = this.readers.get(id)
     const enabled = Boolean(page && !page.contents.isDestroyed() && this.options.visible(id) && this.httpOrigin(page.contents.getURL()))
-    if (this.progressPageId !== null && this.progressPageId !== id) return { enabled, running: false, step: 0, total: 0, label: '', report: null }
+    if (this.progressPageId !== null && this.progressPageId !== id) {
+      // A run that stopped on a popup or another page stays readable: a session's status reads it wherever the session's
+      // page went, and the panel shows it on the page the run handed over to, never on an unrelated page.
+      const report = this.testProgress.running ? null : this.testProgress.report
+      const cursor = this.cursor.getStore()
+      const handed = report && (report.stop || report.continuation) && (cursor
+        ? cursor.allowsPage?.(this.progressPageId) !== false
+        : this.options.panelAllowsPage?.(this.progressPageId) !== false && (report.continuation?.pageId === id || report.stop?.pageId === id))
+      if (!handed) return { enabled, running: false, step: 0, total: 0, label: '', report: null }
+      return structuredClone({ enabled, ...this.testProgress, running: false, step: 0, total: 0, label: '', currentAction: null })
+    }
     return structuredClone({ enabled, ...this.testProgress })
   }
 
-  stopTest(): void {
+  /** A page is closing: a run on it stops as closed. */
+  pageClosed(pageId: number): void { if (this.testPageId === pageId) this.stopTest({ reason: 'page-closed' }) }
+
+  /** Stops the open run, if any. The first reason given while it is open is the one its report gives. */
+  stopTest(stop?: TestStop): void {
+    // A popup some other page opened is, for this run, just another page selected.
+    if (stop?.reason === 'popup-selected' && stop.openerId !== this.testPageId) stop = { reason: 'page-selected', ...(stop.pageId !== undefined ? { pageId: stop.pageId } : {}) }
+    if (stop && this.testAbort && !this.testAbort.signal.aborted && !this.testStop) this.testStop = stop
     this.testAbort?.abort()
     this.testPageId = null
     this.testOrigin = null
@@ -278,6 +315,9 @@ export class BrowserReader {
     this.testOrigin = origin
     this.testBlocked = false
     this.testUnexpectedDialog = null
+    this.testStop = null
+    this.testPopups.reset()
+    this.testPlanSteps = plan.steps; this.testRunSteps = []
     this.busy = true
     this.testAbort = new AbortController()
     // Keep the last completed report so polling cannot resize the viewport when
@@ -308,11 +348,24 @@ export class BrowserReader {
       const consoleStart = this.options.console?.mark()
       this.testConsole = this.options.console ? new TestConsoleWatch(plan, page.contents.id, this.options.console) : null
       this.frameDocumentMark = 0
+      const pageId = page.contents.id
       const report = await runBrowserTest(plan, page.contents.id, { active,
         ...(this.testConsole ? { console: this.testConsole } : {}),
         execute: (step, stop) => this.testStep(page, step, stop),
-        progress: (step, total, label) => { Object.assign(this.testProgress, { step, total, label }); this.stepTimes.set(step, { start: Date.now() }); this.frameMarks.set(step, this.testConsole?.frames.mark() ?? 0) },
+        progress: (step, total, label) => { Object.assign(this.testProgress, { step, total, label }); this.stepTimes.set(step, { start: Date.now() }); this.frameMarks.set(step, this.testConsole?.frames.mark() ?? 0); this.testPopups.markStep(step) },
+        stopReason: () => {
+          if (this.testStop) return this.testStop
+          if (signal.aborted) return { reason: 'client-disconnected' }
+          // No stop was recorded: read which of the run's conditions no longer holds.
+          if (this.disposed) return { reason: 'disposed' }
+          if (page.contents.isDestroyed()) return { reason: 'page-closed' }
+          try { const selected = this.activeId(); if (selected !== pageId) return { reason: 'page-selected', pageId: selected } } catch { /* The session's cursor is gone. */ }
+          return { reason: 'unknown' }
+        },
+        popupBranch: (step, stepNumber, deadline) => this.popupBranch(pageId, step, stepNumber, deadline, signal),
+        unexpectedDialog: () => this.testUnexpectedDialog,
         checkpoint: (report, currentAction) => {
+          this.testRunSteps = report.steps
           // A checkpoint without a current action follows a finished step.
           const finished = this.stepTimes.get(report.steps.length)
           if (!currentAction && finished && finished.end === undefined) finished.end = Date.now()
@@ -325,6 +378,7 @@ export class BrowserReader {
         },
       }, AbortSignal.any([signal, this.testAbort.signal]))
       report.origin = origin
+      if (this.testBlocked && report.status === 'failed' && !report.stop) report.stop = { reason: 'navigation-blocked' }
       report.testingEnabled = this.testState.enabled
       await this.testViewport?.stop()
       if (this.testViewport?.evidence().cleanupFailed) report.status = 'failed'
@@ -365,10 +419,18 @@ export class BrowserReader {
     }
   }
 
-  add(contents: WebContents): void {
+  /** `popupOpener` is the page that opened this one itself (window.open or a link with a target); absent for pages a person opened. */
+  add(contents: WebContents, popupOpener?: number): void {
+    // A popup the test page opens while its run is open: recorded before activating it can stop the run.
+    if (popupOpener !== undefined && this.testAbort && !this.testAbort.signal.aborted && this.testPageId === popupOpener) {
+      this.testPopups.add(contents.id, popupOpener)
+      contents.on('did-navigate', (_event, url) => this.testPopups.committed(contents.id, url))
+    }
     const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
     this.readers.set(contents.id, page)
-    contents.debugger.on('detach', () => {
+    contents.debugger.on('detach', (_event: unknown, reason: string) => {
+      // The page is closing: a run on it stops as closed, even before Electron reports the page destroyed.
+      if (reason === 'target closed') { page.targetClosed = true; this.pageClosed(contents.id) }
       this.recorder?.detached(contents.id)
       page.testNetwork?.detached()
       page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.runtimeUsers.clear()
@@ -397,10 +459,14 @@ export class BrowserReader {
       // The top document is replaced here, not when its navigation starts: until then the outgoing document can still log
       // events, and they must not count for the new one. A frame's own navigation leaves the top document's evidence alone.
       if (this.testPageId === contents.id) this.frameDocumentMark = this.testConsole?.frames.mark() ?? 0
-      if (this.testPageId === contents.id && this.httpOrigin(url) !== this.testOrigin) this.stopTest()
+      if (this.testPageId !== contents.id) return
+      const target = this.httpOrigin(url)
+      if (target !== this.testOrigin) this.stopTest(target ? { reason: 'left-origin', origin: target } : { reason: 'left-origin', nonHttp: true })
+      else this.stepNavigated = true
     })
     contents.on('did-finish-load', () => { void this.attach(page).catch(() => {}) })
     contents.once('destroyed', () => {
+      if (this.testPageId === contents.id) this.stopTest({ reason: 'page-closed' })
       this.readers.delete(contents.id)
       this.clear(contents.id)
     })
@@ -445,7 +511,7 @@ export class BrowserReader {
     }
     validate()
     if (signal?.aborted) throw new Error('Test stopped.')
-    const delivery = Boolean(this.testProgress.currentAction && this.testAbort && (method.startsWith('Input.') && method !== 'Input.setInterceptDrags' || method === 'Page.reload' || method === 'Page.navigate'))
+    const delivery = Boolean(this.testProgress.currentAction && this.testAbort && !this.testDelivered && (method.startsWith('Input.') && method !== 'Input.setInterceptDrags' || method === 'Page.reload' || method === 'Page.navigate'))
     if (delivery) {
       this.testDelivery = 'uncertain'
       if (this.testProgress.currentAction) this.testProgress.currentAction.delivery = 'uncertain'
@@ -689,18 +755,42 @@ export class BrowserReader {
   }
 
   private async testStep(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
-    this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}
+    this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.testPendingCheck = null; this.stepNavigated = false
     const rule: DialogRule = { ...(step.dialog ? { spec: step.dialog } : {}), handled: null }
     page.dialogRule = rule
     const held: { key: string; code: number; bit: number }[] = []
     const modifiers = { Alt: { key: 'Alt', code: 18, bit: 1 }, Control: { key: 'Control', code: 17, bit: 2 }, Meta: { key: 'Meta', code: 91, bit: 4 }, Shift: { key: 'Shift', code: 16, bit: 8 } }
+    let cleanupFailed = false
+    const release = async (): Promise<void> => {
+      while (held.length) {
+        const key = held.pop()!
+        if (!page.contents.isDestroyed()) await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: key.key, windowsVirtualKeyCode: key.code, modifiers: held.reduce((mask, key) => mask | key.bit, 0) }, undefined, 1000).catch(() => { cleanupFailed = true })
+      }
+      if (cleanupFailed) throw Object.assign(new Error('Modifier release could not be confirmed; input delivery is uncertain. Inspect the journal before retrying.'), { delivery: 'uncertain', data: this.testDiagnostics })
+    }
+    // The acknowledgment boundary: the action's last input was acknowledged; modifiers it held are released first.
+    this.markDelivered = async () => {
+      await release()
+      this.testDelivered = true; this.testDelivery = 'delivered'
+      if (this.testProgress.currentAction) this.testProgress.currentAction.delivery = 'delivered'
+    }
     try {
       if (step.modifiers?.length && (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isMinimized() || !this.options.owner(page.contents.id).isVisible())) throw new Error('Show the selected page to run test interactions.')
       for (const modifier of step.modifiers ?? []) {
         const key = modifiers[modifier]; held.push(key)
         await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', key: key.key, windowsVirtualKeyCode: key.code, modifiers: held.reduce((mask, key) => mask | key.bit, 0) }, undefined, 10000, signal)
       }
-      const result = await this.testStepAction(page, step, signal)
+      let result: TestObservation
+      try { result = await this.testStepAction(page, step, signal) }
+      catch (error) {
+        // After the boundary, a read that timed out or found the page replaced is an inspection result: the input was delivered.
+        // A stop, a dialog the step did not expect, and the step's own checks (a drop not accepted, readiness) stay failures.
+        const status = this.testDelivered && !this.testUnexpectedDialog && !signal.aborted && !cleanupFailed ? inspectionStatus(error, this.stepNavigated && !['navigate', 'reload'].includes(step.action)) : null
+        if (!status) throw error
+        const reason = error instanceof Error ? error.message : 'Inspection failed.'
+        result = { passed: true, detail: `${ACTION_NOUNS[step.action] ?? 'Input'} delivered. ${status === 'timed-out' ? 'Inspection timed out.' : status === 'page-navigated' ? 'The page then navigated within its origin, so it was not inspected.' : 'Inspection found the target replaced or unavailable.'}`,
+          data: { inspection: { status, phase: 'after delivery', reason } } }
+      }
       if (step.dialog && !rule.handled && !this.testUnexpectedDialog) {
         // The dialog may open a moment after the action, from a timer or a promise.
         const end = Date.now() + 1500
@@ -708,20 +798,24 @@ export class BrowserReader {
       }
       if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
       if (step.dialog && !rule.handled) throw new Error('The step was expected to open a page dialog, but none opened within 1.5 seconds.')
-      const observation = result.skipped || ['assert', 'waitFor', 'discover', 'capture', 'captureCanvas', 'compareCanvas', 'screenshot', 'compareScreenshot', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
+      const observation = result.skipped || ['assert', 'waitFor', 'discover', 'inspect', 'capture', 'captureCanvas', 'compareCanvas', 'screenshot', 'compareScreenshot', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
+      const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) && !observation ? { navigation: { occurred: true, sameOrigin: true } } : {}
       const output = { ...result, delivery: observation ? 'not-attempted' as const : result.passed ? 'delivered' as const : this.testDelivery,
-        data: { ...this.testDiagnostics, ...result.data } }
+        data: { ...this.testDiagnostics, ...navigation, ...result.data } }
       return rule.handled ? { ...output, detail: [result.detail, `${rule.handled.type} dialog “${rule.handled.message}” was ${rule.handled.accepted ? 'accepted' : 'dismissed'}.`].filter(Boolean).join(' ') } : output
     } catch (error) {
-      throw Object.assign(new Error(this.testUnexpectedDialog ?? (error instanceof Error ? error.message : 'Test step failed.')), { delivery: this.testDelivery, data: this.testDiagnostics })
+      await this.settleClosing(page)
+      const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) ? { navigation: { occurred: true, sameOrigin: true } } : {}
+      const carried = error as { delivery?: TestDelivery }
+      throw Object.assign(new Error(this.testUnexpectedDialog ?? (error instanceof Error ? error.message : 'Test step failed.')),
+        { delivery: carried.delivery === 'uncertain' ? 'uncertain' : this.testDelivery, data: { ...this.testDiagnostics, ...navigation }, unverified: this.unverifiedCheck(step, rule.handled !== null) })
     } finally {
-      let cleanupFailed = false
-      while (held.length) {
-        const key = held.pop()!
-        if (!page.contents.isDestroyed()) await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: key.key, windowsVirtualKeyCode: key.code, modifiers: held.reduce((mask, key) => mask | key.bit, 0) }, undefined, 1000).catch(() => { cleanupFailed = true })
-      }
+      // The safety net for paths that never reached the boundary: held modifiers are always released.
+      const pending = held.length > 0
+      await release().catch(() => {})
       page.dialogRule = null
-      if (cleanupFailed) throw Object.assign(new Error('Modifier release could not be confirmed; input delivery is uncertain. Inspect the journal before retrying.'), { delivery: 'uncertain', data: this.testDiagnostics })
+      this.markDelivered = async () => {}
+      if (pending && cleanupFailed) throw Object.assign(new Error('Modifier release could not be confirmed; input delivery is uncertain. Inspect the journal before retrying.'), { delivery: 'uncertain', data: this.testDiagnostics })
     }
   }
 
@@ -1022,6 +1116,125 @@ export class BrowserReader {
     if (since === undefined) return { passed: false, reason: 'Frame commit start is unavailable.' }
     return this.testConsole.frames.committed(spec, Math.max(since, this.frameDocumentMark))
   }
+  /** popupOpened while the run is open: popups the test page created since the condition's step. */
+  private popupCondition(condition: BrowserTestCondition, stepNumber: number): TestObservation {
+    const since = condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber)
+    const result = this.testPopups.match(condition, this.testPageId ?? -1, since)
+    return result.passed ? { passed: true, data: { popup: result.popup } } : { passed: false, reason: result.reason }
+  }
+
+  /**
+   * A step that failed while its page is being closed: a command in flight can be rejected before Electron reports the page
+   * destroyed. Wait briefly for the close to settle, so the run stops as page-closed instead of failing the step. A close that a
+   * beforeunload prompt cancels leaves the page open, and the failure stands.
+   */
+  private async settleClosing(page: PageReader): Promise<void> {
+    const id = page.contents.id
+    if (this.testPageId !== id || !(this.closeGuards.has(id) || page.targetClosed || page.contents.isDestroyed())) return
+    const end = Date.now() + 500
+    while (!page.contents.isDestroyed() && !page.targetClosed && this.closeGuards.has(id) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20))
+    if (page.contents.isDestroyed() || page.targetClosed) this.pageClosed(id)
+  }
+
+  /** What a step that threw after delivery still owed: a required check it had not passed, or an unexpected dialog. */
+  private unverifiedCheck(step: BrowserTestStep, dialogHandled: boolean): string | undefined {
+    if (this.testUnexpectedDialog) return `the page opened a dialog the step did not expect (${this.testUnexpectedDialog})`
+    if (this.testPendingCheck) return this.testPendingCheck
+    if (step.dialog && !dialogHandled) return 'the page dialog the step expects was not verified'
+    return undefined
+  }
+
+  /**
+   * A popupOpened step judged after the run stopped because the popup it waits for was selected. Reads only the popup records,
+   * never the stopped page, and waits within the step's deadline for an expected address to commit. Null when the run did not stop
+   * on a popup this run's test page opened.
+   */
+  private async popupBranch(openerId: number, step: BrowserTestStep, stepNumber: number, deadline: number, request: AbortSignal): Promise<TestObservation | null> {
+    const stop = this.testStop
+    if (stop?.reason !== 'popup-selected' || stop.openerId !== openerId || stop.pageId === undefined || !this.testPopups.has(stop.pageId)) return null
+    const alternatives = new PopupAlternatives(step.any ?? [step], Boolean(step.any))
+    const failed = (why: string): TestObservation => ({ passed: false, reason: why, ...(step.any ? { data: { conditions: alternatives.conditions() } } : {}) })
+    while (true) {
+      // The run continues in the popup, so it must still be open: its recorded addresses alone are not enough.
+      if (!this.readers.get(stop.pageId) || this.readers.get(stop.pageId)!.contents.isDestroyed()) return failed(`Popup page ${stop.pageId} was closed, so the test cannot continue in it.`)
+      const winner = alternatives.poll(condition => this.testPopups.match(condition, openerId, condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber), stop.pageId, deadline))
+      if (winner) return { passed: true, data: { ...(step.any ? { matched: { index: winner.index, condition: 'popupOpened' }, conditions: alternatives.conditions(winner.index) } : {}), popup: winner.popup } }
+      // The popup can no longer commit an address once it is closed; a client that disconnected is not waiting for the answer.
+      if (request.aborted) return failed(testStopMessage({ reason: 'client-disconnected' }))
+      if (this.disposed) return failed(testStopMessage({ reason: 'disposed' }))
+      if (Date.now() >= deadline) return failed(alternatives.reason)
+      await new Promise(resolve => setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))))
+    }
+  }
+
+  /**
+   * any: the first alternative to hold ends the wait. Page-wide alternatives are read first, from what the run has recorded; the
+   * others are probed together, and the probes still running when one holds, or when the step ends, are cancelled.
+   */
+  private async anyCondition(page: PageReader, step: BrowserTestStep, signal: AbortSignal, check: () => void): Promise<TestObservation> {
+    const alternatives = step.any!
+    const results: (TestObservation | undefined)[] = []
+    const summary = (): Params[] => alternatives.map((condition, index) => ({ condition: condition.condition, passed: results[index]?.passed ?? false,
+      ...(results[index] && !results[index]!.passed && results[index]!.reason ? { reason: results[index]!.reason } : {}) }))
+    const won = (index: number): TestObservation => ({ passed: true, data: { matched: { index, condition: alternatives[index]!.condition }, conditions: summary(),
+      ...(results[index]!.data?.popup ? { popup: results[index]!.data!.popup } : {}) } })
+    const branch = (condition: BrowserTestCondition): BrowserTestStep => ({ action: step.action, label: step.label, ...condition })
+    const recorded = ['popupOpened', 'consoleMessage', 'requestComplete', 'frameCommitted']
+    const readRecorded = async (): Promise<number | null> => {
+      for (const [index, condition] of alternatives.entries()) {
+        if (!recorded.includes(String(condition.condition))) continue
+        results[index] = await this.testStepAction(page, branch(condition), signal, `any:${index + 1}`)
+        if (results[index]!.passed) return index
+      }
+      return null
+    }
+    const first = await readRecorded()
+    if (first !== null) return won(first)
+    const probed = [...alternatives.entries()].filter(([, condition]) => !recorded.includes(String(condition.condition)))
+    if (probed.length) {
+      const branches = new AbortController()
+      const probeSignal = AbortSignal.any([signal, branches.signal])
+      let settled = false
+      // A recorded alternative (a console message, a request, a frame, a popup) can arrive while the DOM branch prepares its frames
+      // or slow probes run: keep reading it, so neither can keep it from winning. When it wins, the DOM branch is cancelled.
+      const recordedWinner = probed.length < alternatives.length ? (async (): Promise<number | null> => {
+        while (!settled && !probeSignal.aborted) {
+          await new Promise(resolve => setTimeout(resolve, 100))
+          if (settled || probeSignal.aborted) return null
+          const index = await readRecorded().catch(() => null)
+          if (index !== null) return index
+        }
+        return null
+      })() : new Promise<null>(() => {})
+      const probes = async (): Promise<number | null> => {
+        // Create each frame's isolated world before probing at once: two probes creating it together would make two worlds, and the
+        // run's references live in one.
+        const frames = await this.frames(page, probeSignal)
+        check()
+        for (const frameId of new Set(probed.map(([, condition]) => condition.frame ?? frames[0]?.id))) {
+          // A frame that detaches meanwhile fails only the alternatives in it, when they are probed.
+          if (frameId && frames.some(frame => frame.id === frameId)) await this.isolatedContext(page, frameId, probeSignal).catch((error: unknown) => { if (probeSignal.aborted) throw error })
+        }
+        return await new Promise<number | null>(resolve => {
+          let pending = probed.length
+          for (const [index, condition] of probed) {
+            void this.testStepAction(page, branch(condition), probeSignal, `any:${index + 1}`)
+              .catch((error: unknown): TestObservation => ({ passed: false, reason: `unavailable: ${error instanceof Error ? error.message : 'the condition could not be read.'}` }))
+              .then(result => { if (settled) return; results[index] ??= result; if (result.passed) resolve(index); if (--pending === 0) resolve(null) })
+          }
+        })
+      }
+      try {
+        // The DOM branch's own errors (the step stopped, the page changed) still end the step, unless a recorded alternative won first.
+        const winner = await Promise.race([probes(), recordedWinner.then(index => index === null ? new Promise<never>(() => {}) : index)])
+        settled = true
+        if (winner !== null && results[winner]?.passed) return won(winner)
+      } finally { settled = true; branches.abort() }
+    }
+    check()
+    return { passed: false, reason: results.find(result => result && !result.passed)?.reason ?? 'None of the alternative conditions holds.', data: { conditions: summary() } }
+  }
+
   private async testStepAction(page: PageReader, step: BrowserTestStep, signal: AbortSignal, conditionKey = 'c1'): Promise<TestObservation> {
     if (step.action === 'measure') return this.measure(page, step, signal)
     if (step.action === 'metrics') return this.metrics(page, step, signal)
@@ -1031,7 +1244,7 @@ export class BrowserReader {
     const check = (): void => {
       if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
       if (signal.aborted || this.disposed || page.contents.isDestroyed() || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) throw new Error('Test stopped or the selected page changed.')
-      if (!['assert', 'waitFor', 'discover'].includes(step.action) && (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isDestroyed()
+      if (!['assert', 'waitFor', 'discover', 'inspect'].includes(step.action) && (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isDestroyed()
         || this.options.owner(page.contents.id).isMinimized() || !this.options.owner(page.contents.id).isVisible())) throw new Error('Show the selected page to run test interactions.')
       if (this.testBlocked) throw new Error('Test navigation outside the enabled origin was blocked.')
       this.checkTestOrigin(page.contents.getURL())
@@ -1065,6 +1278,8 @@ export class BrowserReader {
       return { passed: results.every(result => result.passed), reason: results.find(result => !result.passed)?.reason ?? 'Combined readiness conditions are not all satisfied.',
         data: { conditions: results.map(result => ({ passed: result.passed, reason: result.reason, ...(result.data?.frameCommitted ? { frameCommitted: result.data.frameCommitted } : {}) })) } }
     }
+    if (['waitFor', 'assert'].includes(step.action) && step.any) return this.anyCondition(page, step, signal, check)
+    if (['waitFor', 'assert'].includes(step.action) && step.condition === 'popupOpened') return this.popupCondition(step, this.testProgress.step)
     if (['waitFor', 'assert'].includes(step.action) && step.condition === 'frameCommitted') return this.frameCommitted(step)
     if (['waitFor', 'assert'].includes(step.action) && step.condition === 'consoleMessage') return {
       passed: this.testConsole?.matched(String(step.expected), step.level) ?? false, reason: `No ${step.level ? `${step.level} ` : ''}console message from this run matches the pattern.` }
@@ -1097,18 +1312,24 @@ export class BrowserReader {
         }
         const cancelled = !loaded
         this.testDiagnostics.navigation = cancelled ? 'cancelled' : 'completed'
+        if (!cancelled) await this.markDelivered()
         if (!cancelled && step.all) {
-          while (!(await this.testStepAction(page, { action: 'waitFor', label: 'Reload application readiness', all: step.all }, signal, 'readiness')).passed) {
+          this.testPendingCheck = 'application readiness was not confirmed'
+          // Readiness is the step's own check: a probe that times out here fails the step, it is not an inspection result.
+          const contract = (error: unknown): never => { throw Object.assign(error instanceof Error ? error : new Error('Application readiness could not be checked.'), { contract: true }) }
+          while (!(await this.testStepAction(page, { action: 'waitFor', label: 'Reload application readiness', all: step.all }, signal, 'readiness').catch(contract)).passed) {
             check()
-            if (Date.now() >= end) { this.testDiagnostics.applicationReadiness = 'timed out'; throw new Error('Reload completed but application readiness timed out.') }
+            if (Date.now() >= end) { this.testDiagnostics.applicationReadiness = 'timed out'; throw Object.assign(new Error('Reload completed but application readiness timed out.'), { contract: true }) }
             await abortable(new Promise<void>(resolve => setTimeout(resolve, 100)), signal)
           }
+          this.testPendingCheck = null
         }
         check()
+        const summary = { navigation: cancelled ? 'cancelled' : 'completed', loading: page.contents.isLoading(), testingEnabled: this.testState.enabled,
+          applicationReadiness: cancelled ? 'not checked; reload cancelled' : step.all ? 'satisfied' : 'not requested; navigation completion alone is not application readiness' }
+        Object.assign(this.testDiagnostics, summary)
         const frames = await this.frames(page, signal)
-        return { passed: true, data: { navigation: cancelled ? 'cancelled' : 'completed', loading: page.contents.isLoading(), testingEnabled: this.testState.enabled,
-          applicationReadiness: cancelled ? 'not checked; reload cancelled' : step.all ? 'satisfied' : 'not requested; navigation completion alone is not application readiness',
-          discovery: await this.discoverTargets(page, frames[0]!.id, signal) } }
+        return { passed: true, data: { ...summary, discovery: await this.discoverTargets(page, frames[0]!.id, signal) } }
       } finally {
         this.testDiagnostics.loading = !page.contents.isDestroyed() && page.contents.isLoading()
         this.testDiagnostics.testingEnabled = this.testState.enabled
@@ -1127,7 +1348,8 @@ export class BrowserReader {
         else void page.contents.loadURL(step.url!).then(resolve, () => reject(new Error('Test navigation failed.')))
           .finally(() => signal.removeEventListener('abort', abort))
       })
-      check(); this.testDelivery = 'partial'; return { passed: true }
+      await this.markDelivered()
+      check(); return { passed: true }
     }
     if (step.action === 'captureCanvas' || step.action === 'compareCanvas') {
       const result = await this.testCanvas(page, step, signal)
@@ -1172,7 +1394,7 @@ export class BrowserReader {
     const frame = frames.find(frame => frame.id === (step.frame ?? frames[0]?.id))
     if (!frame) throw new Error('Frame is unavailable in the selected page.')
     if (step.action === 'discover') return { passed: true, data: { discovery: await this.discoverTargets(page, frame.id, signal) } }
-    const interaction = !['waitFor', 'assert'].includes(step.action)
+    const interaction = !['waitFor', 'assert', 'inspect'].includes(step.action)
     if (interaction && (frame.securityOrigin !== this.testOrigin || this.httpOrigin(frame.url) !== this.testOrigin)) throw new Error('Test input frame is outside the enabled origin.')
     let reference: string | undefined
     const evaluate = async (operation: string, args: Params = {}): Promise<Params> => {
@@ -1183,6 +1405,12 @@ export class BrowserReader {
       check()
       if (result?.error) throw new Error(String(result.error))
       return result
+    }
+    if (step.action === 'inspect') {
+      const { error: _error, ...element } = await evaluate('inspectElement')
+      // In a child frame, viewport and hit are the frame's own: whether the embedding page covers the frame is not tested.
+      const scope = frame?.parentId ? { scope: 'frame', embedding: 'not-tested' } : { scope: 'page' }
+      return { passed: true, data: { element: { ...element, ...scope } } }
     }
     if (step.action === 'capture') {
       const result = await evaluate('capture')
@@ -1305,7 +1533,7 @@ export class BrowserReader {
         if (geometry.some(key => Math.abs(Number(point[key]) - Number(start[key])) >= 0.5)) throw new Error('Target geometry changed during the drag.')
       }
       for (const [index, offset] of path.entries()) { const point = await targetPoint(false, offset, false, waypoint(index)); stable(point); mapped.push(point) }
-      let last = start; let completed = false; let pressed = false
+      let last = start; let completed = false; let pressed = false; let releasedOnTarget = false
       // A draggable element on the path would otherwise start an OS drag that follows the real cursor.
       let html5: Params | null = null
       const html5Started = (): void => { if (html5) throw new Error('The drag started an HTML5 drag-and-drop session from a draggable element. Use dragTo to drop it on another element.') }
@@ -1341,11 +1569,12 @@ export class BrowserReader {
           const release = this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseReleased', button, buttons: 0, modifiers, clickCount: 1,
             x: stopped ? -1 : last.x, y: stopped ? -1 : last.y }, undefined, 1000)
           if (stopped) await release.catch(() => {})
-          else await release
+          else { await release; releasedOnTarget = true }
         }
         page.dragIntercepted = null
         if (!page.contents.isDestroyed()) await this.command(page, 'Input.setInterceptDrags', { enabled: false }, undefined, 1000).catch(() => {})
       }
+      if (releasedOnTarget) await this.markDelivered()
       check(); return { passed: true }
     }
     if (step.action === 'dragTo') {
@@ -1430,60 +1659,90 @@ export class BrowserReader {
         if (!page.contents.isDestroyed()) await this.command(page, 'Input.setInterceptDrags', { enabled: false }, undefined, 1000).catch(() => {})
         if (watching && !dropped) await this.evaluate(page, frame.id, 'dragReport', { reference, stop: true }, true).catch(() => {})
       }
+      await this.markDelivered()
+      this.testPendingCheck = 'whether the target received the drop was not verified'
       // dragend reaches the source after the drop is handled.
       const reportBy = Date.now() + 1000
-      let report = await evaluate('dragReport')
-      while (!report.dragendFired && Date.now() < reportBy) { await pause(25); report = await evaluate('dragReport') }
-      await evaluate('dragReport', { stop: true })
+      // The report is the drop's own check: if it cannot be read, the drop is not verified, so the step fails (delivery stays delivered).
+      const read = (args: Params = {}): Promise<Params> => evaluate('dragReport', args).catch((error: unknown) => {
+        throw Object.assign(new Error(`The drop was delivered, but whether the target received it could not be verified: ${error instanceof Error ? error.message : 'the drag report is unavailable.'}`), { contract: true })
+      })
+      let report = await read()
+      while (!report.dragendFired && Date.now() < reportBy) { await pause(25); report = await read() }
+      await read({ stop: true })
       Object.assign(result, report)
       check()
-      if (!report.dropFired) throw new Error(report.dragoverAccepted ? 'The drop was delivered but no drop event fired.'
-        : 'The drop target did not accept the drop: no dragover handler called preventDefault, so no drop event fired.')
-      if (report.dropOnTarget === false) throw new Error('The drop event reached an element outside the drop target.')
+      if (!report.dropFired) throw Object.assign(new Error(report.dragoverAccepted ? 'The drop was delivered but no drop event fired.'
+        : 'The drop target did not accept the drop: no dragover handler called preventDefault, so no drop event fired.'), { contract: true })
+      if (report.dropOnTarget === false) throw Object.assign(new Error('The drop event reached an element outside the drop target.'), { contract: true })
+      this.testPendingCheck = null
       return { passed: true, data: { dragAndDrop: result } }
     }
+    // A key that opens a popup (Enter on a link or button) is activated on keyDown: the popup this page opened, selected while the
+    // key was still being acknowledged, shows the key was delivered, so it is released and counted like a click's release.
+    const openedPopup = (): boolean => this.testStop?.reason === 'popup-selected' && this.testStop.openerId === page.contents.id
+    const keyPopup = (error: unknown): void => { if (!openedPopup()) throw error }
     if (step.action === 'press' && step.scope === 'page') {
       const focus = await evaluate('pageFocus')
       if (focus.inFrame) throw new Error('Keyboard focus is inside a frame. Press on an element in that frame instead of on the page.')
       this.testDiagnostics.keyboard = { scope: 'page', focus: focus.focus ?? 'document body' }
       const info = testKey(step.key!, modifiers)
       check()
-      try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers }, undefined, 10000, signal) }
+      let released = false
+      try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers }, undefined, 10000, signal).catch(keyPopup) }
       finally {
         if (!page.contents.isDestroyed()) {
           const release = this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: info.key, code: info.code, windowsVirtualKeyCode: info.windowsVirtualKeyCode, modifiers }, undefined, 1000)
-          if (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) await release.catch(() => {})
-          else await release
+          if (!openedPopup() && (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id)) await release.catch(() => {})
+          else { await release; released = true }
         }
       }
+      if (released) await this.markDelivered()
       check(); return { passed: true, data: { keyboard: this.testDiagnostics.keyboard } }
     }
     let point = await targetPoint()
-    if (step.action === 'scroll') return { passed: Boolean((await evaluate('scroll', { selector: step.selector ?? 'html' })).passed) }
-    if (step.action === 'select') { this.testDelivery = 'uncertain'; const result = await evaluate('select'); this.testDelivery = 'partial'; return { passed: Boolean(result.passed) } }
+    if (step.action === 'scroll') {
+      const passed = Boolean((await evaluate('scroll', { selector: step.selector ?? 'html' })).passed)
+      if (passed) await this.markDelivered()
+      return { passed }
+    }
+    if (step.action === 'select') {
+      this.testDelivery = 'uncertain'; const result = await evaluate('select'); this.testDelivery = 'partial'
+      if (result.passed) await this.markDelivered()
+      return { passed: Boolean(result.passed) }
+    }
     if (step.action === 'fill' || step.action === 'press') {
       await evaluate(step.action)
-      const key = async (info: KeyInfo, keyModifiers = modifiers): Promise<void> => {
+      /** Resolves true when the key's release was acknowledged on the page the test runs on. */
+      const key = async (info: KeyInfo, keyModifiers = modifiers): Promise<boolean> => {
         check()
         await targetPoint(true)
         await evaluate('focused')
-        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers: keyModifiers }, undefined, 10000, signal) }
+        let released = false
+        try { await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', ...info, modifiers: keyModifiers }, undefined, 10000, signal).catch(keyPopup) }
         finally {
           if (!page.contents.isDestroyed()) {
             const release = this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: info.key, code: info.code, windowsVirtualKeyCode: info.windowsVirtualKeyCode, modifiers }, undefined, 1000)
-            if (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) await release.catch(() => {})
-            else await release
+            if (!openedPopup() && (signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id)) await release.catch(() => {})
+            else { await release; released = true }
           }
         }
+        return released
       }
+      let acknowledged: boolean
       if (step.action === 'fill') {
         const selectAll = process.platform === 'darwin' ? 4 : 2
-        await key(testKey('a', selectAll), selectAll); await key(testKey('Backspace', 0))
-        check(); await targetPoint(true); await evaluate('focused')
-        if (step.value) await this.command(page, 'Input.insertText', { text: step.value }, undefined, 10000, signal)
+        await key(testKey('a', selectAll), selectAll); acknowledged = await key(testKey('Backspace', 0))
+        // An empty fill is complete once its Backspace is acknowledged: the field may be gone or replaced by then, and the target and
+        // focus probes only prepare text insertion.
+        if (step.value) {
+          check(); await targetPoint(true); await evaluate('focused')
+          await this.command(page, 'Input.insertText', { text: step.value }, undefined, 10000, signal); acknowledged = true
+        }
       } else {
-        await key(testKey(step.key!, modifiers))
+        acknowledged = await key(testKey(step.key!, modifiers))
       }
+      if (acknowledged) await this.markDelivered()
       check(); return { passed: true }
     }
     check()
@@ -1517,7 +1776,7 @@ export class BrowserReader {
       }
       point = fresh
     }
-    if (step.action === 'hover') { check(); return { passed: true } }
+    if (step.action === 'hover') { await this.markDelivered(); check(); return { passed: true } }
     if (step.action === 'wheel') {
       // Native wheel events at one point. Each is hit-tested first; a target that moved fails
       // rather than sending the rest of the wheel somewhere else.
@@ -1555,6 +1814,7 @@ export class BrowserReader {
         lastDispatch = dispatched
         await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: point.x, y: point.y, deltaX: wheel.deltaX, deltaY: wheel.deltaY, modifiers }, undefined, 10000, signal)
         wheel.sent = event
+        if (event === events) await this.markDelivered()
         if (step.intervalMs === undefined && !(await evaluate('settle')).painted) throw new Error('Page is not painting. Show the page and retry the test.')
       }
       check(); return { passed: true, data: { wheel } }
@@ -1565,26 +1825,45 @@ export class BrowserReader {
       geometryFailure(phase, point, fresh, keys, { press, pressesSent: phase === 'after press' ? press : press - 1, released: phase === 'after press' ? 'away from the target' : 'on the target' })
       throw new Error(`Target moved or geometry changed ${phase === 'after press' ? `after press ${press}` : 'between double-click presses'} of the ${step.action === 'doubleClick' ? 'double-click' : 'click'}. Changed: ${keys.join(', ')}. See data.geometry for the bounds before and after; the cause is not inferred, and the step is never retried automatically.`)
     }
+    const noun = step.action === 'doubleClick' ? 'double-click' : 'click'
+    let releasedOnTarget = false
     for (let count = 1; count <= (step.action === 'doubleClick' ? 2 : 1); count++) {
       if (count === 2) {
         stable(await targetPoint(false, step.point, false), 'between double-click presses', count)
       }
       check()
-      let releaseOnTarget = false
+      let releaseOnTarget = false; let releaseAcknowledged = false
+      let inspectionError: unknown = null
       try {
-        await this.command(page, 'Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, modifiers, clickCount: count, x: point.x, y: point.y }, undefined, 10000, signal)
-        stable(await targetPoint(false, step.point, false), 'after press', count); releaseOnTarget = true
-      }
-      finally {
-        const stopped = !releaseOnTarget || signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id
-        if (!page.contents.isDestroyed()) {
-          const release = this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseReleased', button, buttons: 0, modifiers, clickCount: count,
-            x: stopped ? -1 : point.x, y: stopped ? -1 : point.y }, undefined, 1000)
-          if (stopped) await release.catch(() => {})
-          else await release
+        try {
+          await this.command(page, 'Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, modifiers, clickCount: count, x: point.x, y: point.y }, undefined, 10000, signal)
+          let fresh: Params
+          try { fresh = await targetPoint(false, step.point, false) }
+          catch (error) { if (inspectionStatus(error, this.stepNavigated)) inspectionError = error; throw error }
+          stable(fresh, 'after press', count); releaseOnTarget = true
         }
+        finally {
+          const stopped = !releaseOnTarget || signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id
+          releasedOnTarget = false
+          if (!page.contents.isDestroyed()) {
+            const release = this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseReleased', button, buttons: 0, modifiers, clickCount: count,
+              x: stopped ? -1 : point.x, y: stopped ? -1 : point.y }, undefined, 1000)
+            if (stopped) releaseAcknowledged = await release.then(() => true, () => false)
+            else { await release; releaseAcknowledged = true; releasedOnTarget = true }
+          }
+        }
+      } catch (error) {
+        if (error !== inspectionError) throw error
+        // The press reached the page; only reading the target afterwards failed. Say which part happened.
+        const status = inspectionStatus(error, this.stepNavigated)!
+        this.testDiagnostics.inspection = { status, phase: 'after press', press: count, reason: error instanceof Error ? error.message : 'Inspection failed.',
+          release: releaseAcknowledged ? 'sent away from the target' : 'not confirmed' }
+        if (!releaseAcknowledged) this.testDelivery = 'uncertain'
+        throw new Error(`Press ${count} of the ${noun} was delivered, but the after-press inspection ${status === 'timed-out' ? 'timed out' : status === 'page-navigated' ? 'found that the page navigated' : 'found the target replaced or unavailable'}, so ${releaseAcknowledged
+          ? 'the release was sent away from the target' : 'the release could not be confirmed and delivery is uncertain'}. The ${noun} may still have taken effect: verify the application state before any retry.`)
       }
     }
+    if (releasedOnTarget) await this.markDelivered()
     check(); return { passed: true }
   }
 
@@ -1861,7 +2140,7 @@ export class BrowserReader {
 
   dispose(): void {
     this.cancelPick()
-    this.stopTest()
+    this.stopTest({ reason: 'disposed' })
     this.disposed = true
     this.clear()
     for (const page of this.readers.values()) if (!page.contents.isDestroyed() && page.contents.debugger.isAttached()) page.contents.debugger.detach()
