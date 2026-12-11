@@ -204,7 +204,7 @@ function meetingShortStage(meeting: MeetingView): string {
 }
 
 const RUN_OUTCOME: Record<NonNullable<TempReviewerGroupView['outcome']>, string> = {
-  approved: 'approved', merged: 'merged', closed: 'closed', stopped: 'stopped',
+  approved: 'approved', merged: 'merged', closed: 'closed', stopped: 'stopped', 'round-limit': 'round limit reached',
 }
 
 function runShortStage(group: TempReviewerGroupView): string {

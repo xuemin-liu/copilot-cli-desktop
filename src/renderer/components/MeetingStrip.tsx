@@ -251,6 +251,7 @@ const OUTCOME_LABEL: Record<NonNullable<TempReviewerGroupView['outcome']>, strin
   merged: 'PR merged',
   closed: 'PR closed',
   stopped: 'Stopped',
+  'round-limit': 'Review round limit reached',
 }
 
 /** The same seats for a review meeting, which has no pull request: a seat is in the meeting or it is not. */

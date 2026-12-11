@@ -584,6 +584,51 @@ test('TempReviewerRegistry refuses local-only / PR-less runs, tracks hidden revi
   assert.equal(finished.seats.length, 2)
 })
 
+test('a capped reviewer run refuses another round but retains its confirmed handoff', () => {
+  const registry = new TempReviewerRegistry()
+  const start = (prNumber: number, maxRounds: number | null) => registry.createGroup({
+    hostTabId: null,
+    hostSessionId: null,
+    profileId: 'profile',
+    projectPath: '/tmp/repo',
+    repository: 'owner/repo',
+    prLabel: `PR #${prNumber}`,
+    prNumber,
+    prUrl: `https://github.com/owner/repo/pull/${prNumber}`,
+    head: HEAD,
+    base: BASE,
+    maxRounds,
+    reviewers: resolvedReviewers(['copilot', 'codex']),
+    allowAll: true,
+    origin: 'https://github.com/owner/repo.git',
+  }).group
+
+  const capped = start(51, 1)
+  assert.equal(JSON.parse(registry.statusPayload(capped)).roundLimit.atLimit, true)
+  assert.throws(() => registry.finishByHost(capped.id, 'round-limit', '41'), /settled final round/)
+  capped.stage = 'active'
+  capped.consentGranted = true
+  registry.dismissSeat(capped.id, 'codex')
+  const reviewer = capped.requiredSeats.get('copilot')!
+  reviewer.lifecycle = 'findings'
+  assert.throws(() => registry.advanceRound(capped.id, HEAD, HEAD2, 'Base moved', { force: true }), /1-round PR review limit/)
+  assert.equal(capped.base, BASE)
+  assert.throws(() => registry.finishByHost(capped.id, 'round-limit'), /confirmed PR note/)
+  assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 1)
+  assert.equal(registry.finishByHost(capped.id, 'round-limit', '41').seats.length, 0)
+  const finished = JSON.parse(registry.statusPayload(capped))
+  assert.equal(finished.outcome, 'round-limit')
+  assert.equal(finished.allApprovedCurrentHead, false)
+  assert.equal(finished.roundLimit.recordId, '41')
+  assert.deepEqual(finished.dismissedReviewerTags, ['[Codex CLI]'])
+
+  const uncapped = start(52, null)
+  assert.equal(JSON.parse(registry.statusPayload(uncapped)).roundLimit, null)
+  uncapped.stage = 'active'
+  uncapped.round = 30
+  assert.equal(registry.advanceRound(uncapped.id, HEAD2, BASE, 'Fix', { force: true }).round, 31)
+})
+
 test('reconcileSeatWithEvidenceLoader records nothing for a launch that was cancelled while its evidence was read', async () => {
   const registry = new TempReviewerRegistry()
   const { group } = registry.createGroup({

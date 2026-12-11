@@ -176,6 +176,7 @@ import {
   resolveTrustedForgeEndpoint,
   resolveVerifiedForgeKind,
   verifySeatOutcomeFromSnapshot,
+  hasPrReviewLimitRecord,
   type ForgePullEvidenceSnapshot,
   type ParsedForgeEndpoint,
   isVerifiedGitea,
@@ -193,6 +194,8 @@ import {
   normalizePullUrlKey,
   parseAnyPullRequestInput,
   prReviewAndFixRequest,
+  prReviewRoundLimitHeading,
+  prReviewRoundLimitReached,
   reconcileSeatWithEvidenceLoader,
   submitSeatReceipt,
   recoverSweptReviewerCredentials,
@@ -238,6 +241,7 @@ import { deliveryGrantMatches, deliveryPullUrlMatches, isDeliverPrRequest, match
 import { FollowUpMeetingConfirmations, type FollowUpMatchContext, type FollowUpMeetingConfirmation } from './meeting-follow-up.js'
 import { isMeetingMaxRounds, isMeetingRoundTimeoutMinutes } from './meeting-settings.js'
 import { isMinorDeferralRounds, minorDeferralActive, minorDeferralRounds } from './review-deferral.js'
+import { isPrReviewMaxRounds, isPrReviewRecordId, type PrReviewerFinishOptions, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import { DEFAULT_MAX_SESSION_TABS, MAX_MAX_SESSION_TABS, isMaxSessionTabs } from './session-tab-limit.js'
 import { MeetingOutbox } from './meeting-delivery.js'
 import { guestContactKey, GuestStallNotices, meetingStalls, meetingWaitingOn, type GuestContact } from './meeting-contact.js'
@@ -5909,6 +5913,7 @@ function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | null {
 
 async function loadForgeEvidenceForGroup(
   group: Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath'>,
+  options: { metadataOnly?: boolean; liveBranchTips?: boolean } = {},
 ): Promise<{ supported: true; snapshot: ForgePullEvidenceSnapshot } | { supported: false }> {
   const allowHttpOrigin = explicitHttpOriginFromGitOrigin(group.origin)
   let endpoint: ParsedForgeEndpoint | null = resolveTrustedForgeEndpoint({
@@ -5935,6 +5940,7 @@ async function loadForgeEvidenceForGroup(
     : await resolveVerifiedForgeKind({ endpoint, projectCwd: group.projectPath, runner })
   if (!verifiedEndpoint) return { supported: false }
   const snapshot = await fetchForgePullEvidence({
+    ...options,
     endpoint: verifiedEndpoint,
     userDataDir: app.getPath('userData'),
     projectCwd: group.projectPath,
@@ -6936,6 +6942,7 @@ async function startTempReviewersFlow(options: {
       marker: DEFAULT_PR_MARKER,
       head: revisions.head,
       base: revisions.base,
+      maxRounds: desktopConfig.prReviewRoundLimit ? desktopConfig.prReviewMaxRounds : null,
       reviewers,
       allowAll,
       origin,
@@ -8116,6 +8123,7 @@ async function advanceGroupTempReviewers(
   options?: { force?: boolean },
 ): Promise<MeetingResponse> {
   if (!group.consentGranted) return { ok: false, message: 'Answer the question about hidden reviewers first.' }
+  if (prReviewRoundLimitReached(group)) return { ok: false, message: `The ${group.maxRounds}-round PR review limit has been reached. Record the remaining findings on the PR before finishing at the limit.` }
   const previousRound = group.round
   const runner = await meetingGitRunner()
   if (!runner) return { ok: false, message: 'Git is not available.' }
@@ -8460,7 +8468,40 @@ async function roundMcpTempReviewers(
   return advanceGroupTempReviewers(group, folder, options.head, options.base, options.summary, options.force ? { force: true } : undefined)
 }
 
-async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: 'approved' | 'stopped', confirmedRemoteTags = false): Promise<MeetingResponse> {
+async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, options: PrReviewerFinishOptions): Promise<void> {
+  const { recordId, confirmedRemoteRecord } = options
+  if (!group.consentGranted || !prReviewRoundLimitReached(group) || !tempReviewers.allSeatsSettledForRound(group)) {
+    throw new Error('Finish at the PR review round limit after all seats in the final round have settled.')
+  }
+  if (!isPrReviewRecordId(recordId)) {
+    throw new Error('Pass the PR conversation note ID after recording and reading back the remaining findings.')
+  }
+  const loaded = await loadForgeEvidenceForGroup(group, { liveBranchTips: true })
+  if (group.stage === 'ended') return
+  if (loaded.supported) {
+    const { snapshot } = loaded
+    // A moved revision still needs a handoff, but the PR's agreed repository, refs and author must match.
+    requireDeliveryEvidence(group, loaded, snapshot.head, snapshot.base)
+    if (!snapshot.open || snapshot.merged) throw new Error('The PR is no longer open. Stop reviewers and report the PR status.')
+    if (!hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
+      throw new Error('The PR host did not confirm that note for this review and live PR revision. Check the note and retry.')
+    }
+    // Comment pagination can outlast the first metadata read. Recheck before accepting the note.
+    const live = await loadForgeEvidenceForGroup(group, { metadataOnly: true, liveBranchTips: true })
+    if (!live.supported || !live.snapshot.open || live.snapshot.merged
+      || live.snapshot.head !== snapshot.head || live.snapshot.base !== snapshot.base) {
+      throw new Error('The live PR state or revision changed while reading the round-limit note. Check the PR and retry.')
+    }
+    requireDeliveryEvidence(group, live, snapshot.head, snapshot.base)
+  } else {
+    requireDeliveryEvidence(group, loaded, group.head, group.base)
+    if (!confirmedRemoteRecord) {
+      throw new Error('Desktop cannot verify notes on this forge. Read back the PR note first, then confirm the remote record.')
+    }
+  }
+}
+
+async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions = {}): Promise<MeetingResponse> {
   try {
     if (outcome === 'approved' && group.stage !== 'ended') {
       if (!tempReviewers.allApprovedCurrentHead(group)) {
@@ -8508,11 +8549,18 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: 'appr
           }
           for (const k of verified.claimedKeys) liveClaimed.add(k)
         }
-      } else if (group.requireExactReviewerTags && !confirmedRemoteTags) {
+      } else if (group.requireExactReviewerTags && !options.confirmedRemoteTags) {
         return { ok: false, message: 'Desktop only has receipts for this PR host. Verify every required reviewer tag on the PR host, then confirm with confirmed_remote_tags: true.' }
       }
     }
-    const { seats } = tempReviewers.finishByHost(group.id, outcome)
+    if (outcome === 'round-limit' && group.stage !== 'ended') {
+      const settled = tempReviewers.settledStateKey(group)
+      await verifyTempReviewerRoundLimitRecord(group, options)
+      if (group.endedAt === null && tempReviewers.settledStateKey(group) !== settled) {
+        throw new Error('Reviewer status changed while verifying the PR note. Read the latest findings and retry.')
+      }
+    }
+    const { seats } = tempReviewers.finishByHost(group.id, outcome, options.recordId)
     await teardownTempReviewerSeats(seats)
     const payload = tempGroupStatusPayload(group)
     if (outcome === 'stopped') {
@@ -8525,10 +8573,10 @@ async function finishGroupTempReviewers(group: TempReviewerGroup, outcome: 'appr
   }
 }
 
-async function finishMcpTempReviewers(hostKey: string | null, desktopTag: string | null, outcome: 'approved' | 'stopped', confirmedRemoteTags: boolean): Promise<MeetingResponse> {
+async function finishMcpTempReviewers(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<MeetingResponse> {
   const group = resolveMcpHostGroup(hostKey, desktopTag)
   if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
-  return finishGroupTempReviewers(group, outcome, confirmedRemoteTags)
+  return finishGroupTempReviewers(group, outcome, options)
 }
 
 const meetingControl = new MeetingControlServer(handleMeetingCommand, {
@@ -8897,10 +8945,10 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           const folder = managedTabs.get(tabId)?.session.sessionCwd ?? currentTab.worktree?.path ?? currentTab.launchWorktreePath ?? group.projectPath
           return advanceGroupTempReviewers(group, folder, request.head ?? '', request.base, request.text, request.force ? { force: true } : undefined)
         }
-        if (action === 'finish') {
+        if (action === 'finish' || action === 'round-limit') {
           const group = tempReviewers.latestForHost(tabId)
           if (!group) return { ok: false, message: 'No temporary PR reviewers have been started for this session.' }
-          return finishGroupTempReviewers(group, 'approved', request.confirmedRemoteTags)
+          return finishGroupTempReviewers(group, action === 'finish' ? 'approved' : 'round-limit', request)
         }
         if (action === 'stop') {
           const group = tempReviewers.activeForHost(tabId)
@@ -8912,7 +8960,7 @@ async function runMeetingCommand(tabId: string, command: MeetingCommand, request
           }
           return finishGroupTempReviewers(group, 'stopped')
         }
-        return { ok: false, message: 'Unknown pr-reviewers action; expected start, status, wait, round, finish, or stop.' }
+        return { ok: false, message: 'Unknown pr-reviewers action; expected start, status, wait, round, finish, round-limit, or stop.' }
       }
       case 'pr-start': {
         if (currentTab.tempReviewer || currentTab.reviewer) return { ok: false, message: 'Start a PR loop from a regular session tab.' }
@@ -11909,6 +11957,8 @@ function settingsPreferences(): DesktopPreferences {
     reviewerEntries: desktopConfig.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: desktopConfig.reviewerAllowAll,
     reviewerStartPrompt: desktopConfig.reviewerStartPrompt,
+    prReviewRoundLimit: desktopConfig.prReviewRoundLimit,
+    prReviewMaxRounds: desktopConfig.prReviewMaxRounds,
     minorFindingDeferral: desktopConfig.minorFindingDeferral,
     minorFindingDeferralRounds: desktopConfig.minorFindingDeferralRounds,
     showCliUsage: desktopConfig.showCliUsage,
@@ -13863,6 +13913,8 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     'reviewerEntries',
     'reviewerAllowAll',
     'reviewerStartPrompt',
+    'prReviewRoundLimit',
+    'prReviewMaxRounds',
     'minorFindingDeferral',
     'minorFindingDeferralRounds',
     'showCliUsage',
@@ -13894,6 +13946,8 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     || ('turnCheckpoints' in values && typeof values.turnCheckpoints !== 'boolean')
     || ('reviewerAllowAll' in values && typeof values.reviewerAllowAll !== 'boolean')
     || ('reviewerStartPrompt' in values && typeof values.reviewerStartPrompt !== 'boolean')
+    || ('prReviewRoundLimit' in values && typeof values.prReviewRoundLimit !== 'boolean')
+    || ('prReviewMaxRounds' in values && !isPrReviewMaxRounds(values.prReviewMaxRounds))
     || ('minorFindingDeferral' in values && typeof values.minorFindingDeferral !== 'boolean')
     || ('minorFindingDeferralRounds' in values && !isMinorDeferralRounds(values.minorFindingDeferralRounds))
     || ('showCliUsage' in values && typeof values.showCliUsage !== 'boolean')
@@ -13967,6 +14021,8 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     if (typeof values.reviewerAllowAll === 'boolean') desktopConfig.reviewerAllowAll = values.reviewerAllowAll
     // Read when reviewers are about to start, so a start already waiting on its question still asks.
     if (typeof values.reviewerStartPrompt === 'boolean') desktopConfig.reviewerStartPrompt = values.reviewerStartPrompt
+    if (typeof values.prReviewRoundLimit === 'boolean') desktopConfig.prReviewRoundLimit = values.prReviewRoundLimit
+    if (isPrReviewMaxRounds(values.prReviewMaxRounds)) desktopConfig.prReviewMaxRounds = values.prReviewMaxRounds
     // Read as each new review round is sent, so it applies to running reviews and meetings from their next round.
     if (typeof values.minorFindingDeferral === 'boolean') desktopConfig.minorFindingDeferral = values.minorFindingDeferral
     if (isMinorDeferralRounds(values.minorFindingDeferralRounds)) desktopConfig.minorFindingDeferralRounds = values.minorFindingDeferralRounds
