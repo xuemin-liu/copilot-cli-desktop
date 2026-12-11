@@ -110,6 +110,85 @@ test('guide fitting fails on masked endpoints, ambiguous lines, clipped bands an
   assert.match(nonparallel?.reason ?? '', /differ in angle/)
 })
 
+test('45 and 135 degree guides may leave a search rectangle through any edge', () => {
+  const width = 200, height = 200, color: [number, number, number] = [22, 180, 82]
+  const input = { size: { width, height }, redIndex: 0 as const, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [] }
+  for (const [angle, slope] of [[45, 1], [135, -1]] as const) {
+    const bitmap = makeBitmap(width, height, 0)
+    for (let row = 0; row < height; row++) {
+      for (let col = 0; col < width; col++) {
+        if (Math.abs(row - 100 - slope * (col - 100)) <= 1) setPixel(bitmap, width, col, row, 0, color)
+      }
+    }
+    const regions = [
+      { x: 60, y: 60, width: 80, height: 80 },
+      { x: 85, y: 60, width: 30, height: 80 },
+      { x: 60, y: 85, width: 80, height: 30 },
+      { x: 84, y: 89, width: 31, height: 40 },
+    ]
+    const report = measureImageGeometry({ ...input, bitmap, checks: regions.map(region => ({
+      kind: 'lineAngle', region, angle, angleTolerance: 1, color,
+    })) })
+    assert.equal(report.passed, true, JSON.stringify(report))
+  }
+
+  const bitmap = makeBitmap(width, height, 0)
+  for (let row = 0; row < height; row++) {
+    for (let col = 0; col < width; col++) {
+      if (Math.abs(row - col + 10) <= 1 || Math.abs(row - col - 14) <= 1) setPixel(bitmap, width, col, row, 0, color)
+    }
+  }
+  const pair = measureImageGeometry({ ...input, bitmap, checks: [{
+    kind: 'lineSpacing', color, spacing: 24 / Math.SQRT2, spacingTolerance: 0.5, parallelTolerance: 1,
+    regions: [{ x: 65, y: 57, width: 20, height: 17 }, { x: 110, y: 123, width: 20, height: 23 }],
+  }] })
+  assert.equal(pair.passed, true, JSON.stringify(pair))
+})
+
+test('an exposed stroke center cannot verify thickness when adjacent pixels are masked', () => {
+  const width = 64, height = 72, color: [number, number, number] = [20, 224, 63]
+  const bitmap = makeBitmap(width, height, 0)
+  const masks: Rectangle[] = []
+  for (const offset of [8, 36]) {
+    for (let x = 0; x < width; x += 2) {
+      const y = offset + x / 2
+      fillRect(bitmap, width, x, y, 2, 8, 0, color)
+      masks.push({ x, y, width: 2, height: 3 }, { x, y: y + 5, width: 2, height: 3 })
+    }
+  }
+  const region = { x: 8, y: 9, width: 28, height: 26 }
+  const input = { bitmap, size: { width, height }, redIndex: 0 as const, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 } }
+  const checks: ImageCheck[] = [
+    { kind: 'lineAngle', color, region, angle: 26.565, angleTolerance: 1 },
+    { kind: 'lineSpacing', color, regions: [region, { ...region, y: 37 }], spacing: 28 / Math.hypot(1, 0.5), spacingTolerance: 0.5, parallelTolerance: 1 },
+  ]
+  const unmasked = measureImageGeometry({ ...input, checks, masks: [] })
+  const masked = measureImageGeometry({ ...input, checks, masks })
+  for (const check of unmasked.image.checks) assert.match(check.reason ?? '', /thickness/)
+  for (const check of masked.image.checks) assert.match(check.reason ?? '', /coverage/)
+})
+
+test('spacing fits use the fully visible portion of a partially masked guide', () => {
+  const width = 48, height = 32, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  fillRect(bitmap, width, 0, 10, width, 3, 0, color)
+  fillRect(bitmap, width, 0, 22, width, 3, 0, color)
+  const region = { x: 2, y: 7, width: 40, height: 9 }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [{ x: 28, y: 10, width: 14, height: 1 }],
+    checks: [{ kind: 'lineSpacing', color, regions: [region, { ...region, y: 19 }],
+      spacing: 12, spacingTolerance: 0.01, parallelTolerance: 0.01 }],
+  })
+  assert.equal(result.passed, true, JSON.stringify(result))
+  const [pair] = result.image.checks
+  assert.equal(pair?.kind, 'lineSpacing')
+  assert.equal(pair.measuredSpacing, 12)
+  assert.equal(pair.guides?.[0]?.coverage, 0.65)
+})
+
 test('guide search excludes color in outward-rounded crop padding', () => {
   const size = { width: 25, height: 13 }, color: [number, number, number] = [31, 210, 52]
   const bitmap = makeBitmap(size.width, size.height, 0)

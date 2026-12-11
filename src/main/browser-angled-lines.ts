@@ -28,9 +28,47 @@ interface FittedGuide {
   measurement: GuideMeasurement
 }
 
+class LineSamples {
+  count = 0
+  private x = 0
+  private y = 0
+  private xx = 0
+  private yy = 0
+  private xy = 0
+
+  add(x: number, y: number): void {
+    this.count++
+    this.x += x
+    this.y += y
+    this.xx += x * x
+    this.yy += y * y
+    this.xy += x * y
+  }
+
+  fit(origin: Point) {
+    if (this.count < 2) return null
+    const xx = this.xx - this.x * this.x / this.count
+    const yy = this.yy - this.y * this.y / this.count
+    const xy = this.xy - this.x * this.y / this.count
+    if (Math.hypot(xx - yy, 2 * xy) <= Number.EPSILON * (xx + yy)) return null
+    const radians = Math.atan2(2 * xy, xx - yy) / 2
+    return {
+      center: { x: origin.x + this.x / this.count, y: origin.y + this.y / this.count },
+      direction: { x: Math.cos(radians), y: Math.sin(radians) },
+      radians,
+    }
+  }
+}
+
 const round = (value: number): number => Math.round(value * 10_000) / 10_000
-const wrapAngle = (angle: number): number => (angle + 180) % 180
-const angleDifference = (a: number, b: number): number => Math.abs(wrapAngle(a - b + 90) - 90)
+const wrapAngle = (angle: number): number => {
+  const wrapped = angle % 180
+  return wrapped < 0 ? wrapped + 180 : wrapped || 0
+}
+const angleDifference = (a: number, b: number): number => {
+  const delta = Math.abs(a - b)
+  return Math.min(delta, 180 - delta)
+}
 const dot = (a: Point, b: Point): number => a.x * b.x + a.y * b.y
 
 export function failedAngledLine(check: AngledLineCheck, reason: string): AngledLineResult {
@@ -85,64 +123,80 @@ function fitGuide(
 
   const pixels = (rightPx - leftPx) * (bottomPx - topPx)
   spend(pixels)
-  let count = 0, sumX = 0, sumY = 0, sumXX = 0, sumYY = 0, sumXY = 0
+  const candidates = new LineSamples()
   for (let row = topPx; row < bottomPx; row++) {
     const dy = y.center(row) - region.y
     for (let col = leftPx; col < rightPx; col++) {
-      if (!isMatch(row * size.width + col)) continue
-      const dx = x.center(col) - region.x
-      count++
-      sumX += dx
-      sumY += dy
-      sumXX += dx * dx
-      sumYY += dy * dy
-      sumXY += dx * dy
+      if (isMatch(row * size.width + col)) candidates.add(x.center(col) - region.x, dy)
     }
   }
-  if (count < 2) return 'insufficient matching pixels'
-  const xx = sumXX - sumX * sumX / count
-  const yy = sumYY - sumY * sumY / count
-  const xy = sumXY - sumX * sumY / count
-  if (Math.hypot(xx - yy, 2 * xy) <= Number.EPSILON * (xx + yy)) return 'matching pixels have no unique line orientation'
-  const radians = Math.atan2(2 * xy, xx - yy) / 2
-  const center = { x: region.x + sumX / count, y: region.y + sumY / count }
-  const direction = { x: Math.cos(radians), y: Math.sin(radians) }
-  const [minX, maxX] = chordAxis(center.x, direction.x, region.x, right)
-  const [minY, maxY] = chordAxis(center.y, direction.y, region.y, bottom)
-  const from = Math.max(minX, minY), to = Math.min(maxX, maxY)
+  if (candidates.count < 2) return 'insufficient matching pixels'
+  const initial = candidates.fit(region)
+  if (!initial) return 'matching pixels have no unique line orientation'
 
-  const alongX = Math.abs(direction.x) >= Math.abs(direction.y)
+  const alongX = Math.abs(initial.direction.x) >= Math.abs(initial.direction.y)
   const along = alongX ? x : y
   const across = alongX ? y : x
   const alongStart = alongX ? leftPx : topPx
   const alongEnd = alongX ? rightPx : bottomPx
   const acrossStart = alongX ? topPx : leftPx
   const acrossEnd = alongX ? bottomPx : rightPx
+  const acrossStride = alongX ? size.width : 1
+  if (acrossEnd - acrossStart < 3) return 'matching band is clipped by the search region'
+
+  // Keep one start and signed length per cross-section. Only bands with two
+  // observable edges contribute a center to the fitted line.
+  spend(pixels)
+  const bands = new Int32Array((alongEnd - alongStart) * 2)
+  const verified = new LineSamples()
+  let clipped = false
+  for (let major = alongStart; major < alongEnd; major++) {
+    const base = alongX ? major : major * size.width
+    let first = -1, last = -1
+    for (let minor = acrossStart; minor < acrossEnd; minor++) {
+      if (isMatch(base + minor * acrossStride)) {
+        if (last >= 0 && minor !== last + 1) return 'multiple matching bands make the line ambiguous'
+        if (first < 0) first = minor
+        last = minor
+      }
+    }
+    if (first < 0) continue
+    const edge = first === acrossStart || last === acrossEnd - 1
+    const complete = !edge && !mask[base + (first - 1) * acrossStride] && !mask[base + (last + 1) * acrossStride]
+    const index = (major - alongStart) * 2
+    bands[index] = first
+    bands[index + 1] = (last - first + 1) * (complete ? 1 : -1)
+    if (edge) clipped = true
+    if (!complete) continue
+    const middle = (across.center(first) + across.center(last)) / 2
+    const coordinate = along.center(major)
+    verified.add((alongX ? coordinate : middle) - region.x, (alongX ? middle : coordinate) - region.y)
+  }
+
+  const coverageReason = (coverage: number, minimum: number): string =>
+    `insufficient line coverage (${round(coverage)} < ${minimum})${clipped ? ' (matching band is clipped by the search region)' : ''}`
+  const minCoverage = check.minCoverage ?? 0.6
+  const refined = verified.fit(region)
+  if (!refined) return coverageReason(0, minCoverage)
+  const { center, direction, radians } = refined
+  const [minX, maxX] = chordAxis(center.x, direction.x, region.x, right)
+  const [minY, maxY] = chordAxis(center.y, direction.y, region.y, bottom)
+  const from = Math.max(minX, minY), to = Math.min(maxX, maxY)
   const alongCenter = alongX ? center.x : center.y
   const alongDirection = alongX ? direction.x : direction.y
+  if (Math.abs(alongDirection) < 0.5) return 'matching pixels have no consistent line orientation'
   let total = 0, supported = 0, supportStart = Infinity, supportEnd = -Infinity
   let low = Infinity, high = -Infinity
-  spend(pixels)
   for (let major = alongStart; major < alongEnd; major++) {
     const coordinate = along.center(major)
     const t = (coordinate - alongCenter) / alongDirection
     const onChord = t >= from && t <= to
     if (onChord) total++
-    let first = -1, last = -1
-    let clearBefore = false, clearAfter = false
-    for (let minor = acrossStart; minor < acrossEnd; minor++) {
-      const index = alongX ? minor * size.width + major : major * size.width + minor
-      if (isMatch(index)) {
-        if (last >= 0 && minor !== last + 1) return 'multiple matching bands make the line ambiguous'
-        if (first < 0) first = minor
-        last = minor
-      } else if (!mask[index]) {
-        if (first < 0) clearBefore = true
-        else clearAfter = true
-      }
-    }
-    if (first < 0) continue
-    if (first === acrossStart || last === acrossEnd - 1) return 'matching band is clipped by the search region'
+    const index = (major - alongStart) * 2
+    const length = bands[index + 1]!
+    if (!length) continue
+    const first = bands[index]!, last = first + Math.abs(length) - 1
+    // Every visible match bounds thickness, including a partially observed band.
     for (const edge of [first, last]) {
       const cross = across.center(edge)
       const normal = alongX
@@ -151,15 +205,14 @@ function fitGuide(
       low = Math.min(low, normal)
       high = Math.max(high, normal)
     }
-    if (!onChord || !clearBefore || !clearAfter) continue
+    if (!onChord || length < 0) continue
     supported++
     supportStart = Math.min(supportStart, t)
     supportEnd = Math.max(supportEnd, t)
   }
 
   const coverage = total ? supported / total : 0
-  const minCoverage = check.minCoverage ?? 0.6
-  if (coverage < minCoverage) return `insufficient line coverage (${round(coverage)} < ${minCoverage})`
+  if (coverage < minCoverage) return coverageReason(coverage, minCoverage)
   const supportLength = supported / ((alongX ? scale.x : scale.y) * Math.abs(alongDirection))
   const thickness = high - low + Math.abs(direction.y) / scale.x + Math.abs(direction.x) / scale.y
   const maxThickness = check.maxThickness ?? 4

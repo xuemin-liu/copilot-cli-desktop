@@ -533,7 +533,7 @@ export class BrowserReader {
     if (signal?.aborted) throw new Error('Test stopped.')
     const delivery = Boolean(this.testProgress.currentAction && this.testAbort && !this.testDelivered && (method.startsWith('Input.') && method !== 'Input.setInterceptDrags' || method === 'Page.reload' || method === 'Page.navigate'))
     if (delivery) this.recordTestDelivery('uncertain')
-    const clickInput = this.testDiagnostics.clickInput && method.startsWith('Input.')
+    const clickInput = this.testProgress.currentAction && this.testDiagnostics.clickInput && method.startsWith('Input.')
     const timedOut = clickInput ? INPUT_ACK_TIMEOUT : 'Browser inspection timed out. Content may not be loaded.'
     let timer: ReturnType<typeof setTimeout> | undefined
     let replied = false

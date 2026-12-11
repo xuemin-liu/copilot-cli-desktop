@@ -1751,9 +1751,10 @@ along that direction.
 
 The matching color uses the same per-channel `colorTolerance` as `line`.
 `minCoverage` defaults to 0.6 over the full fitted span through the rectangle.
-Masked and missing samples reduce coverage. Each guide needs at least 8 CSS
-pixels of support, with optional `maxThickness` (default 4 CSS pixels). Weak,
-wide, clipped, or ambiguous matches fail with a reason. Spacing also fails when
+Masked, missing, and clipped cross-sections reduce coverage. The pixels just
+outside both edges of a matching band must be visible to verify thickness.
+Each guide needs at least 8 CSS pixels of support, with optional `maxThickness`
+(default 4 CSS pixels). Weak, wide, or ambiguous matches fail. Spacing also fails when
 the fit cannot resolve two distinct parallel bands. Successful fits provide
 `measuredAngle` or `measuredSpacing` and per-guide numeric results in
 `data.image.checks`.
