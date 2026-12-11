@@ -345,6 +345,12 @@ if (!process.versions.electron) {
       const bodyClipped = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }]); pass(bodyClipped)
       assert.equal(bodyClipped.steps[0].data.canvasRegion.code, 'clipped-region', JSON.stringify(bodyClipped.steps[0].data))
       await js(`document.documentElement.style.overflow = ''; Object.assign(document.body.style, { position: '', width: '', overflow: '' }); 0`)
+      // A percentage radius resolves against the wrapper: a region away from the corners is not clipped.
+      await js(`Object.assign(document.getElementById('roundwrap').style, { borderRadius: '10%' }); 0`)
+      code(await execute([{ action: 'click', selector: '#rounded', canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.getElementById('rounded').setAttribute('data-test-regions', JSON.stringify([{ name: 'middle', x: 0.3, y: 0.3, width: 0.4, height: 0.4 }])); 0`)
+      const roundMiddle = await execute([{ action: 'inspect', selector: '#rounded', canvasRegion: 'middle' }]); pass(roundMiddle)
+      assert.equal(roundMiddle.steps[0].data.canvasRegion.code, undefined, JSON.stringify(roundMiddle.steps[0].data)); assert.equal(roundMiddle.steps[0].data.canvasRegion.hit, 'self')
       // Paint containment on body clips its box even while html's overflow is visible.
       await js(`Object.assign(document.body.style, { width: '70px', contain: 'paint' }); 0`)
       const bodyPainted = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }]); pass(bodyPainted)

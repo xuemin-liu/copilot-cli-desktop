@@ -493,7 +493,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               const corners: [string, number, number][] = [[style.borderTopLeftRadius, bounds.left, bounds.top], [style.borderTopRightRadius, bounds.right, bounds.top],
                 [style.borderBottomRightRadius, bounds.right, bounds.bottom], [style.borderBottomLeftRadius, bounds.left, bounds.bottom]]
               for (const [radius, cornerX, cornerY] of corners) {
-                const [rx = 0, ry = rx] = radius.split(' ').map(value => value.endsWith('%') ? NaN : parseFloat(value) * zoom)
+                // Percentages resolve against the border box (already in viewport pixels); anything unparsed (calc()) fails closed.
+                const [horizontal = '0px', vertical = horizontal] = radius.split(' ')
+                const resolve = (value: string, size: number): number => /^-?\d+(?:\.\d+)?%$/.test(value) ? parseFloat(value) / 100 * size
+                  : /^-?\d+(?:\.\d+)?px$/.test(value) ? parseFloat(value) * zoom : NaN
+                const rx = resolve(horizontal, bounds.width), ry = resolve(vertical, bounds.height)
                 if (!Number.isFinite(rx) || !Number.isFinite(ry)) return true
                 if (rx <= 0 || ry <= 0) continue
                 const [x0, x1] = cornerX === bounds.left ? [cornerX, cornerX + rx] : [cornerX - rx, cornerX]
