@@ -31,30 +31,28 @@ interface FittedGuide {
 
 class LineSamples {
   count = 0
-  private x = 0
-  private y = 0
+  private meanX = 0
+  private meanY = 0
   private xx = 0
   private yy = 0
   private xy = 0
 
   add(x: number, y: number): void {
     this.count++
-    this.x += x
-    this.y += y
-    this.xx += x * x
-    this.yy += y * y
-    this.xy += x * y
+    const dx = x - this.meanX, dy = y - this.meanY
+    this.meanX += dx / this.count
+    this.meanY += dy / this.count
+    this.xx += dx * (x - this.meanX)
+    this.yy += dy * (y - this.meanY)
+    this.xy += dx * (y - this.meanY)
   }
 
   fit(origin: Point) {
     if (this.count < 2) return null
-    const xx = this.xx - this.x * this.x / this.count
-    const yy = this.yy - this.y * this.y / this.count
-    const xy = this.xy - this.x * this.y / this.count
-    if (Math.hypot(xx - yy, 2 * xy) <= Number.EPSILON * (xx + yy)) return null
-    const radians = Math.atan2(2 * xy, xx - yy) / 2
+    if (Math.hypot(this.xx - this.yy, 2 * this.xy) <= Number.EPSILON * (this.xx + this.yy)) return null
+    const radians = Math.atan2(2 * this.xy, this.xx - this.yy) / 2
     return {
-      center: { x: origin.x + this.x / this.count, y: origin.y + this.y / this.count },
+      center: { x: origin.x + this.meanX, y: origin.y + this.meanY },
       direction: { x: Math.cos(radians), y: Math.sin(radians) },
       radians,
     }
@@ -62,6 +60,7 @@ class LineSamples {
 }
 
 const round = (value: number): number => Math.round(value * 10_000) / 10_000
+const roundoff = (...values: number[]): number => 16 * Number.EPSILON * Math.max(1, ...values.map(Math.abs))
 const wrapAngle = (angle: number): number => {
   const wrapped = angle % 180
   return wrapped < 0 ? wrapped + 180 : wrapped || 0
@@ -103,9 +102,13 @@ function fitGuide(
   region: Rectangle, check: GuideCheck, input: ImageMeasureInput, mask: Uint8Array, spend: (count: number) => void,
 ): FittedGuide | string {
   const { cssArea, cropOffset, scale, size, bitmap, redIndex } = input
-  const right = region.x + region.width
-  const bottom = region.y + region.height
-  if (region.x < 0 || region.y < 0 || right > cssArea.width || bottom > cssArea.height) return 'search region is out of bounds'
+  const requestedRight = region.x + region.width
+  const requestedBottom = region.y + region.height
+  if (region.x < 0 || region.y < 0
+    || requestedRight - cssArea.width > roundoff(requestedRight, cssArea.width)
+    || requestedBottom - cssArea.height > roundoff(requestedBottom, cssArea.height)) return 'search region is out of bounds'
+  const right = Math.min(requestedRight, cssArea.width)
+  const bottom = Math.min(requestedBottom, cssArea.height)
   const x = guideAxis(cssArea.x, cropOffset.x, scale.x, size.width)
   const y = guideAxis(cssArea.y, cropOffset.y, scale.y, size.height)
   const leftPx = x.lowerBound(region.x), rightPx = x.lowerBound(right)
@@ -219,7 +222,7 @@ function fitGuide(
   const band: [number, number] = [low - halfPixel, high + halfPixel]
   const thickness = band[1] - band[0]
   const maxThickness = check.maxThickness ?? 4
-  if (thickness > maxThickness) return `matching band thickness ${round(thickness)} exceeds ${maxThickness} CSS px`
+  if (thickness - maxThickness > roundoff(thickness, maxThickness)) return `matching band thickness ${round(thickness)} exceeds ${maxThickness} CSS px`
   if (supported < 2 || Math.min(to - from, supportLength) < Math.max(8, 2 * thickness)) return 'insufficient straight-line support'
   return {
     center, direction, start: supportStart, end: supportEnd, band,
@@ -238,7 +241,7 @@ export function measureAngledLine(
   const label = check.label ? { label: check.label } : {}
   if (check.kind === 'lineAngle') {
     const delta = angleDifference(first.measurement.angle, check.angle)
-    const passed = delta <= check.angleTolerance
+    const passed = delta - check.angleTolerance <= roundoff(first.measurement.angle, check.angle)
     return {
       ...label, kind: check.kind, passed, expectedAngle: check.angle, angleTolerance: check.angleTolerance,
       measuredAngle: wrapAngle(round(first.measurement.angle)), angleDelta: round(delta), guides: [summarize(first)],
@@ -253,7 +256,9 @@ export function measureAngledLine(
     ...label, kind: check.kind, expectedSpacing: check.spacing, spacingTolerance: check.spacingTolerance,
     parallelTolerance: check.parallelTolerance, angleDelta: round(delta), guides: [summarize(first), summarize(second)],
   }
-  if (delta > check.parallelTolerance) return { ...base, passed: false, reason: `guides differ in angle by ${round(delta)} degrees (tolerance ${check.parallelTolerance})` }
+  if (delta - check.parallelTolerance > roundoff(first.measurement.angle, second.measurement.angle)) {
+    return { ...base, passed: false, reason: `guides differ in angle by ${round(delta)} degrees (tolerance ${check.parallelTolerance})` }
+  }
 
   const sign = dot(first.direction, second.direction) < 0 ? -1 : 1
   const axis = { x: first.direction.x + sign * second.direction.x, y: first.direction.y + sign * second.direction.y }
@@ -305,9 +310,11 @@ export function measureAngledLine(
   }
   const difference = Math.abs(spacing - check.spacing)
   const [minSpacing, maxSpacing] = spacingRange ?? [spacing, spacing]
+  const spacingRoundoff = roundoff(first.center.x, first.center.y, second.center.x, second.center.y, check.spacing, maxSpacing)
   const withinTolerance = !spacingRange
-    || (minSpacing >= check.spacing - check.spacingTolerance && maxSpacing <= check.spacing + check.spacingTolerance)
-  const passed = difference <= check.spacingTolerance && withinTolerance
+    || (check.spacing - minSpacing - check.spacingTolerance <= spacingRoundoff
+      && maxSpacing - check.spacing - check.spacingTolerance <= spacingRoundoff)
+  const passed = difference - check.spacingTolerance <= spacingRoundoff && withinTolerance
   const reason = !withinTolerance && spacingRange
     ? `spacing extrapolation range [${round(minSpacing)}, ${round(maxSpacing)}] falls outside ${check.spacing} ± ${check.spacingTolerance} CSS px`
     : `guide spacing ${round(spacing)} differed from ${check.spacing} by more than ${check.spacingTolerance} CSS px`

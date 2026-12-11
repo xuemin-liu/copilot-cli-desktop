@@ -310,6 +310,39 @@ test('guide search excludes color in outward-rounded crop padding', () => {
   assert.match(result.reason ?? '', /insufficient matching pixels/)
 })
 
+test('fractional guide search can end flush with the asserted area', () => {
+  const size = { width: 21, height: 20 }, color: [number, number, number] = [31, 210, 52]
+  const bitmap = makeBitmap(size.width, size.height, 0)
+  fillRect(bitmap, size.width, 0, 10, size.width, 1, 0, color)
+  const check: ImageCheck = {
+    kind: 'lineAngle', color, region: { x: 0.3, y: 5, width: 20.1, height: 10 }, angle: 0, angleTolerance: 0,
+  }
+  const result = measureImageGeometry({
+    bitmap, size, redIndex: 0, cssArea: { x: 0, y: 0, width: 20.4, height: 20 },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, region: { ...check.region, width: 20.100001 } }],
+  })
+  assert.equal(result.image.checks[0]?.passed, true, JSON.stringify(result))
+  assert.match(result.image.checks[1]?.reason ?? '', /out of bounds/)
+})
+
+test('floating-point projection preserves an exact spacing check for vertical guides', () => {
+  const width = 200, height = 200, color: [number, number, number] = [31, 210, 52]
+  const bitmap = makeBitmap(width, height, 0)
+  for (const x of [10, 30]) fillRect(bitmap, width, x, 20, 1, 100, 0, color)
+  const check: ImageCheck = {
+    kind: 'lineSpacing', color, regions: [{ x: 6, y: 20, width: 10, height: 100 }, { x: 26, y: 80, width: 10, height: 20 }],
+    spacing: 20, spacingTolerance: 0, parallelTolerance: 0,
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, spacing: 20.00000001 }],
+  })
+  assert.equal(result.image.checks[0]?.passed, true, JSON.stringify(result))
+  assert.equal(result.image.checks[1]?.passed, false)
+})
+
 test('both guides and their second measurement passes share the image visit budget', () => {
   const width = 1500, height = 1000, color: [number, number, number] = [25, 219, 63]
   const bitmap = makeBitmap(width, height, 0)
