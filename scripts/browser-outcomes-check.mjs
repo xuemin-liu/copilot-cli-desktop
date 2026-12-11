@@ -500,6 +500,90 @@ if (!process.versions.electron) {
       assert.equal(guardedSkip.status, 'passed', JSON.stringify(guardedSkip))
       assert.deepEqual([guardedSkip.steps[0].status, guardedSkip.steps[0].outcome, guardedSkip.steps[0].data?.discovery], ['skipped', 'skipped', undefined])
 
+      // Native event delivery and post-input reads can fail independently.
+      await discoverPage.executeJavaScript(`(() => {
+        const button = document.querySelector('#noop-btn')
+        window.clickTrace = []
+        for (const name of ['pointerdown', 'pointerup', 'click']) button.addEventListener(name, () => window.clickTrace.push(name))
+        button.addEventListener('click', () => {
+          if (button.dataset.layout !== 'pending') return
+          const until = performance.now() + 1350
+          while (performance.now() < until) {}
+          button.style.width = '120px'
+          button.dataset.layout = 'expanded'
+        })
+        button.dataset.layout = 'pending'
+      })()`)
+      const buttonClick = { action: 'click', selector: '#noop-btn' }
+      const visibleButton = { action: 'assert', selector: '#noop-btn', condition: 'visible' }
+      const trace = () => discoverPage.executeJavaScript('window.clickTrace.splice(0)')
+      const slow = await execute([buttonClick, { ...visibleButton, condition: 'attribute', attribute: 'data-layout', expected: 'expanded' }])
+      assert.equal(slow.status, 'passed', JSON.stringify(slow))
+      assert.equal(slow.steps[0].delivery, 'delivered')
+      assert.deepEqual(slow.steps[0].data.clickInput, { phase: 'release-acknowledged', press: 1 })
+      assert.deepEqual(await trace(), ['pointerdown', 'pointerup', 'click'])
+
+      const native = discoverPage.debugger.sendCommand
+      const withFault = async (fault, steps) => {
+        discoverPage.debugger.sendCommand = function (method, params, ...rest) {
+          return fault(method, params, () => native.call(this, method, params, ...rest))
+        }
+        try { return await execute(steps) }
+        finally { discoverPage.debugger.sendCommand = native }
+      }
+      const readTimeout = () => new Error('Browser inspection timed out. Content may not be loaded.')
+      const isOperation = (method, params, operation) => method === 'Runtime.evaluate'
+        && params.expression?.includes(`)(${JSON.stringify(operation)},`)
+      const beforePress = await withFault((method, params, send) => {
+        if (isOperation(method, params, 'settle')) throw readTimeout()
+        return send()
+      }, [buttonClick, visibleButton])
+      assert.equal(beforePress.status, 'failed')
+      assert.equal(beforePress.steps[0].delivery, 'partial', 'pointer move was acknowledged')
+      assert.deepEqual(beforePress.steps[0].data.clickInput, { phase: 'before-press' })
+      assert.deepEqual(await trace(), [])
+
+      const doubleClick = { ...buttonClick, action: 'doubleClick' }
+      let firstRelease = false
+      const between = await withFault(async (method, params, send) => {
+        if (firstRelease && isOperation(method, params, 'target')) throw readTimeout()
+        const result = await send()
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') firstRelease = true
+        return result
+      }, [doubleClick, visibleButton])
+      assert.equal(between.status, 'failed')
+      assert.equal(between.steps[0].delivery, 'partial')
+      assert.deepEqual(between.steps[0].data.clickInput, { phase: 'release-acknowledged', press: 1 })
+      assert.deepEqual(await trace(), ['pointerdown', 'pointerup', 'click'])
+
+      const presses = []
+      const lostPress = await withFault(async (method, params, send) => {
+        const result = await send()
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') {
+          presses.push(params.clickCount)
+          if (params.clickCount === 2) throw new Error('Browser input acknowledgement timed out.')
+        }
+        return result
+      }, [doubleClick, visibleButton])
+      assert.equal(lostPress.status, 'failed')
+      assert.equal(lostPress.steps[0].delivery, 'uncertain')
+      assert.deepEqual(lostPress.steps[0].data.clickInput, { phase: 'press-pending', press: 2, safetyRelease: 'acknowledged' })
+      assert.equal(lostPress.steps[0].data.inspection, undefined)
+      assert.deepEqual(presses, [1, 2])
+      assert.equal((await trace()).filter(name => name === 'click').length, 1)
+
+      const modifier = await withFault(async (method, params, send) => {
+        const result = await send()
+        if (method === 'Input.dispatchKeyEvent' && params.type === 'keyUp') throw new Error('Fixture: modifier acknowledgement lost.')
+        return result
+      }, [{ ...buttonClick, modifiers: ['Shift'] }, visibleButton])
+      assert.equal(modifier.status, 'failed')
+      assert.equal(modifier.steps[0].delivery, 'delivered')
+      assert.equal(modifier.steps[0].data.modifierCleanup.status, 'uncertain')
+      assert.equal(modifier.steps[1].status, 'skipped')
+      assert.deepEqual(await trace(), ['pointerdown', 'pointerup', 'click'])
+      results.clickAcknowledgement = true
+
       discoverPage = await loadDiscoverAfter()
       const initialDisc = await execute([{ action: 'discover' }, { action: 'assert', selector: '#noop-btn', condition: 'visible' }])
       const noopRef = initialDisc.steps[0].data.discovery.targets.find(t => t.selector === '#noop-btn').ref

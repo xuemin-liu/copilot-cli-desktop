@@ -31,6 +31,354 @@ function fillRect(buf: Buffer, width: number, x: number, y: number, w: number, h
   }
 }
 
+test('guide angle and spacing use CSS pixel centers at fractional and unequal scales', () => {
+  for (const redIndex of [0, 2] as const) {
+    const cssArea = { x: 10.8, y: 8.2, width: 80, height: 70 }
+    const scale = { x: 1.25, y: 1.5 }, cropOffset = { x: 13, y: 12 }
+    const width = 101, height = 106
+    const bitmap = makeBitmap(width, height, redIndex)
+    const color = [12, 223, 54] as [number, number, number]
+    const other = [211, 41, 23] as [number, number, number]
+    for (let row = 0; row < height; row++) {
+      const y = (cropOffset.y + row + 0.5) / scale.y - cssArea.y
+      for (let col = 0; col < width; col++) {
+        const x = (cropOffset.x + col + 0.5) / scale.x - cssArea.x
+        if (Math.abs(y - 0.5 * x - 10) < 1 || Math.abs(y - 0.5 * x - 38) < 1) setPixel(bitmap, width, col, row, redIndex, color)
+        if (Math.abs(x - 60) < 0.75 || Math.abs(y - 63) < 0.75) setPixel(bitmap, width, col, row, redIndex, other)
+      }
+    }
+    const first = { x: 10, y: 12, width: 24, height: 18 }
+    const second = { ...first, y: 40 }
+    const angle = { kind: 'lineAngle', color, region: first, angle: Math.atan(0.5) * 180 / Math.PI, angleTolerance: 0.6 } as const
+    const pair: ImageCheck = {
+      kind: 'lineSpacing', color, regions: [first, second], spacing: 28 / Math.hypot(1, 0.5), spacingTolerance: 0.4, parallelTolerance: 0.6,
+    }
+    const result = measureImageGeometry({
+      bitmap, size: { width, height }, redIndex, cssArea, cropOffset, scale, masks: [],
+      checks: [
+        angle, pair, { ...angle, angle: 45 }, { ...pair, spacing: 31 },
+        { ...pair, regions: [first, first] },
+        { ...angle, color: other, region: { x: 56, y: 30, width: 8, height: 19 }, angle: 90 },
+        { ...angle, color: other, region: { x: 18, y: 60, width: 22, height: 6 }, angle: 179.8 },
+        { ...angle, region: { ...first, x: 76 } },
+      ],
+    })
+    assert.deepEqual(result.image.checks.map(check => check.passed), [true, true, false, false, false, true, true, false], JSON.stringify(result))
+    const [angleResult, distance, , , duplicate, , wrapped, outOfBounds] = result.image.checks
+    assert.equal(angleResult?.kind, 'lineAngle')
+    assert.ok(Math.abs(angleResult.measuredAngle! - 26.565) < 0.6)
+    assert.equal(distance?.kind, 'lineSpacing')
+    assert.ok(Math.abs(distance.measuredSpacing! - 25.044) < 0.4)
+    assert.match(duplicate?.reason ?? '', /distinct line bands/)
+    assert.equal(wrapped?.kind, 'lineAngle')
+    assert.equal(wrapped.angleDelta, 0.2)
+    assert.match(outOfBounds?.reason ?? '', /out of bounds/)
+    assert.equal(result.image.units.angle, 'degrees')
+    assert.equal(result.image.units.spacing, 'css-px')
+  }
+})
+
+test('guide fitting fails on masked endpoints, ambiguous lines, clipped bands and nonparallel pairs', () => {
+  const width = 70, height = 60, redIndex = 2
+  const bitmap = makeBitmap(width, height, redIndex)
+  const color: [number, number, number] = [33, 222, 80]
+  fillRect(bitmap, width, 0, 10, 44, 1, redIndex, color)
+  fillRect(bitmap, width, 0, 13, 44, 1, redIndex, color)
+  fillRect(bitmap, width, 0, 27, 44, 8, redIndex, color)
+  fillRect(bitmap, width, 54, 4, 2, 29, redIndex, color)
+  const line: ImageCheck = {
+    kind: 'lineAngle', color, region: { x: 2, y: 8, width: 40, height: 4 }, angle: 0, angleTolerance: 1, minCoverage: 0.75,
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 },
+    masks: [{ x: 2, y: 10, width: 8, height: 1 }, { x: 32, y: 10, width: 10, height: 1 }],
+    checks: [
+      line, { ...line, minCoverage: 0.5 }, { ...line, region: { ...line.region, height: 8 } },
+      { ...line, region: { x: 2, y: 29, width: 40, height: 3 } },
+      { ...line, region: { ...line.region, x: 10, width: 6 } },
+      { kind: 'lineSpacing', color, regions: [{ ...line.region, x: 12, width: 18 }, { x: 51, y: 7, width: 8, height: 20 }],
+        spacing: 25, spacingTolerance: 2, parallelTolerance: 2 },
+    ],
+  })
+  const [masked, enough, ambiguous, clipped, short, nonparallel] = result.image.checks
+  assert.match(masked?.reason ?? '', /coverage/)
+  assert.equal(enough?.passed, true)
+  assert.match(ambiguous?.reason ?? '', /ambiguous/)
+  assert.match(clipped?.reason ?? '', /clipped/)
+  assert.match(short?.reason ?? '', /support/)
+  assert.match(nonparallel?.reason ?? '', /differ in angle/)
+})
+
+test('45 and 135 degree guides may leave a search rectangle through any edge', () => {
+  const width = 200, height = 200, color: [number, number, number] = [22, 180, 82]
+  const input = { size: { width, height }, redIndex: 0 as const, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [] }
+  for (const [angle, slope] of [[45, 1], [135, -1]] as const) {
+    const bitmap = makeBitmap(width, height, 0)
+    for (let row = 0; row < height; row++) {
+      for (let col = 0; col < width; col++) {
+        if (Math.abs(row - 100 - slope * (col - 100)) <= 1) setPixel(bitmap, width, col, row, 0, color)
+      }
+    }
+    const regions = [
+      { x: 60, y: 60, width: 80, height: 80 },
+      { x: 85, y: 60, width: 30, height: 80 },
+      { x: 60, y: 85, width: 80, height: 30 },
+      { x: 84, y: 89, width: 31, height: 40 },
+    ]
+    const report = measureImageGeometry({ ...input, bitmap, checks: regions.map(region => ({
+      kind: 'lineAngle', region, angle, angleTolerance: 1, color,
+    })) })
+    assert.equal(report.passed, true, JSON.stringify(report))
+  }
+
+  const bitmap = makeBitmap(width, height, 0)
+  for (let row = 0; row < height; row++) {
+    for (let col = 0; col < width; col++) {
+      if (Math.abs(row - col + 10) <= 1 || Math.abs(row - col - 14) <= 1) setPixel(bitmap, width, col, row, 0, color)
+    }
+  }
+  const pair = measureImageGeometry({ ...input, bitmap, checks: [{
+    kind: 'lineSpacing', color, spacing: 24 / Math.SQRT2, spacingTolerance: 15, parallelTolerance: 1,
+    regions: [{ x: 65, y: 57, width: 20, height: 17 }, { x: 110, y: 123, width: 20, height: 23 }],
+  }] })
+  assert.equal(pair.passed, true, JSON.stringify(pair))
+  const [disjoint] = pair.image.checks
+  assert.equal(disjoint?.kind, 'lineSpacing')
+  assert.ok(Math.abs(disjoint.measuredSpacing! - 24 / Math.SQRT2) < 0.5)
+})
+
+test('an exposed stroke center cannot verify thickness when adjacent pixels are masked', () => {
+  const width = 64, height = 72, color: [number, number, number] = [20, 224, 63]
+  const bitmap = makeBitmap(width, height, 0)
+  const masks: Rectangle[] = []
+  for (const offset of [8, 36]) {
+    for (let x = 0; x < width; x += 2) {
+      const y = offset + x / 2
+      fillRect(bitmap, width, x, y, 2, 8, 0, color)
+      masks.push({ x, y, width: 2, height: 3 }, { x, y: y + 5, width: 2, height: 3 })
+    }
+  }
+  const region = { x: 8, y: 9, width: 28, height: 26 }
+  const input = { bitmap, size: { width, height }, redIndex: 0 as const, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 } }
+  const checks: ImageCheck[] = [
+    { kind: 'lineAngle', color, region, angle: 26.565, angleTolerance: 1 },
+    { kind: 'lineSpacing', color, regions: [region, { ...region, y: 37 }], spacing: 28 / Math.hypot(1, 0.5), spacingTolerance: 0.5, parallelTolerance: 1 },
+  ]
+  const unmasked = measureImageGeometry({ ...input, checks, masks: [] })
+  const masked = measureImageGeometry({ ...input, checks, masks })
+  for (const check of unmasked.image.checks) assert.match(check.reason ?? '', /thickness/)
+  for (const check of masked.image.checks) assert.match(check.reason ?? '', /coverage/)
+})
+
+test('spacing fits use the fully visible portion of a partially masked guide', () => {
+  const width = 48, height = 32, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  fillRect(bitmap, width, 0, 10, width, 3, 0, color)
+  fillRect(bitmap, width, 0, 22, width, 3, 0, color)
+  const region = { x: 2, y: 7, width: 40, height: 9 }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [{ x: 28, y: 10, width: 14, height: 1 }],
+    checks: [{ kind: 'lineSpacing', color, regions: [region, { ...region, y: 19 }],
+      spacing: 12, spacingTolerance: 0.01, parallelTolerance: 0.01 }],
+  })
+  assert.equal(result.passed, true, JSON.stringify(result))
+  const [pair] = result.image.checks
+  assert.equal(pair?.kind, 'lineSpacing')
+  assert.equal(pair.measuredSpacing, 12)
+  assert.equal(pair.guides?.[0]?.coverage, 0.65)
+})
+
+test('distant samples of the same shallow diagonal are ambiguous for spacing', () => {
+  const width = 800, height = 160, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    const lineY = 0.1 * (x + 0.5) + 50
+    for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+      if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+    }
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [{
+      kind: 'lineSpacing', color, spacing: 6, spacingTolerance: 0.05, parallelTolerance: 1,
+      regions: [{ x: 20, y: 49, width: 12, height: 12 }, { x: 720, y: 119, width: 12, height: 12 }],
+    }],
+  })
+  assert.equal(result.passed, false)
+  assert.match(result.reason ?? '', /disjoint support is consistent with a single line band/)
+})
+
+test('distant guide spacing must meet its tolerance after extrapolation uncertainty', () => {
+  const width = 800, height = 260, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    for (const intercept of [40, 140]) {
+      const lineY = 0.1 * (x + 0.5) + intercept
+      for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+        if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+      }
+    }
+  }
+  const first = { x: 20, y: 36, width: 40, height: 14 }
+  const distant = { ...first, x: 400, y: 174 }
+  const check: ImageCheck = { kind: 'lineSpacing', color, regions: [first, distant], spacing: 98.9, spacingTolerance: 0.5, parallelTolerance: 1 }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, spacingTolerance: 30 },
+      { ...check, regions: [first, { ...first, y: 136 }], spacing: 100 / Math.hypot(1, 0.1) }],
+  })
+  const [tight, loose, aligned] = result.image.checks
+  assert.equal(tight?.kind, 'lineSpacing')
+  assert.equal(tight.passed, false)
+  assert.match(tight.reason ?? '', /spacing extrapolation range/)
+  assert.ok(tight.spacingRange![0] < check.spacing - check.spacingTolerance)
+  assert.ok(tight.spacingRange![1] > check.spacing + check.spacingTolerance)
+  assert.equal(loose?.passed, true)
+  assert.equal(aligned?.passed, true)
+})
+
+test('short, distant guide samples cannot establish precise spacing', () => {
+  const width = 400, height = 220, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    for (const intercept of [50, 145]) {
+      const lineY = 0.1 * (x + 0.5) + intercept
+      for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+        if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+      }
+    }
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [{
+      kind: 'lineSpacing', color, spacing: 91.8893, spacingTolerance: 0.05, parallelTolerance: 1,
+      regions: [{ x: 20, y: 49, width: 12, height: 12 }, { x: 320, y: 174, width: 12, height: 12 }],
+    }],
+  })
+  const [check] = result.image.checks
+  assert.equal(check?.kind, 'lineSpacing')
+  assert.equal(check.passed, false)
+  assert.match(check.reason ?? '', /spacing extrapolation range/)
+  assert.ok(Math.abs(check.measuredSpacing! - 91.8893) < 0.05)
+  assert.ok(check.spacingRange![1] >= 95 / Math.hypot(1, 0.1))
+})
+
+test('spacing uses the shared span when one guide is measured much farther along the line', () => {
+  const width = 850, height = 250, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    for (const intercept of [50, 145]) {
+      const lineY = 0.1 * (x + 0.5) + intercept
+      for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+        if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+      }
+    }
+  }
+  const check: ImageCheck = {
+    kind: 'lineSpacing', color, spacing: 92.83, spacingTolerance: 0.1, parallelTolerance: 1,
+    regions: [{ x: 20, y: 49, width: 12, height: 12 }, { x: 18, y: 140, width: 800, height: 95 }],
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, spacing: 95 / Math.hypot(1, 0.1), spacingTolerance: 0.5 }],
+  })
+  const [wrong, correct] = result.image.checks
+  assert.equal(wrong?.kind, 'lineSpacing')
+  assert.equal(wrong.passed, false)
+  assert.equal(wrong.spacingRange, undefined)
+  assert.equal(correct?.passed, true, JSON.stringify(result))
+})
+
+test('guide search excludes color in outward-rounded crop padding', () => {
+  const size = { width: 25, height: 13 }, color: [number, number, number] = [31, 210, 52]
+  const bitmap = makeBitmap(size.width, size.height, 0)
+  // The CSS search ends at full y=20.2. The last outward-rounded row centers at y=20.4.
+  fillRect(bitmap, size.width, 0, 12, size.width, 1, 0, color)
+  const result = measureImageGeometry({
+    bitmap, size, redIndex: 0, cssArea: { x: 0, y: 10.8, width: 20, height: 9.4 },
+    cropOffset: { x: 0, y: 13 }, scale: { x: 1.25, y: 1.25 }, masks: [],
+    checks: [{ kind: 'lineAngle', color, region: { x: 0, y: 0, width: 20, height: 9.4 }, angle: 0, angleTolerance: 1 }],
+  })
+  assert.match(result.reason ?? '', /insufficient matching pixels/)
+})
+
+test('fractional guide search can end flush with the asserted area', () => {
+  const size = { width: 21, height: 20 }, color: [number, number, number] = [31, 210, 52]
+  const bitmap = makeBitmap(size.width, size.height, 0)
+  fillRect(bitmap, size.width, 0, 10, size.width, 1, 0, color)
+  const check: ImageCheck = {
+    kind: 'lineAngle', color, region: { x: 0.3, y: 5, width: 20.1, height: 10 }, angle: 0, angleTolerance: 0,
+  }
+  const result = measureImageGeometry({
+    bitmap, size, redIndex: 0, cssArea: { x: 0, y: 0, width: 20.4, height: 20 },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, region: { ...check.region, width: 20.100001 } }],
+  })
+  assert.equal(result.image.checks[0]?.passed, true, JSON.stringify(result))
+  assert.match(result.image.checks[1]?.reason ?? '', /out of bounds/)
+})
+
+test('floating-point projection preserves an exact spacing check for vertical guides', () => {
+  const width = 200, height = 200, color: [number, number, number] = [31, 210, 52]
+  const bitmap = makeBitmap(width, height, 0)
+  for (const x of [10, 30]) fillRect(bitmap, width, x, 20, 1, 100, 0, color)
+  const check: ImageCheck = {
+    kind: 'lineSpacing', color, regions: [{ x: 6, y: 20, width: 10, height: 100 }, { x: 26, y: 80, width: 10, height: 20 }],
+    spacing: 20, spacingTolerance: 0, parallelTolerance: 0,
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, spacing: 20.00000001 }],
+  })
+  assert.equal(result.image.checks[0]?.passed, true, JSON.stringify(result))
+  assert.equal(result.image.checks[1]?.passed, false)
+})
+
+test('fractional searches preserve the exact minimum guide support length', () => {
+  const width = 30, height = 30, color: [number, number, number] = [31, 210, 52]
+  const bitmap = makeBitmap(width, height, 0)
+  for (const y of [10, 20]) fillRect(bitmap, width, 0, y, width, 1, 0, color)
+  const region = { x: 0.2, y: 5, width: 8, height: 10 }
+  const check: ImageCheck = { kind: 'lineAngle', color, region, angle: 0, angleTolerance: 0, minCoverage: 1 }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, region: { ...region, width: 7.999999 } },
+      { kind: 'lineSpacing', color, regions: [region, { ...region, y: 15 }], spacing: 10, spacingTolerance: 0, parallelTolerance: 0, minCoverage: 1 }],
+  })
+  assert.equal(result.image.checks[0]?.passed, true, JSON.stringify(result))
+  assert.match(result.image.checks[1]?.reason ?? '', /insufficient straight-line support/)
+  assert.equal(result.image.checks[2]?.passed, true, JSON.stringify(result))
+})
+
+test('both guides and their second measurement passes share the image visit budget', () => {
+  const width = 1500, height = 1000, color: [number, number, number] = [25, 219, 63]
+  const bitmap = makeBitmap(width, height, 0)
+  fillRect(bitmap, width, 0, 500, width, 1, 0, color)
+  const region = { x: 0, y: 0, width, height }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: region, cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [
+      { kind: 'lineSpacing', color, regions: [region, region], spacing: 10, spacingTolerance: 1, parallelTolerance: 1 },
+      { kind: 'lineAngle', color, region, angle: 0, angleTolerance: 1 },
+      { kind: 'color', color, x: 5, y: 500 },
+    ],
+  })
+  const [pair, angle, after] = result.image.checks
+  assert.match(pair?.reason ?? '', /distinct line bands/)
+  assert.match(angle?.reason ?? '', /pixel budget exceeded/)
+  assert.match(after?.reason ?? '', /pixel budget exceeded/)
+})
+
 test('color checks work identically for RGBA and BGRA bitmaps, including radius rounding and masked neighbours', () => {
   for (const redIndex of [0, 2] as const) {
     const width = 20, height = 20

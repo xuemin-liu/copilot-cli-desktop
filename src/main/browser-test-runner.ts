@@ -19,13 +19,14 @@ export function assertionStep(step: BrowserTestStep): boolean {
     || step.action === 'metrics' && (step.maxHeapGrowthMb !== undefined || step.maxNodeGrowth !== undefined)
 }
 export type InspectionStatus = 'timed-out' | 'stale' | 'page-navigated' | 'unavailable'
+export const INPUT_ACK_TIMEOUT = 'Browser input acknowledgement timed out.'
 /**
  * Whether an error raised after a step's input was acknowledged is only an inspection result: a read that timed out, or found
  * the document, context or target replaced (`page-navigated` when the top document was replaced within its origin). Errors a
  * step raises as its own check are marked `contract` and are never inspection results.
  */
 export function inspectionStatus(error: unknown, navigated: boolean): Exclude<InspectionStatus, 'unavailable'> | null {
-  if (!(error instanceof Error) || (error as { contract?: boolean }).contract) return null
+  if (!(error instanceof Error) || (error as { contract?: boolean }).contract || error.message === INPUT_ACK_TIMEOUT) return null
   if (navigated && /stale|replaced|document changed|unavailable|timed out|still loading|Execution context|Cannot find context/i.test(error.message)) return 'page-navigated'
   if (/^Browser inspection timed out/.test(error.message)) return 'timed-out'
   if (/^(Control or snapshot is stale or unavailable|Target was replaced during the action|Target document changed during the action|Frame is unavailable in the selected page|Page is still loading)/.test(error.message)) return 'stale'

@@ -1350,6 +1350,20 @@ and `uncertain`. A delivered drag can be followed by a failed assertion; deliver
 does not establish application change. A screenshot outcome means pixels were
 captured, not visually approved. Capture failures are failed checks with reasons.
 
+For `click` and `doubleClick`, `data.clickInput.phase` records the last target input
+phase. It starts at `before-press` even if preparatory pointer or modifier input
+has already been attempted, then advances through `press-pending`,
+`press-acknowledged`, `release-pending`, and `release-acknowledged`. The `press`
+ordinal is 1 or 2 once a press is sent. An off-target cleanup release is reported
+separately as `safetyRelease` (`acknowledged` or `unconfirmed`).
+
+A target press or release without a reply keeps delivery uncertain. The click is
+delivered when Chromium acknowledges its final on-target release. A timeout during
+the subsequent inspection appears in `data.inspection` while delivery stays
+`delivered`. If modifier release cannot be confirmed after the click, the step
+fails with `data.modifierCleanup.status: "uncertain"` and retains the acknowledged
+click delivery. The runner never retries a click automatically.
+
 `status` exposes `testing.runId`, `currentAction` (step ID/action/delivery),
 `lastCompletedAction`, and the incremental `journal`. `journal.completed` is false
 while it is in progress; `report` retains the last completed run so progress cannot
@@ -1708,6 +1722,44 @@ included; form controls, credential-marked elements, and embedded frames remain 
   Captures are capped at 8,000,000 pixels and aggregate pixel visits at 8,000,000 per
   step. `assertImage` counts as an assertion (`assertion-passed` / `assertion-failed`)
   with `delivery: "not-attempted"`.
+
+Use `lineAngle` for a single angled guide and `lineSpacing` for a pair of parallel
+guides. Each search rectangle uses CSS pixels relative to the asserted area's
+top-left corner. Leave room to see both sides of the stroke within its rectangle
+and choose a rectangle that isolates one guide of the specified color. The regions
+of a spacing check may overlap if each still isolates its own guide.
+
+```json
+{ "action": "assertImage", "selector": "#viewer", "checks": [
+    { "kind": "lineAngle", "region": { "x": 10, "y": 20, "width": 42, "height": 34 },
+      "color": [0, 255, 0], "colorTolerance": 32, "angle": 30, "angleTolerance": 1.5 },
+    { "kind": "lineSpacing", "regions": [
+        { "x": 10, "y": 20, "width": 42, "height": 34 },
+        { "x": 10, "y": 58, "width": 42, "height": 34 }
+      ], "color": [0, 255, 0], "colorTolerance": 32,
+      "spacing": 33, "spacingTolerance": 1, "parallelTolerance": 1.5 }
+  ] }
+```
+
+Angles are undirected in degrees, with x increasing right and y increasing down.
+An expected angle is in `[0, 180)`, and angle differences wrap at 180°. Supply
+`angleTolerance` for angle checks and both `spacingTolerance` and
+`parallelTolerance` for spacing checks. The angular tolerances accept 0–45°.
+Spacing and its tolerance are in CSS pixels. The measurement is perpendicular
+to the guides' common direction. It uses the midpoint of the shared observed
+span when the guides overlap, or the midpoint between fitted sample centers
+when their spans are separate.
+
+The matching color uses the same per-channel `colorTolerance` as `line`.
+`minCoverage` defaults to 0.6 over the full fitted span through the rectangle.
+Masked, missing, and clipped cross-sections reduce coverage. The pixels just
+outside both edges of a matching band must be visible to verify thickness.
+Each guide needs at least 8 CSS pixels of support, with optional `maxThickness`
+(default 4 CSS pixels). Weak, wide, or ambiguous matches fail. Spacing also fails
+when the fit cannot resolve two distinct parallel bands. With disjoint samples,
+the full extrapolated `spacingRange` must fit within the requested spacing tolerance.
+Successful fits provide `measuredAngle` or `measuredSpacing`
+and per-guide numeric results in `data.image.checks`.
 
 Plans are limited to 128 KiB, not counting reference images, and 50 steps. Screenshots
 and comparisons are limited to five together, and each image to 2 MiB. `assertImage`

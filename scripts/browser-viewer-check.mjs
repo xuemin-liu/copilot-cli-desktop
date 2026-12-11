@@ -851,6 +851,14 @@ if (!process.versions.electron) {
           c.fillStyle = '#00e000'; c.fillRect(0, Math.round(79 * dpr), canvas.width, Math.max(2, Math.round(2 * dpr)))
           c.fillStyle = '#e00000'; c.fillRect(Math.round(120 * dpr), 0, Math.max(1, Math.round(1 * dpr)), canvas.height)
           c.fillStyle = '#0050f0'; c.fillRect(Math.round(50 * dpr), Math.round(110 * dpr), Math.round(20 * dpr), Math.round(20 * dpr))
+          c.save()
+          c.scale(dpr, dpr)
+          c.strokeStyle = '#f4c038'
+          c.lineWidth = 2.5
+          for (const y of [13, 105]) {
+            c.beginPath(); c.moveTo(10, y); c.lineTo(112, y + 51); c.stroke()
+          }
+          c.restore()
           const off = document.createElement('div')
           off.id = 'partial-offscreen'
           off.style.cssText = 'position:absolute;left:950px;top:10px;width:100px;height:80px;background:#20c020'
@@ -876,6 +884,28 @@ if (!process.versions.electron) {
         assert.ok(targetReport.steps[0].data.image.scale.x > 0)
         assert.equal(targetReport.steps[0].data.image.units.position, 'css-px')
         assert.doesNotMatch(JSON.stringify(reader.testState.journal), /imageBase64|bitmap/)
+
+        const firstGuide = { x: 14, y: 11, width: 84, height: 52 }
+        const guide = { color: [244, 192, 56], colorTolerance: 55 }
+        const lineAngle = { ...guide, kind: 'lineAngle', region: firstGuide, angle: 26.565, angleTolerance: 0.8 }
+        const lineSpacing = { ...guide, kind: 'lineSpacing', regions: [firstGuide, { ...firstGuide, y: 103 }],
+          spacing: 92 / Math.hypot(1, 0.5), spacingTolerance: 0.8, parallelTolerance: 0.8 }
+        const angledGuides = await execute([{ action: 'assertImage', selector: '#crosshair-canvas', checks: [lineAngle, lineSpacing] }])
+        pass(angledGuides)
+        const measuredGuides = angledGuides.steps[0].data.image.checks
+        assert.ok(Math.abs(measuredGuides[0].measuredAngle - 26.565) <= 0.8)
+        assert.ok(Math.abs(measuredGuides[1].measuredSpacing - lineSpacing.spacing) <= 0.8)
+        assert.deepEqual(angledGuides.screenshots, [])
+        await wc.executeJavaScript(`(() => {
+          const mask = document.createElement('div')
+          mask.id = 'private-guide'
+          mask.setAttribute('data-private', '')
+          mask.style.cssText = 'position:absolute;left:10px;top:8px;width:53px;height:60px;pointer-events:none'
+          document.querySelector('#image-measure-fixture').append(mask)
+        })()`)
+        try {
+          fail(await execute([{ action: 'assertImage', selector: '#crosshair-canvas', checks: [lineAngle] }]), /insufficient line coverage/)
+        } finally { await wc.executeJavaScript("document.querySelector('#private-guide').remove()") }
 
         // targetRef, fractional-origin CSS region, and full-viewport assertions all work and leave report.screenshots empty.
         const disc = await execute([{ action: 'discover' }, visible])
