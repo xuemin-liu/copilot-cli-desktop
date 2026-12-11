@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict'
+import { link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
+import { test, type TestContext } from 'node:test'
+import { createLocalStorageMeasure, type LocalStorageResult } from './local-storage.js'
+import { realPathNative } from './real-path.js'
+
+const filesystem = { info: (path: string) => lstat(path, { bigint: true }), open, opendir, realpath: realPathNative }
+
+async function profile(t: TestContext): Promise<{ userData: string; outside: string }> {
+  const folder = await mkdtemp(join(tmpdir(), 'desktop-local-storage-'))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const userData = join(folder, 'profile')
+  const outside = join(folder, 'outside')
+  await Promise.all([mkdir(userData), mkdir(outside)])
+  return { userData, outside }
+}
+
+async function writeSized(path: string, bytes: number): Promise<void> {
+  await writeFile(path, Buffer.alloc(bytes))
+}
+
+function measured(result: LocalStorageResult) {
+  assert.equal(result.status, 'measured')
+  assert.ok(Number.isFinite(result.measuredAt))
+  return result
+}
+
+test('measures only the disjoint Desktop stores and counts a cross-store hard link once', async t => {
+  const { userData, outside } = await profile(t)
+  await mkdir(join(userData, 'checkpoints', 'shadow'), { recursive: true })
+  await mkdir(join(userData, 'logs', 'sessions', 'launch'), { recursive: true })
+  const object = join(userData, 'checkpoints', 'shadow', 'object')
+  await Promise.all([
+    writeSized(object, 61),
+    writeSized(join(userData, 'desktop.json'), 203),
+    writeSized(join(userData, 'logs', 'app.log.1'), 23),
+    writeSized(join(userData, 'logs', 'sessions', 'launch', 'tab.log'), 38),
+    writeSized(join(userData, 'usage.sqlite'), 989),
+    writeSized(join(outside, 'history'), 451),
+  ])
+  await link(object, join(userData, 'logs', 'shared'))
+  const result = measured(await createLocalStorageMeasure(() => userData)())
+  assert.deepEqual(result.categories, {
+    checkpoints: { status: 'complete', bytes: 61 },
+    sessionMetadata: { status: 'complete', bytes: 203 },
+    logs: { status: 'complete', bytes: 61 },
+  })
+  assert.equal(result.totalBytes, 325)
+  assert.equal((await lstat(object)).nlink, 2)
+})
+
+test('missing stores are zero while wrong types, linked roots and denied reads are identified', async t => {
+  const { userData, outside } = await profile(t)
+  const empty = measured(await createLocalStorageMeasure(() => userData)())
+  assert.deepEqual(Object.values(empty.categories), Array.from({ length: 3 }, () => ({ status: 'complete', bytes: 0 })))
+  assert.equal(empty.totalBytes, 0)
+
+  await symlink(outside, join(userData, 'checkpoints'), 'junction')
+  await mkdir(join(userData, 'desktop.json'))
+  await mkdir(join(userData, 'logs'))
+  const entry = join(userData, 'logs', 'unreadable.log')
+  await writeSized(entry, 113)
+  await writeSized(join(userData, 'logs', 'app.log'), 19)
+  const files = {
+    ...filesystem,
+    info: async (path: string) => {
+      if (basename(path) === 'unreadable.log') throw Object.assign(new Error('Denied'), { code: 'EACCES' })
+      return filesystem.info(path)
+    },
+  }
+  const result = measured(await createLocalStorageMeasure(() => userData, { files })())
+  assert.deepEqual(result.categories, {
+    checkpoints: { status: 'unavailable', bytes: null },
+    sessionMetadata: { status: 'unavailable', bytes: null },
+    logs: { status: 'partial', bytes: 19 },
+  })
+  assert.equal(result.totalBytes, 19)
+  const linked = join(outside, 'alias')
+  await symlink(userData, linked, 'junction')
+  const redirected = measured(await createLocalStorageMeasure(() => linked)())
+  assert.ok(Object.values(redirected.categories).every(size => size.status === 'unavailable'))
+  assert.equal(redirected.totalBytes, null)
+})
+
+test('skips a nested junction and tolerates a file disappearing during log rotation', async t => {
+  const { userData, outside } = await profile(t)
+  const logs = join(userData, 'logs')
+  await mkdir(logs)
+  await writeSized(join(outside, 'outside.log'), 200)
+  await symlink(outside, join(logs, 'redirect'), 'junction')
+  await writeSized(join(logs, 'app.log'), 20)
+  const replaced = join(logs, 'rotated')
+  await writeSized(replaced, 50)
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      info: async (path) => {
+        if (basename(path) === 'rotated') await rm(replaced)
+        return filesystem.info(path)
+      },
+    },
+  })
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'partial', bytes: 20 })
+  await rm(join(logs, 'redirect'), { recursive: true })
+  await writeSized(replaced, 50)
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 20 })
+})
+
+test('does not report bytes from a directory replaced during enumeration', async t => {
+  const { userData, outside } = await profile(t)
+  const nested = join(userData, 'checkpoints', 'shadow')
+  await mkdir(nested, { recursive: true })
+  await writeSized(join(nested, 'inside'), 19)
+  await writeSized(join(outside, 'external'), 90)
+  let swapped = false
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      opendir: async (path) => {
+        if (!swapped && basename(await realPathNative(path)) === 'shadow') {
+          swapped = true
+          await rename(nested, join(userData, 'moved'))
+          await symlink(outside, nested, 'junction')
+        }
+        return opendir(path)
+      },
+    },
+  })
+  const result = measured(await measure())
+  assert.ok(swapped)
+  assert.deepEqual(result.categories.checkpoints, { status: 'unavailable', bytes: null })
+  assert.equal(result.totalBytes, 0)
+})
+
+test('streams a wide store and identifies entry and depth limits', async t => {
+  const { userData } = await profile(t)
+  const checkpoints = join(userData, 'checkpoints')
+  await mkdir(join(checkpoints, 'shadow', 'objects'), { recursive: true })
+  await writeSized(join(checkpoints, 'shadow', 'objects', 'pack'), 11)
+  for (let offset = 0; offset < 2_048; offset += 32) {
+    await Promise.all(Array.from({ length: 32 }, (_, index) => writeSized(join(checkpoints, String(offset + index)), 1)))
+  }
+  const full = measured(await createLocalStorageMeasure(() => userData)())
+  assert.deepEqual(full.categories.checkpoints, { status: 'complete', bytes: 2_059 })
+  const budgeted = measured(await createLocalStorageMeasure(() => userData, { maxEntries: 32 })())
+  assert.equal(budgeted.categories.checkpoints.status, 'partial')
+  assert.ok(budgeted.totalBytes! < 2_059)
+  const depthLimited = measured(await createLocalStorageMeasure(() => userData, { maxDepth: 1 })())
+  assert.deepEqual(depthLimited.categories.checkpoints, { status: 'partial', bytes: 2_048 })
+})
+
+test('starts lazily, shares active calls, times out promptly and prevents overlapping retries', async t => {
+  const { userData } = await profile(t)
+  const info = await filesystem.info(userData)
+  let calls = 0
+  let scans = 0
+  let release!: (value: typeof info) => void
+  const pending = new Promise<typeof info>(resolve => { release = resolve })
+  const measure = createLocalStorageMeasure(() => { scans++; return userData }, {
+    timeoutMs: 50,
+    files: { ...filesystem, info: path => ++calls === 1 ? pending : filesystem.info(path) },
+  })
+  assert.equal(scans, 0)
+  const first = measure()
+  assert.equal(measure(), first)
+  const result = measured(await first)
+  assert.equal(scans, 1)
+  assert.equal(calls, 1)
+  assert.ok(Object.values(result.categories).every(size => size.status === 'timed-out' && size.bytes === null))
+  assert.equal(result.totalBytes, null)
+  assert.deepEqual(await measure(), { status: 'busy' })
+  assert.equal(scans, 1)
+  release(info)
+  await setImmediate()
+  const retry = measured(await measure())
+  assert.equal(scans, 2)
+  assert.equal(retry.totalBytes, 0)
+  assert.equal(result.totalBytes, null)
+})

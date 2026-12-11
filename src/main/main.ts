@@ -32,6 +32,7 @@ import { writeFileAtomic } from './atomic-file.js'
 import { resolveConfigRecovery, type ConfigRecoveryOutcome, type RecoveryOperations } from './config-recovery.js'
 import { access, appendFile, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { SessionLogs } from './session-logs.js'
+import { createLocalStorageMeasure } from './local-storage.js'
 import { createGeneralWorkspaceFolder, GENERAL_WORKSPACES_FOLDER } from './general-workspace.js'
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -13916,6 +13917,15 @@ ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTab
 })
 
 // --- IPC: settings window ----------------------------------------------
+const measureLocalStorage = createLocalStorageMeasure(() => app.getPath('userData'))
+ipcMain.handle('desktop-settings:measure-local-storage', (event) => {
+  assertTrustedSettingsSender(event)
+  if (!settingsWindow || settingsWindow.isDestroyed() || event.sender !== settingsWindow.webContents
+    || event.senderFrame !== settingsWindow.webContents.mainFrame) {
+    throw new Error('Local storage measurement requires the Settings window.')
+  }
+  return measureLocalStorage()
+})
 ipcMain.handle('desktop-settings:get', (event) => {
   assertTrustedSettingsSender(event, true)
   return settingsSnapshot()
