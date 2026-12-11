@@ -141,7 +141,7 @@ export interface WindowRecordControl {
   /** Stops the run the page records for: whose it was (its `context` then), the review it waits in, and whether this call
    * made the stop or joined one another surface made. */
   stop(pageId: number): Promise<{ owner: string; reviewId: string; initiated: boolean }>
-  /** That review while the page still records for `owner`, the review waits and no run of `owner` is under way. */
+  /** That review while the page still records for `owner` and the review waits. */
   review(pageId: number, owner: string, reviewId: string): WindowReview | null
   rename(pageId: number, owner: string, reviewId: string, name: string): void
   /** Close, Discard, Save JSON or Add to prompt; resolves with what the window says after it. `still` says whether the

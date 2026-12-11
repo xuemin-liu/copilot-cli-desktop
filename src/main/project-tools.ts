@@ -763,13 +763,14 @@ export class ProjectToolService {
       if (!tab) throw new Error('Browser page closed')
       return `tool:${tab.id}`
     }
-    // The review `recordingId` of `owner`, while the page still records for that owner, the review still waits and no run of
-    // that owner has started since.
+    // The review `recordingId` of `owner`, while the page still records for that owner and the review still waits. A run of
+    // that owner replaces the window review only once it has started (BrowserDebug.startRecording): one that fails to start
+    // leaves it.
     const pending = (pageId: number, owner: string, recordingId: string): { id: string; log: RecordingLog } | null => {
       let id: string
       try { id = resource(pageId) } catch { return null }
       const current = this.recordingOwner(id)
-      if (current.owner !== owner || current.browser.activeRecording?.owner === owner) return null
+      if (current.owner !== owner) return null
       const log = this.recordings.pendingById(profileId, owner, recordingId)
       return log ? { id, log } : null
     }

@@ -22,6 +22,7 @@ if (!process.versions.electron) {
   app.setPath('userData', join(out, `userdata-${Date.now()}`))
   await app.whenReady()
   const { ProjectToolService } = await import('../dist/src/main/project-tools.js')
+  const { BrowserRecorder } = await import('../dist/src/main/browser-recorder.js')
   let tools, server, win
   try {
     server = createServer((request, response) => { response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><input id="value"><button id="touch">touch</button><p>${request.url}</p>`) })
@@ -600,6 +601,20 @@ if (!process.versions.electron) {
     await until(async () => (await reviewInfo()).notice === 'Finish selecting elements before recording.', 'the window says why Record was refused')
     tools.startRecording = startRecording
     assert.equal(await reviewShown(), true, 'the review stays after a refused Record')
+    // A start that fails after the run was published (debugger setup) keeps it too, though the window refreshed meanwhile.
+    const recorderStart = BrowserRecorder.prototype.start
+    let failSetup
+    BrowserRecorder.prototype.start = function () { return new Promise((_resolve, reject) => { failSetup = reject }) }
+    browser.windowCommand(workspacePage, { type: 'record' })
+    await until(() => failSetup && browser.activeRecording, 'the run is published while its setup is held')
+    browser.syncWindows()
+    workspacePage.chrome.controlsOpen = true; browser.syncWindows(); workspacePage.chrome.controlsOpen = false; browser.syncWindows()
+    assert.ok(workspacePage.chrome.review, 'a refresh while the run starts keeps the review')
+    BrowserRecorder.prototype.start = recorderStart
+    failSetup(new Error('Debugger attach failed.'))
+    await until(async () => (await reviewInfo()).notice === 'Debugger attach failed.', 'the window says the start failed')
+    assert.equal(browser.activeRecording, null)
+    assert.equal(await reviewShown(), true, 'the review stays after a failed start')
     tools.closeRecordingReview(windowedWorkspace.resource, refusedStart.id, true)
     await until(async () => !await reviewShown(), 'closing it in the panel ends it')
     // Another session in front: the review goes from the window for good, though it still waits in the panel.
