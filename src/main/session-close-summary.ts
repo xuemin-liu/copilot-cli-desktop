@@ -1,6 +1,7 @@
 import { lstat, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { parse as parseToml } from 'smol-toml'
 import { claudeConfigRoot, codexSessionsRoot, findCodexSessionRollout } from './agent-cli.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
@@ -9,7 +10,7 @@ import { MAX_SESSION_SUMMARY } from './session-name.js'
 import { codexBuiltInMcpOffArgs } from './side-chat.js'
 import { readTieredProviderResult, runProviderCli } from './tiered-review-provider.js'
 
-export interface CloseSummaryPreview { token: string; text: string }
+export interface CloseSummaryPreview { token: string; text: string; previous?: string }
 export type CloseSummaryCli = 'copilot' | 'claude' | 'codex'
 export interface CloseSummaryLaunch {
   command: string
@@ -65,7 +66,7 @@ export function extractCloseSummaryContext(cli: CloseSummaryCli, head: string, t
   const start = row(first.data)
   if (cli === 'copilot' && (first.type !== 'session.start' || start.sessionId !== sessionId)) return null
   if (cli === 'codex' && (first.type !== 'session_meta' || (meta.id ?? meta.session_id) !== sessionId || meta.model_provider !== 'openai')) return null
-  let model = cli === 'copilot' ? modelId(start.selectedModel) : null
+  let model: string | null = null
   // Keep the most recent messages within both a count and a character budget.
   const messages: Message[] = []
   let length = 0
@@ -80,7 +81,7 @@ export function extractCloseSummaryContext(cli: CloseSummaryCli, head: string, t
     const event = parse(line)
     if (cli === 'copilot') {
       const data = row(event.data)
-      if (data.parentAgentTaskId || event.agentId || event.parentAgentTaskId) continue
+      if (data.parentToolCallId || event.parentToolCallId || data.parentAgentTaskId || event.agentId || event.parentAgentTaskId) continue
       if (event.type === 'session.start' || event.type === 'session.resume') {
         if (typeof data.selectedModel === 'string') model = modelId(data.selectedModel)
       } else if (event.type === 'session.model_change' || event.type === 'session.model_changed') {
@@ -161,10 +162,13 @@ async function readSettings(path: string): Promise<string> {
 
 async function routeSupported(cli: CloseSummaryCli, { cwd, env }: CloseSummaryLaunch): Promise<boolean> {
   if (cli === 'copilot') {
+    const home = dirname(copilotSessionRoot(env))
+    // Native models added with /model are registered separately from the CLI settings files.
+    if (await readSettings(join(home, 'providers.json'))) return false
     if (env.COPILOT_PROVIDER_BASE_URL) return Boolean(env.COPILOT_PROVIDER_TYPE)
     // A native BYOK configuration cannot be reproduced by an empty Copilot home.
     for (const name of ['config.json', 'settings.json']) {
-      const config = await readSettings(join(dirname(copilotSessionRoot(env)), name))
+      const config = await readSettings(join(home, name))
       if (/"(?:byok|modelProviders|providers|providerBaseUrl|activeProvider)"\s*:/i.test(config)) return false
     }
     return !env.COPILOT_OFFLINE || !/^(true|1)$/i.test(env.COPILOT_OFFLINE)
@@ -183,8 +187,19 @@ async function routeSupported(cli: CloseSummaryCli, { cwd, env }: CloseSummaryLa
     return true
   }
   // --ignore-user-config is needed for isolation. Only the built-in route can survive it verbatim.
-  const config = await readSettings(join(dirname(codexSessionsRoot(env)), 'config.toml'))
-  return !/^\s*(?:openai_base_url|model_provider)\s*=|^\s*\[\[?model_providers\b/m.test(config)
+  if (env.OPENAI_BASE_URL || env.CODEX_BASE_URL) return false
+  const files = [join(dirname(codexSessionsRoot(env)), 'config.toml')]
+  for (let folder = cwd; ; folder = dirname(folder)) {
+    files.push(join(folder, '.codex', 'config.toml'))
+    if (folder === dirname(folder)) break
+  }
+  for (const file of files) {
+    const config = parseToml(await readSettings(file))
+    const layers = [config, ...Object.values(row(config.profiles)).map(row)]
+    if (layers.some(layer => ['openai_base_url', 'chatgpt_base_url', 'model_providers', 'cli_auth_credentials_store'].some(key => key in layer)
+      || ('model_provider' in layer && layer.model_provider !== 'openai'))) return false
+  }
+  return true
 }
 
 export async function generateCloseSummary(cli: CloseSummaryCli, sessionId: string, launch: CloseSummaryLaunch, signal: AbortSignal): Promise<string | null> {

@@ -9449,17 +9449,23 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       tabsState = closeTab(tabsState, tabId)
       let summarySaveFailed = false
       if (catalogClose) {
-        try {
-          if (previewMatches && catalogClose.id === preview.catalogId && catalogNativeKey(catalogClose.tab) === preview.nativeKey) {
+        const confirmed = previewMatches && catalogClose.id === preview.catalogId && catalogNativeKey(catalogClose.tab) === preview.nativeKey
+        if (confirmed) {
+          try {
             await saveClosedSessionPreview(catalogClose, preview)
-          } else {
+          } catch (error) {
+            summarySaveFailed = true
+            void writeAppLog(`Could not save the close summary: ${String(error)}`).catch(() => {})
+          }
+        }
+        if (!confirmed || summarySaveFailed) {
+          try {
             const archive = editDesktopSessionArchive()
             recordDesktopSessionClose(archive, catalogClose)
             desktopConfig.sessionArchive = archive
+          } catch (error) {
+            void writeAppLog(`Could not record the closed session: ${String(error)}`).catch(() => {})
           }
-        } catch (error) {
-          summarySaveFailed = Boolean(previewMatches)
-          void writeAppLog(`Could not record the closed session: ${String(error)}`).catch(() => {})
         }
       }
       if (focusedPeekTabId === tabId) focusedPeekTabId = null
@@ -10435,12 +10441,14 @@ async function prepareCloseSummary(tabId: string, requestId: string): Promise<Cl
   closeSummaryRequest = request
   const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)])
   try {
-    desktopSessionArchive()
+    const archive = desktopSessionArchive()
+    const inherited = archive.closed.find(row => catalogNativeKey(row.tab) === nativeKey)
+    const previous = archive.summaries[catalogId] ?? (inherited ? archive.summaries[inherited.id] : undefined)
     if (!await matchesCloseSummarySession(request)) return null
     const summary = await generateCloseSummary(tab.cli ?? 'copilot', sessionId, launch, signal)
-    if (!summary || closeSummaryRequest !== request || signal.aborted || !await matchesCloseSummarySession(request)) return null
+    if (!summary || !await matchesCloseSummarySession(request)) return null
     if (closeSummaryRequest !== request || signal.aborted) return null
-    return request.preview = { token: randomUUID(), text: summary }
+    return request.preview = { token: randomUUID(), text: summary, ...(previous ? { previous } : {}) }
   } catch {
     return null
   } finally {
@@ -10566,7 +10574,6 @@ function listDesktopSessions(filter: unknown): DesktopSessionsPage {
   const closedByNative = new Map(archive.closed.map(row => [catalogNativeKey(row.tab), row.id]))
   const rows: DesktopSessionRow[] = allOpen.map(({ id, profile, tab, kind }) => {
     const native = catalogNativeKey(tab)
-    summaryNoteRevisions.set(id, (summaryNoteRevisions.get(id) ?? 0) + 1)
     const archivedId = native ? closedByNative.get(native) : undefined
     return { id, title: tab.title, workspaceId: profile.id, workspaceName: profile.name, cli: tab.cli ?? 'copilot',
       status: kind === 'live' ? tab.status : 'dormant', lastActivityAt: tab.lastActivityAt ?? null, closedAt: null,
@@ -10590,6 +10597,7 @@ async function saveDesktopSessionSummary(id: string, input: unknown): Promise<vo
   const summary = normalizeSessionSummary(input)
   let previous: unknown
   let updated: ReturnType<typeof desktopSessionArchive> | undefined
+  const revisions: Array<[string, number | undefined]> = []
   await persistConfig(() => {
     if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
     const archive = editDesktopSessionArchive()
@@ -10598,13 +10606,21 @@ async function saveDesktopSessionSummary(id: string, input: unknown): Promise<vo
       throw new Error('That session is no longer in the list.')
     }
     const native = catalogNativeKey(tab)
-    if (native) summaryNoteRevisions.set(native, (summaryNoteRevisions.get(native) ?? 0) + 1)
+    for (const key of native ? [id, native] : [id]) {
+      const revision = summaryNoteRevisions.get(key)
+      revisions.push([key, revision])
+      summaryNoteRevisions.set(key, (revision ?? 0) + 1)
+    }
     previous = desktopConfig.sessionArchive
     // An empty value also overrides a summary from a previous Desktop tab of the same native conversation.
     archive.summaries[id] = summary
     desktopConfig.sessionArchive = updated = archive
   }, () => {
     if (desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
+    for (const [key, revision] of revisions) {
+      if (revision === undefined) summaryNoteRevisions.delete(key)
+      else summaryNoteRevisions.set(key, revision)
+    }
   })
 }
 

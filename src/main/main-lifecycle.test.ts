@@ -161,6 +161,7 @@ interface Harness {
   holdMeetingWrite(predicate:(path:string)=>boolean,work:()=>Promise<void>,started?:()=>void):void
   flushMeetingWrites(meetingId:string):Promise<void>
   setCloseSummaryGenerator(generate: (signal: AbortSignal) => Promise<string | null>): void
+  blockCloseSummaryConfigWrites(): void
   queueLegacyMeeting(tabId:string):void
   queueRejectedMeeting(tabId:string):void
   deferTaskEnter():void
@@ -504,6 +505,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         writeAppLog = (...args) => { const work = originalWriteAppLog(...args); diagnosticWrites.push(work); return work; };
         export const lifecycleTest = {
           setCloseSummaryGenerator,
+          blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
@@ -4056,8 +4058,11 @@ test('a confirmed close saves the preview and discards it after a browser veto',
   await harness.request('desktop:close-tab', tabId, vetoed.token)
   assert.equal((await list())[0]?.summary, '')
   assert.equal((await list())[0]?.status, 'running')
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing manual note')
   const confirmed = await prepare(FORK)
   assert.notEqual(confirmed.token, vetoed.token)
+  assert.equal(confirmed.previous, 'Existing manual note')
+  assert.equal((await list())[0]?.summary, confirmed.previous, 'reading the Sessions list does not invalidate the preview')
   await harness.request('desktop:close-tab', tabId, confirmed.token)
   const [closed] = await list()
   assert.equal(closed?.summary, confirmed.text)
@@ -4096,6 +4101,23 @@ test('canceling a close summary aborts generation and an edit after preview wins
   await harness.request('desktop:close-tab', tabId, preview.token)
   assert.equal((await list())[0]?.status, 'closed')
   assert.equal((await list())[0]?.summary, '')
+}))
+
+test('a close summary write failure keeps the session and its previous note in the catalog', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing note')
+  harness.setCloseSummaryGenerator(async () => 'Generated note')
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  harness.blockCloseSummaryConfigWrites()
+  await assert.rejects(harness.request('desktop:close-tab', tabId, preview.token), /summary could not be saved/)
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Existing note')
 }))
 
 test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {

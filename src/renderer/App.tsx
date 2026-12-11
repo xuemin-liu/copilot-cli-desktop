@@ -584,6 +584,7 @@ export function App(): JSX.Element {
     if (!closeConfirm) return
     if (state.tabs.some((tab) => tab.id === closeConfirm.tabId)) return
     const target = { tabId: closeConfirm.tabId, source: closeConfirm.source }
+    if (closeConfirm.error) setOperationError(closeConfirm.error)
     cancelCloseSummary(closeConfirm.summaryRequestId)
     closeConfirmRef.current = null
     setCloseConfirm(null)
@@ -865,6 +866,7 @@ export function App(): JSX.Element {
             error={closeConfirm.error}
             showSummary={closeConfirm.summaryRequestId !== null}
             summary={closeConfirm.summary?.text ?? (closeConfirm.summary === null ? null : undefined)}
+            previousSummary={closeConfirm.summary?.previous}
             onCancel={cancelCloseConfirm}
             onConfirm={confirmCloseTab}
           />

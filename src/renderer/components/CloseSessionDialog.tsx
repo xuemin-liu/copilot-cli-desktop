@@ -9,13 +9,14 @@ export interface CloseSessionDialogProps {
   error: string | null
   showSummary?: boolean
   summary?: string | null | undefined
+  previousSummary?: string | undefined
   onCancel: () => void
   onConfirm: () => void
 }
 
 const FOCUSABLE_SELECTOR = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"]):not(:disabled)'
 
-export function CloseSessionDialog({ tab, context, pending, error, showSummary, summary, onCancel, onConfirm }: CloseSessionDialogProps): JSX.Element {
+export function CloseSessionDialog({ tab, context, pending, error, showSummary, summary, previousSummary, onCancel, onConfirm }: CloseSessionDialogProps): JSX.Element {
   const titleId = useId()
   const bodyId = useId()
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -111,7 +112,11 @@ export function CloseSessionDialog({ tab, context, pending, error, showSummary, 
         {showSummary && <div className="close-session-summary" role="status">
           {summary === undefined ? 'Generating a summary with this session’s model. This may use model quota.'
             : summary === null ? 'A summary is unavailable for this session.'
-              : <><strong>Session summary</strong><p>{summary}</p><small>Edit it later in the Sessions tab.</small></>}
+              : <>
+                <strong>Session summary</strong><p>{summary}</p>
+                {previousSummary && <><small>Closing replaces the saved summary.</small><p>{previousSummary}</p></>}
+                <small>Edit it later in the Sessions tab.</small>
+              </>}
         </div>}
         {error && <p className="input-dialog-error" role="alert">{error}</p>}
         <div className="input-dialog-actions">

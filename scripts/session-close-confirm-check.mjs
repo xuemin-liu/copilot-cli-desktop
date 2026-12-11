@@ -50,7 +50,7 @@ if (!process.versions.electron) {
     if (name === 'desktop:open-settings') return origHandle(name, async () => { settingsCalls.push(Date.now()) })
     if (name === 'desktop:prepare-close-summary') {
       return origHandle(name, async () => closeMode === 'preview'
-        ? await new Promise(resolve => { finishSummary = () => resolve({ token: summaryToken, text: summaryText }) })
+        ? await new Promise(resolve => { finishSummary = () => resolve({ token: summaryToken, text: summaryText, previous: 'A saved note' }) })
         : null)
     }
     if (name === 'desktop:close-tab') {
@@ -66,7 +66,12 @@ if (!process.versions.electron) {
           closeMode = 'real'
           throw new Error('Simulated close failure')
         }
-        return await handler(event, tabId, ...rest)
+        const state = await handler(event, tabId, ...rest)
+        if (closeMode === 'reject-after-close') {
+          closeMode = 'real'
+          throw new Error('The session closed, but its summary could not be saved.')
+        }
+        return state
       })
     }
     return origHandle(name, handler)
@@ -179,6 +184,7 @@ if (!process.versions.electron) {
     finishSummary()
     closeMode = 'real'
     await until(`document.querySelector('.close-session-summary p')?.textContent === ${JSON.stringify(summaryText)}`, 'summary is shown')
+    assert.match(await ui('document.querySelector(".close-session-summary").textContent'), /Closing replaces the saved summary\.A saved note/)
     assert.equal(await ui('document.activeElement?.textContent'), 'Cancel', 'summary does not steal focus')
 
     // Tab and Shift+Tab stay inside the dialog.
@@ -306,8 +312,10 @@ if (!process.versions.electron) {
     await until('document.querySelector(".sidebar-session-actions button.session-close")', 'reopen expanded sidebar actions')
     await clickEl('.sidebar-session-actions button.session-close')
     await until('document.querySelector(".close-session-dialog")', 'reopen dialog for Confirm')
+    closeMode = 'reject-after-close'
     await clickEl('.close-session-dialog button.danger-button')
     await until('document.querySelectorAll(".sidebar-session").length === 4', 'Confirm closed Gamma')
+    await until('document.querySelector(".session-operation-error")?.textContent.includes("its summary could not be saved")', 'archive write error remains visible after tab removal')
 
     // 6. Sidebar ⋯ menu (expanded): real Shift+click closes directly without dialog.
     const delta = byTitle('Delta')
