@@ -2,7 +2,15 @@ interface Size { width: number; height: number }
 export interface Rectangle { x: number; y: number; width: number; height: number }
 export interface ScreenshotMaskGeometry { viewport: Size; rectangles: Rectangle[] }
 export interface ScreenshotLayout extends ScreenshotMaskGeometry { scrollX: number; scrollY: number; truncated: boolean }
-type CropRounding = 'outward' | 'interior' | 'stable-interior'
+type CropRounding = 'outward' | 'snapped-outward' | 'interior' | 'stable-interior'
+
+/** Snaps a physical-pixel boundary to the nearest integer when floating-point roundoff left it a
+ * few ULPs away, so `floor`/`ceil` do not gain or lose a whole pixel. Shared by the assertImage
+ * crop and its measurement so both sides agree on where the region ends. */
+export const snapBoundary = (value: number, dimension: number): number => {
+  const integer = Math.round(value)
+  return Math.abs(value - integer) <= 16 * Number.EPSILON * Math.max(1, dimension, Math.abs(value)) ? integer : value
+}
 
 /** CDP may reorder object keys; compare layout values instead of JSON text. */
 export function sameScreenshotLayout(before: ScreenshotLayout, after: ScreenshotLayout): boolean {
@@ -15,19 +23,22 @@ export function sameScreenshotLayout(before: ScreenshotLayout, after: Screenshot
 }
 
 /** The physical-pixel rectangle for a CSS-pixel viewport region, clipped to the image. Presentation
- * checks round inwards and inset one display pixel to exclude the compositor's blended edge. */
+ * checks round inwards and inset one display pixel to exclude the compositor's blended edge.
+ * 'snapped-outward' rounds outwards after snapping near-integer boundaries, so float roundoff
+ * (100 * 1.1 = 110.00000000000001) does not add a row or column outside the region. */
 export function screenshotCrop(size: Size, viewport: Size, region: Rectangle, rounding: CropRounding = 'outward'): Rectangle | null {
   if (![size.width, size.height, viewport.width, viewport.height, region.x, region.y, region.width, region.height].every(Number.isFinite)
     || size.width < 1 || size.height < 1 || viewport.width <= 0 || viewport.height <= 0 || region.width <= 0 || region.height <= 0) return null
   const scaleX = size.width / viewport.width
   const scaleY = size.height / viewport.height
-  const interior = rounding !== 'outward'
+  const interior = rounding === 'interior' || rounding === 'stable-interior'
   const roundStart = interior ? Math.ceil : Math.floor
   const roundEnd = interior ? Math.floor : Math.ceil
   const inset = interior ? 1 : 0
   // The one-pixel inset still keeps a whole pixel inside the region when a boundary is
   // corrected by a few ULPs. Leave outward mask geometry and legacy crops unchanged.
   const boundary = (value: number, dimension: number): number => {
+    if (rounding === 'snapped-outward') return snapBoundary(value, dimension)
     const integer = Math.round(value)
     return rounding === 'stable-interior' && Math.abs(value - integer) <= 4 * Number.EPSILON * dimension ? integer : value
   }

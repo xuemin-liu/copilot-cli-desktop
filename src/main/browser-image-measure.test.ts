@@ -149,14 +149,14 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
   fillRect(fullBoundary, 10, 1, 0, 1, 10, 0, [255, 0, 0])
   fillRect(fullBoundary, 10, 3, 0, 1, 10, 0, [0, 255, 0])
   const fracRegion = { x: 0.1, y: 0, width: 3.1, height: 8 }
-  const croppedBoundary = cropAndMask(fullBoundary, { width: 10, height: 10 }, { viewport: { width: 8, height: 8 }, rectangles: [] }, fracRegion, 'outward')
+  const croppedBoundary = cropAndMask(fullBoundary, { width: 10, height: 10 }, { viewport: { width: 8, height: 8 }, rectangles: [] }, fracRegion, 'snapped-outward')
   assert.ok(croppedBoundary)
   assert.equal(croppedBoundary.size.width, 4)
   const boundaryCheck = measureImageGeometry({
     bitmap: croppedBoundary.bitmap, size: croppedBoundary.size, redIndex: 0,
     cssArea: fracRegion,
     cropOffset: { x: croppedBoundary.pixels.x, y: croppedBoundary.pixels.y },
-    scale: { x: 1.25, y: 1.25 },
+    scale: { x: 1.25, y: 1.25 }, imageSize: { width: 10, height: 10 },
     masks: croppedBoundary.masks,
     checks: [
       { kind: 'color', label: 'on-boundary', x: 0.7, y: 1, color: [255, 0, 0] },
@@ -171,14 +171,14 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
   const preSnapFull = makeBitmap(20, 20, 0, [0, 0, 0])
   fillRect(preSnapFull, 20, 14, 0, 1, 20, 0, [0, 180, 255])
   const preSnapRegion = { x: 10, y: 0, width: 2, height: 8 }
-  const preSnapCropped = cropAndMask(preSnapFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, preSnapRegion, 'outward')
+  const preSnapCropped = cropAndMask(preSnapFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, preSnapRegion, 'snapped-outward')
   assert.ok(preSnapCropped)
   assert.deepEqual(preSnapCropped.pixels, { x: 12, y: 0, width: 3, height: 10 })
   const preSnapResult = measureImageGeometry({
     bitmap: preSnapCropped.bitmap, size: preSnapCropped.size, redIndex: 0,
     cssArea: preSnapRegion,
     cropOffset: { x: preSnapCropped.pixels.x, y: preSnapCropped.pixels.y },
-    scale: { x: 1.25, y: 1.25 },
+    scale: { x: 1.25, y: 1.25 }, imageSize: { width: 20, height: 20 },
     masks: preSnapCropped.masks,
     checks: [
       { kind: 'color', label: 'last-in-bounds', x: 1.9999999999999998, y: 1, color: [0, 180, 255] },
@@ -197,23 +197,23 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
   fillRect(lineEdgeFull, 20, 14, 0, 1, 20, 0, [0, 255, 0])
   setPixel(lineEdgeFull, 20, 14, 14, 0, [255, 0, 0])
   const lineHRegion = { x: 0, y: 10, width: 8, height: 2 }
-  const lineHCrop = cropAndMask(lineEdgeFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, lineHRegion, 'outward')
+  const lineHCrop = cropAndMask(lineEdgeFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, lineHRegion, 'snapped-outward')
   assert.ok(lineHCrop)
   const lineHEdge = measureImageGeometry({
     bitmap: lineHCrop.bitmap, size: lineHCrop.size, redIndex: 0,
     cssArea: lineHRegion, cropOffset: { x: lineHCrop.pixels.x, y: lineHCrop.pixels.y },
-    scale: { x: 1.25, y: 1.25 }, masks: lineHCrop.masks,
+    scale: { x: 1.25, y: 1.25 }, imageSize: { width: 20, height: 20 }, masks: lineHCrop.masks,
     checks: [{ kind: 'line', orientation: 'horizontal', color: [255, 0, 0], position: 1.9999999999999998, searchRadius: 0, positionTolerance: 0.5, minCoverage: 0.9 }],
   })
   assert.equal(lineHEdge.passed, true, JSON.stringify(lineHEdge))
 
   const lineVRegion = { x: 10, y: 0, width: 2, height: 8 }
-  const lineVCrop = cropAndMask(lineEdgeFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, lineVRegion, 'outward')
+  const lineVCrop = cropAndMask(lineEdgeFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, lineVRegion, 'snapped-outward')
   assert.ok(lineVCrop)
   const lineVEdge = measureImageGeometry({
     bitmap: lineVCrop.bitmap, size: lineVCrop.size, redIndex: 0,
     cssArea: lineVRegion, cropOffset: { x: lineVCrop.pixels.x, y: lineVCrop.pixels.y },
-    scale: { x: 1.25, y: 1.25 }, masks: lineVCrop.masks,
+    scale: { x: 1.25, y: 1.25 }, imageSize: { width: 20, height: 20 }, masks: lineVCrop.masks,
     checks: [{ kind: 'line', orientation: 'vertical', color: [0, 255, 0], position: 1.9999999999999998, searchRadius: 0, positionTolerance: 0.5, minCoverage: 0.9 }],
   })
   assert.equal(lineVEdge.passed, true, JSON.stringify(lineVEdge))
@@ -340,4 +340,111 @@ test('cropAndMask is bit-for-bit identical to maskAndCrop', () => {
   assert.deepEqual(actual.size, expected.size)
   assert.deepEqual(actual.pixels, expected.pixels)
   assert.ok(actual.bitmap.equals(expected.bitmap))
+})
+
+/** Crops a full-viewport bitmap the way assertImage does and measures the checks on the result. */
+function measureRegion(full: Buffer, size: { width: number; height: number }, viewport: { width: number; height: number }, region: Rectangle,
+  checks: ImageCheck[], rounding: 'outward' | 'snapped-outward' = 'snapped-outward', withImageSize = true) {
+  const cut = cropAndMask(full, size, { viewport, rectangles: [] }, region, rounding)
+  assert.ok(cut)
+  return { cut, result: measureImageGeometry({
+    bitmap: cut.bitmap, size: cut.size, redIndex: 0, cssArea: region, cropOffset: { x: cut.pixels.x, y: cut.pixels.y },
+    scale: { x: size.width / viewport.width, y: size.height / viewport.height }, ...(withImageSize ? { imageSize: size } : {}),
+    masks: cut.masks, checks,
+  }) }
+}
+
+test('assertImage crops snap like the measurement, so roundoff never reads a row or column outside the region (#471)', () => {
+  const red: [number, number, number] = [255, 0, 0], blue: [number, number, number] = [0, 0, 255]
+  // DPR 1.1: (90 + 10) * 1.1 === 110.00000000000001. Row/column 109 is the region's last; 110 is outside it.
+  const size = { width: 1100, height: 770 }, viewport = { width: 1000, height: 700 }
+  const rows = makeBitmap(size.width, size.height, 0)
+  fillRect(rows, size.width, 0, 109, size.width, 1, 0, blue)
+  fillRect(rows, size.width, 0, 110, size.width, 1, 0, red)
+  const rowRegion = { x: 0, y: 90, width: 50, height: 10 }
+  const rowChecks: ImageCheck[] = [
+    { kind: 'color', label: 'last-row', x: 1, y: 9.999999999999998, color: blue },
+    { kind: 'line', label: 'outside-row', orientation: 'horizontal', color: red, position: 10, searchRadius: 1 },
+    { kind: 'line', label: 'last-row-line', orientation: 'horizontal', color: blue, position: 9.5, searchRadius: 1 },
+  ]
+  const legacyRows = measureRegion(rows, size, viewport, rowRegion, rowChecks, 'outward', false)
+  assert.equal(legacyRows.cut.size.height, 12, 'the plain outward crop gains row 110')
+  assert.equal(legacyRows.result.image.checks[1]?.passed, true, 'which a line check could then find')
+  const snappedRows = measureRegion(rows, size, viewport, rowRegion, rowChecks)
+  assert.deepEqual(snappedRows.cut.pixels, { x: 0, y: 99, width: 55, height: 11 })
+  const [lastRow, outsideRow, lastRowLine] = snappedRows.result.image.checks
+  assert.equal(lastRow?.passed, true, JSON.stringify(lastRow))
+  assert.equal(outsideRow?.passed, false)
+  assert.equal(outsideRow?.kind === 'line' && outsideRow.found, false)
+  assert.equal(lastRowLine?.passed, true, JSON.stringify(lastRowLine))
+
+  const columns = makeBitmap(size.width, size.height, 0)
+  fillRect(columns, size.width, 109, 0, 1, size.height, 0, blue)
+  fillRect(columns, size.width, 110, 0, 1, size.height, 0, red)
+  const columnRegion = { x: 90, y: 0, width: 10, height: 50 }
+  const snappedColumns = measureRegion(columns, size, viewport, columnRegion, [
+    { kind: 'color', label: 'last-column', x: 9.999999999999998, y: 1, color: blue },
+    { kind: 'line', label: 'outside-column', orientation: 'vertical', color: red, position: 10, searchRadius: 1 },
+  ])
+  assert.deepEqual(snappedColumns.cut.pixels, { x: 99, y: 0, width: 11, height: 55 })
+  assert.equal(snappedColumns.result.image.checks[0]?.passed, true, JSON.stringify(snappedColumns.result.image.checks[0]))
+  assert.equal(snappedColumns.result.image.checks[1]?.passed, false)
+
+  // DPR 1.15: 100 * (805 / 700) === 114.99999999999999. Row 115 is the region's first; 114 is outside it.
+  const leadSize = { width: 1150, height: 805 }
+  const lead = makeBitmap(leadSize.width, leadSize.height, 0)
+  fillRect(lead, leadSize.width, 0, 114, leadSize.width, 1, 0, red)
+  fillRect(lead, leadSize.width, 0, 115, leadSize.width, 1, 0, blue)
+  const leading = measureRegion(lead, leadSize, viewport, { x: 0, y: 100, width: 20, height: 20 }, [
+    { kind: 'color', label: 'first-row', x: 1, y: 0, color: blue },
+    { kind: 'line', label: 'outside-row', orientation: 'horizontal', color: red, position: 0, searchRadius: 1 },
+  ])
+  assert.equal(leading.cut.pixels.y, 115)
+  assert.equal(leading.result.image.checks[0]?.passed, true, JSON.stringify(leading.result.image.checks[0]))
+  assert.equal(leading.result.image.checks[1]?.passed, false)
+})
+
+test('imageSize gives crop-edge checks the crop\'s own snap tolerance and leaves interior checks alone (#471)', () => {
+  const blue: [number, number, number] = [0, 0, 255], red: [number, number, number] = [255, 0, 0]
+  // A top edge 16ε·500 below row 99 in a 2000-row image: the crop (tolerance 16ε·2000) snaps it to 99,
+  // which the crop's own far edge (110) as dimension would not.
+  const size = { width: 1000, height: 2000 }, viewport = { width: 1000, height: 2000 }
+  const top = 99 - 16 * Number.EPSILON * 500
+  assert.ok(top < 99)
+  const full = makeBitmap(size.width, size.height, 0)
+  fillRect(full, size.width, 0, 99, size.width, 1, 0, blue)
+  const region = { x: 0, y: top, width: 10, height: 11 }
+  const checks: ImageCheck[] = [
+    { kind: 'color', label: 'first-row', x: 1, y: 0, color: blue },
+    { kind: 'line', label: 'first-row-line', orientation: 'horizontal', color: blue, position: 0, searchRadius: 0 },
+  ]
+  const aligned = measureRegion(full, size, viewport, region, checks)
+  assert.deepEqual(aligned.cut.pixels, { x: 0, y: 99, width: 10, height: 11 })
+  assert.equal(aligned.result.passed, true, JSON.stringify(aligned.result))
+  const legacy = measureRegion(full, size, viewport, region, checks, 'snapped-outward', false)
+  assert.equal(legacy.result.image.checks[0]?.reason, 'point is out of bounds')
+  assert.equal(legacy.result.image.checks[1]?.reason, 'search band is empty')
+
+  // Interior points and spans keep the legacy tolerance even with a much larger image.
+  const crop = makeBitmap(10, 10, 0)
+  fillRect(crop, 10, 1, 0, 1, 10, 0, red)
+  setPixel(crop, 10, 0, 0, 0, blue)
+  const interior = measureImageGeometry({
+    bitmap: crop, size: { width: 10, height: 10 }, redIndex: 0, cssArea: { x: 0, y: 0, width: 10, height: 10 },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, imageSize: { width: 1000, height: 700 }, masks: [],
+    checks: [
+      { kind: 'color', label: 'interior-point', x: 1 - 1e-13, y: 1, color: [0, 0, 0] },
+      { kind: 'line', label: 'edge-span', orientation: 'horizontal', color: blue, position: 0.5, span: [0, 1e-14] },
+    ],
+  })
+  assert.equal(interior.passed, true, JSON.stringify(interior))
+})
+
+test('an invalid imageSize is rejected', () => {
+  const base = { bitmap: makeBitmap(4, 4, 0), size: { width: 4, height: 4 }, redIndex: 0 as const, cssArea: { x: 2, y: 2, width: 4, height: 4 },
+    cropOffset: { x: 2, y: 2 }, scale: { x: 1, y: 1 }, masks: [], checks: [] }
+  for (const imageSize of [{ width: Number.NaN, height: 10 }, { width: 10, height: 5 }, { width: 10.5, height: 10 }]) {
+    assert.throws(() => measureImageGeometry({ ...base, imageSize }), /Image bitmap or geometry is invalid/, JSON.stringify(imageSize))
+  }
+  assert.equal(measureImageGeometry({ ...base, imageSize: { width: 6, height: 6 } }).passed, true)
 })
