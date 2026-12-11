@@ -80,7 +80,7 @@ test('bounds compare within a tolerance on every edge', () => {
 test('failure messages are harness text and name only the plan region', () => {
   assert.equal(canvasRegionMessage('page-not-painting', 'a'), PAGE_NOT_PAINTING)
   assert.match(canvasRegionMessage('stale-geometry', 'rotate-handle'), /"rotate-handle".*Inspect the canvas region again/)
-  assert.match(canvasRegionMessage('clipped-region', 'a'), /Scroll first/)
+  assert.match(canvasRegionMessage('clipped-region', 'a'), /canvas's rounded edge.*choose an inset region/)
   assert.match(canvasRegionMessage('invalid-regions', undefined, 'Region names must be unique.'), /invalid: Region names must be unique\. No region/)
   assert.match(canvasRegionMessage('missing-region', 'grip'), /no region named "grip"/)
   for (const code of ['no-regions', 'region-too-small', 'covered-region', 'region-path-outside', 'unsupported-canvas', 'unsupported-canvas-fit', 'canvas-replaced',

@@ -454,14 +454,48 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       }
       return null
     }
+    /** Treat any intersection with a rounded corner's box as clipped. */
+    const roundedCornerClips = (style: CSSStyleDeclaration, bounds: DOMRect, zoom: number, r: DOMRect, fitRadii = false): boolean => {
+      // Percentages resolve against the border box in viewport pixels. Unparsed radii such as calc() fail closed.
+      const resolve = (value: string, size: number): number => /^-?\d+(?:\.\d+)?%$/.test(value) ? parseFloat(value) / 100 * size
+        : /^-?\d+(?:\.\d+)?px$/.test(value) ? parseFloat(value) * zoom : NaN
+      const radius = (value: string): [number, number] => {
+        const [horizontal = '0px', vertical = horizontal] = value.split(' ')
+        const x = resolve(horizontal, bounds.width), y = resolve(vertical, bounds.height)
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return [NaN, NaN]
+        return x <= 0 || y <= 0 ? [0, 0] : [x, y]
+      }
+      const topLeft = radius(style.borderTopLeftRadius), topRight = radius(style.borderTopRightRadius)
+      const bottomRight = radius(style.borderBottomRightRadius), bottomLeft = radius(style.borderBottomLeftRadius)
+      if (![topLeft, topRight, bottomRight, bottomLeft].every(([x]) => Number.isFinite(x))) return true
+      // For the canvas's own edge, reduce all radii together when adjacent curves would overlap.
+      const scale = fitRadii ? Math.min(1, bounds.width / (topLeft[0] + topRight[0]), bounds.width / (bottomLeft[0] + bottomRight[0]),
+        bounds.height / (topLeft[1] + bottomLeft[1]), bounds.height / (topRight[1] + bottomRight[1])) : 1
+      const corners = [
+        [bounds.left, bounds.top, topLeft],
+        [bounds.right, bounds.top, topRight],
+        [bounds.right, bounds.bottom, bottomRight],
+        [bounds.left, bounds.bottom, bottomLeft],
+      ] as const
+      for (const [x, y, [rx, ry]] of corners) {
+        if (rx === 0 || ry === 0) continue
+        const [left, right] = x === bounds.left ? [x, x + rx * scale] : [x - rx * scale, x]
+        const [top, bottom] = y === bounds.top ? [y, y + ry * scale] : [y - ry * scale, y]
+        if (r.left < right && r.right > left && r.top < bottom && r.bottom > top) return true
+      }
+      return false
+    }
     /**
-     * Whether the viewport or a clipping ancestor cuts any of the rectangle off. Only ancestors on the canvas's containing-block
-     * chain clip it (an absolutely positioned canvas escapes a static overflow wrapper), and paint containment clips like overflow.
+     * Whether the viewport, the canvas's rounded content edge, or a clipping ancestor cuts off any of the region.
+     * Ancestor clipping follows the canvas's containing-block chain, and paint containment clips like overflow.
      */
     const regionClipped = (canvas: Element, r: DOMRect): boolean => {
       if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return true
+      const canvasStyle = styleOf(canvas)
+      // The canvas's rendered content is clipped by its own rounded edge even in the top layer.
+      if (roundedCornerClips(canvasStyle, canvas.getBoundingClientRect(), canvas.currentCSSZoom ?? 1, r, true)) return true
       const flow = (position: string): string => position === 'absolute' || position === 'fixed' ? position : 'static'
-      let position = flow(styleOf(canvas).position)
+      let position = flow(canvasStyle.position)
       // A canvas in the top layer escapes every ancestor's clip.
       if (topLayer.includes(canvas)) return false
       // body's overflow clips body's own box only when html's overflow is visible-only; otherwise it goes to the viewport.
@@ -489,21 +523,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
               const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
               if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
-              // A rounded clip cuts its corners: a region reaching into any rounded corner's box is treated as clipped.
-              const corners: [string, number, number][] = [[style.borderTopLeftRadius, bounds.left, bounds.top], [style.borderTopRightRadius, bounds.right, bounds.top],
-                [style.borderBottomRightRadius, bounds.right, bounds.bottom], [style.borderBottomLeftRadius, bounds.left, bounds.bottom]]
-              for (const [radius, cornerX, cornerY] of corners) {
-                // Percentages resolve against the border box (already in viewport pixels); anything unparsed (calc()) fails closed.
-                const [horizontal = '0px', vertical = horizontal] = radius.split(' ')
-                const resolve = (value: string, size: number): number => /^-?\d+(?:\.\d+)?%$/.test(value) ? parseFloat(value) / 100 * size
-                  : /^-?\d+(?:\.\d+)?px$/.test(value) ? parseFloat(value) * zoom : NaN
-                const rx = resolve(horizontal, bounds.width), ry = resolve(vertical, bounds.height)
-                if (!Number.isFinite(rx) || !Number.isFinite(ry)) return true
-                if (rx <= 0 || ry <= 0) continue
-                const [x0, x1] = cornerX === bounds.left ? [cornerX, cornerX + rx] : [cornerX - rx, cornerX]
-                const [y0, y1] = cornerY === bounds.top ? [cornerY, cornerY + ry] : [cornerY - ry, cornerY]
-                if (r.left < x1 && r.right > x0 && r.top < y1 && r.bottom > y0) return true
-              }
+              if (roundedCornerClips(style, bounds, zoom, r)) return true
             }
           }
           position = flow(style.position)
@@ -1005,7 +1025,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx < r.left - epsilon || dx > r.right + epsilon || dy < r.top - epsilon || dy > r.bottom + epsilon) {
           return at('stale-geometry', 'The point to be dispatched is no longer inside the named region.', { before, after })
         }
-        if (regionClipped(target, r)) return at('clipped-region', 'Part of the named region is now clipped. Scroll or close what clips it, then inspect the canvas region again.', { bounds: after })
+        if (regionClipped(target, r)) return at('clipped-region', 'Part of the named region is now clipped by the viewport, an ancestor or the canvas\'s rounded edge. Bring the region into view or choose an inset region, then inspect it again.', { bounds: after })
         if (dispatch && hitAt(dx, dy) !== target) {
           const hit = hitAt(dx, dy)
           const coveredBy = hit && protectedElement(hit) ? { protected: true } : metadata(hit)
