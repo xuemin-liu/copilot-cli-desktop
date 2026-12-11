@@ -52,6 +52,7 @@ import {
   session as electronSession,
   shell,
   Tray,
+  type BaseWindow,
   type IpcMainInvokeEvent,
 } from 'electron'
 import electronUpdater from 'electron-updater'
@@ -472,6 +473,12 @@ function projectTools(): ProjectToolService {
       const owner = tabsState.tabs.find(tab => tab.workspaceProfileId === profileId && tab.browserProfileId === ownerId && !tab.tempReviewer && !tab.reviewer)
       return !owner || !sessionWindows.has(owner.id)
     },
+    deliverPrompt: (window, profileId, sessionId, text, current) => {
+      const paste = taskPasteSequence(text)
+      if (!paste.slice(6, -6).trim()) return Promise.resolve({ result: 'refused', message: 'There is no text to add to the prompt.' })
+      return deliverPromptToSession(window, profileId, sessionId, paste, current, write => { write(); return null })
+    },
+    saveRecording: (window, name, json) => saveBrowserRecording(window, name, json),
     windows: {
       open: (profileId, tab, atCursor) => { toolWindows.open(profileId, tab, atCursor) }, close: id => toolWindows.close(id), focus: id => toolWindows.focus(id), window: id => toolWindows.window(id),
       flush: async id => {
@@ -592,21 +599,66 @@ async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, request: 
   if (entry.kind === 'git' && !repo) return refused('The Git repository is no longer available.')
   const blocker = request.resolve ? toolResolveBlocker(target) : null
   if (blocker) return refused(blocker)
-  if (requestingToolPrompts.has(senderId)) return refused('A prompt confirmation is already open for this tool.')
-  requestingToolPrompts.add(senderId)
   const current = (): boolean => {
     const tab = projectToolService?.detachedTab(profileId, toolId)
     return !window.isDestroyed() && toolWindows.window(toolId) === window && tab !== null && tab !== undefined
       && tab.ownerId === source.ownerId && toolPromptTarget(profileId, tab.ownerId)?.id === target.id
-      && session.acceptsInput && sameSessionRecipient(target.id, session, target.lastSessionId) && !inputTransitionPending(target.id)
   }
+  return deliverPromptToSession(window, profileId, target.id, paste, current, write => {
+    if (git && repo && request.repoId) {
+      const live = git.promptRepo(senderId, profileId, request.repoId)
+      if (live.folder !== repo.folder || live.generation !== repo.generation) return refused('The Git repository changed during confirmation. Refresh and try again.')
+    }
+    if (git && repo && request.resolve) {
+      const currentTab = tabsState.tabs.find(tab => tab.id === target.id)!
+      const blocker = toolResolveBlocker(currentTab)
+      if (blocker || git.hasPendingWrites(profileId)) return refused(blocker ?? GIT_BUSY_MESSAGE)
+      const decision = gitResolvers.request(repo.folder, target.id, target.title, sessionStateOf, () => {
+        write()
+        // A prepared prompt claims the repository when its person submits it.
+        return { result: 'busy', message: 'Review the prepared prompt before submitting.' }
+      })
+      if (decision.result === 'refused') return refused(decision.message)
+      git.requestRefresh(profileId)
+    } else write()
+    return null
+  })
+}
+
+/** Save JSON for a browser recording, asked in the window whose review it came from. */
+async function saveBrowserRecording(window: BaseWindow, name: string, json: string): Promise<boolean> {
+  const file = name.replace(/[^\w .-]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80) || 'browser-recording'
+  const result = await dialog.showSaveDialog(window, { title: 'Save browser recording', defaultPath: `${file}.json`, filters: [{ name: 'Browser recording', extensions: ['json'] }] })
+  if (result.canceled || !result.filePath) return false
+  await writeFileAtomic(result.filePath, json)
+  return true
+}
+
+/**
+ * Put text from a tool's own window into a session's prompt box, unsent: after the person confirms in that window, and
+ * once the session's window accepts it. `current` says whether the tool and what it pastes for still hold, and is asked
+ * again at each step; `accept` may refuse at the last moment, and otherwise calls `write` once. One confirmation at a time
+ * per window.
+ */
+async function deliverPromptToSession(window: BaseWindow, profileId: string, targetId: string, paste: string, current: () => boolean,
+  accept: (write: () => void) => ToolPromptResult | null): Promise<ToolPromptResult> {
+  const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
+  const target = tabsState.tabs.find(tab => tab.id === targetId)
+  const session = target && managedTabs.get(target.id)?.session
+  if (!target || !session) return refused('The target session changed. Check the session and try again.')
+  const live = (): boolean => !window.isDestroyed() && current() && tabsState.tabs.some(tab => tab.id === target.id && tab.status === 'running')
+    && managedTabs.get(target.id)?.session === session && session.acceptsInput
+    && sameSessionRecipient(target.id, session, target.lastSessionId) && !inputTransitionPending(target.id)
+  const busyKey = window.id
+  if (requestingToolPrompts.has(busyKey)) return refused('A prompt confirmation is already open for this tool.')
+  requestingToolPrompts.add(busyKey)
   try {
     const workspace = desktopConfig.profiles.find(profile => profile.id === profileId)?.name ?? 'Workspace'
     const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Add to session prompt',
       message: `Add this text to “${target.title}”?`, detail: `Workspace: ${workspace}\nReview it in the session and press Enter to send.`,
       buttons: ['Cancel', 'Add to prompt'], defaultId: 0, cancelId: 0, noLink: true })
     if (response !== 1) return { result: 'cancelled' }
-    if (!current()) return refused('The tool or its target session changed during confirmation.')
+    if (!live()) return refused('The tool or its target session changed during confirmation.')
     const destination = sessionWindows.get(target.id) ?? mainWindow
     if (!destination || destination.isDestroyed()) return refused('The target session window is unavailable.')
     if (!sessionWindows.has(target.id)) selectSessionInMain(target.id)
@@ -629,37 +681,24 @@ async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, request: 
       recipient.once('did-start-navigation', gone)
       window.once('closed', gone)
       pendingToolPrompts.set(id, { sender: recipient, tabId: target.id, accept: () => {
-        if (!current() || (sessionWindows.get(target.id) ?? mainWindow) !== destination) {
+        if (!live() || (sessionWindows.get(target.id) ?? mainWindow) !== destination) {
           finish(refused('The target session changed before it accepted the paste.')); return false
         }
         if (!session.bracketedPaste || heldInput.has(target.id) || sessionDialogMayBeOpen(target.id)) {
           finish(refused('The target prompt is unavailable. Return to the prompt and try again.')); return false
         }
         try {
-          if (git && repo && request.repoId) {
-            const live = git.promptRepo(senderId, profileId, request.repoId)
-            if (live.folder !== repo.folder || live.generation !== repo.generation) {
-              finish(refused('The Git repository changed during confirmation. Refresh and try again.')); return false
-            }
-          }
+          let written = false
           const write = (): void => {
+            if (written) return
+            written = true
             if (keepGoingLoops.has(target.id) || desktopSendTurns.has(target.id)) noteDesktopSendInput(target.id, paste)
             promptDrafts.get(target.id)?.note(paste)
             noteOtherCliInput(target.id, paste)
             session.write(paste)
           }
-          if (git && repo && request.resolve) {
-            const currentTab = tabsState.tabs.find(tab => tab.id === target.id)!
-            const blocker = toolResolveBlocker(currentTab)
-            if (blocker || git.hasPendingWrites(profileId)) { finish(refused(blocker ?? GIT_BUSY_MESSAGE)); return false }
-            const decision = gitResolvers.request(repo.folder, target.id, target.title, sessionStateOf, () => {
-              write()
-              // A prepared prompt claims the repository when its person submits it.
-              return { result: 'busy', message: 'Review the prepared prompt before submitting.' }
-            })
-            if (decision.result === 'refused') { finish(refused(decision.message)); return false }
-            git.requestRefresh(profileId)
-          } else write()
+          const refusal = accept(write)
+          if (refusal) { finish(refusal); return false }
         } catch (error) { finish(refused(error instanceof Error ? error.message : String(error))); return false }
         finish({ result: 'pasted' })
         focusSessionWindow(destination)
@@ -667,7 +706,7 @@ async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, request: 
       } })
       recipient.send('desktop:tool-prompt-request', id, target.id)
     })
-  } finally { requestingToolPrompts.delete(senderId) }
+  } finally { requestingToolPrompts.delete(busyKey) }
 }
 /** What a tool tab's window shows: its tab, and the workspace facts its panel needs. Null for any other window. */
 function toolWindowState(sender: Electron.WebContents): Record<string, unknown> | null {
@@ -12286,11 +12325,7 @@ ipcMain.handle('desktop:browser-record-save', async (event, tabId: unknown, id: 
   const { name, json } = projectTools().recordingJson(recordingTab(event, tabId), recordingId(id), recordingFlag(labels))
   const owner = BrowserWindow.fromWebContents(event.sender)
   if (!owner || owner.isDestroyed()) throw new Error('Browser window has closed')
-  const file = name.replace(/[^\w .-]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80) || 'browser-recording'
-  const result = await dialog.showSaveDialog(owner, { title: 'Save browser recording', defaultPath: `${file}.json`, filters: [{ name: 'Browser recording', extensions: ['json'] }] })
-  if (result.canceled || !result.filePath) return false
-  await writeFileAtomic(result.filePath, json)
-  return true
+  return saveBrowserRecording(owner, name, json)
 })
 ipcMain.handle('desktop:browser-record-close', (event, tabId: unknown, id: unknown, discard: unknown) => {
   projectTools().closeRecordingReview(recordingTab(event, tabId), recordingId(id), recordingFlag(discard))

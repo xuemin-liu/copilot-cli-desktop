@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { MAX_TOOLBAR_ADDRESS, TOOLBAR_HTML, TOOLBAR_SCRIPT, parseToolbarCommand, toolbarHeight, toolbarUpdateScript, type ToolbarState } from './browser-popout-toolbar-page.js'
+import { MAX_TOOLBAR_ADDRESS, MAX_WINDOW_REVIEW_LINE, MAX_WINDOW_REVIEW_LINES, TOOLBAR_HTML, TOOLBAR_SCRIPT, WINDOW_REVIEW_HEIGHT, WINDOW_STATUS_HEIGHT, parseToolbarCommand, toolbarHeight, toolbarReviewScript, toolbarUpdateScript, type ToolbarReview, type ToolbarState } from './browser-popout-toolbar-page.js'
 
 const base = 'https://browser-popout.invalid'
 const defaultState: ToolbarState = { url: '', canGoBack: false, canGoForward: false, loading: false, devtools: false,
-  controlsOpen: false, certificateBypass: false, zoomFactor: 1, error: null, addressError: null, recording: 'unavailable', notice: null }
+  controlsOpen: false, certificateBypass: false, zoomFactor: 1, error: null, addressError: null, recording: 'unavailable', notice: null, moveBusy: false }
 
 test('toolbar commands are parsed from its own forms only', () => {
   for (const name of ['return', 'back', 'forward', 'devtools', 'more', 'zoom-reset', 'record', 'stop-recording'] as const) {
@@ -46,11 +46,22 @@ test('toolbar update runs one fixed function with the state as JSON', () => {
 /** A minimal document for the toolbar's script: enough elements to see what it writes, and markup writes refused. */
 function fakeToolbar() {
   const listeners = new Map<string, (event: unknown) => void>()
+  const submitted: string[] = []
   const element = (id: string) => {
     const attributes = new Map<string, string>()
     const classes = new Set<string>()
+    const children: { textContent: string; className: string }[] = []
     const node = {
-      id, value: '', disabled: false, hidden: false, title: '', textContent: '',
+      id, value: '', disabled: false, hidden: false, title: '', textContent: '', checked: false, className: '', children,
+      get firstChild() { return children[0] ?? null },
+      appendChild: (child: { textContent: string; className: string }) => { children.push(child); return child },
+      removeChild: (child: unknown) => { children.splice(children.indexOf(child as never), 1); return child },
+      // A form's submission: its submit listeners run first, as in a browser, then the command it would navigate to.
+      requestSubmit: () => {
+        let prevented = false
+        listeners.get(`${id}:submit`)?.({ preventDefault: () => { prevented = true } })
+        if (!prevented) submitted.push(id)
+      },
       setAttribute: (name: string, value: string) => { attributes.set(name, value) },
       getAttribute: (name: string) => attributes.get(name) ?? null,
       contains: () => false,
@@ -72,14 +83,18 @@ function fakeToolbar() {
     Object.defineProperty(node, 'innerHTML', { set: () => { throw new Error(`markup written to #${id}`) } })
     return node
   }
-  const elements: Record<string, ReturnType<typeof element>> = Object.fromEntries(['toolbar', 'back', 'forward', 'reload', 'hard', 'address', 'go', 'error', 'devtools', 'notice', 'record-form', 'record',
+  const elements: Record<string, ReturnType<typeof element>> = Object.fromEntries(['toolbar', 'return', 'back', 'forward', 'reload', 'hard', 'address', 'go', 'error', 'devtools', 'notice', 'record-form', 'record',
     'stop-form', 'stop', 'rec-dot', 'rec', 'more', 'window-controls', 'warning', 'zoom'].map(id => [id, element(id)]))
-  const document = { getElementById: (id: string) => elements[id], hasFocus: () => false }
+  // The review's elements: every id the toolbar markup has.
+  for (const [, id] of TOOLBAR_HTML.matchAll(/ id="(review[^"]*)"/g)) elements[id!] ??= element(id!)
+  const document = { getElementById: (id: string) => elements[id], hasFocus: () => false,
+    createElement: () => ({ textContent: '', className: '', set innerHTML(_value: string) { throw new Error('markup written to a timeline line') } }) }
   const context: Record<string, unknown> = { document }
   context.globalThis = context
   runInNewContext(TOOLBAR_SCRIPT, context)
   const update = (state: ToolbarState): void => { runInNewContext(toolbarUpdateScript(state), context) }
-  return { elements, update, fire: (key: string, event: unknown = {}) => listeners.get(key)?.(event), context }
+  const review = (value: ToolbarReview | null): void => { runInNewContext(toolbarReviewScript(value), context) }
+  return { elements, update, review, submitted, fire: (key: string, event: unknown = {}) => listeners.get(key)?.(event), context }
 }
 
 test('toolbar shows page state as text and keeps an address being edited', () => {
@@ -255,4 +270,138 @@ test('toolbar shows Record or Stop for the recording state, and its notice apart
   toolbar.update({ ...base, recording: 'idle' })
   assert.equal(notice!.hidden, true)
   assert.equal(notice!.textContent, '')
+  // While the review saves or adds to a prompt, the page stays in this window.
+  const returnButton = toolbar.elements.return as Node
+  assert.equal(returnButton.disabled, false)
+  toolbar.update({ ...base, recording: 'idle', moveBusy: true })
+  assert.equal(returnButton.disabled, true)
+  toolbar.update({ ...base, recording: 'idle' })
+  assert.equal(returnButton.disabled, false)
+})
+
+const sampleReview: ToolbarReview = { id: 'r100001', name: 'Checkout', meta: '3 actions · 0:05 · 1 page', labelsAvailable: true, labels: true,
+  canShare: true, busy: false, lines: ['00:00 click "Buy"', '00:01 gap · ⚠ page left the recording'] }
+
+test('review commands carry exactly their own fields', () => {
+  assert.deepEqual(parseToolbarCommand(`${base}/review-labels?id=r100001&labels=0`), { type: 'review-labels', id: 'r100001', labels: false })
+  assert.deepEqual(parseToolbarCommand(`${base}/review-rename?id=r100001&name=+New+name+`), { type: 'review-rename', id: 'r100001', name: ' New name ' })
+  assert.deepEqual(parseToolbarCommand(`${base}/review-rename?name=&id=r1`), { type: 'review-rename', id: 'r1', name: '' }, 'a blank name reaches the rename rules')
+  for (const action of ['review-prompt', 'review-save', 'review-close', 'review-discard'] as const) {
+    assert.deepEqual(parseToolbarCommand(`${base}/${action}?id=r999999&name=x&renamed=1&labels=1`), { type: action, id: 'r999999', name: 'x', renamed: true, labels: true })
+    assert.equal(parseToolbarCommand(`${base}/${action}?id=r1&name=x&renamed=1`), null, `${action} without labels`)
+    assert.equal(parseToolbarCommand(`${base}/${action}?id=r1&name=x&renamed=1&labels=1&extra=1`), null, `${action} with an extra field`)
+    assert.equal(parseToolbarCommand(`${base}/${action}?id=r1&name=x&renamed=1&labels=1&labels=0`), null, `${action} with a repeated field`)
+    assert.equal(parseToolbarCommand(`${base}/${action}?id=r1&name=x&renamed=yes&labels=1`), null, `${action} with a bad flag`)
+    assert.equal(parseToolbarCommand(`${base}/${action}`), null)
+  }
+  for (const id of ['', 'r0', 'r01', 'r1234567', 'x100001', 'r1x', 'R1']) {
+    assert.equal(parseToolbarCommand(`${base}/review-labels?id=${id}&labels=1`), null, `id ${id}`)
+  }
+  assert.equal(parseToolbarCommand(`${base}/review-labels?id=r1&labels=true`), null)
+  assert.equal(parseToolbarCommand(`${base}/review-rename?id=r1&name=${'n'.repeat(121)}`), null, 'an over-long name is ignored')
+  assert.equal(parseToolbarCommand(`${base}/review-rename?id=r1`), null)
+})
+
+test('review update runs one fixed function with a bounded review as JSON', () => {
+  const read = (review: ToolbarReview | null) => JSON.parse(toolbarReviewScript(review).slice('globalThis.toolbarReview('.length, -1)) as (ToolbarReview & { more: string | null }) | null
+  assert.match(toolbarReviewScript(sampleReview), /^globalThis\.toolbarReview\(\{.*\}\)$/s)
+  assert.equal(toolbarReviewScript(null), 'globalThis.toolbarReview(null)')
+  assert.equal(read({ ...sampleReview, id: 'bad' }), null, 'a review with a malformed id hides the review')
+  const shown = read({ ...sampleReview, name: 'n'.repeat(500), lines: Array.from({ length: MAX_WINDOW_REVIEW_LINES + 7 }, (_, index) => `${index} ${'x'.repeat(400)}`) })!
+  assert.equal(shown.name.length, 120)
+  assert.equal(shown.lines.length, MAX_WINDOW_REVIEW_LINES)
+  assert.ok(shown.lines.every(line => line.length <= MAX_WINDOW_REVIEW_LINE))
+  assert.equal(shown.more, '… 7 more actions — Save JSON for all of them')
+  assert.equal(read(sampleReview)!.more, null)
+  assert.equal(toolbarHeight(false, 'idle', true), 40 + WINDOW_REVIEW_HEIGHT)
+  assert.equal(toolbarHeight(false, 'idle', true, true), 40 + WINDOW_REVIEW_HEIGHT + WINDOW_STATUS_HEIGHT)
+  assert.equal(toolbarHeight(true, 'recording', false, true), 112 + WINDOW_STATUS_HEIGHT)
+})
+
+test('the window review is the shared review markup, with its own command forms allowed', () => {
+  const formAction = /form-action ([^;]+);/.exec(TOOLBAR_HTML)?.[1]?.split(' ')
+  for (const name of ['review-labels', 'review-rename', 'review-prompt', 'review-save', 'review-close', 'review-discard']) {
+    assert.ok(formAction?.includes(`${base}/${name}`), `CSP allows the ${name} form`)
+    assert.ok(TOOLBAR_HTML.includes(`<form id="${name}-form" action="${base}/${name}" hidden>`), `form for ${name}`)
+  }
+  assert.ok(TOOLBAR_HTML.includes('<div id="review" class="browser-window-review" hidden><section id="review-view" class="browser-recording-review" aria-label="Review recording">'))
+  for (const label of ['Include element labels', 'Add to prompt', 'Save JSON…', 'Close', 'Discard']) assert.ok(TOOLBAR_HTML.includes(label), label)
+  for (const name of ['review-prompt', 'review-save', 'review-close', 'review-discard']) {
+    assert.match(TOOLBAR_HTML, new RegExp(`<button type="submit"[^>]* id="${name}" form="${name}-form" disabled="">`), `${name} submits its own form`)
+  }
+  assert.ok(TOOLBAR_HTML.includes('<span id="review-meta"></span>'))
+  // The visible name field is not itself submitted: its hidden copies are, so every field is one the parser expects.
+  assert.equal(/id="review-name"[^>]* name=/.test(TOOLBAR_HTML), false)
+  assert.ok(!TOOLBAR_HTML.includes('review it in the Browser panel'))
+})
+
+test('the window review shows page text as text and keeps a name being typed', () => {
+  const toolbar = fakeToolbar()
+  const el = toolbar.elements
+  const timeline = el['review-timeline']!
+  const hostile = '<img src=x onerror=alert(1)>'
+  toolbar.review({ ...sampleReview, name: hostile, meta: `<b>${hostile}</b>`, lines: [hostile, `${hostile} · ⚠ missed`] })
+  assert.equal(el.review!.hidden, false)
+  assert.equal(el['review-name']!.value, hostile)
+  assert.equal(el['review-meta']!.textContent, `<b>${hostile}</b>`)
+  assert.deepEqual(timeline.children.map(child => [child.textContent, child.className]), [[hostile, ''], [`${hostile} · ⚠ missed`, 'browser-recording-warning']])
+  assert.equal(el['review-prompt']!.disabled, false)
+  toolbar.review({ ...sampleReview, lines: Array.from({ length: MAX_WINDOW_REVIEW_LINES + 1 }, () => 'line') })
+  assert.equal(timeline.children.length, MAX_WINDOW_REVIEW_LINES + 1)
+  assert.deepEqual([timeline.children.at(-1)!.textContent, timeline.children.at(-1)!.className], ['… 1 more action — Save JSON for all of them', 'browser-recording-omitted'])
+  toolbar.review({ ...sampleReview, busy: true, canShare: false })
+  assert.equal(timeline.children.length, 2, 'the timeline is replaced, not appended to')
+  for (const id of ['review-prompt', 'review-save', 'review-close', 'review-discard', 'review-labels']) assert.equal(el[id]!.disabled, true, `${id} waits while busy`)
+  toolbar.review({ ...sampleReview, canShare: false })
+  assert.equal(el['review-prompt']!.disabled, true)
+  assert.match(el['review-prompt']!.title, /needs an active browser helper/)
+  assert.equal(el['review-save']!.disabled, false)
+  toolbar.review({ ...sampleReview, labelsAvailable: false, labels: false })
+  assert.equal(el['review-labels']!.disabled, true, 'a recording without labels cannot turn them on')
+  // Typing: updates keep the typed name; leaving the field renames, and the field follows the new name once it lands.
+  toolbar.review(sampleReview)
+  el['review-name']!.value = 'Typed'
+  toolbar.fire('review-name:input')
+  toolbar.review({ ...sampleReview, meta: 'changed' })
+  assert.equal(el['review-name']!.value, 'Typed')
+  toolbar.fire('review-name:change')
+  assert.deepEqual(toolbar.submitted, ['review-rename-form'])
+  assert.deepEqual([el['review-rename-id']!.value, el['review-rename-name']!.value], ['r100001', 'Typed'])
+  toolbar.review(sampleReview)
+  assert.equal(el['review-name']!.value, 'Typed', 'an update from before the rename landed keeps the typed name')
+  toolbar.review({ ...sampleReview, name: 'Typed (normalized)' })
+  assert.equal(el['review-name']!.value, 'Typed (normalized)', 'the landed rename shows')
+  toolbar.review({ ...sampleReview, name: 'Renamed in the panel' })
+  assert.equal(el['review-name']!.value, 'Renamed in the panel', 'an untouched field follows a rename made elsewhere')
+  // A blank name renames nothing, nor one the recording already has once normalized, nor Enter (a submit with no change).
+  for (const typed of ['  ', '  Renamed in the panel  ']) {
+    el['review-name']!.value = typed
+    toolbar.fire('review-name:input')
+    el['review-rename-form']!.requestSubmit()
+    assert.deepEqual(toolbar.submitted, ['review-rename-form'], `nothing renamed for ${JSON.stringify(typed)}`)
+    assert.equal(el['review-name']!.value, 'Renamed in the panel')
+  }
+  // Enter with a name that normalizes differently renames, and the field shows the recording's name once it lands.
+  el['review-name']!.value = '  Padded  '
+  toolbar.fire('review-name:input')
+  el['review-rename-form']!.requestSubmit()
+  assert.deepEqual(toolbar.submitted, ['review-rename-form', 'review-rename-form'])
+  toolbar.review({ ...sampleReview, name: 'Padded' })
+  assert.equal(el['review-name']!.value, 'Padded', 'the normalized name shows')
+  toolbar.review({ ...sampleReview, name: 'Renamed in the panel' })
+  assert.equal(el['review-name']!.value, 'Renamed in the panel', 'and the field follows later renames')
+  // An action carries the name as typed (renamed only when typed) and the labels choice, so it cannot overtake them.
+  el['review-name']!.value = 'Before saving'
+  toolbar.fire('review-name:input')
+  el['review-labels']!.checked = false
+  toolbar.fire('review-labels:change')
+  assert.deepEqual([el['review-labels-id']!.value, el['review-labels-labels']!.value], ['r100001', '0'])
+  el['review-save-form']!.requestSubmit()
+  assert.deepEqual(['id', 'name', 'renamed', 'labels'].map(field => el[`review-save-${field}`]!.value), ['r100001', 'Before saving', '1', '0'])
+  toolbar.review({ ...sampleReview, id: 'r100002', name: 'Next' })
+  assert.equal(el['review-name']!.value, 'Next', 'another review starts from its own name')
+  el['review-close-form']!.requestSubmit()
+  assert.deepEqual(['id', 'name', 'renamed', 'labels'].map(field => el[`review-close-${field}`]!.value), ['r100002', 'Next', '0', '1'])
+  toolbar.review(null)
+  assert.equal(el.review!.hidden, true)
 })

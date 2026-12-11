@@ -22,6 +22,7 @@ if (!process.versions.electron) {
   app.setPath('userData', join(out, `userdata-${Date.now()}`))
   await app.whenReady()
   const { ProjectToolService } = await import('../dist/src/main/project-tools.js')
+  const { BrowserRecorder } = await import('../dist/src/main/browser-recorder.js')
   let tools, server, win
   try {
     server = createServer((request, response) => { response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><input id="value"><button id="touch">touch</button><p>${request.url}</p>`) })
@@ -36,7 +37,11 @@ if (!process.versions.electron) {
     const options = { userData: app.getPath('userData'), owner: () => win,
       project: id => ['p1', 'p2'].includes(id) ? { name: id, path: out } : undefined,
       session: id => sessions.get(id), currentSession: () => currentSession, defaults: () => ({ shared: false, overrides: 'private' }),
-      browserOptions: () => ({ confirmLeave: async () => { confirmations++; return confirm } }), changed: () => {}, error: error => errors.push(String(error)) }
+      browserOptions: () => ({ confirmLeave: async () => { confirmations++; return confirm } }), changed: () => {}, error: error => errors.push(String(error)),
+      // The main process asks in the page window and pastes into the session; here each request waits for the check to answer.
+      deliverPrompt: (window, profileId, sessionId, text, current) => new Promise(resolve => prompts.push({ window, profileId, sessionId, text, current, resolve })),
+      saveRecording: (window, name, json) => new Promise(resolve => saves.push({ window, name, json, resolve })) }
+    const prompts = [], saves = []
     tools = new ProjectToolService(options)
     const state = () => tools.state().projects.find(project => project.profileId === 'p1')
     const action = value => tools.action('p1', value)
@@ -454,7 +459,10 @@ if (!process.versions.electron) {
     await until(() => browser.activeRecording === null && Boolean(tools.recordingState(reopened.resource).review), 'toolbar Stop from the swept shared window stops the owner run')
     const stoppedFromSwept = tools.recordingState(reopened.resource).review
     assert.equal(control.state(windowedWorkspace.pageId), 'idle')
+    await until(() => shows(windowedWorkspace.pageId, 'review'), 'the review shows in the window whose Stop ended the run')
+    assert.equal(await shows(reopened.pageId, 'review'), false, 'only the window where Stop was clicked shows it')
     tools.closeRecordingReview(reopened.resource, stoppedFromSwept.id, true)
+    await until(async () => !await shows(windowedWorkspace.pageId, 'review'), 'closing the review in the panel closes it in the window')
     // A run started anywhere (here from the panel) clears what an earlier Record or Stop in a page window came to.
     const windowChrome = browser.pages.get(reopened.pageId).chrome
     windowChrome.notice = 'Recording stopped. Review it in a Browser tab of this session (Return to panel).'
@@ -465,13 +473,22 @@ if (!process.versions.electron) {
     assert.equal(windowChrome.notice, null, 'no stale notice beside REC')
     await until(async () => !await shows(reopened.pageId, 'notice') && await shows(reopened.pageId, 'stop-form'), 'the notice is hidden while REC shows')
     tools.closeRecordingReview(reopened.resource, (await tools.stopRecording(reopened.resource)).id, true)
-    // A Stop notice in a page window is about its owner's pending review: it goes when another session comes to the front,
-    // or when that review is closed anywhere, although the window's Record state stays idle throughout.
+    // Stop in a page window shows the review of what it stopped there: the panel's review, with the same actions. It goes for
+    // good when the review is closed, shared or discarded anywhere, the window acts for another session, or a new run starts.
     const workspacePage = browser.pages.get(windowedWorkspace.pageId)
+    const workspaceToolbar = () => toolbarOf(windowedWorkspace.pageId)
+    const reviewInfo = () => workspaceToolbar().executeJavaScript(`(() => {
+      const el = id => document.getElementById(id)
+      return { shown: !el('review').hidden, name: el('review-name').value, meta: el('review-meta').textContent, labels: el('review-labels').checked,
+        lines: [...el('review-timeline').children].map(item => item.textContent), prompt: el('review-prompt').disabled, save: el('review-save').disabled,
+        notice: el('notice').hidden ? null : el('notice').textContent }
+    })()`)
+    const reviewShown = async () => !workspaceToolbar()?.isLoading() && (await reviewInfo()).shown
+    const click = id => workspaceToolbar().executeJavaScript(`document.getElementById(${JSON.stringify(id)}).click()`)
     const stopFromWindow = async () => {
       await control.start(windowedWorkspace.pageId)
       browser.windowCommand(workspacePage, { type: 'stop-recording' })
-      await until(() => shows(windowedWorkspace.pageId, 'notice'), 'the window says where to review')
+      await until(reviewShown, 'the window shows the review of its Stop')
       return tools.recordingState(windowedWorkspace.resource).review
     }
     // A session switch while Stop is still flushing: the review is the stopping session's, so the window, now acting for
@@ -481,6 +498,7 @@ if (!process.versions.electron) {
     currentSession = 's1'; tools.refreshConnections()
     await until(() => !workspacePage.chrome.pending, 'the stop settles')
     assert.equal(workspacePage.chrome.notice, null, "no notice for another session's review")
+    assert.equal(workspacePage.chrome.review, null, "the window acting for another session does not show the stopping session's review")
     assert.equal(await shows(windowedWorkspace.pageId, 'notice'), false)
     currentSession = 's2'; tools.refreshConnections()
     const switchedReview = tools.recordingState(windowedWorkspace.resource).review
@@ -517,15 +535,158 @@ if (!process.versions.electron) {
     assert.equal((await oldStopping).id, swept.id)
     tools.closeRecordingReview(windowedWorkspace.resource, swept.id, true)
     tools.closeRecordingReview(windowedWorkspace.resource, newRun.id, true)
-    const firstReview = await stopFromWindow()
-    assert.ok(firstReview, 'the stop waits for review')
+    // The review of a Stop from the window: what was recorded, as the panel shows it.
+    await control.start(windowedWorkspace.pageId)
+    await nativeClick(contents(windowedWorkspace), '#touch')
+    browser.windowCommand(workspacePage, { type: 'stop-recording' })
+    await until(reviewShown, 'the window shows the review of its Stop')
+    const first = tools.recordingState(windowedWorkspace.resource).review
+    let info = await reviewInfo()
+    assert.equal(info.name, first.name)
+    assert.match(info.meta, /action.* · .* · .*page/)
+    assert.deepEqual(info.lines, tools.reviewRecording(windowedWorkspace.resource, first.id, true).lines)
+    assert.equal(info.notice, null)
+    assert.equal(info.labels, true)
+    // Unchecking labels in the window shows the timeline without them; the panel's own choice is its own.
+    await click('review-labels')
+    const unlabeled = tools.reviewRecording(windowedWorkspace.resource, first.id, false).lines
+    assert.notDeepEqual(unlabeled, info.lines, 'the recording has element labels to drop')
+    await until(async () => JSON.stringify((await reviewInfo()).lines) === JSON.stringify(unlabeled), 'the window timeline drops element labels')
+    assert.equal((await reviewInfo()).labels, false)
+    // Renaming in the window renames the recording; a rename in the panel shows in the window.
+    await workspaceToolbar().executeJavaScript(`(() => { const name = document.getElementById('review-name'); name.value = 'From the window'
+      name.dispatchEvent(new Event('input')); name.dispatchEvent(new Event('change')) })()`)
+    await until(() => tools.recordingState(windowedWorkspace.resource).review?.name === 'From the window', 'the window renames the recording')
+    tools.renameRecording(windowedWorkspace.resource, first.id, 'From the panel')
+    await until(async () => (await reviewInfo()).name === 'From the panel', 'the window follows a rename made in the panel')
+    // A blank name renames nothing, and an action carries a name typed but not yet renamed to.
+    await workspaceToolbar().executeJavaScript(`(() => { const name = document.getElementById('review-name'); name.value = '   '
+      name.dispatchEvent(new Event('input')); name.dispatchEvent(new Event('change')) })()`)
+    await until(async () => (await reviewInfo()).name === 'From the panel', 'a blank name shows the recording name again')
+    assert.equal(tools.recordingState(windowedWorkspace.resource).review.name, 'From the panel')
+    // Save JSON asks in this window, with the labels choice of this window; cancelling changes nothing.
+    await workspaceToolbar().executeJavaScript(`document.getElementById('review-name').value = 'Saved name'; document.getElementById('review-name').dispatchEvent(new Event('input'))`)
+    await click('review-save')
+    await until(() => saves.length === 1, 'Save JSON asks where to save')
+    assert.equal(saves[0].window, workspacePage.chrome.window, 'the save dialog belongs to the page window')
+    assert.equal(saves[0].name, 'Saved name', 'Save uses the name typed in the window')
+    assert.equal(JSON.parse(saves[0].json).privacy.labels, false)
+    await until(async () => (await reviewInfo()).save, 'review actions wait while Save is open')
+    assert.equal(browser.windowMoveBusy, true, 'the window does not move while its Save is open')
+    saves.shift().resolve(false)
+    await until(async () => !(await reviewInfo()).save, 'a cancelled Save gives the actions back')
+    assert.equal((await reviewInfo()).notice, null, 'a cancelled Save says nothing')
+    await click('review-save')
+    await until(() => saves.length === 1, 'Save JSON asks again')
+    saves.shift().resolve(true)
+    await until(async () => (await reviewInfo()).notice === 'Recording saved.', 'the window says the recording was saved')
+    assert.ok(await reviewShown(), 'the review stays after Save')
+    // Close in the window ends the review everywhere; the window's status stays until its next action.
+    await click('review-close')
+    await until(async () => !await reviewShown(), 'Close ends the window review')
+    assert.equal(tools.recordingState(windowedWorkspace.resource).review, null, 'the panel review is closed too')
+    assert.throws(() => tools.recordingPromptFor(windowedWorkspace.resource, first.id, 's2', true), /review was closed/,
+      'a panel still showing the closed review gets no text to paste')
+    // Discard in the window removes the recording.
+    const discarded = await stopFromWindow()
+    await click('review-discard')
+    await until(async () => !await reviewShown(), 'Discard ends the window review')
+    assert.throws(() => tools.reviewRecording(windowedWorkspace.resource, discarded.id, true), /no longer available/)
+    assert.equal((await reviewInfo()).notice, 'Recording discarded.')
+    // A refused Record from the window keeps the review it shows.
+    const refusedStart = await stopFromWindow()
+    const startRecording = tools.startRecording
+    tools.startRecording = async () => { throw new Error('Finish selecting elements before recording.') }
+    browser.windowCommand(workspacePage, { type: 'record' })
+    await until(async () => (await reviewInfo()).notice === 'Finish selecting elements before recording.', 'the window says why Record was refused')
+    tools.startRecording = startRecording
+    assert.equal(await reviewShown(), true, 'the review stays after a refused Record')
+    // A start that fails after the run was published (debugger setup) keeps it too, though the window refreshed meanwhile.
+    const recorderStart = BrowserRecorder.prototype.start
+    let failSetup
+    BrowserRecorder.prototype.start = function () { return new Promise((_resolve, reject) => { failSetup = reject }) }
+    browser.windowCommand(workspacePage, { type: 'record' })
+    await until(() => failSetup && browser.activeRecording, 'the run is published while its setup is held')
+    browser.syncWindows()
+    workspacePage.chrome.controlsOpen = true; browser.syncWindows(); workspacePage.chrome.controlsOpen = false; browser.syncWindows()
+    assert.ok(workspacePage.chrome.review, 'a refresh while the run starts keeps the review')
+    BrowserRecorder.prototype.start = recorderStart
+    failSetup(new Error('Debugger attach failed.'))
+    await until(async () => (await reviewInfo()).notice === 'Debugger attach failed.', 'the window says the start failed')
+    assert.equal(browser.activeRecording, null)
+    assert.equal(await reviewShown(), true, 'the review stays after a failed start')
+    tools.closeRecordingReview(windowedWorkspace.resource, refusedStart.id, true)
+    await until(async () => !await reviewShown(), 'closing it in the panel ends it')
+    // Another session in front: the review goes from the window for good, though it still waits in the panel.
+    const switched = await stopFromWindow()
     currentSession = 's1'; tools.refreshConnections()
-    await until(async () => !await shows(windowedWorkspace.pageId, 'notice'), 'the notice goes when another session comes to the front')
+    await until(async () => !await reviewShown(), 'the review goes when another session comes to the front')
     currentSession = 's2'; tools.refreshConnections()
-    tools.closeRecordingReview(windowedWorkspace.resource, firstReview.id, true)
-    const secondReview = await stopFromWindow()
-    tools.closeRecordingReview(windowedWorkspace.resource, secondReview.id, true)
-    await until(async () => !await shows(windowedWorkspace.pageId, 'notice'), 'the notice goes when its review is closed elsewhere')
+    await delay(100)
+    assert.equal(await reviewShown(), false, 'the review does not come back with its session')
+    assert.equal(tools.recordingState(windowedWorkspace.resource).review?.id, switched.id, 'the review still waits in the panel')
+    tools.closeRecordingReview(windowedWorkspace.resource, switched.id, true)
+    // A new run of the owner, wherever it starts, replaces the window review; two reviews waiting at once stay apart.
+    const older = await stopFromWindow()
+    await tools.startRecording(windowedWorkspace.resource, { includeText: false, labels: true })
+    await until(async () => !await reviewShown(), 'a new run replaces the window review')
+    const newer = await tools.stopRecording(windowedWorkspace.resource)
+    assert.equal(workspacePage.chrome.review, null, 'a Stop from the panel does not open the review in the window')
+    assert.notEqual(newer.id, older.id)
+    tools.closeRecordingReview(windowedWorkspace.resource, newer.id, true)
+    tools.closeRecordingReview(windowedWorkspace.resource, older.id, true)
+    // A Stop that joins one already made elsewhere leaves the review to where it was made.
+    await control.start(windowedWorkspace.pageId)
+    const heldRun = browser.recording
+    const heldStop = heldRun.recorder.stop.bind(heldRun.recorder)
+    let releaseHeld
+    heldRun.recorder.stop = () => new Promise(resolve => { releaseHeld = resolve }).then(heldStop)
+    const panelStop = tools.stopRecording(windowedWorkspace.resource)
+    await until(() => releaseHeld, 'the panel Stop is flushing')
+    browser.windowCommand(workspacePage, { type: 'stop-recording' })
+    releaseHeld()
+    const joined = await panelStop
+    await until(async () => (await reviewInfo()).notice === 'Recording stopped from another surface; review it in the Browser panel.', 'the window says where the review is')
+    assert.equal(await reviewShown(), false)
+    tools.closeRecordingReview(windowedWorkspace.resource, joined.id, true)
+    await until(async () => (await reviewInfo()).notice === null, 'the notice goes once that review is closed in the panel')
+    // Add to prompt from the window: the session in front that owns the recording, after the person confirms there, and
+    // only while the same review still waits for it.
+    assert.equal(tools.recordingState(windowedWorkspace.resource).canShare, true, 's2 has a connected browser helper')
+    const shared = await stopFromWindow()
+    assert.equal((await reviewInfo()).prompt, false, 'Add to prompt is offered')
+    await click('review-prompt')
+    await until(() => prompts.length === 1, 'the window asks to add to the prompt')
+    let prompt = prompts.shift()
+    assert.equal(prompt.window, workspacePage.chrome.window)
+    assert.equal(prompt.sessionId, 's2')
+    assert.match(prompt.text, new RegExp(shared.id))
+    assert.equal(prompt.current(), true)
+    // The page stays in its window until Add to prompt settles: from its toolbar or the panel's tab.
+    await until(() => workspaceToolbar().executeJavaScript('document.getElementById("return").disabled'), 'Return to panel waits')
+    browser.windowCommand(workspacePage, { type: 'return' })
+    await assert.rejects(action({ type: 'return', id: windowedWorkspace.id }), /Finish saving or adding the recording/)
+    assert.equal(browser.pages.get(windowedWorkspace.pageId).chrome, workspacePage.chrome, 'the page is still in its window')
+    assert.equal(prompt.current(), true, 'the pending paste still holds')
+    prompt.resolve({ result: 'pasted' })
+    await until(async () => (await reviewInfo()).notice?.startsWith('Recording added to the prompt'), 'the window says the recording was added')
+    assert.equal(await reviewShown(), false, 'a shared review closes')
+    assert.equal(await workspaceToolbar().executeJavaScript('document.getElementById("return").disabled'), false, 'Return to panel is offered again')
+    assert.deepEqual((await s2('/read/recordings')).body.recordings.map(entry => entry.id), [shared.id], 'the session can read the shared recording')
+    // A review discarded in the panel while the window asks is not shared.
+    const raced = await stopFromWindow()
+    await click('review-prompt')
+    await until(() => prompts.length === 1, 'the window asks again')
+    prompt = prompts.shift()
+    tools.closeRecordingReview(windowedWorkspace.resource, raced.id, true)
+    assert.equal(prompt.current(), false, 'the discarded review no longer holds')
+    prompt.resolve({ result: 'refused', message: 'The tool or its target session changed during confirmation.' })
+    await until(async () => (await reviewInfo()).notice === 'The tool or its target session changed during confirmation.', 'the window says why nothing was added')
+    assert.equal((await s2('/read/recordings')).body.recordings.some(entry => entry.id === raced.id), false)
+    // A command for a review the window no longer shows does nothing.
+    browser.windowCommand(workspacePage, { type: 'review-discard', id: shared.id, name: 'x', renamed: false, labels: true })
+    assert.equal((await s2(`/read/recording?arg=${shared.id}`)).status, 200, 'a stale Discard does not remove a shared recording')
+    tools.recordings.remove('p1', sessions.get('s2').browserProfileId, shared.id)
     // A workspace page whose workspace is not in front would record for no session, and Return to panel would bring one
     // of its sessions to the front without that review: its window does not offer Record then.
     // As in the app, the connections refresh before the panel shows the other workspace: showing it alone resyncs windows.

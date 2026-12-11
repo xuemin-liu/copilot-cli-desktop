@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http'
 import { basename, isAbsolute, join } from 'node:path'
-import type { BrowserWindow } from 'electron'
-import { BrowserDebug, type WindowRecordControl } from './browser-debug.js'
+import type { BaseWindow, BrowserWindow } from 'electron'
+import { BrowserDebug, type WindowRecordControl, type WindowReviewAction } from './browser-debug.js'
 import type { BrowserCursor } from './browser-reader.js'
 import type { BrowserBounds, BrowserRecordingState } from './browser-debug-types.js'
 import { RecordingRegistry, WORKSPACE_RECORDING_OWNER } from './browser-recordings.js'
-import { recordingPrompt, timelineLines, type RecordingExport, type RecordingLog, type RecordingSummary } from './browser-recording.js'
+import { recordingMeta, recordingPrompt, timelineLines, type RecordingExport, type RecordingLog, type RecordingSummary } from './browser-recording.js'
 import { validateBrowserReadCommand } from '../cli/browser-read-command.js'
 import { browserProfilePaths, normalizeBrowserProfileId, SHARED_BROWSER_PROFILE_ID } from './browser-profile.js'
 import { writeFileAtomic } from './atomic-file.js'
@@ -85,6 +85,11 @@ interface Options {
   gitBusy?(profileId: string): boolean
   /** Whether the main window can show this session's panel: false while the session is in its own window. */
   ownerPanelShown?(profileId: string, ownerId: string): boolean
+  /** Put text in a session's prompt box (unsent) from a page window, after the person confirms there; `current` is asked
+   * again after the confirmation and when the session accepts. Without it, a page window cannot add to a prompt. */
+  deliverPrompt?(window: BaseWindow, profileId: string, sessionId: string, text: string, current: () => boolean): Promise<{ result: 'pasted' | 'cancelled' } | { result: 'refused'; message: string }>
+  /** Ask where to save a recording, from a page window, and write it there; false when the person cancels. */
+  saveRecording?(window: BaseWindow, name: string, json: string): Promise<boolean>
   changed(): void
   error(error: unknown): void
 }
@@ -697,8 +702,7 @@ export class ProjectToolService {
     const active = browser.activeRecording
     return { active: active && active.owner === owner ? active.log.summary(now) : null, busy: Boolean(active && active.owner !== owner),
       review: this.recordings.pending(profileId, owner)?.summary(now) ?? null,
-      canShare: [...this.bridges].some(([id, bridge]) => bridge.connected && bridge.profileId === profileId
-        && this.ownerFor(id, profileId) === owner && this.bridgeAllowed(this.options.session(id))) }
+      canShare: this.shareTargets(profileId, owner).length > 0 }
   }
   async startRecording(id: string, options: { includeText: boolean; labels: boolean }): Promise<RecordingSummary> {
     const { browser, owner, eligible } = this.recordingOwner(id)
@@ -710,19 +714,23 @@ export class ProjectToolService {
     if (pause) await browser.pauseRecording(owner); else await browser.resumeRecording(owner)
   }
   async stopRecording(id: string): Promise<RecordingSummary> {
+    return this.stopRun(id).work
+  }
+  /** The Stop of the owner's run, and whether this call made it (`initiated`) or joined one already under way. */
+  private stopRun(id: string): { work: Promise<RecordingSummary>; initiated: boolean } {
     const { browser, profileId, owner } = this.recordingOwner(id)
     // The owner's running recording; for anyone else BrowserDebug refuses the stop.
     const active = browser.activeRecording
     const target = active && active.owner === owner ? active.log : null
     const running = target ? this.stoppingRecordings.get(target) : undefined
-    if (running) return running
+    if (running) return { work: running, initiated: false }
     const work = (async () => {
       const log = await browser.stopRecording(owner)
       this.handOffRecording(profileId, owner, log)
       return log.summary(Date.now())
     })()
     if (target) this.stoppingRecordings.set(target, work)
-    return work
+    return { work, initiated: true }
   }
   /**
    * A workspace page of a workspace that is not in front records for no session, and Return to panel brings one of its
@@ -738,13 +746,38 @@ export class ProjectToolService {
     if (this.handedOff.has(log)) return
     this.handedOff.add(log)
     this.recordings.add(profileId, owner, log)
+    this.syncWindows(profileId)
   }
-  /** Record and Stop in a project page's own window: the same owner, pages and defaults as its Browser panel's. */
+  /** Show every page window of the workspace again: what its recording control or review offers changed. */
+  private syncWindows(profileId: string): void { this.groups.get(profileId)?.browser.syncWindows() }
+  /** The owner's sessions whose CLI could read a shared recording now: live, allowed and connected to the browser. */
+  private shareTargets(profileId: string, owner: string): string[] {
+    return [...this.bridges].filter(([id, bridge]) => bridge.connected && bridge.profileId === profileId
+      && this.ownerFor(id, profileId) === owner && this.bridgeAllowed(this.options.session(id))).map(([id]) => id)
+  }
+  /** Record and Stop in a project page's own window: the same owner, pages and defaults as its Browser panel's, and the
+   * review of what its own Stop ended. */
   private windowRecordControl(profileId: string): WindowRecordControl {
     const resource = (pageId: number): string => {
       const tab = this.projects.get(profileId)?.tabs.find(entry => entry.kind === 'browser' && entry.pageId === pageId)
       if (!tab) throw new Error('Browser page closed')
       return `tool:${tab.id}`
+    }
+    // The review `recordingId` of `owner`, while the page still records for that owner and the review still waits. A run of
+    // that owner replaces the window review only once it has started (BrowserDebug.startRecording): one that fails to start
+    // leaves it.
+    const pending = (pageId: number, owner: string, recordingId: string): { id: string; log: RecordingLog } | null => {
+      let id: string
+      try { id = resource(pageId) } catch { return null }
+      const current = this.recordingOwner(id)
+      if (current.owner !== owner) return null
+      const log = this.recordings.pendingById(profileId, owner, recordingId)
+      return log ? { id, log } : null
+    }
+    const live = (pageId: number, owner: string, recordingId: string): { id: string; log: RecordingLog } => {
+      const found = pending(pageId, owner, recordingId)
+      if (!found) throw new Error('This recording review was closed.')
+      return found
     }
     return {
       state: pageId => {
@@ -757,10 +790,7 @@ export class ProjectToolService {
         if (!active.enrolled(pageId)) return 'not-recording-here'
         return status
       },
-      context: pageId => {
-        const { owner } = this.recordingOwner(resource(pageId))
-        return `${owner}\u0000${this.recordings.pending(profileId, owner)?.id ?? ''}`
-      },
+      context: pageId => this.recordingOwner(resource(pageId)).owner,
       start: async pageId => {
         const id = resource(pageId)
         if (this.reviewUnreachable(profileId, this.recordingOwner(id).owner)) throw new Error("Show this page's workspace to record from its window.")
@@ -769,8 +799,63 @@ export class ProjectToolService {
       stop: async pageId => {
         const id = resource(pageId)
         const { owner } = this.recordingOwner(id)
-        return `${owner}\u0000${(await this.stopRecording(id)).id}`
+        const { work, initiated } = this.stopRun(id)
+        return { owner, reviewId: (await work).id, initiated }
       },
+      review: (pageId, owner, recordingId) => {
+        const found = pending(pageId, owner, recordingId)
+        if (!found) return null
+        const summary = found.log.summary(Date.now())
+        return { id: summary.id, name: summary.name, labelsAvailable: summary.labels, canShare: this.shareTargets(profileId, owner).length > 0,
+          meta: recordingMeta(summary),
+          lines: labels => timelineLines(found.log.export(Date.now(), { labels: labels && summary.labels }), labels && summary.labels) }
+      },
+      rename: (pageId, owner, recordingId, name) => {
+        this.renameRecording(live(pageId, owner, recordingId).id, recordingId, name)
+      },
+      act: (pageId, owner, recordingId, action, labels, window, still) => this.windowReviewAction(pageId, owner, recordingId, action, labels, window, still, live),
+    }
+  }
+  /** Close, Discard, Save JSON or Add to prompt from a page window's review; resolves with what the window says after. */
+  private async windowReviewAction(pageId: number, owner: string, recordingId: string, action: WindowReviewAction, labels: boolean,
+    window: BaseWindow, still: () => boolean, live: (pageId: number, owner: string, recordingId: string) => { id: string; log: RecordingLog }): Promise<string | null> {
+    const { id, log } = live(pageId, owner, recordingId)
+    labels &&= log.options.labels
+    switch (action) {
+      case 'review-close': case 'review-discard':
+        this.closeRecordingReview(id, recordingId, action === 'review-discard')
+        return action === 'review-discard' ? 'Recording discarded.' : null
+      case 'review-save': {
+        if (!this.options.saveRecording) throw new Error('Save the recording from the Browser panel.')
+        const { name, json } = this.recordingJson(id, recordingId, labels)
+        return await this.options.saveRecording(window, name, json) ? 'Recording saved.' : null
+      }
+      case 'review-prompt': {
+        if (!this.options.deliverPrompt) throw new Error('Add the recording to the prompt from the Browser panel.')
+        if (owner === WORKSPACE_RECORDING_OWNER) throw new Error('No session owns this recording. Save it as JSON instead.')
+        const targets = this.shareTargets(this.recordingOwner(id).profileId, owner)
+        const front = this.options.currentSession()
+        const target = targets.find(target => target === front) ?? (targets.length === 1 ? targets[0] : undefined)
+        if (!target) throw new Error('Show the session to add this recording to its prompt.')
+        const text = this.recordingPromptFor(id, recordingId, target, labels)
+        // Until the session accepts the text: the window still shows this review, which still waits, for the same session.
+        const current = (): boolean => {
+          if (!still()) return false
+          try {
+            const now = live(pageId, owner, recordingId)
+            this.checkShareTarget(this.recordingOwner(now.id).profileId, owner, target)
+            return true
+          } catch { return false }
+        }
+        const delivered = await this.options.deliverPrompt(window, this.recordingOwner(id).profileId, target, text, current)
+        if (delivered.result === 'cancelled') return null
+        if (delivered.result === 'refused') throw new Error(delivered.message)
+        try { this.shareRecording(live(pageId, owner, recordingId).id, recordingId, target, labels) }
+        catch (error) {
+          throw new Error(`The recording was added to the prompt, but its session cannot read it (${error instanceof Error ? error.message : String(error)}). Delete the pasted block.`)
+        }
+        return 'Recording added to the prompt. Review it in the session and press Enter to send.'
+      }
     }
   }
   /** The recording as the review panel shows it, with or without element labels. */
@@ -781,12 +866,16 @@ export class ProjectToolService {
   }
   renameRecording(id: string, recordingId: string, name: string): void {
     const { profileId, owner } = this.recordingOwner(id)
+    if (!this.recordings.pendingById(profileId, owner, recordingId)) throw new Error('This recording review was closed.')
     this.recordings.get(profileId, owner, recordingId).name = name.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 120) || 'Recording'
+    this.syncWindows(profileId)
   }
   /** Checks that `target` is the recording owner's own live session before anything is put in its prompt box, and
    * returns the text to put there. */
   recordingPromptFor(id: string, recordingId: string, target: unknown, labels: boolean): string {
     const { profileId, owner } = this.recordingOwner(id)
+    // Not for a review closed elsewhere (a page window) that this panel still shows: nothing is pasted for it.
+    if (!this.recordings.pendingById(profileId, owner, recordingId)) throw new Error('This recording review was closed.')
     this.checkShareTarget(profileId, owner, target)
     return recordingPrompt(this.recordings.get(profileId, owner, recordingId).export(Date.now(), { labels }), labels)
   }
@@ -795,8 +884,8 @@ export class ProjectToolService {
     const { profileId, owner } = this.recordingOwner(id)
     this.checkShareTarget(profileId, owner, target)
     this.recordings.share(profileId, owner, recordingId, labels)
-    // A page window's notice may point at the review this ends.
-    this.groups.get(profileId)?.browser.syncWindows()
+    // A page window may show the review this ends.
+    this.syncWindows(profileId)
   }
   private checkShareTarget(profileId: string, owner: string, target: unknown): void {
     if (owner === WORKSPACE_RECORDING_OWNER) throw new Error('No session owns this recording. Save it as JSON instead.')
@@ -817,8 +906,12 @@ export class ProjectToolService {
   }
   closeRecordingReview(id: string, recordingId: string, discard: boolean): void {
     const { profileId, owner } = this.recordingOwner(id)
-    if (discard) this.recordings.remove(profileId, owner, recordingId); else this.recordings.reviewed(profileId, owner, recordingId)
-    this.groups.get(profileId)?.browser.syncWindows()
+    if (discard) {
+      // Only a review still waiting: a recording added to the prompt stays readable by its session.
+      if (!this.recordings.pendingById(profileId, owner, recordingId)) throw new Error('This recording review was closed.')
+      this.recordings.remove(profileId, owner, recordingId)
+    } else this.recordings.reviewed(profileId, owner, recordingId)
+    this.syncWindows(profileId)
   }
   /** `recordings` and `recording <id>` for a session's CLI: only that session's recordings the user added to its prompt. */
   private serveRecordings(request: IncomingMessage, response: ServerResponse, sessionId: string, profileId: string, port: number): void {
@@ -984,7 +1077,10 @@ export class ProjectToolService {
       } else if (tab.resource) {
         const { browser } = this.resource(tab.resource)
         if (action.type === 'pop-out') browser.popOutPage(tab.pageId!)
-        else if (action.type === 'return') browser.returnPage(tab.pageId!)
+        else if (action.type === 'return') {
+          if (browser.windowReviewBusy(tab.pageId!)) throw new Error('Finish saving or adding the recording in its window before returning the page.')
+          browser.returnPage(tab.pageId!)
+        }
         else throw new Error('Unknown tab action')
         // The agent stays on the page that moved, wherever the panel goes next.
         this.focusPage(project, tab.pageId!)
@@ -1456,6 +1552,8 @@ export class ProjectToolService {
     this.closingBridges.set(sessionId, closing)
     try { await closing }
     finally { if (this.closingBridges.get(sessionId) === closing) this.closingBridges.delete(sessionId) }
+    // Add to prompt in a page window's review needs a connected session.
+    this.syncWindows(bridge.profileId)
     this.options.changed()
   }
   private closeBridge(bridge: Bridge): Promise<void> {
@@ -1489,6 +1587,7 @@ export class ProjectToolService {
       // An unloaded session comes back with its conversation, so what its prompt named stays readable; a closed one is gone.
       if (unload) { if (running) this.handOffRecording(profileId, owner, running) }
       else this.recordings.dropOwner(profileId, owner)
+      this.syncWindows(profileId)
     }
     this.releasing.add(owner)
     const finish = (): void => { this.releasing.delete(owner); this.refreshConnections() }
