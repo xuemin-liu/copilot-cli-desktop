@@ -1,3 +1,4 @@
+import { buildAboutPanelOptions, REPOSITORY_URL, resolveAboutPanelIconPath } from './about-panel.js'
 import { readPrFeedbackPage } from './pr-feedback-page.js'
 import { ProjectToolService, toolWindowActor, type PreparedSessionBridge } from './project-tools.js'
 import { ToolWindows, type ToolWindowEntry } from './tool-windows.js'
@@ -437,7 +438,7 @@ const GLOBAL_TOGGLE_SHORTCUT_LABEL = process.platform === 'darwin' ? 'Command+Al
 // Turns desktop control off everywhere; registered only while it is on in a session.
 const DESKTOP_STOP_SHORTCUT = 'Control+Alt+Shift+X'
 const DESKTOP_STOP_SHORTCUT_LABEL = 'Ctrl+Alt+Shift+X'
-const RELEASES_URL = 'https://github.com/xuemin-liu/copilot-cli-desktop/releases'
+const RELEASES_URL = `${REPOSITORY_URL}/releases`
 const COPILOT_RESOLUTION_REFRESH_DELAYS_MS = [10_000, 60_000, 5 * 60_000] as const
 
 let mainWindow: BrowserWindow | null = null
@@ -14505,6 +14506,17 @@ if (!app.requestSingleInstanceLock()) {
     setInterval(() => observe(refreshWorktreeBranches(), 'Could not read a worktree branch'), WORKTREE_BRANCH_POLL_MS).unref()
     setInterval(() => observe(refreshSessionNames(), 'Could not read session names'), SESSION_NAME_POLL_MS).unref()
     app.setName('Copilot CLI Desktop')
+    const aboutPanelOptions = buildAboutPanelOptions({
+      platform: process.platform,
+      version: app.getVersion(),
+      iconPath: resolveAboutPanelIconPath({
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+        appPath: app.getAppPath(),
+        exists: existsSync,
+      }),
+    })
+    if (aboutPanelOptions) app.setAboutPanelOptions(aboutPanelOptions)
     const recovery = await recoverMigrationReport(app.getPath('userData'))
     migrationService = new MigrationService({
       roots: { copilot: process.env.COPILOT_HOME || join(app.getPath('home'), '.copilot'), agentSkills: join(app.getPath('home'), '.agents', 'skills'), desktop: app.getPath('userData') },
