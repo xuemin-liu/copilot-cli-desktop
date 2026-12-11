@@ -2,7 +2,7 @@ import { WebContentsView } from 'electron'
 import { TOOLBAR_END_EDIT_SCRIPT, TOOLBAR_FOCUS_ADDRESS_SCRIPT, TOOLBAR_HTML, parseToolbarCommand, toolbarUpdateScript,
   type ToolbarCommand, type ToolbarState } from './browser-popout-toolbar-page.js'
 
-export { BROWSER_POPOUT_TOOLBAR_HEIGHT, type ToolbarCommand, type ToolbarRecording, type ToolbarState } from './browser-popout-toolbar-page.js'
+export { BROWSER_POPOUT_TOOLBAR_HEIGHT, toolbarHeight, type ToolbarCommand, type ToolbarRecording, type ToolbarState } from './browser-popout-toolbar-page.js'
 
 export interface BrowserPopoutToolbar {
   readonly view: WebContentsView
@@ -24,6 +24,8 @@ export function createBrowserPopoutToolbar(onCommand: (command: ToolbarCommand) 
   } })
   view.setBackgroundColor('#171b22')
   const contents = view.webContents
+  contents.session.setPermissionCheckHandler(() => false)
+  contents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
   let ready = false
   let latest: ToolbarState | null = null
   let shown = ''
