@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 const out = resolve('test-results/browser-popout-panel')
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
 if (!process.versions.electron) {
@@ -33,8 +34,14 @@ if (!process.versions.electron) {
     await writeDesktopConfig(join(directory, 'userdata', 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [p1, p2], activeProfileId: p1.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     const pageRequests = []
+    let finishPendingAddress
     const server = createServer((request, response) => {
       if (request.url === '/broken') { request.socket.destroy(); return }
+      if (request.url === '/address-redirect') { response.writeHead(302, { location: '/address-landed' }).end(); return }
+      if (request.url === '/address-pending') {
+        finishPendingAddress = () => response.writeHead(302, { location: '/address-after-pending' }).end()
+        return
+      }
       if (request.url === '/popout') pageRequests.push(request.headers['cache-control'] ?? '')
       response.setHeader('content-type', 'text/html')
       response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`)
@@ -84,8 +91,13 @@ if (!process.versions.electron) {
     }
     const appearance = (evaluate, selector) => evaluate(`(${toolbarAppearance.toString()})(${JSON.stringify(selector)})`)
     const clickToolbar = async (host, toolbar, selector) => {
-      const point = await toolbar.executeJavaScript(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`)
       host.focus(); toolbar.focus()
+      const focusDeadline = Date.now() + 5000
+      while (!host.isFocused() || !toolbar.isFocused()) {
+        assert.ok(Date.now() < focusDeadline, `window toolbar receives focus before clicking ${selector}`)
+        await delay(30)
+      }
+      const point = await toolbar.executeJavaScript(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`)
       toolbar.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
       toolbar.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
     }
@@ -98,6 +110,35 @@ if (!process.versions.electron) {
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const current = async () => (await state()).projects.find(project => project.profileId === p1.id)
     try {
+      const addressField = `${dockedPanel} [aria-label="Web app URL"]`
+      const addressIs = value => `document.querySelector(${JSON.stringify(addressField)})?.value === ${JSON.stringify(value)}`
+      const editAddress = async value => {
+        win.focus(); win.webContents.focus()
+        await ui(`(() => { const field = document.querySelector(${JSON.stringify(addressField)}); field.focus(); field.select() })()`)
+        await win.webContents.insertText(value)
+        await until(addressIs(value), 'the docked address receives text')
+      }
+      await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, {type:'add',kind:'browser',url:${JSON.stringify(address+'/address-start')}})`)
+      await until(addressIs(address + '/address-start'), 'the address test page is open')
+      const addressTab = (await current()).tabs.find(tab => tab.kind === 'browser')
+      await editAddress(address + '/address-redirect')
+      await pointerClick(`${dockedPanel} [aria-label="Go"]`)
+      await until(addressIs(address + '/address-landed'), 'Go shows the final URL after a redirect')
+      await editAddress(address + '/address-pending')
+      press('Return')
+      const pendingDeadline = Date.now() + 15_000
+      while (!finishPendingAddress) { assert.ok(Date.now() < pendingDeadline, 'address submission is in flight'); await delay(30) }
+      const newerDraft = address + '/next-draft'
+      await editAddress(newerDraft)
+      finishPendingAddress()
+      const settledDeadline = Date.now() + 15_000
+      const addressPage = webContents.fromId(addressTab.pageId)
+      while (addressPage.isLoading() || addressPage.getURL() !== address + '/address-after-pending') {
+        assert.ok(Date.now() < settledDeadline, 'the earlier submission finishes'); await delay(30)
+      }
+      await until(`document.querySelector(${JSON.stringify(`${dockedPanel} .browser-toolbar`)})?.dataset.loading !== 'true'`, 'the docked toolbar observes completion')
+      assert.equal(await ui(addressIs(newerDraft)), true, 'an earlier navigation cannot overwrite a newer draft')
+      await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, {type:'close',id:${JSON.stringify(addressTab.id)}})`)
       await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, {type:'add',kind:'browser',url:${JSON.stringify(address+'/popout')}})`)
       await until(`document.querySelector(${JSON.stringify(openInWindow)}) !== null`, 'initial open button')
       const tab=(await current()).tabs.find(t=>t.kind==='browser')
@@ -262,15 +303,17 @@ if (!process.versions.electron) {
           await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, {type:'add',kind:'git'})`)
           await ui(`window.copilotDesktop.activateProfile(${JSON.stringify(p2.id)})`)
         }
-        if (cycle === 1 || cycle === 3) {
-          win.maximize()
-          const maximized = Date.now() + 5000
-          while (!win.isMaximized()) { assert.ok(Date.now() < maximized); await delay(30) }
-        }
-        if (cycle === 2) {
-          win.unmaximize()
-          const normal = Date.now() + 5000
-          while (win.isMaximized()) { assert.ok(Date.now() < normal); await delay(30) }
+        const maximized = cycle === 1 || cycle === 3
+        if (win.isMaximized() !== maximized) {
+          const previousBounds = win.getBounds()
+          if (maximized) win.maximize()
+          else win.unmaximize()
+          const deadline = Date.now() + 5000
+          // The window manager can report the maximize state before it updates the frame geometry.
+          while (win.isMaximized() !== maximized || isDeepStrictEqual(win.getBounds(), previousBounds)) {
+            assert.ok(Date.now() < deadline, 'the main window reaches its new frame geometry')
+            await delay(30)
+          }
         }
         await delay(100)
         const mainBounds = win.getBounds()
@@ -279,16 +322,13 @@ if (!process.versions.electron) {
           const minimized = Date.now() + 5000
           while (!win.isMinimized()) { assert.ok(Date.now() < minimized); await delay(30) }
         }
-        const point = await toolbar.executeJavaScript('(()=>{const r=document.querySelector("#return").getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()')
-        popup.focus(); toolbar.focus()
-        toolbar.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
-        toolbar.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+        await clickToolbar(popup, toolbar, '#return')
         await until(`document.querySelector(${JSON.stringify(openInWindow)}) && document.querySelector(".workspace-tabbar-host").innerText.includes("/popout")`, 'popup return button restores the tab and panel')
         assert.equal((await ui('window.copilotDesktop.getState()')).activeProfileId, p1.id)
         assert.equal((await current()).activeId, tab.id)
         assert.equal((await current()).visible, true)
         assert.equal(win.isMinimized(), false, 'return reveals a minimized main window')
-        assert.equal(win.isMaximized(), cycle === 1 || cycle === 3, 'return preserves maximized main window state')
+        assert.equal(win.isMaximized(), maximized, 'return preserves maximized main window state')
         assert.deepEqual(win.getBounds(), mainBounds, 'return preserves main window size and position')
         assert.ok(popup.isDestroyed()); assert.ok(toolbar.isDestroyed(), 'toolbar renderer is disposed on return')
         await until('document.querySelector(".browser-viewport") && !document.querySelector(".workspace-tools:not([hidden]) .tool-empty-panel")', 'returned page fills the panel again')
@@ -462,7 +502,10 @@ if (!process.versions.electron) {
         child.focus(); childBar.focus()
         await childBar.executeJavaScript(`(()=>{const field=document.getElementById('address'); field.focus(); field.value=${JSON.stringify(typed)}})()`)
         toolbarKey(childBar, 'Return')
-        await settled(() => childBar.executeJavaScript(`(()=>{const e=document.querySelector('#error');return !e.hidden && e.textContent.includes(${JSON.stringify(reason)}) && e.getBoundingClientRect().width>0 && getComputedStyle(e).display!=='none'})()`), `narrow window shows why ${JSON.stringify(typed)} was refused`)
+        await settled(() => childBar.executeJavaScript(`(() => {
+          const error = document.getElementById('error')
+          return error.checkVisibility() && error.textContent.includes(${JSON.stringify(reason)}) && error.scrollWidth <= error.clientWidth
+        })()`), `narrow window shows the full reason ${JSON.stringify(typed)} was refused`)
         childBar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
         await childBar.executeJavaScript(`document.querySelector('#address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`)
       }

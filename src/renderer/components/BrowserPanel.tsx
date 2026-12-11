@@ -83,7 +83,7 @@ export function BrowserPanel({
   promptTargetId?: string | null; dock?: { openInWindow: () => void; settings: JSX.Element }
 }): JSX.Element {
   const [state, setState] = useState(EMPTY_BROWSER)
-  const [url, setUrl] = useState('')
+  const [addressDraft, setAddressDraft] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
   const [selecting, setSelecting] = useState(false)
@@ -117,9 +117,12 @@ export function BrowserPanel({
   }, [promptTargetId])
   const viewport = useRef<HTMLDivElement>(null)
   const urlInput = useRef<HTMLInputElement>(null)
-  const goButton = useRef<HTMLButtonElement>(null)
-  const lastUrl = useRef('')
+  const addressRevision = useRef(0)
   const lastPageId = useRef(0)
+  const discardAddressDraft = (): void => {
+    addressRevision.current++
+    setAddressDraft(null)
+  }
   // Only desktop:browser-state reports this session's recording; other replies keep the last one it reported.
   const recordingState = useRef<BrowserDebugState['recording']>(undefined)
   const accept = (next: BrowserDebugState, withRecording = false): void => {
@@ -127,13 +130,9 @@ export function BrowserPanel({
     else { const { recording: _recording, ...rest } = next; next = recordingState.current ? { ...rest, recording: recordingState.current } : rest }
     if (independent) next = { ...next, console: next.console.filter(entry => entry.pageId === next.activePageId), network: next.network.filter(entry => entry.pageId === next.activePageId) }
     setState(next)
-    const switchedPage = lastPageId.current !== next.activePageId
-    lastPageId.current = next.activePageId
-    if (switchedPage || lastUrl.current !== next.url) {
-      const previous = lastUrl.current
-      lastUrl.current = next.url
-      const editing = document.activeElement === urlInput.current || document.activeElement === goButton.current
-      setUrl(value => switchedPage || !editing || value === previous ? next.url : value)
+    if (lastPageId.current !== next.activePageId) {
+      lastPageId.current = next.activePageId
+      discardAddressDraft()
     }
   }
   const refreshRecording = (): void => { void window.copilotDesktop.browserState(tabId).then(next => accept(next, true), error => setError(errorMessage(error))) }
@@ -143,6 +142,16 @@ export function BrowserPanel({
       accept(next)
       if (focusAddress) urlInput.current?.focus()
     }).catch(error => setError(errorMessage(error)))
+  }
+  const submitAddress = (): void => {
+    closeControls()
+    const revision = ++addressRevision.current
+    const address = urlInput.current?.value.trim() ?? ''
+    run(window.copilotDesktop.browserNavigate(tabId, address).then(next => {
+      // A completed submission shows the committed address, unless the person edited or submitted it again.
+      if (addressRevision.current === revision) setAddressDraft(null)
+      return next
+    }))
   }
   useEffect(() => {
     // Unload frees the main-process BrowserDebug while retaining this panel's fields.
@@ -313,19 +322,17 @@ export function BrowserPanel({
       }
     }}>
     {hiddenNotice && <p className="browser-notice" role="status">{hiddenNotice} <button type="button" aria-label="Dismiss browser interruption notice" onClick={() => setHiddenNotice(null)}>Dismiss</button></p>}
-    <BrowserToolbar onSubmit={event => {
-      event.preventDefault()
-      closeControls()
-      run(window.copilotDesktop.browserNavigate(tabId, urlInput.current?.value.trim() ?? ''))
-    }}
-      address={{ ref: urlInput, list: `browser-history-${tabId}`, value: url, onChange: event => setUrl(event.target.value) }} history={state.history}
+    <BrowserToolbar onSubmit={event => { event.preventDefault(); submitAddress() }}
+      address={{ ref: urlInput, list: `browser-history-${tabId}`, value: addressDraft ?? state.url, onChange: event => {
+        addressRevision.current++
+        setAddressDraft(event.target.value)
+      } }} history={state.history}
       canGoBack={state.canGoBack} canGoForward={state.canGoForward} canReload={Boolean(state.url)} loading={state.loading}
       certificateBypass={state.certificateBypass} toolsOpen={!showingPage} returnToPageTitle={`Return to Page from ${BROWSER_VIEWS[state.view]}`}
       placement={dock ? 'panel' : undefined} controlsId={controlsId} controlsOpen={controlsOpen} buttons={{
-        back: { onClick: () => run(window.copilotDesktop.browserAction(tabId, 'back')) },
-        forward: { onClick: () => run(window.copilotDesktop.browserAction(tabId, 'forward')) },
+        back: { onClick: () => { discardAddressDraft(); run(window.copilotDesktop.browserAction(tabId, 'back')) } },
+        forward: { onClick: () => { discardAddressDraft(); run(window.copilotDesktop.browserAction(tabId, 'forward')) } },
         reload: { onClick: event => run(window.copilotDesktop.browserAction(tabId, event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload')) },
-        go: { ref: goButton },
         devtools: { onClick: () => showView(showingPage ? 'devtools' : 'page') },
         ...(dock && { move: { onClick: dock.openInWindow } }),
         more: { ref: controlsButton, onClick: () => setControlsOpen(open => !open) },
