@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { AgentCliResolution } from './agent-cli.js'
-import { readCopilotModelCatalog, readOtherCliModelCatalog } from './cli-model-catalog.js'
+import { readCopilotModelCatalog, readJsonLines, readOtherCliModelCatalog } from './cli-model-catalog.js'
 import type { OtherCli } from './session-cli.js'
 import type { CopilotResolution } from './types.js'
 
@@ -108,4 +108,22 @@ test('Antigravity accepts model rows with thinking variants and ignores command 
 test('a JSON-line catalog probe rejects EOF and oversized output', async () => {
   await assert.rejects(readOtherCliModelCatalog(cliFixture('claude', 'process.exit(0)')), /catalog response ended/)
   await assert.rejects(readOtherCliModelCatalog(cliFixture('codex', 'process.stdout.write("x".repeat(8 * 1024 * 1024 + 1))')), /catalog response ended/)
+})
+
+test('a JSON-line exchange with a caller deadline can continue beyond the catalog timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const resolution = cliFixture('claude', String.raw`
+    console.log(JSON.stringify({ ready: true }))
+    require('node:readline').createInterface({ input: process.stdin }).on('line', () => {
+      console.log(JSON.stringify({ summary: 'Completed.' }))
+    })
+  `)
+  const signal = AbortSignal.timeout(30_000)
+  const answer = await readJsonLines(resolution, [], process.cwd(), process.env, async (send, receive) => {
+    assert.deepEqual(await receive(), { ready: true })
+    t.mock.timers.tick(16_000)
+    send({ type: 'user' })
+    return receive()
+  }, signal)
+  assert.deepEqual(answer, { summary: 'Completed.' })
 })
