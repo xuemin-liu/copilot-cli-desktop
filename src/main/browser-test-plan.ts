@@ -549,8 +549,39 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
           if (c.searchRadius !== undefined && (typeof c.searchRadius !== 'number' || !Number.isFinite(c.searchRadius) || c.searchRadius < 0 || c.searchRadius > 20000)) {
             fail('line check searchRadius must be a finite number within 0–20000.')
           }
+        } else if (c.kind === 'lineAngle' || c.kind === 'lineSpacing') {
+          const common = ['kind', 'label', 'color', 'colorTolerance', 'minCoverage', 'maxThickness']
+          const within = (value: unknown, min: number, max: number): value is number =>
+            typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max
+          if (c.label !== undefined) string(c.label, 120)
+          rgb(c.color)
+          if (c.colorTolerance !== undefined && (!within(c.colorTolerance, 0, 255) || !Number.isInteger(c.colorTolerance))) {
+            fail('guide colorTolerance must be an integer within 0–255.')
+          }
+          if (c.minCoverage !== undefined && (!within(c.minCoverage, 0, 1) || c.minCoverage === 0)) {
+            fail('guide minCoverage must be a finite fraction within (0, 1].')
+          }
+          if (c.maxThickness !== undefined && (!within(c.maxThickness, 0, 20000) || c.maxThickness === 0)) {
+            fail('guide maxThickness must be a finite number within (0, 20000] CSS px.')
+          }
+          if (c.kind === 'lineAngle') {
+            fields(c, [...common, 'region', 'angle', 'angleTolerance'])
+            region(c.region)
+            if (!within(c.angle, 0, 180) || c.angle === 180 || !within(c.angleTolerance, 0, 45)) {
+              fail('lineAngle needs angle within [0, 180) and angleTolerance within 0–45 degrees.')
+            }
+          } else {
+            fields(c, [...common, 'regions', 'spacing', 'spacingTolerance', 'parallelTolerance'])
+            const regions = c.regions
+            if (!Array.isArray(regions) || regions.length !== 2) fail('lineSpacing needs two search regions.')
+            for (const area of regions as unknown[]) region(area)
+            if (!within(c.spacing, 0, 20000) || c.spacing === 0 || !within(c.spacingTolerance, 0, 20000)
+              || !within(c.parallelTolerance, 0, 45)) {
+              fail('lineSpacing needs positive spacing up to 20000 CSS px, spacingTolerance within 0–20000 CSS px, and parallelTolerance within 0–45 degrees.')
+            }
+          }
         } else {
-          fail('assertImage check kind must be color or line.')
+          fail('assertImage check kind must be color, line, lineAngle or lineSpacing.')
         }
       }
       assertions++

@@ -215,10 +215,10 @@ if (!process.versions.electron) {
       reader.add(wc)
       const load = async () => { await wc.loadURL(origin); window.restore(); window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 200)) }
       await load(); await reader.capturing(wc)
-      const execute = async steps => {
+      const execute = async (steps, signal = new AbortController().signal) => {
         // Every plan asserts something; a trailing visibility check keeps the step indices below unchanged.
         const report = await reader.test({ description: 'Canvas region acceptance', expected: 'Named canvas regions take safe pointer input',
-          steps: [...steps, { action: 'assert', selector: 'body', condition: 'visible' }] }, new AbortController().signal)
+          steps: [...steps, { action: 'assert', selector: 'body', condition: 'visible' }] }, signal)
         reports.push(report); await writeFile(join(artifacts, `report-${reports.length}.json`), JSON.stringify(report, null, 2)); return report
       }
       const pass = report => assert.equal(report.status, 'passed', JSON.stringify(report.steps, null, 1))
@@ -257,6 +257,47 @@ if (!process.versions.electron) {
       code(await execute([{ action: 'click', ...editor, canvasRegion: 'toggle' }]), 'covered-region')
       assert.equal(await js(`document.getElementById('editor').dataset.toggled`), '1', 'no input reached a covered region')
       await js(`document.getElementById('toolbar').style.display = 'none'`)
+
+      // A real click followed by a top-layer probe that never replies. Keep delivery and the timeout separate.
+      const transport = wc.debugger
+      const send = transport.sendCommand
+      let targetReleaseSeen = false, hung = 0
+      transport.sendCommand = async function (method, params, ...rest) {
+        if (targetReleaseSeen && method === 'DOM.getTopLayerElements' && hung === 0) {
+          hung++
+          return new Promise(() => {})
+        }
+        const result = await send.call(this, method, params, ...rest)
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && params.x >= 0) targetReleaseSeen = true
+        return result
+      }
+      try {
+        const afterTimeout = await execute([{ action: 'click', ...editor, canvasRegion: 'toggle', discoverAfter: true },
+          { action: 'assert', ...editor, condition: 'attribute', attribute: 'data-toggled', expected: '2' }])
+        pass(afterTimeout)
+        const click = afterTimeout.steps[0]
+        assert.equal(click.delivery, 'delivered')
+        assert.deepEqual(click.data.clickInput, { phase: 'release-acknowledged', press: 1 })
+        assert.equal(click.data.canvasRegion.after, null)
+        assert.equal(click.data.inspection.status, 'timed-out')
+        assert.equal(click.data.inspection.discoverAfter, 'not-run')
+        assert.equal(hung, 1)
+      } finally { transport.sendCommand = send }
+
+      const stopAfterRelease = new AbortController()
+      transport.sendCommand = async function (method, params, ...rest) {
+        const result = await send.call(this, method, params, ...rest)
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased' && params.x >= 0) stopAfterRelease.abort()
+        return result
+      }
+      try {
+        const stopped = await execute([{ action: 'click', ...editor, canvasRegion: 'toggle' }], stopAfterRelease.signal)
+        assert.equal(stopped.status, 'cancelled')
+        assert.equal(stopped.steps[0].delivery, 'delivered')
+        assert.deepEqual(stopped.steps[0].data.clickInput, { phase: 'release-acknowledged', press: 1 })
+        assert.equal(await js(`document.getElementById('editor').dataset.toggled`), '3')
+      } finally { transport.sendCommand = send }
+      await js(`document.getElementById('editor').dataset.toggled = '1'`)
 
       // regionBounds from an earlier inspect: a region that moved since fails before any input.
       const seen = (await execute([{ action: 'inspect', ...editor, canvasRegion: 'toggle' }])).steps[0].data.canvasRegion.bounds

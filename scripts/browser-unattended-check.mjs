@@ -195,6 +195,8 @@ if (!process.versions.electron) {
         const count = saves
         const uncertain = await execute([{ action: 'click', selector: '#save' }, { action: 'click', selector: '#dirty' }, visible('#image')])
         assert.equal(uncertain.status, 'failed'); assert.equal(uncertain.steps[0].outcome, 'uncertain'); assert.equal(uncertain.steps[1].outcome, 'skipped')
+        assert.deepEqual(uncertain.steps[0].data.clickInput, { phase: 'release-pending', press: 1 })
+        assert.equal(uncertain.steps[0].data.inspection, undefined)
         await until(() => saves === count + 1, 'save happened despite lost acknowledgement')
         assert.equal((await browserCommand(['status'])).testing.report.steps[0].delivery, 'uncertain')
       } finally { debuggerTransport.sendCommand = nativeSend }

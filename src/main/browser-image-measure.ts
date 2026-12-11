@@ -1,4 +1,5 @@
 import { snapBoundary, visitMaskedSpans, type Rectangle } from './browser-screenshot-mask.js'
+import { failedAngledLine, measureAngledLine, type AngledLineCheck, type AngledLineResult } from './browser-angled-lines.js'
 
 /** Pure local image geometry measurement for the assertImage test step. Zero Electron imports. */
 
@@ -43,7 +44,7 @@ export interface ImageLineCheck {
   searchRadius?: number
 }
 
-export type ImageCheck = ImageColorCheck | ImageLineCheck
+export type ImageCheck = ImageColorCheck | ImageLineCheck | AngledLineCheck
 
 export interface ImageColorCheckResult {
   kind: 'color'
@@ -77,7 +78,7 @@ export interface ImageLineCheckResult {
   reason?: string
 }
 
-export type ImageCheckResult = ImageColorCheckResult | ImageLineCheckResult
+export type ImageCheckResult = ImageColorCheckResult | ImageLineCheckResult | AngledLineResult
 
 export interface ImageMeasureInput {
   bitmap: Buffer
@@ -114,6 +115,8 @@ export interface ImageMeasureOutput {
       searchRadius: 'css-px'
       radius: 'device-px'
       span: 'fraction'
+      angle?: 'degrees'
+      spacing?: 'css-px'
     }
     checks: ImageCheckResult[]
   }
@@ -130,6 +133,19 @@ const snapToCrop = (value: number, cropStart: number, cropLength: number, imageD
 
 class VisitBudgetExceeded extends Error {
   constructor() { super('Image measurement pixel budget exceeded.') }
+}
+
+function failedCheck(check: ImageCheck, reason: string): ImageCheckResult {
+  const label = check.label ? { label: check.label } : {}
+  if (check.kind === 'color') return {
+    kind: check.kind, ...label, passed: false,
+    x: check.x, y: check.y, radius: check.radius ?? 0, expected: check.color, tolerance: check.tolerance ?? 0, reason,
+  }
+  if (check.kind === 'line') return {
+    kind: check.kind, ...label, passed: false, found: false, orientation: check.orientation,
+    expectedPosition: check.position, positionTolerance: check.positionTolerance ?? 1, reason,
+  }
+  return failedAngledLine(check, reason)
 }
 
 /** Measures local colour and line checks directly on a masked in-memory bitmap. */
@@ -157,28 +173,18 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
   }
 
   const results: ImageCheckResult[] = []
-  let budgetExhausted = false
+  let budgetFailure: string | undefined
 
   for (const check of checks) {
-    if (budgetExhausted) {
-      if (check.kind === 'color') {
-        results.push({
-          kind: 'color', ...(check.label ? { label: check.label } : {}), passed: false,
-          x: check.x, y: check.y, radius: check.radius ?? 0, expected: check.color, tolerance: check.tolerance ?? 0,
-          reason: 'Image measurement pixel budget exceeded.',
-        })
-      } else {
-        results.push({
-          kind: 'line', ...(check.label ? { label: check.label } : {}), passed: false,
-          orientation: check.orientation, expectedPosition: check.position, positionTolerance: check.positionTolerance ?? 1,
-          found: false, reason: 'Image measurement pixel budget exceeded.',
-        })
-      }
+    if (budgetFailure) {
+      results.push(failedCheck(check, budgetFailure))
       continue
     }
 
     try {
-      if (check.kind === 'color') {
+      if (check.kind === 'lineAngle' || check.kind === 'lineSpacing') {
+        results.push(measureAngledLine(check, input, mask, spend))
+      } else if (check.kind === 'color') {
         const radius = check.radius ?? 0
         const tolerance = check.tolerance ?? 0
         const base = {
@@ -371,24 +377,9 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
         })
       }
     } catch (error) {
-      if (error instanceof VisitBudgetExceeded) {
-        budgetExhausted = true
-        if (check.kind === 'color') {
-          results.push({
-            kind: 'color', ...(check.label ? { label: check.label } : {}), passed: false,
-            x: check.x, y: check.y, radius: check.radius ?? 0, expected: check.color, tolerance: check.tolerance ?? 0,
-            reason: error.message,
-          })
-        } else {
-          results.push({
-            kind: 'line', ...(check.label ? { label: check.label } : {}), passed: false,
-            orientation: check.orientation, expectedPosition: check.position, positionTolerance: check.positionTolerance ?? 1,
-            found: false, reason: error.message,
-          })
-        }
-      } else {
-        throw error
-      }
+      if (!(error instanceof VisitBudgetExceeded)) throw error
+      budgetFailure = error.message
+      results.push(failedCheck(check, budgetFailure))
     }
   }
 
@@ -409,6 +400,8 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
         searchRadius: 'css-px',
         radius: 'device-px',
         span: 'fraction',
+        ...(checks.some(check => check.kind === 'lineAngle' || check.kind === 'lineSpacing') ? { angle: 'degrees' as const } : {}),
+        ...(checks.some(check => check.kind === 'lineSpacing') ? { spacing: 'css-px' as const } : {}),
       },
       checks: results,
     },

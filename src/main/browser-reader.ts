@@ -17,7 +17,7 @@ import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, BrowserTe
 import { defaultPopupSince, PopupAlternatives, TestPopups } from './browser-test-popups.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
 import { capturedActivePage } from './browser-active-page.js'
-import { discoverAfterInspectionStatus, inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
+import { discoverAfterInspectionStatus, INPUT_ACK_TIMEOUT, inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 import { TestConsoleWatch, type ConsoleSource } from './browser-test-console.js'
 import { bitmapRed, compareCapture, type TestCapture } from './browser-test-compare.js'
 import { compareBitmaps, everyPixelIgnored, ignorePixels, pngSize } from './browser-image-compare.js'
@@ -34,8 +34,15 @@ const MAX_BODY_CACHE = 4 * 1024 * 1024
 const MAX_FRAMES = 64
 const MAX_MULTI_PICKS = 10
 const PICK_IDLE_MS = 120_000
+const CLICK_INPUT_TIMEOUT_MS = 10_000
 const RECORDING_REFUSAL = 'The user is recording in this page; try again after the recording stops.'
 type Params = Record<string, any> // CDP's JSON events have domain-specific structures.
+interface CommandAcknowledgement { dispatched?(): void; acknowledged(): void }
+interface ClickInput {
+  phase: 'before-press' | 'press-pending' | 'press-acknowledged' | 'release-pending' | 'release-acknowledged'
+  press?: number
+  safetyRelease?: 'unconfirmed' | 'acknowledged'
+}
 type GeneratedCoverHost = { kinds: NonNullable<CanvasCover['pseudo']>[]; protected: boolean }
 type GeneratedCover = { code: 'covered-canvas'; cover: CanvasCover; hostIndex: number }
   | { code: 'generated-bounds-unavailable'; cover: CanvasCover }
@@ -143,7 +150,7 @@ export class BrowserReader {
   private testDelivered = false
   /** A check the step must pass after its input was delivered, while it runs: a stop then leaves the step unverified. */
   private testPendingCheck: string | null = null
-  /** The current step's acknowledgment boundary: releases held modifiers, then records delivery. */
+  /** Finishes delivery by releasing held modifiers. Clicks record their target release separately. */
   private markDelivered: () => Promise<void> = async () => {}
   /** The test page's top document was replaced within its origin during the current step. */
   private stepNavigated = false
@@ -515,7 +522,8 @@ export class BrowserReader {
     await this.attach(page)
   }
 
-  private async command(page: PageReader, method: string, params: Params = {}, sessionId?: string, timeoutMs = 10000, signal?: AbortSignal): Promise<Params> {
+  private async command(page: PageReader, method: string, params: Params = {}, sessionId?: string, timeoutMs = 10000, signal?: AbortSignal,
+    acknowledgement?: CommandAcknowledgement): Promise<Params> {
     const cursor = this.cursor.getStore()
     const validate = (): void => {
       cursor?.validate()
@@ -524,24 +532,29 @@ export class BrowserReader {
     validate()
     if (signal?.aborted) throw new Error('Test stopped.')
     const delivery = Boolean(this.testProgress.currentAction && this.testAbort && !this.testDelivered && (method.startsWith('Input.') && method !== 'Input.setInterceptDrags' || method === 'Page.reload' || method === 'Page.navigate'))
-    if (delivery) {
-      this.testDelivery = 'uncertain'
-      if (this.testProgress.currentAction) this.testProgress.currentAction.delivery = 'uncertain'
-    }
+    if (delivery) this.recordTestDelivery('uncertain')
+    const clickInput = this.testDiagnostics.clickInput && method.startsWith('Input.')
+    const timedOut = clickInput ? INPUT_ACK_TIMEOUT : 'Browser inspection timed out. Content may not be loaded.'
     let timer: ReturnType<typeof setTimeout> | undefined
+    let replied = false
     try {
+      acknowledgement?.dispatched?.()
       const result = await abortable(Promise.race([
         page.contents.debugger.sendCommand(method, params, sessionId) as Promise<Params>,
-        new Promise<never>((_accept, reject) => { timer = setTimeout(() => reject(new Error('Browser inspection timed out. Content may not be loaded.')), timeoutMs) }),
+        new Promise<never>((_accept, reject) => { timer = setTimeout(() => reject(new Error(timedOut)), timeoutMs) }),
       ]), signal)
-      if (delivery) {
-        this.testDelivery = this.testInputUncertain ? 'uncertain' : 'partial'
-        if (this.testProgress.currentAction) this.testProgress.currentAction.delivery = this.testDelivery
-      }
+      replied = true
+      if (delivery) this.recordTestDelivery(this.testInputUncertain ? 'uncertain' : 'partial')
+      acknowledgement?.acknowledged()
       validate()
       return result
-    } catch (error) { if (delivery) this.testInputUncertain = true; throw error }
+    } catch (error) { if (delivery && (!acknowledgement || !replied)) this.testInputUncertain = true; throw error }
     finally { if (timer) clearTimeout(timer) }
+  }
+
+  private recordTestDelivery(delivery: TestDelivery): void {
+    this.testDelivery = delivery
+    if (this.testProgress.currentAction) this.testProgress.currentAction.delivery = delivery
   }
 
   // Sent together, in order: a page with no document yet answers none of them until its first load starts, and
@@ -889,7 +902,8 @@ export class BrowserReader {
    * top-layer-unavailable; timeouts, lost contexts and a gone document keep messages the runner classifies (press delivered,
    * page navigated) instead of being collapsed into a retry-the-inspection code.
    */
-  private async evaluateCanvasBounds(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal, input = false): Promise<Params> {
+  private async evaluateCanvasBounds(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal,
+    input = false, preserveTimeout = false): Promise<Params> {
     let outcome: { changed: boolean; evidence: Params | null }
     try {
       outcome = await this.evaluateWithTopLayer(page, sessionId, contextId, {
@@ -910,7 +924,7 @@ export class BrowserReader {
         }`,
       }, signal)
     } catch (error) {
-      if (signal?.aborted) throw error
+      if (signal?.aborted || preserveTimeout && inspectionStatus(error, false) === 'timed-out') throw error
       if (input) {
         const message = error instanceof Error ? error.message : ''
         if (message === 'The inspected document is unavailable.') throw new Error('Control or snapshot is stale or unavailable. Read the frame again.', { cause: error })
@@ -923,7 +937,8 @@ export class BrowserReader {
     return outcome.evidence
   }
 
-  private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal): Promise<any> {
+  private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal,
+    preserveTimeout = false): Promise<any> {
     this.assertNoDialog(page)
     const sessionId = page.sessions.get(frameId)
     const contextId = await this.isolatedContext(page, frameId, signal)
@@ -933,7 +948,7 @@ export class BrowserReader {
     const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
     if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     if (canvasBounds) {
-      const result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target')
+      const result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target', preserveTimeout)
       if (operation !== 'target' || !result.code || result.error) return result
       return result.code === 'canvas-moved'
         ? { code: 'stale-geometry', error: 'The top layer changed during the action. Inspect the canvas region again.' }
@@ -1061,14 +1076,14 @@ export class BrowserReader {
 
   /** Resolves the step's canvas region in the top frame. `reference` pins the canvas: a replaced canvas reports canvas-replaced. */
   private async resolveCanvasRegion(page: PageReader, frameId: string, step: BrowserTestStep, reference: string | undefined, requireReference: boolean,
-    signal: AbortSignal, extra: Params = {}): Promise<Params> {
-    const result = await this.evaluate(page, frameId, 'canvasRegion', { ...step, reference, requireReference, allowedOrigin: this.testOrigin, ...extra }, true, signal) as Params
+    signal: AbortSignal, extra: Params = {}, preserveTimeout = false): Promise<Params> {
+    const result = await this.evaluate(page, frameId, 'canvasRegion', { ...step, reference, requireReference, allowedOrigin: this.testOrigin, ...extra }, true, signal, preserveTimeout) as Params
     if (result?.error) throw new Error(String(result.error))
     // The top layer changed while it was read: whatever the region was then, it is not current.
     if (result?.code === 'canvas-moved') return { code: 'stale-geometry' }
     if (result?.code) return result
     // Ancestry the page cannot see (a slot in a closed shadow root) can still rotate or mirror the canvas: verify how it renders.
-    const unverified = await this.canvasRenderingUnverified(page, frameId, signal)
+    const unverified = await this.canvasRenderingUnverified(page, frameId, signal, preserveTimeout)
     return unverified ? { code: 'unsupported-canvas', reason: unverified } : result
   }
 
@@ -1077,7 +1092,7 @@ export class BrowserReader {
    * reports slot assignment (including slots in closed shadow roots, whose wrappers the page cannot inspect) and the rendered
    * quad, which must be one upright, axis-aligned rectangle.
    */
-  private async canvasRenderingUnverified(page: PageReader, frameId: string, signal: AbortSignal): Promise<string | null> {
+  private async canvasRenderingUnverified(page: PageReader, frameId: string, signal: AbortSignal, preserveTimeout: boolean): Promise<string | null> {
     const sessionId = page.sessions.get(frameId)
     const contextId = await this.isolatedContext(page, frameId, signal)
     const handle = await this.command(page, 'Runtime.evaluate', { contextId, returnByValue: false,
@@ -1114,7 +1129,7 @@ export class BrowserReader {
         && Math.abs(y2! - y1!) < 0.5 && Math.abs(y3! - y4!) < 0.5 && Math.abs(x4! - x1!) < 0.5 && Math.abs(x3! - x2!) < 0.5
       return upright ? null : 'The canvas is rendered rotated, mirrored or skewed.'
     } catch (error) {
-      if (signal.aborted) throw error
+      if (signal.aborted || preserveTimeout && inspectionStatus(error, false) === 'timed-out') throw error
       return 'The canvas rendering could not be verified.'
     } finally {
       void this.command(page, 'Runtime.releaseObject', { objectId }, sessionId, 1000).catch(() => {})
@@ -1185,6 +1200,8 @@ export class BrowserReader {
 
   private async testStep(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
     this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.testPendingCheck = null; this.stepNavigated = false
+    const clickInput: ClickInput | undefined = step.action === 'click' || step.action === 'doubleClick' ? { phase: 'before-press' } : undefined
+    if (clickInput) this.testDiagnostics.clickInput = clickInput
     this.regionRun = null
     const stepCaptureEpoch = this.captureEpoch
     const initialContexts = step.discoverAfter ? new Map(page.contexts) : null
@@ -1213,13 +1230,19 @@ export class BrowserReader {
         const key = held.pop()!
         if (!page.contents.isDestroyed()) await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyUp', key: key.key, windowsVirtualKeyCode: key.code, modifiers: held.reduce((mask, key) => mask | key.bit, 0) }, undefined, 1000).catch(() => { cleanupFailed = true })
       }
-      if (cleanupFailed) throw Object.assign(new Error('Modifier release could not be confirmed; input delivery is uncertain. Inspect the journal before retrying.'), { delivery: 'uncertain', data: this.testDiagnostics })
+      if (cleanupFailed) {
+        if (clickInput && this.testDelivered) {
+          this.testDiagnostics.modifierCleanup = { status: 'uncertain' }
+          this.testPendingCheck = 'modifier release was not confirmed'
+          throw new Error(`${ACTION_NOUNS[step.action]} delivered. Modifier release could not be confirmed.`)
+        }
+        throw Object.assign(new Error('Modifier release could not be confirmed; input delivery is uncertain. Inspect the journal before retrying.'), { delivery: 'uncertain', data: this.testDiagnostics })
+      }
     }
-    // The acknowledgment boundary: the action's last input was acknowledged; modifiers it held are released first.
     this.markDelivered = async () => {
       await release()
-      this.testDelivered = true; this.testDelivery = 'delivered'
-      if (this.testProgress.currentAction) this.testProgress.currentAction.delivery = 'delivered'
+      this.testDelivered = true
+      this.recordTestDelivery('delivered')
     }
     try {
       // A canvas region is resolved and checked before any input, modifier keys included.
@@ -1269,7 +1292,12 @@ export class BrowserReader {
       await release().catch(() => {})
       page.dialogRule = null
       this.markDelivered = async () => {}
-      if (pending && cleanupFailed) throw Object.assign(new Error('Modifier release could not be confirmed; input delivery is uncertain. Inspect the journal before retrying.'), { delivery: 'uncertain', data: this.testDiagnostics })
+      if (pending && cleanupFailed) {
+        if (clickInput && this.testDelivered) throw Object.assign(new Error(`${ACTION_NOUNS[step.action]} delivered. Modifier release could not be confirmed.`), {
+          delivery: 'delivered', unverified: this.testPendingCheck, data: this.testDiagnostics,
+        })
+        throw Object.assign(new Error('Modifier release could not be confirmed; input delivery is uncertain. Inspect the journal before retrying.'), { delivery: 'uncertain', data: this.testDiagnostics })
+      }
     }
   }
 
@@ -2014,17 +2042,22 @@ export class BrowserReader {
         this.regionFailure(step, { code: 'stale-geometry' }, { phase, ...extra, before: regionRun.baseline.bounds, after: live.bounds, delivery: this.testDelivery })
       }
     }
-    // After delivery the region may legitimately have moved with the gesture: it is reported, never a failure.
+    // After delivery the region may legitimately have moved with the gesture.
     const regionAfter = async (): Promise<void> => {
       if (!regionRun) return
-      let after: Params | null = null
+      const reportTimeout = step.action === 'click' || step.action === 'doubleClick'
+      this.testDiagnostics.canvasRegion = { ...this.testDiagnostics.canvasRegion, after: null }
       if (!this.stepNavigated) {
         try {
-          const live = await this.resolveCanvasRegion(page, frame.id, step, regionRun.reference, true, signal)
-          after = live.code ? null : live.bounds
-        } catch { after = null }
+          const live = await this.resolveCanvasRegion(page, frame.id, step, regionRun.reference, true, signal, {}, reportTimeout)
+          if (!live.code) this.testDiagnostics.canvasRegion.after = live.bounds
+        } catch (error) {
+          if (reportTimeout && inspectionStatus(error, false) === 'timed-out') {
+            check()
+            throw error
+          }
+        }
       }
-      this.testDiagnostics.canvasRegion = { ...this.testDiagnostics.canvasRegion, after }
     }
     // A second target (dragTo's drop target) keeps its own reference, so replacing either element is detected.
     interface OtherTarget { args: Params; reference: string; prepared: boolean; relativePoint: BrowserTestStep['dropRelativePoint'] }
@@ -2419,45 +2452,67 @@ export class BrowserReader {
       throw new Error(`Target moved or geometry changed ${phase === 'after press' ? `after press ${press}` : 'between double-click presses'} of the ${step.action === 'doubleClick' ? 'double-click' : 'click'}. Changed: ${keys.join(', ')}. See data.geometry for the bounds before and after; the cause is not inferred, and the step is never retried automatically.`)
     }
     const noun = step.action === 'doubleClick' ? 'double-click' : 'click'
-    let releasedOnTarget = false
-    for (let count = 1; count <= (step.action === 'doubleClick' ? 2 : 1); count++) {
+    const clickInput = this.testDiagnostics.clickInput as ClickInput
+    const presses = step.action === 'doubleClick' ? 2 : 1
+    for (let count = 1; count <= presses; count++) {
       if (count === 2) {
         await regionCheck('between double-click presses', { pressesSent: 1 })
         stable(await targetPoint(false, step.point, false, undefined, undefined, point as { x: number; y: number }), 'between double-click presses', count)
       }
       check()
-      let releaseOnTarget = false; let releaseAcknowledged = false
+      let pressDispatched = false, releaseOnTarget = false
       let inspectionError: unknown = null
       try {
         try {
-          await this.command(page, 'Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, modifiers, clickCount: count, x: point.x, y: point.y }, undefined, 10000, signal)
+          await this.command(page, 'Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, modifiers, clickCount: count, x: point.x, y: point.y },
+            undefined, CLICK_INPUT_TIMEOUT_MS, signal, {
+              dispatched: () => { pressDispatched = true; clickInput.phase = 'press-pending'; clickInput.press = count },
+              acknowledged: () => { clickInput.phase = 'press-acknowledged' },
+            })
           let fresh: Params
           try { fresh = await targetPoint(false, step.point, false, undefined, undefined, { x: point.x, y: point.y, release: true }) }
           catch (error) { if (inspectionStatus(error, this.stepNavigated)) inspectionError = error; throw error }
           stable(fresh, 'after press', count); releaseOnTarget = true
         }
         finally {
-          const stopped = !releaseOnTarget || signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id
-          releasedOnTarget = false
-          if (!page.contents.isDestroyed()) {
-            const release = this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseReleased', button, buttons: 0, modifiers, clickCount: count,
-              x: stopped ? -1 : point.x, y: stopped ? -1 : point.y }, undefined, 1000)
-            if (stopped) releaseAcknowledged = await release.then(() => true, () => false)
-            else { await release; releaseAcknowledged = true; releasedOnTarget = true }
+          const destroyed = page.contents.isDestroyed()
+          const stopped = destroyed || !releaseOnTarget || signal.aborted || this.disposed || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id
+          if (pressDispatched && stopped) {
+            clickInput.safetyRelease = 'unconfirmed'
+            if (!destroyed) {
+              await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseReleased', button, buttons: 0, modifiers, clickCount: count, x: -1, y: -1 },
+                undefined, 1000, undefined, { acknowledged: () => { clickInput.safetyRelease = 'acknowledged' } }).catch(() => {})
+            }
+            if (clickInput.safetyRelease === 'unconfirmed') this.recordTestDelivery('uncertain')
+          } else if (pressDispatched) {
+            // Wait for this bounded reply even if the run stops while the renderer handles the click.
+            await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseReleased', button, buttons: 0, modifiers, clickCount: count, x: point.x, y: point.y },
+              undefined, CLICK_INPUT_TIMEOUT_MS, undefined, {
+                dispatched: () => { clickInput.phase = 'release-pending' },
+                acknowledged: () => {
+                  clickInput.phase = 'release-acknowledged'
+                  if (count === presses) { this.testDelivered = true; this.recordTestDelivery('delivered') }
+                },
+              })
           }
         }
       } catch (error) {
         if (error !== inspectionError) throw error
         // The press reached the page; only reading the target afterwards failed. Say which part happened.
+        const releaseAcknowledged = clickInput.safetyRelease === 'acknowledged'
         const status = inspectionStatus(error, this.stepNavigated)!
         this.testDiagnostics.inspection = { status, phase: 'after press', press: count, reason: error instanceof Error ? error.message : 'Inspection failed.',
           release: releaseAcknowledged ? 'sent away from the target' : 'not confirmed' }
-        if (!releaseAcknowledged) this.testDelivery = 'uncertain'
         throw new Error(`Press ${count} of the ${noun} was delivered, but the after-press inspection ${status === 'timed-out' ? 'timed out' : status === 'page-navigated' ? 'found that the page navigated' : 'found the target replaced or unavailable'}, so ${releaseAcknowledged
           ? 'the release was sent away from the target' : 'the release could not be confirmed and delivery is uncertain'}. The ${noun} may still have taken effect: verify the application state before any retry.`)
       }
     }
-    if (releasedOnTarget) { await this.markDelivered(); await regionAfter() }
+    if (!this.testDelivered) {
+      check()
+      throw new Error(`The ${noun} did not complete. Inspect the journal before retrying.`)
+    }
+    await this.markDelivered()
+    await regionAfter()
     check(); return { passed: true }
   }
 

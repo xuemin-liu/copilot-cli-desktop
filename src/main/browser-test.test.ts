@@ -466,7 +466,8 @@ test('only transport errors after acknowledgment are inspection results', () => 
   assert.equal(inspectionStatus(new Error('Target was replaced during the action. Inspect the page again.'), false), 'stale')
   assert.equal(inspectionStatus(new Error('Control or snapshot is stale or unavailable. Read the frame again.'), true), 'page-navigated')
   for (const message of ['The step was expected to open a page dialog, but none opened within 1.5 seconds.', 'The drop event reached an element outside the drop target.',
-    'Console error during this step: boom', 'Modifier release could not be confirmed; input delivery is uncertain.', 'Test stopped.']) assert.equal(inspectionStatus(new Error(message), true), null, message)
+    'Console error during this step: boom', 'Browser input acknowledgement timed out.',
+    'Modifier release could not be confirmed; input delivery is uncertain.', 'Test stopped.']) assert.equal(inspectionStatus(new Error(message), true), null, message)
   assert.equal(inspectionStatus(Object.assign(new Error('Browser inspection timed out. Content may not be loaded.'), { contract: true }), false), null)
 })
 
@@ -581,9 +582,12 @@ test('discoverAfter is validated only on the 11 mutating actions and must be boo
 test('assertImage plan validation, reserved images, assertion counting, and runner outcome', async () => {
   const colorCheck = { kind: 'color', label: 'dot', x: 10, y: 20, radius: 2, color: [255, 0, 128], tolerance: 5 }
   const lineCheck = { kind: 'line', label: 'hline', orientation: 'horizontal', color: [0, 255, 0], colorTolerance: 10, position: 50, positionTolerance: 1.5, span: [0.1, 0.9], minCoverage: 0.7, minThickness: 0.5, maxThickness: 4, searchRadius: 12 }
+  const region = { x: 2, y: 3, width: 20, height: 18 }
+  const angleCheck = { kind: 'lineAngle', region, angle: 179.5, angleTolerance: 2, color: [0, 255, 0] }
+  const spacingCheck = { kind: 'lineSpacing', regions: [region, { ...region, y: 28 }], spacing: 24, spacingTolerance: 0.5, parallelTolerance: 2, color: [0, 255, 0] }
   // Full viewport, selector + text, targetRef, region all validate and satisfy the required-assertion rule.
   for (const step of [
-    { action: 'assertImage', checks: [colorCheck, lineCheck] },
+    { action: 'assertImage', checks: [colorCheck, lineCheck, angleCheck, spacingCheck] },
     { action: 'assertImage', selector: '#viewer', text: 'Axial', checks: [colorCheck] },
     { action: 'assertImage', targetRef: '0123456789abcdef0123456789abcdef-t1', checks: [lineCheck] },
     { action: 'assertImage', region: { x: 10, y: 20, width: 100, height: 80 }, checks: [colorCheck] },
@@ -610,6 +614,20 @@ test('assertImage plan validation, reserved images, assertion counting, and runn
     { action: 'assertImage', checks: [{ kind: 'line', orientation: 'horizontal', color: [0, 0, 0], position: 10, span: [0.5, 0.5] }] },
     { action: 'assertImage', checks: [{ kind: 'line', orientation: 'horizontal', color: [0, 0, 0], position: 10, minCoverage: 0 }] },
     { action: 'assertImage', checks: [{ kind: 'line', orientation: 'horizontal', color: [0, 0, 0], position: 10, minThickness: 5, maxThickness: 2 }] },
+    ...[
+      { ...angleCheck, angleTolerance: undefined },
+      { ...angleCheck, angle: 180 },
+      { ...angleCheck, angle: Infinity },
+      { ...angleCheck, region: { ...region, width: 0 } },
+      { ...angleCheck, region: { ...region, repeat: 2 } },
+      { ...angleCheck, maxThickness: 0 },
+      { ...spacingCheck, regions: [region] },
+      { ...spacingCheck, parallelTolerance: 46 },
+      { ...spacingCheck, spacing: 0 },
+      { ...spacingCheck, spacingTolerance: -1 },
+      { ...spacingCheck, colorTolerance: 2.5 },
+      { ...spacingCheck, minCoverage: 0 },
+    ].map(check => ({ action: 'assertImage', checks: [check] })),
   ]) {
     assert.throws(() => validateBrowserTestPlan({ description: 'd', expected: 'e', steps: [bad] }), /Invalid browser test/)
   }
