@@ -1,5 +1,6 @@
 import { parseSafeHttpUrl } from './external-targets.js'
 import { frameAlias, type FrameCommitSpec, type FrameSequenceSpec } from './browser-frame-sequence.js'
+import type { ImageCheck } from './browser-image-measure.js'
 import type { TestViewport } from './browser-test-viewport.js'
 
 export const MAX_TEST_BYTES = 128 * 1024
@@ -9,6 +10,7 @@ export const MAX_BASELINE_BASE64 = Math.ceil(MAX_BASELINE_BYTES / 3) * 4
 /** Screenshots and comparisons together. Each comparison can keep two images: the capture and a diff. */
 export const MAX_TEST_IMAGES = 5
 export const MAX_CANVAS_CAPTURES = 4
+export const MAX_IMAGE_ASSERTIONS = 8
 /** The largest test request: the plan plus one reference image per allowed comparison. */
 export const MAX_TEST_REQUEST_BYTES = MAX_TEST_BYTES + MAX_TEST_IMAGES * (MAX_BASELINE_BASE64 + 64)
 /** How many image files a helper reserves for a plan: one per screenshot, two per comparison. */
@@ -73,8 +75,12 @@ export interface BrowserTestCondition {
 /** compareScreenshot: per-channel difference allowed for a pixel to match, and the share of pixels allowed to differ. */
 export interface TestImageTolerance { channel?: number; maxDiffRatio?: number }
 export interface BrowserTestStep extends BrowserTestCondition {
-  action: 'navigate' | 'reload' | 'discover' | 'inspect' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'captureCanvas' | 'compareCanvas' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
+  action: 'navigate' | 'reload' | 'discover' | 'inspect' | 'capture' | 'click' | 'doubleClick' | 'hover' | 'drag' | 'dragTo' | 'fill' | 'select' | 'press' | 'scroll' | 'wheel' | 'waitFor' | 'assert' | 'screenshot' | 'compareScreenshot' | 'captureCanvas' | 'compareCanvas' | 'assertImage' | 'measure' | 'metrics' | 'frameSequence' | 'resizeViewport' | 'networkSummary' | 'sampleMetrics' | 'assertMeasurement'
   label: string
+  /** Mutating actions: wait for two animation frames after delivery and attach fresh target discovery. */
+  discoverAfter?: boolean
+  /** assertImage: local colour and line geometry checks on the captured bitmap. */
+  checks?: ImageCheck[]
   onlyIf?: 'visible' | 'unchecked'
   /** Fractional rectangle in the canvas content box. A comparison inherits the reference region. */
   relativeRegion?: { x: number; y: number; width: number; height: number }
@@ -417,27 +423,32 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if (conditions.offline === true && plan.allowNetworkFailures !== true) fail('an offline network requires explicit allowNetworkFailures: true.')
   }
   if (!Array.isArray(plan.steps) || plan.steps.length < 1 || plan.steps.length > 50) fail('use 1–50 steps.')
-  let assertions = 0; let screenshots = 0; let canvases = 0
+  let assertions = 0; let screenshots = 0; let canvases = 0; let imageAssertions = 0
   for (const [index, raw] of (plan.steps as unknown[]).entries()) {
     const step = object(raw)
     const pointer = ['selector', 'targetRef', 'inputSelector', 'inputRef', 'point', 'text', 'frame', 'modifiers']
     const extra: Record<string, string[]> = {
-      navigate: ['url', 'dialog'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'], inspect: ['selector', 'targetRef', 'text', 'frame'],
+      navigate: ['url', 'dialog', 'discoverAfter'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'], inspect: ['selector', 'targetRef', 'text', 'frame'],
       capture: ['name', 'selector', 'targetRef', 'text', 'frame', 'attribute'],
       frameSequence: ['sequence'], resizeViewport: ['viewport'],
       networkSummary: ['networkMatch', 'minRequests', 'maxRequests', 'maxBytes', 'minCacheHits', 'maxFailures'],
       sampleMetrics: ['selector', 'targetRef', 'frame', 'samples', 'since'],
       assertMeasurement: ['selector', 'targetRef', 'frame', 'expected', 'tolerance', 'unit'],
-      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'onlyIf'], doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog'], hover: pointer,
-      drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs'],
-      dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'relativePoint', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'dropRelativePoint', 'durationMs', 'dialog'],
-      fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'], select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog'],
-      press: ['selector', 'targetRef', 'text', 'frame', 'key', 'modifiers', 'dialog', 'scope'], scroll: ['selector', 'targetRef', 'text', 'frame', 'pixels'],
-      wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs'],
+      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'onlyIf', 'discoverAfter'],
+      doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'discoverAfter'],
+      hover: [...pointer, 'discoverAfter'],
+      drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs', 'discoverAfter'],
+      dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'relativePoint', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'dropRelativePoint', 'durationMs', 'dialog', 'discoverAfter'],
+      fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog', 'discoverAfter'],
+      select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog', 'discoverAfter'],
+      press: ['selector', 'targetRef', 'text', 'frame', 'key', 'modifiers', 'dialog', 'scope', 'discoverAfter'],
+      scroll: ['selector', 'targetRef', 'text', 'frame', 'pixels', 'discoverAfter'],
+      wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs', 'discoverAfter'],
       waitFor: [...conditionFields, 'all', 'any', 'timeoutMs'], assert: [...conditionFields, 'all', 'any', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
       compareScreenshot: ['region', 'selector', 'targetRef', 'text', 'baseline', 'baselineStep', 'baselineImage', 'ignore', 'imageTolerance'],
       captureCanvas: ['selector', 'targetRef', 'relativeRegion', 'onUnavailable'],
       compareCanvas: ['selector', 'targetRef', 'baselineStep', 'ignore', 'imageTolerance', 'normalizeSize', 'onUnavailable'],
+      assertImage: ['region', 'selector', 'targetRef', 'text', 'checks'],
       measure: ['name', 'from', 'to', 'maxMs', 'timeoutMs', 'rateOf', 'windowMs', 'minPerSecond', 'maxPerSecond'],
       metrics: ['collectGarbage', 'since', 'maxHeapGrowthMb', 'maxNodeGrowth'],
     }
@@ -445,6 +456,7 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     fields(step, ['action', 'label', ...extra[String(step.action)]!])
     if (step.label === undefined) step.label = `${step.action} step ${index + 1}`
     string(step.label, 200)
+    if (step.discoverAfter !== undefined && typeof step.discoverAfter !== 'boolean') fail('discoverAfter must be true or false.')
     if (step.onlyIf !== undefined) {
       if (step.onlyIf !== 'visible' && step.onlyIf !== 'unchecked') fail('onlyIf is visible or unchecked.')
       if (step.modifiers !== undefined || step.dialog !== undefined || step.button !== undefined) fail('a guarded click uses the left button without modifiers or a native dialog expectation.')
@@ -469,6 +481,74 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
         imageOptions(step)
         assertions++
       }
+    }
+    if (step.action === 'assertImage') {
+      if (++imageAssertions > MAX_IMAGE_ASSERTIONS) fail('use at most eight assertImage steps.')
+      if (step.region !== undefined) {
+        region(step.region)
+        if (step.selector !== undefined || step.targetRef !== undefined || step.text !== undefined) fail('crop to a region or to a target, not both.')
+      }
+      if (step.text !== undefined && step.selector === undefined && step.targetRef === undefined) fail('assertImage text filters a selector or targetRef.')
+      if (!Array.isArray(step.checks) || step.checks.length < 1 || step.checks.length > 20) fail('assertImage needs 1–20 checks.')
+      const rgb = (raw: unknown): void => {
+        if (!Array.isArray(raw) || raw.length !== 3 || !raw.every(c => typeof c === 'number' && Number.isInteger(c) && c >= 0 && c <= 255)) {
+          fail('color must be an [r, g, b] array of integers within 0–255.')
+        }
+      }
+      for (const rawCheck of step.checks as unknown[]) {
+        const c = object(rawCheck)
+        if (c.kind === 'color') {
+          fields(c, ['kind', 'label', 'x', 'y', 'radius', 'color', 'tolerance'])
+          if (c.label !== undefined) string(c.label, 120)
+          if (![c.x, c.y].every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 20000)) {
+            fail('color check coordinates must be finite CSS pixels within 0–19999.')
+          }
+          if (c.radius !== undefined && (typeof c.radius !== 'number' || !Number.isInteger(c.radius) || c.radius < 0 || c.radius > 20)) {
+            fail('color check radius must be an integer within 0–20 device pixels.')
+          }
+          rgb(c.color)
+          if (c.tolerance !== undefined && (typeof c.tolerance !== 'number' || !Number.isInteger(c.tolerance) || c.tolerance < 0 || c.tolerance > 255)) {
+            fail('color check tolerance must be an integer within 0–255.')
+          }
+        } else if (c.kind === 'line') {
+          fields(c, ['kind', 'label', 'orientation', 'color', 'colorTolerance', 'position', 'positionTolerance', 'span', 'minCoverage', 'minThickness', 'maxThickness', 'searchRadius'])
+          if (c.label !== undefined) string(c.label, 120)
+          if (c.orientation !== 'horizontal' && c.orientation !== 'vertical') fail('line check orientation must be horizontal or vertical.')
+          rgb(c.color)
+          if (c.colorTolerance !== undefined && (typeof c.colorTolerance !== 'number' || !Number.isInteger(c.colorTolerance) || c.colorTolerance < 0 || c.colorTolerance > 255)) {
+            fail('line check colorTolerance must be an integer within 0–255.')
+          }
+          if (typeof c.position !== 'number' || !Number.isFinite(c.position) || c.position < 0 || c.position >= 20000) {
+            fail('line check position must be a finite CSS pixel within 0–19999.')
+          }
+          if (c.positionTolerance !== undefined && (typeof c.positionTolerance !== 'number' || !Number.isFinite(c.positionTolerance) || c.positionTolerance < 0 || c.positionTolerance > 20000)) {
+            fail('line check positionTolerance must be a finite number within 0–20000.')
+          }
+          if (c.span !== undefined) {
+            if (!Array.isArray(c.span) || c.span.length !== 2 || !c.span.every(v => typeof v === 'number' && Number.isFinite(v))
+              || c.span[0] < 0 || c.span[0] >= c.span[1] || c.span[1] > 1) {
+              fail('line check span must be [start, end] fractions with 0 <= start < end <= 1.')
+            }
+          }
+          if (c.minCoverage !== undefined && (typeof c.minCoverage !== 'number' || !Number.isFinite(c.minCoverage) || c.minCoverage <= 0 || c.minCoverage > 1)) {
+            fail('line check minCoverage must be a finite fraction within (0, 1].')
+          }
+          for (const key of ['minThickness', 'maxThickness'] as const) {
+            if (c[key] !== undefined && (typeof c[key] !== 'number' || !Number.isFinite(c[key]) || c[key] <= 0 || c[key] > 20000)) {
+              fail(`line check ${key} must be a finite number within (0, 20000].`)
+            }
+          }
+          if (typeof c.minThickness === 'number' && typeof c.maxThickness === 'number' && c.minThickness > c.maxThickness) {
+            fail('line check minThickness cannot exceed maxThickness.')
+          }
+          if (c.searchRadius !== undefined && (typeof c.searchRadius !== 'number' || !Number.isFinite(c.searchRadius) || c.searchRadius < 0 || c.searchRadius > 20000)) {
+            fail('line check searchRadius must be a finite number within 0–20000.')
+          }
+        } else {
+          fail('assertImage check kind must be color or line.')
+        }
+      }
+      assertions++
     }
     if (step.action === 'resizeViewport') viewport(step.viewport)
     if (step.action === 'frameSequence') {

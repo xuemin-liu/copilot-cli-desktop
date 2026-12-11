@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { reservedTestImages, validateBrowserTestPlan, type BrowserTestStep, type TestDelivery, type TestStop } from './browser-test-plan.js'
-import { inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
+import { assertionStep, discoverAfterInspectionStatus, inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 
 const assertion = { action: 'assert', label: 'Result visible', selector: '#result', condition: 'visible' }
 const plan = (steps: unknown[] = [assertion], extra = {}) => validateBrowserTestPlan({ description: 'Test the app', expected: 'The result is visible', steps, ...extra })
@@ -543,4 +543,101 @@ test('a console error logged while the popup is validated fails the popup step',
   assert.equal(report.status, 'failed')
   assert.equal(report.continuation, undefined)
   assert.match(report.steps[1]!.reason!, /late boom/)
+})
+
+test('discoverAfter is validated only on the 11 mutating actions and must be boolean', () => {
+  const mutating: unknown[] = [
+    { action: 'navigate', url: 'https://app.example/next', discoverAfter: true },
+    { action: 'click', selector: '#a', discoverAfter: true },
+    { action: 'doubleClick', selector: '#a', discoverAfter: true },
+    { action: 'hover', selector: '#a', discoverAfter: true },
+    { action: 'drag', selector: '#a', path: [{ x: 1, y: 1 }, { x: 10, y: 10 }], discoverAfter: true },
+    { action: 'dragTo', selector: '#a', dropSelector: '#b', discoverAfter: true },
+    { action: 'fill', selector: '#a', value: 'hi', discoverAfter: true },
+    { action: 'select', selector: '#a', value: 'v', discoverAfter: true },
+    { action: 'press', selector: '#a', key: 'Enter', discoverAfter: true },
+    { action: 'scroll', pixels: 100, discoverAfter: true },
+    { action: 'wheel', selector: '#a', deltaY: 50, discoverAfter: false },
+  ]
+  for (const step of mutating) {
+    assert.ok(validateBrowserTestPlan({ description: 'd', expected: 'e', steps: [step, assertion] }))
+  }
+  assert.throws(() => validateBrowserTestPlan({ description: 'd', expected: 'e', steps: [{ action: 'click', selector: '#a', discoverAfter: 'yes' }, assertion] }), /discoverAfter must be true or false/)
+  for (const rejected of [
+    { action: 'assert', selector: '#a', condition: 'visible', discoverAfter: true },
+    { action: 'waitFor', selector: '#a', condition: 'visible', discoverAfter: true },
+    { action: 'discover', discoverAfter: true },
+    { action: 'inspect', selector: '#a', discoverAfter: true },
+    { action: 'reload', discoverAfter: true },
+    { action: 'screenshot', discoverAfter: true },
+    { action: 'assertImage', checks: [{ kind: 'color', x: 1, y: 1, color: [0, 0, 0] }], discoverAfter: true },
+    { action: 'metrics', discoverAfter: true },
+    { action: 'capture', name: 'x', selector: '#a', attribute: 'data-v', discoverAfter: true },
+  ]) {
+    assert.throws(() => validateBrowserTestPlan({ description: 'd', expected: 'e', steps: [rejected, assertion] }), /unsupported field/)
+  }
+})
+
+test('assertImage plan validation, reserved images, assertion counting, and runner outcome', async () => {
+  const colorCheck = { kind: 'color', label: 'dot', x: 10, y: 20, radius: 2, color: [255, 0, 128], tolerance: 5 }
+  const lineCheck = { kind: 'line', label: 'hline', orientation: 'horizontal', color: [0, 255, 0], colorTolerance: 10, position: 50, positionTolerance: 1.5, span: [0.1, 0.9], minCoverage: 0.7, minThickness: 0.5, maxThickness: 4, searchRadius: 12 }
+  // Full viewport, selector + text, targetRef, region all validate and satisfy the required-assertion rule.
+  for (const step of [
+    { action: 'assertImage', checks: [colorCheck, lineCheck] },
+    { action: 'assertImage', selector: '#viewer', text: 'Axial', checks: [colorCheck] },
+    { action: 'assertImage', targetRef: '0123456789abcdef0123456789abcdef-t1', checks: [lineCheck] },
+    { action: 'assertImage', region: { x: 10, y: 20, width: 100, height: 80 }, checks: [colorCheck] },
+  ]) {
+    const validated = validateBrowserTestPlan({ description: 'd', expected: 'e', steps: [step] })
+    assert.equal(reservedTestImages(validated.steps), 0)
+    assert.equal(assertionStep(validated.steps[0]!), true)
+  }
+  // Cap at 8 assertImage steps per plan; 9th is rejected.
+  const eight = Array.from({ length: 8 }, () => ({ action: 'assertImage', checks: [colorCheck] }))
+  assert.ok(validateBrowserTestPlan({ description: 'd', expected: 'e', steps: eight }))
+  assert.throws(() => validateBrowserTestPlan({ description: 'd', expected: 'e', steps: [...eight, { action: 'assertImage', checks: [colorCheck] }] }), /at most eight assertImage/)
+  // Invalid combinations and check fields are rejected.
+  for (const bad of [
+    { action: 'assertImage', frame: 'F1', checks: [colorCheck] },
+    { action: 'assertImage', region: { x: 0, y: 0, width: 10, height: 10 }, selector: '#a', checks: [colorCheck] },
+    { action: 'assertImage', text: 'bare', checks: [colorCheck] },
+    { action: 'assertImage', checks: [] },
+    { action: 'assertImage', checks: Array.from({ length: 21 }, () => colorCheck) },
+    { action: 'assertImage', checks: [{ kind: 'box', x: 1, y: 1 }] },
+    { action: 'assertImage', checks: [{ kind: 'color', x: 1, y: 1, color: [256, 0, 0] }] },
+    { action: 'assertImage', checks: [{ kind: 'color', x: 1, y: 1, radius: 21, color: [0, 0, 0] }] },
+    { action: 'assertImage', checks: [{ kind: 'line', orientation: 'diagonal', color: [0, 0, 0], position: 10 }] },
+    { action: 'assertImage', checks: [{ kind: 'line', orientation: 'horizontal', color: [0, 0, 0], position: 10, span: [0.5, 0.5] }] },
+    { action: 'assertImage', checks: [{ kind: 'line', orientation: 'horizontal', color: [0, 0, 0], position: 10, minCoverage: 0 }] },
+    { action: 'assertImage', checks: [{ kind: 'line', orientation: 'horizontal', color: [0, 0, 0], position: 10, minThickness: 5, maxThickness: 2 }] },
+  ]) {
+    assert.throws(() => validateBrowserTestPlan({ description: 'd', expected: 'e', steps: [bad] }), /Invalid browser test/)
+  }
+
+  // Runner classifies assertImage as assertion-passed / assertion-failed with delivery not-attempted.
+  const passed = await runBrowserTest(plan([{ action: 'assertImage', checks: [colorCheck] }]), 1, {
+    active: () => true, progress: () => {},
+    execute: async () => ({ passed: true, delivery: 'not-attempted', data: { image: { checks: [] } } }),
+  }, new AbortController().signal)
+  assert.equal(passed.status, 'passed')
+  assert.equal(passed.steps[0]!.outcome, 'assertion-passed')
+  assert.equal(passed.steps[0]!.delivery, 'not-attempted')
+  assert.deepEqual(passed.screenshots, [])
+
+  const failed = await runBrowserTest(plan([{ action: 'assertImage', checks: [colorCheck] }]), 1, {
+    active: () => true, progress: () => {},
+    execute: async () => ({ passed: false, delivery: 'not-attempted', reason: 'point is masked' }),
+  }, new AbortController().signal)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.steps[0]!.outcome, 'assertion-failed')
+  assert.equal(failed.steps[0]!.delivery, 'not-attempted')
+})
+
+test('discoverAfterInspectionStatus always maps non-stop failures to a non-null status', () => {
+  assert.equal(discoverAfterInspectionStatus(new Error('Browser inspection timed out. Content may not be loaded.'), false), 'timed-out')
+  assert.equal(discoverAfterInspectionStatus(new Error('Test operation expired.'), false), 'timed-out')
+  assert.equal(discoverAfterInspectionStatus(new Error('Target document changed during follow-up discovery. Read the frame again.'), false), 'stale')
+  assert.equal(discoverAfterInspectionStatus(new Error('Execution context was destroyed.'), false), 'stale')
+  assert.equal(discoverAfterInspectionStatus(new Error('Anything unexpected'), true), 'page-navigated')
+  assert.equal(discoverAfterInspectionStatus(new Error('Some unexpected CDP transport error'), false), 'unavailable')
 })

@@ -534,7 +534,7 @@ nonHttp), navigation-blocked, page-closed, page-hidden, disposed, client-disconn
 timed-out or unknown. An action whose input was fully acknowledged before the stop
 stays delivered. After its input is acknowledged, a read that times out or finds the
 page replaced does not fail the action: the step passes as delivered with
-data.inspection {status timed-out|stale|page-navigated, phase, reason} and a detail
+data.inspection {status timed-out|stale|page-navigated|unavailable, phase, reason} and a detail
 such as "Click delivered. Inspection timed out." The step's own checks (an expected
 dialog, a drop that was not accepted, reload readiness, console errors) still fail it.
 If the check after a press fails, the reason says the press was delivered and whether
@@ -583,7 +583,9 @@ a short label when the step's purpose is not obvious. Actions: navigate(url), in
 drag(selector,path,optional durationMs,inputSelector), dragTo(selector,dropSelector,optional point,dropPoint,dropText,durationMs), fill(selector,value), select(selector,value), press(selector,key),
 scroll(pixels,optional selector), waitFor(condition,selector,optional expected),
 assert(condition,selector,optional expected), capture(name,selector,attribute), screenshot(),
-compareScreenshot(baseline OR baselineStep,optional selector,region,ignore,imageTolerance). baselineStep names an earlier successful screenshot/comparison's actual capture, never a diff. No baseline file is read for it.
+compareScreenshot(baseline OR baselineStep,optional selector,region,ignore,imageTolerance), assertImage(checks,optional selector|targetRef|region). baselineStep names an earlier successful screenshot/comparison's actual capture, never a diff. No baseline file is read for it.
+Mutating actions (navigate, click, doubleClick, hover, drag, dragTo, fill, select, press, scroll, wheel) accept optional discoverAfter:true: after delivery and any expected dialog, the runner waits up to two animation frames (500 ms cap) and attaches fresh target discovery in data.discovery for the action's frame (skipped when onlyIf skips the step). If follow-up settle or discovery fails or the document changes, the delivered step still passes with data.inspection {status timed-out|stale|page-navigated|unavailable, phase, reason, refsInvalidated} (or discoverAfter:"not-run" when an earlier post-delivery inspection already failed).
+assertImage measures 1–20 local geometry checks directly on a masked in-memory bitmap (full viewport, target element, or CSS region; canvases included, privacy masks respected; no PNG saved and not counted against screenshot limits; at most 8 assertImage steps per plan). Each check is {kind:"color",x,y,color:[r,g,b],optional radius 0–20 device px,tolerance 0–255,label} or {kind:"line",orientation:"horizontal"|"vertical",color:[r,g,b],position,optional colorTolerance,positionTolerance,span:[start,end],minCoverage,minThickness,maxThickness,searchRadius,label}. Coordinates, tolerances, thicknesses and searchRadius are CSS pixels relative to the asserted area; masked centres fail without leaking pixels, masked line pixels never match and remain in the span denominator, and partially off-screen targets or regions are rejected.
 inspect reads one selector or targetRef without input, scrolling or focus, also in a
 hidden page or a cross-origin frame. data.element gives count, visibleCount, unique and
 up to 5 matches, each with visible (as the visible condition means it, except that
@@ -644,7 +646,8 @@ Fractional display scaling can shift delivered pointer coordinates by about one
 CSS pixel. Prefer assertions of the resulting app state over exact coordinates.
 Conditions: visible, hidden, text (contains expected), count (visible elements),
 checked (boolean), value (exact), imageLoaded, canvasPainted, url (contains expected,
-no selector). At least one assert, compareScreenshot, or measure or metrics step with
+no selector). At least one assert, compareScreenshot, compareCanvas, assertImage,
+frameSequence, assertMeasurement, or measure/metrics/networkSummary/sampleMetrics step with
 a limit is required. Convert EVERY expected outcome to
 an assertion or explain which outcome cannot be automatically verified. A plan
 passing one check does not prove unrelated expected results. Never weaken checks

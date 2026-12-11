@@ -700,6 +700,20 @@ replaced elements fail as stale rather than being resolved to a replacement. Use
 the returned `frameId` as `frame` for child-frame actions. Targets are revalidated
 for identity, visibility, enablement and native hit-testing before input.
 
+The mutating actions (`navigate`, `click`, `doubleClick`, `hover`, `drag`, `dragTo`,
+`fill`, `select`, `press`, `scroll`, and `wheel`) also accept `discoverAfter: true`.
+After the input is delivered and any expected `dialog` is handled, the runner waits
+for two animation frames (capped at 500 ms) in the step's frame (or top frame) and
+attaches fresh discovery in `data.discovery`, saving a separate `discover` round-trip.
+(`reload` already returns `data.discovery`.) When a guarded click (`onlyIf`) is
+skipped, `discoverAfter` does not run. If a post-delivery inspection error already
+occurred during the action, `discoverAfter` is skipped and `data.inspection` records
+`discoverAfter: "not-run"`. If follow-up settling or discovery times out, fails, or
+observes a document or frame replacement, the delivered step still passes with
+`data.inspection` (`status`: `timed-out` | `stale` | `page-navigated` | `unavailable`,
+`phase`, `reason`, and `refsInvalidated`) while unexpected dialogs, origin stops, and
+cancellations still fail or stop the run.
+
 `click`, `doubleClick`, and `hover` accept `point: {x,y}` in the same CSS-pixel
 coordinate system as drag paths. All pointer actions support canvas and SVG.
 `inputSelector` or `inputRef` can explicitly identify a separate interaction
@@ -1592,8 +1606,46 @@ A comparison checks pixels only. It cannot tell an intended change from a regres
 so a failed comparison needs a look at the capture and the diff image before the
 reference is replaced.
 
+`assertImage` runs 1–20 local colour and line geometry checks directly on a masked
+in-memory bitmap of the full viewport, a top-frame target (`selector` or `targetRef`,
+with optional `text`), or a CSS `region`, without saving PNG files or consuming the
+five-image screenshot budget (at most 8 `assertImage` steps per plan). Canvases are
+included; form controls, credential-marked elements, and embedded frames remain masked.
+
+```json
+{ "action": "assertImage", "label": "Crosshair lines and markers", "selector": "#viewer",
+  "checks": [
+    { "kind": "line", "label": "horizontal crosshair", "orientation": "horizontal",
+      "color": [0, 255, 0], "colorTolerance": 12, "position": 120, "positionTolerance": 1.5,
+      "span": [0.1, 0.9], "minCoverage": 0.7, "minThickness": 0.5, "maxThickness": 3 },
+    { "kind": "color", "label": "marker dot", "x": 120, "y": 120, "radius": 1,
+      "color": [255, 0, 0], "tolerance": 15 }
+  ] }
+```
+
+- **Units:** `x`, `y`, `position`, `positionTolerance`, `minThickness`, `maxThickness`,
+  and `searchRadius` are in CSS pixels relative to the asserted area's top-left corner;
+  `radius` is in device pixels (0–20, default 0); `span` is `[start, end]` fractions
+  (`0 <= start < end <= 1`, default `[0, 1]`). `data.image` reports `width`, `height`,
+  `cssWidth`, `cssHeight`, `scale: { x, y }`, `units`, `redacted`, and per-check `checks`.
+- **Bounds and identity:** targets and regions that extend outside the visible viewport
+  are rejected up front. Targeted `assertImage` steps verify element identity and
+  stability (`< 0.5` CSS px) across capture and fail if the target or document changes.
+- **Privacy masks:** a `color` check whose centre pixel is masked fails with
+  `point is masked` without reporting RGB values; for `radius > 0` with an unmasked
+  centre, masked neighbours are excluded from the rounded RGB mean and counted in
+  `maskedSamples`. In `line` checks, masked pixels never match and stay in the span
+  denominator.
+- **Line expansion and budgets:** qualifying scanline runs touching an interior
+  `searchRadius` edge expand outward within the crop so narrow search bands do not
+  truncate thickness (`touchesEdge: true` is reported if the run hits a crop edge).
+  Captures are capped at 8,000,000 pixels and aggregate pixel visits at 8,000,000 per
+  step. `assertImage` counts as an assertion (`assertion-passed` / `assertion-failed`)
+  with `delivery: "not-attempted"`.
+
 Plans are limited to 128 KiB, not counting reference images, and 50 steps. Screenshots
-and comparisons are limited to five together, and each image to 2 MiB.
+and comparisons are limited to five together, and each image to 2 MiB. `assertImage`
+is limited to eight steps per plan and saves no PNGs.
 The default run deadline is 120 seconds; `timeoutMs` can set up to 300 seconds.
 Waits default to 30 seconds and assertions to 5 seconds; each can set `timeoutMs`
 up to 60 seconds. Supported keys: Enter, Tab, Escape, Space, Backspace, Delete,

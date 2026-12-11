@@ -9,26 +9,37 @@ export interface TestObservation { passed: boolean; skipped?: boolean; delivery?
   /** Evidence images kept whether the step passes or fails, such as a comparison's capture and diff. */
   screenshots?: BrowserTestReport['screenshots'] }
 /** The plan's fill and select values, longest first. */
-/** Steps whose outcome is an assertion: assert, compareScreenshot, and measure or metrics steps with a limit. */
+/** Steps whose outcome is an assertion: assert, compareScreenshot, compareCanvas, assertImage, and measure or metrics steps with a limit. */
 export function assertionStep(step: BrowserTestStep): boolean {
   return step.action === 'assert' || step.action === 'compareScreenshot' || step.action === 'compareCanvas'
-    || step.action === 'frameSequence' || step.action === 'assertMeasurement'
+    || step.action === 'assertImage' || step.action === 'frameSequence' || step.action === 'assertMeasurement'
     || step.action === 'networkSummary' && [step.minRequests, step.maxRequests, step.maxBytes, step.minCacheHits, step.maxFailures].some(value => value !== undefined)
     || step.action === 'sampleMetrics' && Boolean(step.samples?.some(sample => sample.max !== undefined || sample.maxGrowth !== undefined))
     || step.action === 'measure' && (step.maxMs !== undefined || step.minPerSecond !== undefined || step.maxPerSecond !== undefined)
     || step.action === 'metrics' && (step.maxHeapGrowthMb !== undefined || step.maxNodeGrowth !== undefined)
 }
+export type InspectionStatus = 'timed-out' | 'stale' | 'page-navigated' | 'unavailable'
 /**
  * Whether an error raised after a step's input was acknowledged is only an inspection result: a read that timed out, or found
  * the document, context or target replaced (`page-navigated` when the top document was replaced within its origin). Errors a
  * step raises as its own check are marked `contract` and are never inspection results.
  */
-export function inspectionStatus(error: unknown, navigated: boolean): 'timed-out' | 'stale' | 'page-navigated' | null {
+export function inspectionStatus(error: unknown, navigated: boolean): Exclude<InspectionStatus, 'unavailable'> | null {
   if (!(error instanceof Error) || (error as { contract?: boolean }).contract) return null
   if (navigated && /stale|replaced|document changed|unavailable|timed out|still loading|Execution context|Cannot find context/i.test(error.message)) return 'page-navigated'
   if (/^Browser inspection timed out/.test(error.message)) return 'timed-out'
   if (/^(Control or snapshot is stale or unavailable|Target was replaced during the action|Target document changed during the action|Frame is unavailable in the selected page|Page is still loading)/.test(error.message)) return 'stale'
   return null
+}
+/** Guaranteed non-null inspection status for a non-stop, non-dialog follow-up discovery failure. */
+export function discoverAfterInspectionStatus(error: unknown, navigated: boolean): InspectionStatus {
+  const known = inspectionStatus(error, navigated)
+  if (known) return known
+  const message = error instanceof Error ? error.message : ''
+  if (navigated) return 'page-navigated'
+  if (/timed out|expired/i.test(message)) return 'timed-out'
+  if (/stale|replaced|document changed|Execution context|Cannot find context|Frame is unavailable|destroyed/i.test(message)) return 'stale'
+  return 'unavailable'
 }
 /** A waitFor or assert that can match a popup: its own condition, or one of its alternatives. */
 export function popupStep(step: BrowserTestStep): boolean {

@@ -832,6 +832,139 @@ if (!process.versions.electron) {
         await load()
       }
       await checkCompositedCanvas()
+      const checkAssertImage = async () => {
+        await wc.executeJavaScript(`(${function () {
+          const dpr = window.devicePixelRatio || 1
+          const section = document.createElement('section')
+          section.id = 'image-measure-fixture'
+          section.style.cssText = 'position:absolute;left:40px;top:300px;width:240px;height:160px'
+          section.innerHTML = '<canvas id="crosshair-canvas" style="display:block;width:240px;height:160px"></canvas>'
+            + '<div id="private-strip" data-private style="position:absolute;left:150px;top:68px;width:80px;height:24px;background:#00e000">Secret</div>'
+          document.body.append(section)
+          const canvas = section.querySelector('#crosshair-canvas')
+          canvas.width = Math.round(240 * dpr); canvas.height = Math.round(160 * dpr)
+          const c = canvas.getContext('2d')
+          c.fillStyle = '#141414'; c.fillRect(0, 0, canvas.width, canvas.height)
+          // 2-CSS-px horizontal cyan/green lines and 1-CSS-px vertical red line for host-scale checks
+          // (host windows can have half-pixel vertical dimensions at 1.25x, which resamples 1-device-px rows).
+          c.fillStyle = '#00d0d0'; c.fillRect(0, Math.round(40 * dpr), canvas.width, Math.max(2, Math.round(2 * dpr)))
+          c.fillStyle = '#00e000'; c.fillRect(0, Math.round(79 * dpr), canvas.width, Math.max(2, Math.round(2 * dpr)))
+          c.fillStyle = '#e00000'; c.fillRect(Math.round(120 * dpr), 0, Math.max(1, Math.round(1 * dpr)), canvas.height)
+          c.fillStyle = '#0050f0'; c.fillRect(Math.round(50 * dpr), Math.round(110 * dpr), Math.round(20 * dpr), Math.round(20 * dpr))
+          const off = document.createElement('div')
+          off.id = 'partial-offscreen'
+          off.style.cssText = 'position:absolute;left:950px;top:10px;width:100px;height:80px;background:#20c020'
+          document.body.append(off)
+          const rep = document.createElement('canvas')
+          rep.id = 'replaceable-box'; rep.width = 80; rep.height = 60
+          rep.style.cssText = 'position:absolute;left:320px;top:300px;width:80px;height:60px'
+          const rc = rep.getContext('2d'); rc.fillStyle = '#f08000'; rc.fillRect(0, 0, 80, 60)
+          document.body.append(rep)
+        }.toString()})()`)
+        const targetReport = await execute([{
+          action: 'assertImage', selector: '#crosshair-canvas',
+          checks: [
+            { kind: 'line', label: 'cyan-h', orientation: 'horizontal', color: [0, 208, 208], colorTolerance: 24, position: 40.5, positionTolerance: 1.5, minCoverage: 0.85, minThickness: 0.5, maxThickness: 2.5 },
+            { kind: 'line', label: 'red-v', orientation: 'vertical', color: [224, 0, 0], colorTolerance: 24, position: 120.5, positionTolerance: 1.5, span: [0.05, 0.45], minCoverage: 0.85, minThickness: 0.5, maxThickness: 2.5 },
+            { kind: 'color', label: 'blue-dot', x: 60, y: 120, radius: 1, color: [0, 80, 240], tolerance: 12 },
+          ],
+        }])
+        pass(targetReport)
+        assert.deepEqual(targetReport.screenshots, [])
+        assert.equal(targetReport.steps[0].outcome, 'assertion-passed')
+        assert.equal(targetReport.steps[0].delivery, 'not-attempted')
+        assert.ok(targetReport.steps[0].data.image.scale.x > 0)
+        assert.equal(targetReport.steps[0].data.image.units.position, 'css-px')
+        assert.doesNotMatch(JSON.stringify(reader.testState.journal), /imageBase64|bitmap/)
+
+        // targetRef, fractional-origin CSS region, and full-viewport assertions all work and leave report.screenshots empty.
+        const disc = await execute([{ action: 'discover' }, visible])
+        const canvasRef = disc.steps[0].data.discovery.targets.find(t => t.selector === '#crosshair-canvas').ref
+        const refReport = await execute([{ action: 'assertImage', targetRef: canvasRef, checks: [{ kind: 'color', x: 60, y: 120, color: [0, 80, 240], tolerance: 12 }] }])
+        pass(refReport)
+        assert.deepEqual(refReport.screenshots, [])
+
+        const regionReport = await execute([{
+          action: 'assertImage', region: { x: 40.4, y: 300.4, width: 239, height: 159 },
+          checks: [
+            { kind: 'line', label: 'cyan-h-frac', orientation: 'horizontal', color: [0, 208, 208], colorTolerance: 24, position: 40.1, positionTolerance: 1.5, minCoverage: 0.85 },
+            { kind: 'color', label: 'blue-dot-frac', x: 59.6, y: 119.6, color: [0, 80, 240], tolerance: 12 },
+          ],
+        }])
+        pass(regionReport)
+        assert.deepEqual(regionReport.screenshots, [])
+
+        const fullReport = await execute([{ action: 'assertImage', checks: [{ kind: 'color', x: 100, y: 420, color: [0, 80, 240], tolerance: 12 }] }])
+        pass(fullReport)
+        assert.deepEqual(fullReport.screenshots, [])
+
+        // Wide [data-private] mask boundary: masked centre fails without measured RGB; line crossing mask counts masked pixels in denominator.
+        const maskedColor = await execute([{ action: 'assertImage', selector: '#crosshair-canvas', checks: [{ kind: 'color', x: 190, y: 80, color: [0, 224, 0], tolerance: 255 }] }])
+        fail(maskedColor, /point is masked/)
+        assert.equal(maskedColor.steps[0].data.image.checks[0].measured, undefined)
+        assert.equal(maskedColor.steps[0].data.image.checks[0].maxDelta, undefined)
+
+        const maskedLine = await execute([{ action: 'assertImage', selector: '#crosshair-canvas', checks: [
+          { kind: 'line', orientation: 'horizontal', color: [0, 224, 0], colorTolerance: 24, position: 80, positionTolerance: 1.5, minCoverage: 0.85 },
+        ] }])
+        fail(maskedLine, /no matching horizontal line/)
+
+        const clearHalfLine = await execute([{ action: 'assertImage', selector: '#crosshair-canvas', checks: [
+          { kind: 'line', orientation: 'horizontal', color: [0, 224, 0], colorTolerance: 24, position: 80, positionTolerance: 1.5, span: [0.05, 0.55], minCoverage: 0.85 },
+        ] }])
+        pass(clearHalfLine)
+
+        // Partially off-screen target and region are rejected up front.
+        fail(await execute([{ action: 'assertImage', selector: '#partial-offscreen', checks: [{ kind: 'color', x: 10, y: 10, color: [32, 192, 32], tolerance: 10 }] }]), /extends outside the visible viewport/)
+        fail(await execute([{ action: 'assertImage', region: { x: 960, y: 10, width: 100, height: 80 }, checks: [{ kind: 'color', x: 10, y: 10, color: [32, 192, 32], tolerance: 10 }] }]), /extends outside the visible viewport/)
+
+        // Same-size target replacement during capture is detected and fails.
+        const origSend = wc.debugger.sendCommand
+        let replaced = false
+        wc.debugger.sendCommand = async function (method, params, ...rest) {
+          const result = await origSend.call(this, method, params, ...rest)
+          if (!replaced && method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('("mask-state",')) {
+            replaced = true
+            await wc.executeJavaScript(`(() => {
+              const old = document.querySelector('#replaceable-box')
+              const fresh = document.createElement('canvas')
+              fresh.id = 'replaceable-box'; fresh.width = 80; fresh.height = 60
+              fresh.style.cssText = old.style.cssText
+              const c = fresh.getContext('2d'); c.fillStyle = '#f08000'; c.fillRect(0, 0, 80, 60)
+              old.replaceWith(fresh)
+            })()`)
+          }
+          return result
+        }
+        try {
+          const replacedReport = await execute([{ action: 'assertImage', selector: '#replaceable-box', checks: [{ kind: 'color', x: 20, y: 20, color: [240, 128, 0], tolerance: 10 }] }])
+          assert.equal(replaced, true)
+          fail(replacedReport, /Target was replaced/)
+        } finally { wc.debugger.sendCommand = origSend }
+        // True 1-device-pixel horizontal and vertical lines under exact integral-pixel DPR emulation (1.25x).
+        await wc.executeJavaScript(`(() => {
+          const canvas = document.querySelector('#crosshair-canvas')
+          canvas.width = 300; canvas.height = 200
+          const c = canvas.getContext('2d')
+          c.fillStyle = '#141414'; c.fillRect(0, 0, 300, 200)
+          c.fillStyle = '#00d0d0'; c.fillRect(0, 50, 300, 1)
+          c.fillStyle = '#e00000'; c.fillRect(150, 0, 1, 200)
+        })()`)
+        const hairlineReport = await execute([{
+          action: 'assertImage', selector: '#crosshair-canvas',
+          checks: [
+            { kind: 'line', label: '1px-h', orientation: 'horizontal', color: [0, 208, 208], colorTolerance: 8, position: 40.4, positionTolerance: 0.5, minCoverage: 0.95, minThickness: 0.7, maxThickness: 0.9 },
+            { kind: 'line', label: '1px-v', orientation: 'vertical', color: [224, 0, 0], colorTolerance: 8, position: 120.4, positionTolerance: 0.5, minCoverage: 0.95, minThickness: 0.7, maxThickness: 0.9 },
+          ],
+        }], { viewport: { width: 640, height: 480, dpr: 1.25 } })
+        pass(hairlineReport)
+        assert.deepEqual(hairlineReport.screenshots, [])
+        assert.equal(hairlineReport.steps[0].data.image.checks[0].thickness, 0.8)
+        assert.equal(hairlineReport.steps[0].data.image.checks[1].thickness, 0.8)
+
+        await load()
+      }
+      await checkAssertImage()
       const checkRegionalCanvas = async () => {
         await wc.executeJavaScript(`(${function () {
           const fixture = document.createElement('section')

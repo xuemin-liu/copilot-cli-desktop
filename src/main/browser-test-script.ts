@@ -75,6 +75,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
   const scope = globalThis as typeof globalThis & {
     __desktopTestDiscovery?: { generation: string; nodes: Map<string, Element> }
     __desktopTestCanvas?: { key: string; element: Element; hosts: Element[] }
+    __desktopTestImageTarget?: { key: string; element: Element }
+    __desktopTestSettle?: string
   }
   const fromRef = (ref: string): Element => {
     const element = scope.__desktopTestDiscovery?.nodes.get(ref)
@@ -95,9 +97,12 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     return false
   }
   try {
-    if (operation === 'invalidate') { delete scope.__desktopTestDiscovery; return { passed: true } }
+    if (operation === 'invalidate') { delete scope.__desktopTestDiscovery; delete scope.__desktopTestSettle; delete scope.__desktopTestImageTarget; return { passed: true } }
+    if (operation === 'clearImageTarget') { delete scope.__desktopTestImageTarget; return { passed: true } }
+    if (operation === 'verifyDiscovery') return scope.__desktopTestDiscovery?.generation === String(args.generation)
+      ? { passed: true } : { error: 'Target document changed during follow-up discovery. Read the frame again.' }
     const scalarScope = globalThis as typeof globalThis & { __desktopTestScalars?: { run: string; values: Map<string, { value: string; element: Element; attribute: string; step: number }>; filled: WeakSet<Element> } }
-    if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; delete scope.__desktopTestCanvas; return { passed: true } }
+    if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; delete scope.__desktopTestCanvas; delete scope.__desktopTestImageTarget; delete scope.__desktopTestSettle; return { passed: true } }
     const scalarState = (): NonNullable<typeof scalarScope.__desktopTestScalars> => {
       if (!scalarScope.__desktopTestScalars || scalarScope.__desktopTestScalars.run !== args.runScope) scalarScope.__desktopTestScalars = { run: args.runScope, values: new Map(), filled: new WeakSet() }
       return scalarScope.__desktopTestScalars
@@ -129,12 +134,25 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     }
     if (operation === 'settle') return new Promise(resolve => {
       let done = false; let frame = 0
-      const finish = (painted: boolean): void => { if (done) return; done = true; clearTimeout(timer); cancelAnimationFrame(frame); resolve({ painted }) }
+      const finish = (painted: boolean): void => {
+        if (done) return; done = true; clearTimeout(timer); cancelAnimationFrame(frame)
+        if (args.settleToken !== undefined) {
+          if (painted) scope.__desktopTestSettle = String(args.settleToken)
+          else delete scope.__desktopTestSettle
+        }
+        resolve({ painted })
+      }
       const timer = setTimeout(() => finish(false), 500)
       frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => finish(true)) })
     })
     if (operation === 'viewport') return { width: innerWidth, height: innerHeight, dpr: devicePixelRatio }
     if (operation === 'inspect') {
+      if (args.requireSettleToken !== undefined) {
+        const expected = String(args.requireSettleToken)
+        const matched = scope.__desktopTestSettle === expected
+        delete scope.__desktopTestSettle
+        if (!matched) return { error: 'Target document changed during follow-up discovery. Read the frame again.' }
+      }
       const primaryTargets: Element[] = [], fallbackTargets: Element[] = [], unavailable: Element[] = []
       const counts = new Map<string, number>()
       let visited = 0, capped = false
@@ -623,8 +641,23 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       return { ...geometry, generated }
     }
     if (operation === 'bounds') {
-      if (matches.length !== 1) return { error: `Screenshot target needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : 'no visible match'}.` }
-      const r = matches[0]!.getBoundingClientRect()
+      if (matches.length !== 1) {
+        if (args.clearReference) delete scope.__desktopTestImageTarget
+        return { error: `Screenshot target needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : 'no visible match'}.` }
+      }
+      const match = matches[0]!
+      if (args.reference !== undefined) {
+        const key = String(args.reference)
+        const previous = scope.__desktopTestImageTarget
+        if (args.clearReference) delete scope.__desktopTestImageTarget
+        if (args.requireReference) {
+          if (!previous || previous.key !== key) return { error: 'Target document changed during the action. Inspect the page again.' }
+          if (previous.element !== match || !match.isConnected || match.ownerDocument !== document) return { error: 'Target was replaced during the action. Inspect the page again.' }
+        } else {
+          scope.__desktopTestImageTarget = { key, element: match }
+        }
+      }
+      const r = match.getBoundingClientRect()
       return { x: r.x, y: r.y, width: r.width, height: r.height }
     }
     if (operation === 'probe') {

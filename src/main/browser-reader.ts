@@ -6,7 +6,7 @@ import { browserPrivateElements, browserReadScript } from './browser-read-script
 import { CREDENTIAL_PATTERN_SOURCE } from './browser-read-credentials.js'
 import { SENSITIVE_ELEMENT_SOURCE } from './browser-record-privacy.js'
 import { RuntimeHolds, type RuntimeRelease } from './browser-recorder.js'
-import { maskAndCrop, sameScreenshotLayout, screenshotCrop, type Rectangle } from './browser-screenshot-mask.js'
+import { cropAndMask, maskAndCrop, sameScreenshotLayout, screenshotCrop, type Rectangle } from './browser-screenshot-mask.js'
 import type { ScreenshotMaskGeometry, ScreenshotLayout } from './browser-screenshot-mask.js'
 import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, redactBrowserValue } from './browser-read-privacy.js'
 import { browserTestScript } from './browser-test-script.js'
@@ -17,10 +17,11 @@ import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, BrowserTe
 import { defaultPopupSince, PopupAlternatives, TestPopups } from './browser-test-popups.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
 import { capturedActivePage } from './browser-active-page.js'
-import { inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
+import { discoverAfterInspectionStatus, inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 import { TestConsoleWatch, type ConsoleSource } from './browser-test-console.js'
-import { compareCapture, type TestCapture } from './browser-test-compare.js'
+import { bitmapRed, compareCapture, type TestCapture } from './browser-test-compare.js'
 import { compareBitmaps, everyPixelIgnored, ignorePixels, pngSize } from './browser-image-compare.js'
+import { MAX_IMAGE_MEASURE_PIXELS, measureImageGeometry } from './browser-image-measure.js'
 import { canvasCoverEvidence, compareCanvasPresentation, MAX_CANVAS_PIXELS, MAX_CANVAS_VIEWPORT_PIXELS, uniformCanvas, type CanvasCapture, type CanvasCover } from './browser-canvas-compare.js'
 import { testKey, type KeyInfo } from './browser-test-keys.js'
 import { sanitizedText } from './browser-privacy.js'
@@ -74,6 +75,8 @@ interface PageReader {
   /** Set while a test drag intercepts HTML5 drag-and-drop, so no OS drag follows the real cursor. */
   dragIntercepted: ((data: Params) => void) | null
   contents: WebContents; sessions: Map<string, string>; contexts: Map<string, number>; ready: Promise<void> | null
+  /** Active watchers notified when a frame or session navigates or detaches; empty while idle. */
+  frameWatchers: Set<(frameId: string | null, sessionId?: string) => void>
   capture: 'starting' | 'ready' | 'unavailable'
   requests: Map<string, { requestId: string; sessionId?: string; resourceType: string; response: ResponseRecord }>
   /** How many recorders use Runtime on each debugger session ('' is the page's own). The reader owns enabling it, so a
@@ -295,6 +298,9 @@ export class BrowserReader {
   private testCaptures = new Map<number, TestCapture>()
   private readonly canvasCaptures = new Map<number, CanvasCapture>()
   private captureEpoch = 0
+  private notifyFrameChange(page: PageReader, frameId: string | null, sessionId?: string): void {
+    for (const watcher of page.frameWatchers) watcher(frameId, sessionId)
+  }
   private testViewport: BrowserTestViewport | null = null
   private frameMarks = new Map<number, number>()
   /** The frame-event mark when the test page's top document was last replaced: frameCommitted reads nothing older. */
@@ -426,7 +432,7 @@ export class BrowserReader {
       this.testPopups.add(contents.id, popupOpener)
       contents.on('did-navigate', (_event, url) => this.testPopups.committed(contents.id, url))
     }
-    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
+    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), frameWatchers: new Set(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
     this.readers.set(contents.id, page)
     contents.debugger.on('detach', (_event: unknown, reason: string) => {
       // The page is closing: a run on it stops as closed, even before Electron reports the page destroyed.
@@ -434,6 +440,7 @@ export class BrowserReader {
       this.recorder?.detached(contents.id)
       page.testNetwork?.detached()
       page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.runtimeUsers.clear()
+      this.notifyFrameChange(page, null)
       for (const pending of page.requests.values()) { pending.response.state = 'unavailable'; pending.response.reason = 'Debugger disconnected before the body was captured.' }
       page.requests.clear()
     })
@@ -444,6 +451,7 @@ export class BrowserReader {
       if (!details.isSameDocument && this.testPageId === contents.id) this.captureEpoch++
       if (details.isMainFrame && !details.isSameDocument) {
         page.contexts.clear()
+        this.notifyFrameChange(page, null)
         if (this.testPageId === contents.id) this.canvasCaptures.clear()
       }
     })
@@ -458,6 +466,7 @@ export class BrowserReader {
     contents.on('did-navigate', (_event, url) => {
       // The top document is replaced here, not when its navigation starts: until then the outgoing document can still log
       // events, and they must not count for the new one. A frame's own navigation leaves the top document's evidence alone.
+      this.notifyFrameChange(page, null)
       if (this.testPageId === contents.id) this.frameDocumentMark = this.testConsole?.frames.mark() ?? 0
       if (this.testPageId !== contents.id) return
       const target = this.httpOrigin(url)
@@ -570,9 +579,15 @@ export class BrowserReader {
       return
     }
     if (method === 'Target.detachedFromTarget') {
-      for (const [frameId, session] of page.sessions) if (session === params.sessionId) { page.sessions.delete(frameId); page.contexts.delete(frameId) }
-      page.runtimeUsers.forget(String(params.sessionId))
-      this.recorder?.sessionDetached(page.contents.id, String(params.sessionId))
+      const detached = String(params.sessionId)
+      const detachedFrames: string[] = []
+      for (const [frameId, session] of page.sessions) if (session === detached) {
+        page.sessions.delete(frameId); page.contexts.delete(frameId); detachedFrames.push(frameId)
+      }
+      for (const frameId of detachedFrames) this.notifyFrameChange(page, frameId)
+      this.notifyFrameChange(page, null, detached)
+      page.runtimeUsers.forget(detached)
+      this.recorder?.sessionDetached(page.contents.id, detached)
       return
     }
     if (method === 'Overlay.inspectNodeRequested' && !sessionId && this.picker?.pageId === page.contents.id) {
@@ -583,7 +598,32 @@ export class BrowserReader {
     if (method === 'Input.dragIntercepted') { if (params.data) page.dragIntercepted?.(params.data as Params); return }
     if (method === 'Page.javascriptDialogOpening') { await this.dialogOpened(page, params, sessionId); return }
     if (method === 'Page.javascriptDialogClosed') { if (page.dialog?.sessionId === sessionId) page.dialog = null; return }
-    if (method === 'Runtime.executionContextsCleared' || method === 'Page.frameNavigated') page.contexts.clear()
+    if (method === 'Page.frameDetached') {
+      const frameId = typeof params.frameId === 'string' ? params.frameId : null
+      if (frameId) {
+        page.contexts.delete(frameId)
+        this.notifyFrameChange(page, frameId)
+      }
+    }
+    if (method === 'Page.frameNavigated') {
+      const frameId = typeof params.frame?.id === 'string' ? params.frame.id : null
+      if (frameId) {
+        page.contexts.delete(frameId)
+        this.notifyFrameChange(page, frameId)
+      } else {
+        page.contexts.clear()
+        this.notifyFrameChange(page, null)
+      }
+    }
+    if (method === 'Runtime.executionContextsCleared') {
+      if (sessionId) {
+        for (const [frameId, session] of page.sessions) if (session === sessionId) page.contexts.delete(frameId)
+        this.notifyFrameChange(page, null, sessionId)
+      } else {
+        for (const frameId of [...page.contexts.keys()]) if (!page.sessions.has(frameId)) page.contexts.delete(frameId)
+        this.notifyFrameChange(page, null, '')
+      }
+    }
     const key = `${sessionId ?? ''}:${String(params.requestId)}`
     if (method === 'Network.responseReceived' && this.options.recording()) {
       const response = params.response as Params
@@ -871,15 +911,145 @@ export class BrowserReader {
     const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
     if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     if (canvasBounds) return this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal)
+    const timeoutMs = operation === 'mask' || testing && operation === 'settle' ? 1500
+      : testing && (operation === 'invalidate' || operation === 'clearImageTarget') ? 1000 : 10000
     const result = await this.command(page, 'Runtime.evaluate', {
       expression, contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
-    }, sessionId, operation === 'mask' || testing && operation === 'settle' ? 1500 : 10000, signal)
+    }, sessionId, timeoutMs, signal)
     if (result.exceptionDetails) throw new Error('Control or snapshot is stale or unavailable. Read the frame again.')
     return result.result?.value
   }
 
+  private async runDiscoverAfter(
+    page: PageReader,
+    step: BrowserTestStep,
+    result: TestObservation,
+    signal: AbortSignal,
+    stepCaptureEpoch: number,
+    stepFrameChanged: (frameId: string) => boolean,
+    initialContexts: Map<string, number>,
+  ): Promise<TestObservation> {
+    if (result.data?.inspection && typeof result.data.inspection === 'object') {
+      return {
+        ...result,
+        detail: [result.detail, 'Follow-up discovery was not run.'].filter(Boolean).join(' '),
+        data: { ...result.data, inspection: { ...(result.data.inspection as Params), discoverAfter: 'not-run' } },
+      }
+    }
+    const checkRunState = (): void => {
+      if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
+      if (signal.aborted || this.disposed || page.contents.isDestroyed() || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) {
+        throw new Error('Test stopped or the selected page changed.')
+      }
+      if (this.testBlocked) throw new Error('Test navigation outside the enabled origin was blocked.')
+      this.checkTestOrigin(page.contents.getURL())
+    }
+    let targetFrameId: string | undefined = step.frame
+    let isTopFrame = step.frame === undefined
+    let frameVanished = false
+    let discoverInvoked = false
+    let settleWatcher: ((frameId: string | null, sessionId?: string) => void) | null = null
+    try {
+      checkRunState()
+      const frames = await this.frames(page, signal)
+      checkRunState()
+      const frame = frames.find(candidate => candidate.id === (step.frame ?? frames[0]?.id))
+      if (!frame) {
+        frameVanished = true
+        throw new Error('Frame is unavailable in the selected page.')
+      }
+      targetFrameId = frame.id
+      isTopFrame = frame.id === frames[0]?.id
+      const targetSession = page.sessions.get(frame.id) ?? ''
+      let targetChangedAfterSettle = false
+      settleWatcher = (changedFrameId, changedSessionId) => {
+        if (changedFrameId === frame.id || changedFrameId === null && (changedSessionId === undefined || changedSessionId === targetSession)) {
+          targetChangedAfterSettle = true
+        }
+      }
+      page.frameWatchers.add(settleWatcher)
+      const settleToken = randomBytes(16).toString('hex')
+      const settled = await this.evaluate(page, frame.id, 'settle', { settleToken }, true, signal) as Params
+      checkRunState()
+      const settledContextId = page.contexts.get(frame.id)
+      if (!settled?.painted) {
+        const contextChanged = initialContexts.has(frame.id) && settledContextId !== initialContexts.get(frame.id)
+        const refsInvalidated = this.stepNavigated || stepFrameChanged(frame.id) || contextChanged || (!isTopFrame && this.captureEpoch !== stepCaptureEpoch)
+        return {
+          ...result,
+          passed: true,
+          detail: [result.detail || `${ACTION_NOUNS[step.action] ?? 'Input'} delivered.`, 'Follow-up discovery skipped because the page did not paint within 500 ms.'].filter(Boolean).join(' '),
+          data: {
+            ...result.data,
+            inspection: {
+              status: 'timed-out',
+              phase: 'after delivery (discoverAfter)',
+              reason: 'Page did not paint within 500 ms before follow-up discovery.',
+              refsInvalidated,
+            },
+          },
+        }
+      }
+      const documentChanged = (): boolean => targetChangedAfterSettle
+        || settledContextId === undefined || page.contexts.get(frame.id) !== settledContextId
+      if (documentChanged()) throw new Error('Target document changed during follow-up discovery. Read the frame again.')
+      discoverInvoked = true
+      const discovery = await this.discoverTargets(page, frame.id, signal, settleToken)
+      checkRunState()
+      if (documentChanged()) throw new Error('Target document changed during follow-up discovery. Read the frame again.')
+      // Recheck live document/generation identity in the settled world so a slow navigation that started
+      // before settle and committed while discovery was in flight cannot return the outgoing document's refs,
+      // while unrelated child-frame navigations leave the target frame's world intact.
+      const verified = await this.evaluate(page, frame.id, 'verifyDiscovery', { generation: discovery.generation }, true, signal) as Params
+      checkRunState()
+      if (verified?.error || documentChanged()) throw new Error(String(verified?.error ?? 'Target document changed during follow-up discovery. Read the frame again.'))
+      return { ...result, data: { ...result.data, discovery } }
+    } catch (error) {
+      checkRunState()
+      const navigated = this.stepNavigated && step.action !== 'navigate'
+      const status = discoverAfterInspectionStatus(error, navigated)
+      if (discoverInvoked && targetFrameId && !frameVanished && page.contexts.has(targetFrameId)) {
+        await this.evaluate(page, targetFrameId, 'invalidate', {}, true, signal).catch(() => {})
+        checkRunState()
+      }
+      const contextChanged = targetFrameId !== undefined && initialContexts.has(targetFrameId) && page.contexts.get(targetFrameId) !== initialContexts.get(targetFrameId)
+      const targetCommitChanged = targetFrameId !== undefined && stepFrameChanged(targetFrameId)
+      const refsInvalidated = discoverInvoked || this.stepNavigated || targetCommitChanged || frameVanished || contextChanged || (!isTopFrame && this.captureEpoch !== stepCaptureEpoch)
+      const reason = error instanceof Error ? error.message : 'Follow-up discovery failed.'
+      const suffix = status === 'timed-out' ? 'Follow-up discovery timed out.'
+        : status === 'page-navigated' ? 'The page then navigated within its origin, so follow-up discovery was not completed.'
+          : status === 'stale' ? 'Follow-up discovery found the target frame or document replaced.'
+            : 'Follow-up discovery was unavailable.'
+      return {
+        ...result,
+        passed: true,
+        detail: [result.detail || `${ACTION_NOUNS[step.action] ?? 'Input'} delivered.`, suffix].filter(Boolean).join(' '),
+        data: { ...result.data, inspection: { status, phase: 'after delivery (discoverAfter)', reason, refsInvalidated } },
+      }
+    } finally {
+      if (settleWatcher) page.frameWatchers.delete(settleWatcher)
+    }
+  }
+
   private async testStep(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
     this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.testPendingCheck = null; this.stepNavigated = false
+    const stepCaptureEpoch = this.captureEpoch
+    const initialContexts = step.discoverAfter ? new Map(page.contexts) : null
+    const initialSessions = step.discoverAfter ? new Map(page.sessions) : null
+    let stepMainChanged = false
+    const stepChangedFrames = step.discoverAfter ? new Set<string>() : null
+    const stepChangedSessions = step.discoverAfter ? new Set<string>() : null
+    const stepWatcher: ((frameId: string | null, sessionId?: string) => void) | null = step.discoverAfter ? (frameId, sessionId) => {
+      if (frameId === null && sessionId === undefined) stepMainChanged = true
+      else if (frameId === null) stepChangedSessions!.add(sessionId!)
+      else stepChangedFrames!.add(frameId)
+    } : null
+    if (stepWatcher) page.frameWatchers.add(stepWatcher)
+    const stepFrameChanged = (frameId: string): boolean => {
+      if (stepMainChanged || stepChangedFrames?.has(frameId)) return true
+      const session = initialSessions?.get(frameId) ?? page.sessions.get(frameId) ?? ''
+      return Boolean(stepChangedSessions?.has(session))
+    }
     const rule: DialogRule = { ...(step.dialog ? { spec: step.dialog } : {}), handled: null }
     page.dialogRule = rule
     const held: { key: string; code: number; bit: number }[] = []
@@ -922,7 +1092,11 @@ export class BrowserReader {
       }
       if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
       if (step.dialog && !rule.handled) throw new Error('The step was expected to open a page dialog, but none opened within 1.5 seconds.')
-      const observation = result.skipped || ['assert', 'waitFor', 'discover', 'inspect', 'capture', 'captureCanvas', 'compareCanvas', 'screenshot', 'compareScreenshot', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
+      page.dialogRule = null
+      if (step.discoverAfter && !result.skipped) {
+        result = await this.runDiscoverAfter(page, step, result, signal, stepCaptureEpoch, stepFrameChanged, initialContexts!)
+      }
+      const observation = result.skipped || ['assert', 'waitFor', 'discover', 'inspect', 'capture', 'captureCanvas', 'compareCanvas', 'screenshot', 'compareScreenshot', 'assertImage', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
       const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) && !observation ? { navigation: { occurred: true, sameOrigin: true } } : {}
       const output = { ...result, delivery: observation ? 'not-attempted' as const : result.passed ? 'delivered' as const : this.testDelivery,
         data: { ...this.testDiagnostics, ...navigation, ...result.data } }
@@ -934,6 +1108,7 @@ export class BrowserReader {
       throw Object.assign(new Error(this.testUnexpectedDialog ?? (error instanceof Error ? error.message : 'Test step failed.')),
         { delivery: carried.delivery === 'uncertain' ? 'uncertain' : this.testDelivery, data: { ...this.testDiagnostics, ...navigation }, unverified: this.unverifiedCheck(step, rule.handled !== null) })
     } finally {
+      if (stepWatcher) page.frameWatchers.delete(stepWatcher)
       // The safety net for paths that never reached the boundary: held modifiers are always released.
       const pending = held.length > 0
       await release().catch(() => {})
@@ -1513,6 +1688,64 @@ export class BrowserReader {
       return { passed: true, ...(region ? { data: { region: image.region, pixels: image.pixels } } : {}),
         screenshot: { step: 0, imageBase64: image.imageBase64, redacted: Boolean(image.redacted), ...(region ? { region: image.region } : {}) } }
     }
+    if (step.action === 'assertImage') {
+      const targeted = step.selector !== undefined || step.targetRef !== undefined
+      const top = targeted ? (await this.frames(page, signal))[0]?.id : undefined
+      if (targeted && !top) throw new Error('Frame is unavailable in the selected page.')
+      const targetKey = targeted ? randomBytes(16).toString('hex') : undefined
+      const bounds = async (requireReference: boolean, clearReference: boolean): Promise<Rectangle> => {
+        const result = await this.evaluate(page, top!, 'bounds', {
+          selector: step.selector, targetRef: step.targetRef, text: step.text, action: 'assertImage',
+          reference: targetKey, requireReference, clearReference,
+        }, true, signal) as Params
+        if (!result || result.error) throw new Error(String(result?.error ?? 'Image assertion target is unavailable.'))
+        return { x: Number(result.x), y: Number(result.y), width: Number(result.width), height: Number(result.height) }
+      }
+      const epochBefore = this.captureEpoch
+      let pinned = false
+      try {
+        const region = targeted ? await bounds(false, false) : step.region
+        if (targeted) pinned = true
+        const image = await this.run('screenshot', [String(page.contents.id)], signal, true, region, 'image-measure') as Params
+        check()
+        if (this.captureEpoch !== epochBefore) {
+          return { passed: false, reason: 'Page navigated or reloaded during image capture; retry after it settles.' }
+        }
+        if (image.state !== 'available') return { passed: false, reason: String(image.reason ?? 'Image capture is unavailable.') }
+        if (targeted) {
+          let after: Rectangle
+          try { after = await bounds(true, true) }
+          catch (error) {
+            check()
+            return { passed: false, reason: error instanceof Error ? error.message : 'Image assertion target changed during capture.' }
+          }
+          pinned = false
+          check()
+          if ((['x', 'y', 'width', 'height'] as const).some(key => Math.abs(after[key] - region![key]) >= 0.5)) {
+            return { passed: false, reason: 'Image assertion target moved or resized during capture. Wait for it to settle (for example with a stable condition) and retry.' }
+          }
+        }
+        const measured = measureImageGeometry({
+          bitmap: image.bitmap as Buffer,
+          size: image.size as { width: number; height: number },
+          redIndex: bitmapRed(),
+          cssArea: image.cssArea as Rectangle,
+          cropOffset: { x: (image.pixels as Rectangle).x, y: (image.pixels as Rectangle).y },
+          scale: image.scale as { x: number; y: number },
+          masks: image.masks as Rectangle[],
+          checks: step.checks!,
+        })
+        return {
+          passed: measured.passed,
+          ...(measured.reason ? { reason: measured.reason } : {}),
+          data: { image: { ...measured.image, redacted: Boolean(image.redacted) } },
+        }
+      } finally {
+        if (pinned && top && !page.contents.isDestroyed() && page.contexts.has(top)) {
+          await this.evaluate(page, top, 'clearImageTarget', {}, true).catch(() => {})
+        }
+      }
+    }
     const frames = await this.frames(page, signal)
     check()
     const frame = frames.find(frame => frame.id === (step.frame ?? frames[0]?.id))
@@ -2082,14 +2315,17 @@ export class BrowserReader {
     finally { this.busy = false }
   }
 
-  private async discoverTargets(page: PageReader, frameId: string, signal?: AbortSignal): Promise<Params> {
-    const result = await this.evaluate(page, frameId, 'inspect', { generation: randomBytes(16).toString('hex') }, true, signal) as Params
+  private async discoverTargets(page: PageReader, frameId: string, signal?: AbortSignal, requireSettleToken?: string): Promise<Params> {
+    const result = await this.evaluate(page, frameId, 'inspect', {
+      generation: randomBytes(16).toString('hex'),
+      ...(requireSettleToken !== undefined ? { requireSettleToken } : {}),
+    }, true, signal) as Params
     if (result.error) throw new Error(String(result.error))
     return { pageId: page.contents.id, frameId, zoomFactor: page.contents.getZoomFactor(), ...redactBrowserValue(result).value as Params,
       targets: (redactBrowserValue(result.targets).value as Params[]).map(target => ({ ...target, pageId: page.contents.id, frameId })) }
   }
 
-  private async run(command: string, args: string[], signal?: AbortSignal, testScreenshot = false, crop?: Rectangle, canvasCrop?: 'full' | 'region'): Promise<unknown> {
+  private async run(command: string, args: string[], signal?: AbortSignal, testScreenshot = false, crop?: Rectangle, canvasCrop?: 'full' | 'region' | 'image-measure'): Promise<unknown> {
     if (command === 'test-targets') {
       const page = this.page()
       const frames = await this.frames(page, signal)
@@ -2191,9 +2427,14 @@ export class BrowserReader {
               const result = await this.command(page, 'Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false }, undefined, 10000, signal)
               if (typeof result.data !== 'string' || result.data.length > 24 * 1024 * 1024) throw new Error('Viewport capture exceeds the bounded bitmap budget.')
               const encoded = Buffer.from(result.data, 'base64')
-              if (canvasCrop) {
+              if (canvasCrop === 'full' || canvasCrop === 'region') {
                 const decodedSize = pngSize(encoded)
                 if (!decodedSize || decodedSize.width * decodedSize.height > MAX_CANVAS_VIEWPORT_PIXELS) return { state: 'unavailable', code: 'capture-limit' }
+              } else if (canvasCrop === 'image-measure') {
+                const decodedSize = pngSize(encoded)
+                if (!decodedSize || decodedSize.width * decodedSize.height > MAX_IMAGE_MEASURE_PIXELS) {
+                  return { ...metadata, state: 'unavailable', reason: 'Captured viewport exceeds the 8,000,000-pixel image measurement limit.' }
+                }
               }
               image = nativeImage.createFromBuffer(encoded)
             } else image = await page.contents.capturePage(undefined, { stayHidden: true, stayAwake: true })
@@ -2210,7 +2451,27 @@ export class BrowserReader {
         const requested = testScreenshot ? this.testViewport?.current : undefined
         if (requested && (size.width !== Math.round(requested.width * requested.dpr) || size.height !== Math.round(requested.height * requested.dpr)
           || mask.viewport.width !== requested.width || mask.viewport.height !== requested.height)) return { ...metadata, state: 'unavailable', reason: 'Viewport capture dimensions differ from the configured CSS size/DPR; no image was exported.' }
-        if (canvasCrop) {
+        if (canvasCrop === 'image-measure') {
+          const geometry = mask as ScreenshotMaskGeometry
+          if (size.width * size.height > MAX_IMAGE_MEASURE_PIXELS) {
+            return { ...metadata, state: 'unavailable', reason: 'Captured viewport exceeds the 8,000,000-pixel image measurement limit.' }
+          }
+          if (crop && (crop.width < 1 || crop.height < 1 || crop.x < 0 || crop.y < 0
+            || crop.x + crop.width > geometry.viewport.width + 1e-6 || crop.y + crop.height > geometry.viewport.height + 1e-6)) {
+            return { ...metadata, state: 'unavailable', reason: 'Image assertion target or region extends outside the visible viewport.' }
+          }
+          const cut = cropAndMask(image.toBitmap({ scaleFactor: 1 }), size, geometry, crop, 'outward')
+          if (!cut) return { ...metadata, state: 'unavailable', reason: 'Image assertion region is outside the visible viewport.' }
+          return {
+            ...metadata, frameId: top, state: 'available',
+            bitmap: cut.bitmap, size: cut.size, pixels: cut.pixels, masks: cut.masks,
+            viewport: geometry.viewport,
+            cssArea: crop ?? { x: 0, y: 0, width: geometry.viewport.width, height: geometry.viewport.height },
+            scale: { x: size.width / geometry.viewport.width, y: size.height / geometry.viewport.height },
+            redacted: Boolean(mask.redacted),
+          }
+        }
+        if (canvasCrop === 'full' || canvasCrop === 'region') {
           const geometry = mask as ScreenshotMaskGeometry
           // Regional fractions are validated against the full content box. Allow arithmetic roundoff
           // at the viewport edge, then clip to the actual image when calculating pixel bounds.
