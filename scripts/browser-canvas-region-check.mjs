@@ -369,11 +369,40 @@ if (!process.versions.electron) {
         { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
       await js(`(() => {
         const overflow = document.createElement('div')
+        overflow.id = 'gutter-overflow'
         overflow.style.cssText = 'position:absolute;top:1550px;left:0;width:1px;height:1px'
         document.body.append(overflow)
       })()`)
       assert.notEqual(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
       code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '2')
+
+      // Register the page's observer immediately before the final pre-press scrollport observer.
+      // The page callback changes layout after Chromium has sampled both entries.
+      await js(`document.getElementById('gutter-overflow').hidden = true`)
+      let bodyMeasurements = 0, attemptedPresses = 0
+      const sendCommand = wc.debugger.sendCommand
+      wc.debugger.sendCommand = function (method, params, ...rest) {
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') attemptedPresses += 1
+        if (method === 'Runtime.evaluate' && params.expression.includes('delete globalThis.__desktopBodyScrollportCanvas')
+          && ++bodyMeasurements === 3) {
+          return sendCommand.call(this, method, { ...params, expression: `(() => {
+            const panel = document.getElementById('gutter-overflow');
+            const observer = new IntersectionObserver(() => {
+              observer.disconnect();
+              panel.hidden = false;
+            }, { root: document.body });
+            observer.observe(document.getElementById('rootclip'));
+            return ${params.expression};
+          })()` }, ...rest)
+        }
+        return sendCommand.call(this, method, params, ...rest)
+      }
+      try { code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region') }
+      finally { wc.debugger.sendCommand = sendCommand }
+      assert.equal(bodyMeasurements, 3)
+      assert.equal(await js(`document.getElementById('gutter-overflow').hidden`), false)
+      assert.equal(attemptedPresses, 0)
       assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '2')
 
       await load()

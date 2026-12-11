@@ -932,16 +932,23 @@ export class BrowserReader {
         const canvas = globalThis.__desktopBodyScrollportCanvas;
         delete globalThis.__desktopBodyScrollportCanvas;
         if (!body || !canvas?.isConnected) { resolve(null); return; }
-        const observer = new IntersectionObserver(([entry]) => {
-          const clip = entry.rootBounds;
+        const layout = () => {
           const bounds = body.getBoundingClientRect();
           const style = getComputedStyle(body), scrollbar = getComputedStyle(body, '::-webkit-scrollbar');
-          finish(clip ? {
+          return {
             border: [bounds.left, bounds.top, bounds.right, bounds.bottom],
-            clip: [clip.left, clip.top, clip.right, clip.bottom],
             metrics: [body.scrollWidth, body.scrollHeight, body.clientLeft, body.clientTop, style.overflowX, style.overflowY,
               style.direction, style.writingMode, style.scrollbarGutter, style.scrollbarWidth, scrollbar.display, scrollbar.width, scrollbar.height],
-          } : null);
+          };
+        };
+        const before = layout();
+        const observer = new IntersectionObserver(([entry]) => {
+          const clip = entry.rootBounds;
+          const after = layout();
+          // Observer entries are sampled before callbacks run. Discard the clip if another callback changed layout.
+          const changed = after.border.some((value, index) => value !== before.border[index])
+            || after.metrics.some((value, index) => value !== before.metrics[index]);
+          finish(clip && !changed ? { ...after, clip: [clip.left, clip.top, clip.right, clip.bottom] } : null);
         }, { root: body });
         const finish = value => { observer.disconnect(); clearTimeout(timer); resolve(value); };
         const timer = setTimeout(() => finish(null), 500);
