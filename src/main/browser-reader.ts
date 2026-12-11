@@ -790,6 +790,8 @@ export class BrowserReader {
     includeNode: (node: Params) => boolean
     functionDeclaration: string
     resolveError: string
+    /** Sample in the last renderer call, after the top layer is known, and leave cleanup off the path to any dispatch. */
+    evidenceLast?: boolean
   }, signal?: AbortSignal): Promise<{ changed: boolean; evidence: Params | null }> {
     const objectGroup = `${options.groupPrefix}-${randomBytes(16).toString('hex')}`
     const resolved = new Map<number, string | null>()
@@ -836,14 +838,17 @@ export class BrowserReader {
       await this.command(page, 'DOM.enable', {}, sessionId, 10000, signal)
       // The DOM agent needs a bound document before it can return frontend node IDs.
       await this.command(page, 'DOM.getDocument', { depth: 0 }, sessionId, 10000, signal)
-      before = await read(true)
-      after = await read(false)
+      before = await read(!options.evidenceLast)
+      after = await read(!!options.evidenceLast)
     } finally {
-      await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
-      await this.command(page, 'DOM.disable', {}, sessionId, 1000).catch(() => {})
+      const cleanup = async (): Promise<void> => {
+        await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
+        await this.command(page, 'DOM.disable', {}, sessionId, 1000).catch(() => {})
+      }
+      if (options.evidenceLast) void cleanup(); else await cleanup()
     }
     const changed = before.ids.length !== after.ids.length || before.ids.some((id, index) => id !== after.ids[index])
-    return { changed, evidence: before.evidence }
+    return { changed, evidence: options.evidenceLast ? after.evidence : before.evidence }
   }
 
   private async evaluateInspect(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal): Promise<Params> {
@@ -887,6 +892,7 @@ export class BrowserReader {
     try {
       outcome = await this.evaluateWithTopLayer(page, sessionId, contextId, {
         groupPrefix: 'desktop-canvas-top-layer',
+        evidenceLast: true,
         includeNode: node => node.nodeType === 1 && !node.pseudoType,
         resolveError: 'The browser could not resolve a top-layer element.',
         functionDeclaration: `function (inspect, nodeIds, ...nodes) {
@@ -1961,14 +1967,17 @@ export class BrowserReader {
       if (guard.skip) return { passed: true, skipped: true, reason: String(guard.skip) }
       prepared = true
     }
-    /** strictRegion: the final lookup before a press or event, which also checks the named region against the step's baseline. */
-    const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget, strictRegion = false): Promise<Params> => {
+    /**
+     * dispatch: the final lookup before a press or event, given the exact viewport point that will be sent. On a region step it
+     * checks the named region against the step's baseline, its clipping, and that this point is inside it and hits the canvas.
+     */
+    const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget, dispatch?: { x: number; y: number }): Promise<Params> => {
       const relativeOffset = (other ? other.relativePoint : step.relativePoint) ?? null
       // A region point is an offset from the canvas content box, fixed from the region resolved before any input.
       const canvasPoint = regionRun && !other ? regionCanvasPoint(regionRun.baseline, step, offset) : undefined
       const point = await evaluate('target', { ...(other ? { ...other.args, reference: other.reference } : step.targetRef ? {} : { selector: step.selector ?? 'html' }),
         requireReference: other ? other.prepared : prepared, ...(canvasPoint ? { canvasPoint, offset: null, relativeOffset: null, scroll: false } : { offset, relativeOffset, scroll }), dragPoint,
-        ...(canvasPoint && strictRegion ? { region: { name: step.canvasRegion, bounds: regionRun!.baseline.bounds } } : {}) })
+        ...(canvasPoint && dispatch ? { region: { name: step.canvasRegion, bounds: regionRun!.baseline.bounds }, dispatch: { x: dispatch.x, y: dispatch.y } } : {}) })
       if (other) other.prepared = true; else prepared = true
       let current = frame
       // Check every embedding frame for overlays. Coordinates from each frame's
@@ -2050,7 +2059,7 @@ export class BrowserReader {
         check()
         // After every awaited waypoint check, the region check and then the final start lookup, which rechecks the region itself.
         await regionCheck('pre-press settling')
-        const freshStart = await targetPoint(false, path[0], false, waypoint(0), undefined, true); stable(freshStart)
+        const freshStart = await targetPoint(false, path[0], false, waypoint(0), undefined, start as { x: number; y: number }); stable(freshStart)
         if (Math.abs(freshStart.x - start.x) >= 0.5 || Math.abs(freshStart.y - start.y) >= 0.5) throw new Error('Frame position changed before the drag.')
         pressed = true
         await this.command(page, 'Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, modifiers, clickCount: 1, x: start.x, y: start.y }, undefined, 10000, signal)
@@ -2288,7 +2297,7 @@ export class BrowserReader {
     await regionCheck(settling)
     if (regionRun && step.action !== 'wheel') {
       // The final lookup checks the region and that the point about to be pressed (or hovered) lies inside it.
-      const final = await targetPoint(false, step.point, false, undefined, undefined, true)
+      const final = await targetPoint(false, step.point, false, undefined, undefined, point as { x: number; y: number })
       const moved = changed(point, final, ['x', 'y'])
       if (moved.length) { geometryFailure(settling, point, final, moved); throw new Error(`Target moved during ${settling}. Changed: ${moved.join(', ')}. No button press was sent.`) }
     }
@@ -2312,7 +2321,7 @@ export class BrowserReader {
         }
         if (event > 1) await regionCheck('between wheel events', { eventsSent: wheel.sent })
         let fresh: Params
-        try { fresh = await targetPoint(false, step.point, false, undefined, undefined, true) }
+        try { fresh = await targetPoint(false, step.point, false, undefined, undefined, point as { x: number; y: number }) }
         catch (error) {
           // After the first event, a target that scrolled away or under another element shows up here.
           if (event === 1) throw error
@@ -2347,7 +2356,7 @@ export class BrowserReader {
     for (let count = 1; count <= (step.action === 'doubleClick' ? 2 : 1); count++) {
       if (count === 2) {
         await regionCheck('between double-click presses', { pressesSent: 1 })
-        stable(await targetPoint(false, step.point, false, undefined, undefined, true), 'between double-click presses', count)
+        stable(await targetPoint(false, step.point, false, undefined, undefined, point as { x: number; y: number }), 'between double-click presses', count)
       }
       check()
       let releaseOnTarget = false; let releaseAcknowledged = false

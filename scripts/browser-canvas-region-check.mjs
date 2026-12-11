@@ -46,6 +46,15 @@ if (!process.versions.electron) {
       #popwrap{position:absolute;left:0;top:0;transform:translateX(0px)}
       #pop{padding:0;border:0}
       #popcanvas{position:static;display:block;width:60px;height:60px}
+      #nudge{left:40px;top:700px;width:80px;height:40px}
+      #clipwrap{position:absolute;left:140px;top:700px;width:80px;height:40px;overflow:hidden}
+      #clipping{left:0;top:0;width:80px;height:40px}
+      #slothost{position:absolute;left:240px;top:700px}
+      #slotted{position:static;display:block;width:60px;height:40px}
+      #objpos{left:320px;top:700px;width:100.04px;height:60px;object-fit:contain;object-position:100000% 50%}
+      #legacyclip{left:440px;top:700px;width:60px;height:60px;clip:rect(0px,45px,60px,0px)}
+      #selfpopwrap{position:absolute;left:760px;top:700px;width:25px;height:25px;overflow:hidden}
+      #selfpop{width:100px;height:60px;border:0;padding:0}
       #private-box{position:absolute;left:300px;top:320px}
       #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
       #toolbar{position:absolute;display:none;background:#08f}
@@ -66,6 +75,12 @@ if (!process.versions.electron) {
     <div id="cv-box"><canvas id="cv" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <canvas id="drift" width="100" height="40" data-presses="0" data-test-regions='[{"name":"button","x":0.2,"y":0,"width":0.4,"height":1}]'></canvas>
     <div id="popwrap"><div id="pop" popover="manual"><canvas id="popcanvas" width="60" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div></div>
+    <canvas id="nudge" width="80" height="40" data-presses="0" data-test-regions='[{"name":"mid","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas>
+    <div id="clipwrap"><canvas id="clipping" width="80" height="40" data-presses="0" data-test-regions='[{"name":"mid","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas></div>
+    <div id="slothost"><canvas id="slotted" slot="c" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="objpos" width="100" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="legacyclip" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div id="selfpopwrap"><canvas id="selfpop" popover="manual" width="100" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="hud"></div><div id="toolbar"></div>
     <iframe src="/frame"></iframe>
@@ -130,6 +145,17 @@ if (!process.versions.electron) {
       drift.addEventListener('pointerdown', () => { drift.dataset.presses = String(Number(drift.dataset.presses) + 1) })
       const popcanvas = document.getElementById('popcanvas')
       popcanvas.addEventListener('click', () => { popcanvas.dataset.clicks = String(Number(popcanvas.dataset.clicks) + 1) })
+      // The first wheel event moves the canvas box 0.4 CSS px while its region fractions stay fixed.
+      const nudge = document.getElementById('nudge')
+      nudge.addEventListener('wheel', event => { event.preventDefault(); nudge.dataset.presses = String(Number(nudge.dataset.presses) + 1); nudge.style.left = '40.4px' }, { passive: false })
+      // Entering narrows the clipping wrapper: the point stays visible, but the region's right part is cut off.
+      const clipping = document.getElementById('clipping')
+      clipping.addEventListener('pointerenter', () => { document.getElementById('clipwrap').style.width = '45px' })
+      clipping.addEventListener('pointerdown', () => { clipping.dataset.presses = String(Number(clipping.dataset.presses) + 1) })
+      // A slotted canvas rendered under a rotated wrapper inside an open shadow root.
+      document.getElementById('slothost').attachShadow({ mode: 'open' }).innerHTML = '<div style="rotate:180deg"><slot name="c"></slot></div>'
+      const selfpop = document.getElementById('selfpop')
+      selfpop.addEventListener('click', () => { selfpop.dataset.clicks = String(Number(selfpop.dataset.clicks) + 1) })
       window.publish = publish; publish()
     </script>`
     const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
@@ -252,6 +278,21 @@ if (!process.versions.electron) {
         { action: 'assert', selector: '#popcanvas', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(popped)
       assert.equal(popped.steps[0].data.canvasRegion.hit, 'self')
       await js(`document.getElementById('pop').hidePopover()`)
+      // The exact frozen dispatch point must stay in the live region: after a sub-tolerance move of the canvas box, no second wheel.
+      const nudged = code(await execute([{ action: 'wheel', selector: '#nudge', canvasRegion: 'mid', relativePoint: { x: 0, y: 0.5 }, deltaY: 10, repeat: 2 }]), 'stale-geometry')
+      assert.equal(await js(`document.getElementById('nudge').dataset.presses`), '1', JSON.stringify(nudged))
+      // A clip that starts after resolution, leaving the point itself visible, still fails before the press.
+      code(await execute([{ action: 'click', selector: '#clipping', canvasRegion: 'mid', relativePoint: { x: 0.1, y: 0.5 } }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('clipping').dataset.presses`), '0')
+      // Slotted under a rotated wrapper, a percentage object-position acting on a tiny fit gap, and a legacy clip are refused.
+      const unmapped = await execute([{ action: 'inspect', selector: '#slotted', canvasRegion: 'all' }, { action: 'inspect', selector: '#objpos', canvasRegion: 'all' },
+        { action: 'inspect', selector: '#legacyclip', canvasRegion: 'all' }]); pass(unmapped)
+      assert.deepEqual(unmapped.steps.slice(0, 3).map(step => step.data.canvasRegion.code), ['unsupported-canvas', 'unsupported-canvas-fit', 'unsupported-canvas'])
+      // A canvas that is itself an open popover escapes its small overflow-hidden parent.
+      await js(`document.getElementById('selfpop').showPopover()`)
+      const selfPopped = await execute([{ action: 'click', selector: '#selfpop', canvasRegion: 'all' },
+        { action: 'assert', selector: '#selfpop', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(selfPopped)
+      await js(`document.getElementById('selfpop').hidePopover()`)
       // A canvas that transforms once pressed: the remaining drag samples stop, and the press is reported as delivered.
       const flipped = code(await execute([{ action: 'drag', selector: '#flipper', canvasRegion: 'all', path: [{ x: 10, y: 30 }, { x: 60, y: 0 }] }]), 'unsupported-canvas')
       assert.equal(flipped.delivery, 'partial')

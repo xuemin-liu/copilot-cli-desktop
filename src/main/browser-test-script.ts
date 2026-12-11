@@ -402,6 +402,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       return { passed: true, value }
     }
     // A canvas's content box in viewport CSS pixels: its border box less borders and padding, which CSS zoom scales.
+    /** The rendering (flat-tree) parent: an element assigned to an open shadow root's slot renders under that slot. */
+    const renderedParent = (node: Element): Element | null => node.assignedSlot ?? parent(node)
     const canvasContent = (canvas: Element): DOMRect => {
       const box = canvas.getBoundingClientRect()
       const canvasStyle = styleOf(canvas)
@@ -427,18 +429,25 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const content = canvasContent(canvas)
       if (content.width < 1 || content.height < 1) return 'unsupported-canvas'
       const style = styleOf(canvas)
+      let gapX = 0, gapY = 0
       if (style.objectFit !== 'fill') {
         // contain and cover map like fill only when the fitted bitmap is the content box: no letterbox, no crop.
         if (style.objectFit !== 'contain' && style.objectFit !== 'cover') return 'unsupported-canvas-fit'
         const scale = (style.objectFit === 'contain' ? Math.min : Math.max)(content.width / canvas.width, content.height / canvas.height)
-        if (Math.abs(canvas.width * scale - content.width) > 0.05 || Math.abs(canvas.height * scale - content.height) > 0.05) return 'unsupported-canvas-fit'
+        gapX = content.width - canvas.width * scale; gapY = content.height - canvas.height * scale
+        if (Math.abs(gapX) > 0.05 || Math.abs(gapY) > 0.05) return 'unsupported-canvas-fit'
       }
-      // A length object-position shifts even a filling bitmap; percentages of a zero leftover move nothing.
-      if (!style.objectPosition.split(' ').every(value => value === '0px' || /^-?\d+(?:\.\d+)?%$/.test(value))) return 'unsupported-canvas-fit'
-      for (let node: Element | null = canvas; node; node = parent(node)) {
+      // The resolved object-position offsets the bitmap: a length directly, a percentage by its share of the (tiny) gap.
+      const [positionX = '', positionY = positionX] = style.objectPosition.split(' ')
+      const shift = (value: string, gap: number): number => /^-?\d+(?:\.\d+)?%$/.test(value) ? gap * parseFloat(value) / 100
+        : /^-?\d+(?:\.\d+)?px$/.test(value) ? parseFloat(value) : NaN
+      if (![shift(positionX, gapX), shift(positionY, gapY)].every(value => Math.abs(value) <= 0.05)) return 'unsupported-canvas-fit'
+      // Rendered ancestors: slotted content is painted under its slot, so transforms there apply too.
+      for (let node: Element | null = canvas; node; node = renderedParent(node)) {
         const ancestor = styleOf(node)
         if (Number(ancestor.opacity) === 0 || ancestor.transform !== 'none' || ancestor.scale !== 'none' || ancestor.rotate !== 'none'
-          || ancestor.clipPath !== 'none' || ancestor.maskImage !== 'none' || (ancestor.offsetPath ?? 'none') !== 'none') return 'unsupported-canvas'
+          || ancestor.clipPath !== 'none' || ancestor.maskImage !== 'none' || (ancestor.offsetPath ?? 'none') !== 'none'
+          || (ancestor.clip ?? 'auto') !== 'auto') return 'unsupported-canvas'
         if (topLayer.includes(node)) break
       }
       return null
@@ -451,7 +460,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return true
       const flow = (position: string): string => position === 'absolute' || position === 'fixed' ? position : 'static'
       let position = flow(styleOf(canvas).position)
-      for (let node = parent(canvas); node; node = parent(node)) {
+      // A canvas in the top layer escapes every ancestor's clip.
+      if (topLayer.includes(canvas)) return false
+      for (let node = renderedParent(canvas); node; node = renderedParent(node)) {
         const style = styleOf(node)
         // content-visibility other than visible applies layout and paint containment without changing computed contain.
         const contentVisibility = (style.contentVisibility ?? 'visible') !== 'visible'
@@ -952,9 +963,18 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const r = new DOMRect(content.x + content.width * live.x, content.y + content.height * live.y, content.width * live.width, content.height * live.height)
         const before = expected.bounds, after = plainRect(r)
         if (['x', 'y', 'width', 'height'].some(key => Math.abs(after[key as 'x'] - before[key as 'x']) > 0.5)) return at('stale-geometry', 'The named region moved before the input.', { before, after })
+        // The exact coordinates that will be dispatched, frozen earlier, are what must lie in the live region and hit the canvas.
+        const dispatch = args.dispatch as { x: number; y: number } | undefined
+        const [dx, dy] = dispatch ? [dispatch.x, dispatch.y] : [px, py]
         const epsilon = 1e-6
-        if (px < r.left - epsilon || px > r.right + epsilon || py < r.top - epsilon || py > r.bottom + epsilon) {
-          return at('stale-geometry', 'The point is no longer inside the named region.', { before, after })
+        if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx < r.left - epsilon || dx > r.right + epsilon || dy < r.top - epsilon || dy > r.bottom + epsilon) {
+          return at('stale-geometry', 'The point to be dispatched is no longer inside the named region.', { before, after })
+        }
+        if (regionClipped(target, r)) return at('clipped-region', 'Part of the named region is now clipped. Scroll or close what clips it, then inspect the canvas region again.', { bounds: after })
+        if (dispatch && hitAt(dx, dy) !== target) {
+          const hit = hitAt(dx, dy)
+          const coveredBy = hit && protectedElement(hit) ? { protected: true } : metadata(hit)
+          return at('covered-region', `The canvas is covered at the dispatch point; covers are never bypassed. Hit element: ${JSON.stringify(coveredBy)}.`, { coveredBy })
         }
       }
       const pointHit = hitAt(px, py)
