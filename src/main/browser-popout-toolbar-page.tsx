@@ -51,9 +51,9 @@ export function parseToolbarCommand(raw: string): ToolbarCommand | null {
  * session records in this browser (`busy`) or because the page's workspace is not in front (`elsewhere`: its review
  * would have no panel to wait in), a start or stop under way, or Stop with the run's state.
  */
-export const TOOLBAR_RECORDING_STATES = ['unavailable', 'idle', 'busy', 'elsewhere', 'starting', 'recording', 'paused', 'stopping'] as const
+export const TOOLBAR_RECORDING_STATES = ['unavailable', 'idle', 'busy', 'elsewhere', 'starting', 'recording', 'paused', 'not-recording-here', 'stopping'] as const
 export type ToolbarRecording = typeof TOOLBAR_RECORDING_STATES[number]
-const ACTIVE_RECORDING: readonly ToolbarRecording[] = ['recording', 'paused', 'stopping']
+const ACTIVE_RECORDING: readonly ToolbarRecording[] = ['recording', 'paused', 'not-recording-here', 'stopping']
 
 export function toolbarHeight(controlsOpen: boolean, recording: ToolbarRecording): number {
   return BROWSER_POPOUT_TOOLBAR_HEIGHT + (controlsOpen ? 36 : 0) + (ACTIVE_RECORDING.includes(recording) ? 36 : 0)
@@ -131,9 +131,14 @@ const show=()=>{
   $('record').title=r==='busy'?"Another session is recording in this project's browser."
     :r==='elsewhere'?"Show this page's workspace to record from its window (Return to panel).":r==='starting'?'Starting…'
     :"Record what you do in this session's browser pages to review in the Browser panel (element labels on, typed text off)"
-  const shown=r==='paused'?'Paused':r==='stopping'?'Stopping…':'REC'
-  $('rec').hidden=!running;$('rec').textContent=shown;$('stop').title='Stop recording ('+shown+'); review it in the Browser panel'
+  const shown=r==='paused'?'Paused':r==='stopping'?'Stopping…':r==='not-recording-here'?'Not recording here':'REC'
+  const excluded=r==='not-recording-here'
+  $('rec-dot').hidden=!running||excluded
+  $('rec').hidden=!running;$('rec').textContent=shown
+  $('rec').title=excluded?'This page is not part of the active recording':''
+  $('stop').title=excluded?"Stop this session's recording (this page is not recorded); review it in the Browser panel":'Stop recording ('+shown+'); review it in the Browser panel'
   $('stop-form').classList.toggle('browser-recording-paused',r==='paused')
+  $('stop-form').classList.toggle('browser-recording-not-here',excluded)
   notice.textContent=state.notice||'';notice.title=state.notice||'';notice.hidden=!state.notice
 }
 address.addEventListener('focus',()=>{editing=true;address.select()})
@@ -175,7 +180,7 @@ body{margin:0;overflow-x:hidden}form{margin:0}
 ${toolbarMarkup}
 ${(['back', 'forward', 'reload', 'devtools', 'return', 'more'] as const).map(name => `<form id="${name}-form" action="${commandUrl(name)}" hidden>${name === 'reload' ? '<input type="hidden" id="hard" name="hard" value="0">' : ''}</form>`).join('')}
 <form id="stop-form" class="browser-recording-bar browser-window-recording" action="${commandUrl('stop-recording')}" hidden>
-  <span class="browser-record-dot" aria-hidden="true">●</span><strong id="rec" aria-live="polite" hidden>REC</strong>
+  <span id="rec-dot" class="browser-record-dot" aria-hidden="true">●</span><strong id="rec" aria-live="polite" hidden>REC</strong>
   <button type="submit" id="stop" title="Stop recording; review it in the Browser panel" aria-label="Stop recording">Stop</button>
 </form>
 <div id="${WINDOW_CONTROLS_ID}" class="browser-window-controls" hidden>

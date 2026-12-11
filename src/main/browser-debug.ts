@@ -1387,8 +1387,9 @@ export class BrowserDebug {
   // --- Workflow recording ---------------------------------------------------------------------------------------------
 
   /** The running recording and whose it is, if any. */
-  get activeRecording(): { log: RecordingLog; owner: string } | null {
-    return this.recording ? { log: this.recording.recorder.log, owner: this.recording.owner } : null
+  get activeRecording(): { log: RecordingLog; owner: string; enrolled: (pageId: number) => boolean } | null {
+    const record = this.recording
+    return record ? { log: record.recorder.log, owner: record.owner, enrolled: pageId => record.recorder.enrolled(pageId) } : null
   }
 
   /** Starts recording the pages `eligible` allows (the owner's, as the session's browser control sees them). Popups and
@@ -1481,6 +1482,7 @@ export class BrowserDebug {
     // A page that has not loaded anything is new to the user; one with an address was already there (it changed owner).
     const fresh = !page.contents.getURL() || page.contents.getURL() === 'about:blank'
     void record.recorder.enroll(id, this.recordingPage(id, fresh), true).catch(() => {})
+    this.syncWindow(page)
   }
 
   /** Adds an action the main process saw (navigation, windows, the browser's own menu) to a recorded page. */

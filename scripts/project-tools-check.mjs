@@ -363,18 +363,77 @@ if (!process.versions.electron) {
     await until(() => shows(reopened.pageId, 'stop-form'), 'the page window offers Stop')
     await assert.rejects(browser.stopRecording('another-owner'), /No recording is running/, 'another owner cannot stop the run')
     // A workspace page's window acts for the session in front, and follows it when that changes with no recording change.
+    // Once a session-switch sweep removes the shared page from the run, returning to the owner shows it is outside the
+    // recording instead of REC while keeping Stop available for the owner's active run.
     await action({ type: 'add', kind: 'browser', url: `${url}/workspace-window` })
     const windowedWorkspace = state().tabs.find(tab => tab.id === state().activeId)
+    await until(() => contents(windowedWorkspace)?.getURL().endsWith('/workspace-window') && !contents(windowedWorkspace).isLoading(), 'workspace window loaded')
     await action({ type: 'promote', id: windowedWorkspace.id })
     await action({ type: 'pop-out', id: windowedWorkspace.id })
     assert.equal(control.state(windowedWorkspace.pageId), 'recording', 'a workspace window acts for the session in front')
     await until(() => shows(windowedWorkspace.pageId, 'stop-form'), 'the workspace window offers Stop')
+    const toolbarInfo = async pageId => toolbarOf(pageId).executeJavaScript(`(() => {
+      const stopForm = document.getElementById('stop-form')
+      const rec = document.getElementById('rec')
+      const recDot = document.getElementById('rec-dot')
+      const stop = document.getElementById('stop')
+      return {
+        stopFormHidden: stopForm.hidden,
+        notHereClass: stopForm.classList.contains('browser-recording-not-here'),
+        pausedClass: stopForm.classList.contains('browser-recording-paused'),
+        recText: rec.textContent,
+        recDotHidden: recDot.hidden,
+        stopDisabled: stop.disabled,
+      }
+    })()`)
+    await until(async () => (await toolbarInfo(windowedWorkspace.pageId)).recText === 'REC', 'enrolled workspace window shows REC')
     currentSession = 's1'; tools.refreshConnections()
     assert.equal(control.state(windowedWorkspace.pageId), 'busy', "another session's run makes the window's Record unavailable")
     await until(async () => await shows(windowedWorkspace.pageId, 'record-form') && !await shows(windowedWorkspace.pageId, 'stop-form'), 'the window follows the session in front')
     assert.equal(await toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("record").disabled'), true)
     currentSession = 's2'; tools.refreshConnections()
-    await until(() => shows(windowedWorkspace.pageId, 'stop-form'), 'the window follows the session back')
+    assert.equal(control.state(reopened.pageId), 'recording', 'the session-owned tab stays in the recording')
+    assert.equal(control.state(windowedWorkspace.pageId), 'not-recording-here', 'the swept shared window is outside the recording')
+    await until(async () => {
+      const info = await toolbarInfo(windowedWorkspace.pageId)
+      return !info.stopFormHidden && info.notHereClass && !info.pausedClass && info.recText === 'Not recording here' && info.recDotHidden && !info.stopDisabled
+    }, 'the swept shared window shows Not recording here with Stop enabled')
+    // While actively recording, trusted clicks on the enrolled tab are captured, while clicks on the swept shared window
+    // reach the page DOM without re-enrolling or entering the recording after the leave gap.
+    const nativeClick = async (target, selector) => {
+      const before = await target.executeJavaScript('window.__sweepClicks ?? 0')
+      const [x, y] = await target.executeJavaScript(`(() => {
+        if (!window.__sweepClickWired) {
+          window.__sweepClickWired = true
+          window.__sweepClicks = 0
+          document.querySelector(${JSON.stringify(selector)}).addEventListener('click', () => { window.__sweepClicks++ })
+        }
+        const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect()
+        return [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)]
+      })()`)
+      const zoom = target.getZoomFactor()
+      const point = { x: Math.round(x * zoom), y: Math.round(y * zoom) }
+      target.focus()
+      target.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1 }); await delay(30)
+      target.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1 }); await delay(60)
+      await until(async () => (await target.executeJavaScript('window.__sweepClicks ?? 0')) > before, `click reached ${selector}`)
+    }
+    await nativeClick(contents(reopened), '#touch')
+    await until(() => browser.activeRecording.log.export(Date.now(), { labels: true }).actions.some(entry => entry.type === 'click' && entry.pageId === reopened.pageId), 'enrolled tab click is recorded')
+    await nativeClick(contents(windowedWorkspace), '#touch')
+    await delay(200)
+    assert.equal(control.state(windowedWorkspace.pageId), 'not-recording-here', 'focusing or clicking the swept window does not re-enroll it')
+    const sweptActions = browser.activeRecording.log.export(Date.now(), { labels: true }).actions
+    const leaveIndex = sweptActions.findIndex(entry => entry.type === 'gap' && entry.pageId === windowedWorkspace.pageId && /left the recording/.test(entry.reason))
+    assert.ok(leaveIndex >= 0, 'the session-switch sweep logged a leave gap for the shared page')
+    assert.equal(sweptActions.slice(leaveIndex + 1).some(entry => entry.type === 'click' && entry.pageId === windowedWorkspace.pageId), false, 'clicks on the swept shared window are not recorded')
+    // Pausing keeps the swept window in not-recording-here while the enrolled window shows Paused.
+    await tools.pauseRecording(reopened.resource, true)
+    assert.equal(control.state(reopened.pageId), 'paused')
+    assert.equal(control.state(windowedWorkspace.pageId), 'not-recording-here')
+    await tools.pauseRecording(reopened.resource, false)
+    assert.equal(control.state(reopened.pageId), 'recording')
+    assert.equal(control.state(windowedWorkspace.pageId), 'not-recording-here')
     const registryAdd = tools.recordings.add.bind(tools.recordings)
     const added = []
     tools.recordings.add = (...args) => { added.push(args[2].id); return registryAdd(...args) }
@@ -385,6 +444,17 @@ if (!process.versions.electron) {
     assert.equal(control.state(reopened.pageId), 'idle')
     await until(() => shows(reopened.pageId, 'record-form'), 'the page window offers Record again')
     tools.closeRecordingReview(reopened.resource, concurrentStop.id, true)
+    // Submitting Stop from a swept shared window still stops the owner's active run and hands the log to review.
+    await control.start(reopened.pageId)
+    currentSession = 's1'; tools.refreshConnections()
+    currentSession = 's2'; tools.refreshConnections()
+    assert.equal(control.state(windowedWorkspace.pageId), 'not-recording-here')
+    await until(async () => (await toolbarInfo(windowedWorkspace.pageId)).recText === 'Not recording here', 'swept shared window shows Not recording here before Stop')
+    await toolbarOf(windowedWorkspace.pageId).executeJavaScript('document.getElementById("stop").click()')
+    await until(() => browser.activeRecording === null && Boolean(tools.recordingState(reopened.resource).review), 'toolbar Stop from the swept shared window stops the owner run')
+    const stoppedFromSwept = tools.recordingState(reopened.resource).review
+    assert.equal(control.state(windowedWorkspace.pageId), 'idle')
+    tools.closeRecordingReview(reopened.resource, stoppedFromSwept.id, true)
     // A run started anywhere (here from the panel) clears what an earlier Record or Stop in a page window came to.
     const windowChrome = browser.pages.get(reopened.pageId).chrome
     windowChrome.notice = 'Recording stopped. Review it in a Browser tab of this session (Return to panel).'

@@ -753,7 +753,9 @@ export class ProjectToolService {
         if (!active) return this.reviewUnreachable(profileId, owner) ? 'elsewhere' : 'idle'
         if (active.owner !== owner) return 'busy'
         const status = active.log.status
-        return status === 'stopped' ? 'stopping' : status
+        if (status === 'stopped') return 'stopping'
+        if (!active.enrolled(pageId)) return 'not-recording-here'
+        return status
       },
       context: pageId => {
         const { owner } = this.recordingOwner(resource(pageId))

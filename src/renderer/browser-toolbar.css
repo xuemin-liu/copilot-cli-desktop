@@ -21,9 +21,13 @@
 .browser-recording-bar strong { color: #ff7b72; letter-spacing: 0.04em; }
 .browser-recording-paused { border-color: #5a4a1c; background: #231d0c; }
 .browser-recording-paused strong, .browser-recording-paused .browser-record-dot { color: #e3b341; }
+.browser-recording-not-here { border-color: #303846; background: #1d222b; }
+.browser-recording-not-here strong { color: #9ba7b4; letter-spacing: normal; }
 .browser-recording-bar button:first-of-type { margin-left: auto; }
 .browser-recording-bar button { padding: 2px 10px; }
 .browser-window-recording { height: 28px; margin: 4px 6px; }
+.browser-window-recording strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-window-recording button { flex: none; white-space: nowrap; }
 @container browser-toolbar (width >= 400px) {
   .browser-not-secure-text { display: inline; }
 }
