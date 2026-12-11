@@ -41,6 +41,47 @@ if (!process.versions.electron) {
       if (request.url === '/redirect') { response.writeHead(302, { location: '/elsewhere' }); response.end(); return }
       if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
       if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
+      if (request.url === '/discover-child') {
+        response.end('<!doctype html><button id="child-go" onclick="location.href=\'/discover-child-next\'">Child Go</button><button id="child-stay">Child Stay</button>')
+        return
+      }
+      if (request.url === '/discover-child-next') {
+        response.end('<!doctype html><button id="child-arrived">Child Arrived</button>')
+        return
+      }
+      if (request.url === '/discover-after') {
+        response.end(`<!doctype html>
+          <button id="reveal-raf">Reveal rAF</button>
+          <button id="confirm-and-reveal">Confirm and reveal</button>
+          <button id="confirm-then-late-alert">Confirm then late alert</button>
+          <button id="optional-hidden" hidden>Optional hidden</button>
+          <button id="noop-btn">No-op</button>
+          <iframe id="child-nav-frame" src="/discover-child" style="display:block;width:260px;height:100px;border:1px solid #888"></iframe>
+          <script>
+            document.querySelector('#reveal-raf').onclick = () => {
+              requestAnimationFrame(() => {
+                if (document.querySelector('#raf-created')) return
+                const btn = document.createElement('button')
+                btn.id = 'raf-created'
+                btn.textContent = 'Created on rAF'
+                document.body.append(btn)
+              })
+            }
+            document.querySelector('#confirm-and-reveal').onclick = () => {
+              if (confirm('Proceed?')) {
+                const btn = document.createElement('button')
+                btn.id = 'after-confirm'
+                btn.textContent = 'After confirm'
+                document.body.append(btn)
+              }
+            }
+            document.querySelector('#confirm-then-late-alert').onclick = () => {
+              confirm('First?')
+              requestAnimationFrame(() => alert('Second unexpected'))
+            }
+          </script>`)
+        return
+      }
       if (request.url === '/modal-frame') {
         response.end('<!doctype html><button id="outside">Frame outside</button><dialog><button id="inside">Frame inside</button></dialog>')
         return
@@ -413,6 +454,140 @@ if (!process.versions.electron) {
       assert.equal(modalElement(2).enabled, true, 'inside the modal is not inert, even under an inert section')
       assert.deepEqual([modalElement(3).enabled, modalElement(3).disabledReason], [false, 'inert'], 'explicit inertness inside the modal holds')
       results.inspect = true
+
+      // discoverAfter: next-rAF mutation, expected dialog, unexpected dialog during follow-up, guarded skip,
+      // unpainted settle, forced failure, and same-frame child navigation.
+      const loadDiscoverAfter = async () => {
+        const discoverUrl = `${url}discover-after`
+        await browser.navigate(discoverUrl)
+        await until(() => !browser.snapshot.loading && browser.snapshot.url === discoverUrl, 'discover-after page loaded')
+        return webContents.fromId(browser.snapshot.activePageId)
+      }
+      let discoverPage = await loadDiscoverAfter()
+      const rafClick = await execute([
+        { action: 'click', selector: '#reveal-raf', discoverAfter: true },
+        { action: 'assert', selector: '#raf-created', condition: 'visible' },
+      ])
+      assert.equal(rafClick.status, 'passed', JSON.stringify(rafClick))
+      const rafTarget = rafClick.steps[0].data?.discovery?.targets?.find(t => t.selector === '#raf-created')
+      assert.ok(rafTarget?.ref, 'next-rAF created button appears in data.discovery')
+      const useRef = await execute([{ action: 'inspect', targetRef: rafTarget.ref }, { action: 'assert', selector: '#raf-created', condition: 'visible' }])
+      assert.equal(useRef.status, 'passed', JSON.stringify(useRef))
+
+      const dialogDiscover = await execute([
+        { action: 'click', selector: '#confirm-and-reveal', dialog: { accept: true, message: 'Proceed?' }, discoverAfter: true },
+        { action: 'assert', selector: '#after-confirm', condition: 'visible' },
+      ])
+      assert.equal(dialogDiscover.status, 'passed', JSON.stringify(dialogDiscover))
+      assert.match(dialogDiscover.steps[0].detail ?? '', /confirm dialog.*accepted/)
+      assert.ok(dialogDiscover.steps[0].data?.discovery?.targets?.some(t => t.selector === '#after-confirm'))
+
+      const secondDialog = await execute([
+        { action: 'click', selector: '#confirm-then-late-alert', dialog: { accept: true, message: 'First?' }, discoverAfter: true },
+        { action: 'assert', selector: 'body', condition: 'visible' },
+      ])
+      assert.equal(secondDialog.status, 'failed', JSON.stringify(secondDialog))
+      assert.match(secondDialog.steps[0].reason ?? '', /no step expected|Second unexpected/)
+
+      const guardedSkip = await execute([
+        { action: 'click', selector: '#optional-hidden', onlyIf: 'visible', discoverAfter: true },
+        { action: 'assert', selector: 'body', condition: 'visible' },
+      ])
+      assert.equal(guardedSkip.status, 'passed', JSON.stringify(guardedSkip))
+      assert.deepEqual([guardedSkip.steps[0].status, guardedSkip.steps[0].outcome, guardedSkip.steps[0].data?.discovery], ['skipped', 'skipped', undefined])
+
+      discoverPage = await loadDiscoverAfter()
+      const initialDisc = await execute([{ action: 'discover' }, { action: 'assert', selector: '#noop-btn', condition: 'visible' }])
+      const noopRef = initialDisc.steps[0].data.discovery.targets.find(t => t.selector === '#noop-btn').ref
+      const origSend = discoverPage.debugger.sendCommand
+      discoverPage.debugger.sendCommand = async function (method, params, ...rest) {
+        if (method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('"settleToken":')) {
+          return { result: { value: { painted: false } } }
+        }
+        return origSend.call(this, method, params, ...rest)
+      }
+      try {
+        const unpainted = await execute([
+          { action: 'click', selector: '#noop-btn', discoverAfter: true },
+          { action: 'inspect', targetRef: noopRef },
+          { action: 'assert', selector: '#noop-btn', condition: 'visible' },
+        ])
+        assert.equal(unpainted.status, 'passed', JSON.stringify(unpainted))
+        assert.equal(unpainted.steps[0].delivery, 'delivered')
+        assert.equal(unpainted.steps[0].data?.discovery, undefined)
+        assert.equal(unpainted.steps[0].data?.inspection?.status, 'timed-out')
+        assert.equal(unpainted.steps[0].data?.inspection?.refsInvalidated, false)
+        assert.equal(unpainted.steps[1].data?.element?.visibleCount, 1, 'earlier ref remains usable when settle timed out before discovery')
+      } finally { discoverPage.debugger.sendCommand = origSend }
+
+      discoverPage.debugger.sendCommand = async function (method, params, ...rest) {
+        if (method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('"requireSettleToken":')) {
+          throw new Error('Synthetic follow-up discovery error')
+        }
+        return origSend.call(this, method, params, ...rest)
+      }
+      try {
+        const forcedFail = await execute([
+          { action: 'click', selector: '#noop-btn', discoverAfter: true },
+          { action: 'assert', selector: '#noop-btn', condition: 'visible' },
+        ])
+        assert.equal(forcedFail.status, 'passed', JSON.stringify(forcedFail))
+        assert.equal(forcedFail.steps[0].delivery, 'delivered')
+        assert.equal(forcedFail.steps[0].data?.discovery, undefined)
+        assert.equal(forcedFail.steps[0].data?.inspection?.status, 'unavailable')
+        assert.equal(forcedFail.steps[0].data?.inspection?.refsInvalidated, true)
+      } finally { discoverPage.debugger.sendCommand = origSend }
+      const staleCheck = await execute([{ action: 'inspect', targetRef: noopRef }, { action: 'assert', selector: '#noop-btn', condition: 'visible' }])
+      assert.equal(staleCheck.status, 'failed', 'earlier ref was invalidated after failed follow-up discovery')
+      assert.match(staleCheck.steps[0].reason ?? '', /stale/i)
+
+      // Same-frame child navigation during discoverAfter (Case A: child navigates before unpainted settle -> refsInvalidated: true).
+      discoverPage = await loadDiscoverAfter()
+      const childFrame = await until(async () => (await browserCommand(['frames'])).frames.find(f => f.url === `${url}discover-child`), 'discover child frame')
+      const origSendChildA = discoverPage.debugger.sendCommand
+      discoverPage.debugger.sendCommand = async function (method, params, ...rest) {
+        if (method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('"settleToken":')) {
+          return { result: { value: { painted: false } } }
+        }
+        return origSendChildA.call(this, method, params, ...rest)
+      }
+      try {
+        const childNavUnpainted = await execute([
+          { action: 'click', frame: childFrame.id, selector: '#child-go', discoverAfter: true },
+          { action: 'waitFor', frame: childFrame.id, selector: '#child-arrived', condition: 'visible' },
+          { action: 'assert', frame: childFrame.id, selector: '#child-arrived', condition: 'visible' },
+        ])
+        assert.equal(childNavUnpainted.status, 'passed', JSON.stringify(childNavUnpainted))
+        assert.equal(childNavUnpainted.steps[0].data?.inspection?.status, 'timed-out')
+        assert.equal(childNavUnpainted.steps[0].data?.inspection?.refsInvalidated, true)
+      } finally { discoverPage.debugger.sendCommand = origSendChildA }
+
+      // Same-frame child navigation between settle and discoverTargets -> stale inspection, no unsettled discovery.
+      discoverPage = await loadDiscoverAfter()
+      const childFrameB = await until(async () => (await browserCommand(['frames'])).frames.find(f => f.url === `${url}discover-child`), 'discover child frame B')
+      const origSendChildB = discoverPage.debugger.sendCommand
+      let triggeredBetween = false
+      discoverPage.debugger.sendCommand = async function (method, params, ...rest) {
+        const res = await origSendChildB.call(this, method, params, ...rest)
+        if (!triggeredBetween && method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('"settleToken":')) {
+          triggeredBetween = true
+          await discoverPage.executeJavaScript("new Promise(r => { const f = document.querySelector('#child-nav-frame'); f.addEventListener('load', r, { once: true }); f.contentWindow.location.href = '/discover-child-next'; })")
+        }
+        return res
+      }
+      try {
+        const childNavMid = await execute([
+          { action: 'click', frame: childFrameB.id, selector: '#child-stay', discoverAfter: true },
+          { action: 'assert', frame: childFrameB.id, selector: '#child-arrived', condition: 'visible' },
+        ])
+        assert.equal(triggeredBetween, true)
+        assert.equal(childNavMid.status, 'passed', JSON.stringify(childNavMid))
+        assert.equal(childNavMid.steps[0].delivery, 'delivered')
+        assert.equal(childNavMid.steps[0].data?.discovery, undefined)
+        assert.equal(childNavMid.steps[0].data?.inspection?.status, 'stale')
+        assert.equal(childNavMid.steps[0].data?.inspection?.refsInvalidated, true)
+      } finally { discoverPage.debugger.sendCommand = origSendChildB }
+      results.discoverAfter = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
       console.log('Browser outcomes check passed:', Object.keys(results).join(', '))
