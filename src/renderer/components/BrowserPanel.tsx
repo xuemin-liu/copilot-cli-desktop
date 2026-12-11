@@ -117,10 +117,13 @@ export function BrowserPanel({
   }, [promptTargetId])
   const viewport = useRef<HTMLDivElement>(null)
   const urlInput = useRef<HTMLInputElement>(null)
+  const goButton = useRef<HTMLButtonElement>(null)
   const addressRevision = useRef(0)
-  const lastPageId = useRef(0)
+  const pendingAddressRevision = useRef<number | null>(null)
+  const lastAddress = useRef({ pageId: 0, url: '' })
   const discardAddressDraft = (): void => {
     addressRevision.current++
+    pendingAddressRevision.current = null
     setAddressDraft(null)
   }
   // Only desktop:browser-state reports this session's recording; other replies keep the last one it reported.
@@ -130,8 +133,12 @@ export function BrowserPanel({
     else { const { recording: _recording, ...rest } = next; next = recordingState.current ? { ...rest, recording: recordingState.current } : rest }
     if (independent) next = { ...next, console: next.console.filter(entry => entry.pageId === next.activePageId), network: next.network.filter(entry => entry.pageId === next.activePageId) }
     setState(next)
-    if (lastPageId.current !== next.activePageId) {
-      lastPageId.current = next.activePageId
+    const previous = lastAddress.current
+    lastAddress.current = { pageId: next.activePageId, url: next.url }
+    const focused = document.activeElement
+    const editing = document.hasFocus() && (focused === urlInput.current || focused === goButton.current)
+    // A new page or a later navigation replaces an abandoned draft. Focus changes alone keep it available.
+    if (previous.pageId !== next.activePageId || (previous.url !== next.url && !editing && pendingAddressRevision.current === null)) {
       discardAddressDraft()
     }
   }
@@ -146,12 +153,22 @@ export function BrowserPanel({
   const submitAddress = (): void => {
     closeControls()
     const revision = ++addressRevision.current
+    pendingAddressRevision.current = revision
     const address = urlInput.current?.value.trim() ?? ''
-    run(window.copilotDesktop.browserNavigate(tabId, address).then(next => {
+    setError(null)
+    void window.copilotDesktop.browserNavigate(tabId, address).then(next => {
+      accept(next)
       // A completed submission shows the committed address, unless the person edited or submitted it again.
       if (addressRevision.current === revision) setAddressDraft(null)
-      return next
-    }))
+    }).catch(error => {
+      if (pendingAddressRevision.current === revision) setError(errorMessage(error))
+    }).finally(() => {
+      if (pendingAddressRevision.current === revision) pendingAddressRevision.current = null
+    })
+  }
+  const navigateCurrentPage = (action: 'back' | 'forward' | 'reload' | 'hard-reload'): void => {
+    discardAddressDraft()
+    run(window.copilotDesktop.browserAction(tabId, action))
   }
   useEffect(() => {
     // Unload frees the main-process BrowserDebug while retaining this panel's fields.
@@ -330,9 +347,10 @@ export function BrowserPanel({
       canGoBack={state.canGoBack} canGoForward={state.canGoForward} canReload={Boolean(state.url)} loading={state.loading}
       certificateBypass={state.certificateBypass} toolsOpen={!showingPage} returnToPageTitle={`Return to Page from ${BROWSER_VIEWS[state.view]}`}
       placement={dock ? 'panel' : undefined} controlsId={controlsId} controlsOpen={controlsOpen} buttons={{
-        back: { onClick: () => { discardAddressDraft(); run(window.copilotDesktop.browserAction(tabId, 'back')) } },
-        forward: { onClick: () => { discardAddressDraft(); run(window.copilotDesktop.browserAction(tabId, 'forward')) } },
-        reload: { onClick: event => run(window.copilotDesktop.browserAction(tabId, event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload')) },
+        back: { onClick: () => navigateCurrentPage('back') },
+        forward: { onClick: () => navigateCurrentPage('forward') },
+        reload: { onClick: event => navigateCurrentPage(event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload') },
+        go: { ref: goButton },
         devtools: { onClick: () => showView(showingPage ? 'devtools' : 'page') },
         ...(dock && { move: { onClick: dock.openInWindow } }),
         more: { ref: controlsButton, onClick: () => setControlsOpen(open => !open) },

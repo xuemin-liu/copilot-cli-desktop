@@ -44,7 +44,8 @@ if (!process.versions.electron) {
       }
       if (request.url === '/popout') pageRequests.push(request.headers['cache-control'] ?? '')
       response.setHeader('content-type', 'text/html')
-      response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`)
+      response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here">
+        ${request.url === '/address-after-pending' ? '<a id="address-link" href="/address-by-link">Follow link</a>' : ''}</body>`)
     })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
@@ -86,7 +87,7 @@ if (!process.versions.electron) {
         const label = control.getAttribute('aria-label')
         const style = getComputedStyle(control)
         return { label: ['Open in window', 'Return to panel'].includes(label) ? 'Move page' : label,
-          height: control.getBoundingClientRect().height, background: style.backgroundColor, border: style.borderRadius }
+          height: control.getBoundingClientRect().height, color: style.color, border: style.borderRadius }
       })
     }
     const appearance = (evaluate, selector) => evaluate(`(${toolbarAppearance.toString()})(${JSON.stringify(selector)})`)
@@ -138,6 +139,15 @@ if (!process.versions.electron) {
       }
       await until(`document.querySelector(${JSON.stringify(`${dockedPanel} .browser-toolbar`)})?.dataset.loading !== 'true'`, 'the docked toolbar observes completion')
       assert.equal(await ui(addressIs(newerDraft)), true, 'an earlier navigation cannot overwrite a newer draft')
+      addressPage.focus()
+      await addressPage.executeJavaScript('document.getElementById("address-link").click()')
+      await until(addressIs(address + '/address-by-link'), 'following a link replaces the abandoned draft with the current URL')
+      await editAddress('file:///refused')
+      press('Return')
+      await until(`document.querySelector(${JSON.stringify(`${dockedPanel} .browser-error`)})?.textContent.includes('HTTP')`, 'the docked panel reports a refused address')
+      assert.equal(await ui(addressIs('file:///refused')), true, 'a refused address stays available for correction')
+      await pointerClick(`${dockedPanel} [aria-label="Reload browser"]`)
+      await until(addressIs(address + '/address-by-link'), 'reload restores the current address after a refusal')
       await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, {type:'close',id:${JSON.stringify(addressTab.id)}})`)
       await ui(`window.copilotDesktop.toolsAction(${JSON.stringify(p1.id)}, {type:'add',kind:'browser',url:${JSON.stringify(address+'/popout')}})`)
       await until(`document.querySelector(${JSON.stringify(openInWindow)}) !== null`, 'initial open button')
