@@ -212,7 +212,10 @@ if (!process.versions.electron) {
     </script>`
     const server = createServer((req, res) => {
       res.setHeader('Cache-Control', 'no-store')
-      res.end(req.url === '/frame' ? frameHtml : req.url === '/root-clip' ? rootClipHtml : html)
+      if (req.url === '/frame') res.end(frameHtml)
+      else if (req.url === '/root-clip') res.end(rootClipHtml)
+      else if (req.url === '/quirks-root-clip') res.end(rootClipHtml.replace('<!doctype html>', ''))
+      else res.end(html)
     })
     let window, reader
     const reports = []
@@ -327,6 +330,21 @@ if (!process.versions.electron) {
       }, { once: true })`)
       code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
       assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+      // A quirks-mode body's viewport-based client height must not shorten its scrolled local overflow clip.
+      await load('/quirks-root-clip')
+      await js(`document.documentElement.style.cssText = 'width:950px;contain:style'
+        document.body.style.cssText = 'width:300px;overflow:hidden'
+        document.getElementById('rootscroll').style.width = '110px'
+        scrollTo(0, 500)`)
+      assert.deepEqual(await js('[document.compatMode, scrollY]'), ['BackCompat', 500])
+      const quirksCanvas = { selector: '#rootscroll', canvasRegion: 'all' }
+      const quirksVisible = await execute([{ action: 'inspect', ...quirksCanvas }]); pass(quirksVisible)
+      assert.equal(quirksVisible.steps[0].data.canvasRegion.hit, 'self')
+      await js(`document.body.style.height = '1230px'`)
+      assert.equal(await js(`document.elementFromPoint(235, 720)?.id`), 'rootscroll')
+      code(await execute([{ action: 'click', ...quirksCanvas }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootscroll').dataset.presses`), '0')
 
       await load()
       const editor = { selector: '#editor' }

@@ -524,10 +524,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       if (topLayer.includes(canvas)) return false
       const root = document.documentElement, body = document.body
       const rootStyle = styleOf(root)
-      const bodyOverflowDisplays = [
-        'block', 'flow-root', 'inline-block', 'list-item', 'flow-root list-item', 'inline flow-root list-item', 'block ruby',
-        'flex', 'inline-flex', '-webkit-box', '-webkit-inline-box', 'grid', 'inline-grid',
-        'table', 'inline-table', 'table-cell', 'table-caption',
+      const nonClippingDisplays = [
+        'inline', 'inline list-item', 'ruby', 'ruby-text',
+        'table-row', 'table-row-group', 'table-header-group', 'table-footer-group', 'table-column', 'table-column-group',
       ]
       const hasContainment = (style: CSSStyleDeclaration): boolean =>
         /\b(?:size|inline-size|layout|style|paint|strict|content)\b/.test(style.contain)
@@ -544,9 +543,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
-          // Inline and internal table boxes can position a canvas without applying local overflow.
-          const clipsOverflow = node === body ? bodyOverflowDisplays.includes(style.display)
-            : style.display !== 'inline' && style.display !== 'inline list-item'
+          // Non-atomic inlines and internal table boxes can position a canvas without applying local overflow.
+          const clipsOverflow = !nonClippingDisplays.includes(style.display)
           // Paint containment clips the box independently of any overflow propagated to the viewport.
           const paint = clipsOverflow && (contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain))
           const overflow = clipsOverflow && node !== root && (node !== body || bodyOverflowClips)
@@ -572,11 +570,23 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               const margin = (parseFloat(components.find(component => component.endsWith('px')) ?? '0') || 0) * zoom
               clipLeft -= margin; clipTop -= margin; clipRight += margin; clipBottom += margin
             } else if (node !== root) {
-              // The root's client dimensions can describe the viewport. Other boxes can have local scrollbars.
+              // In quirks mode the body's client dimensions also describe the viewport, even for a local clip.
+              let clientWidth = node.clientWidth + 1, clientHeight = node.clientHeight + 1
+              if (node === body && document.compatMode === 'BackCompat') {
+                clientWidth = (clipRight - clipLeft) / zoom
+                clientHeight = (clipBottom - clipTop) / zoom
+                if (style.boxSizing === 'content-box') {
+                  // Used content dimensions already exclude local scrollbars.
+                  const width = parseFloat(style.width) + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
+                  const height = parseFloat(style.height) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+                  if (Number.isFinite(width)) clientWidth = width
+                  if (Number.isFinite(height)) clientHeight = height
+                }
+              }
               clipLeft = Math.max(clipLeft, bounds.left + (node.clientLeft - 0.5) * zoom)
               clipTop = Math.max(clipTop, bounds.top + (node.clientTop - 0.5) * zoom)
-              clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
-              clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
+              clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + clientWidth) * zoom)
+              clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + clientHeight) * zoom)
             }
             if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
             const clip = bodyClipMargin ? { left: clipLeft, top: clipTop, right: clipRight, bottom: clipBottom } : undefined
