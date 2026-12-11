@@ -189,6 +189,27 @@ test('spacing fits use the fully visible portion of a partially masked guide', (
   assert.equal(pair.guides?.[0]?.coverage, 0.65)
 })
 
+test('distant samples of the same shallow diagonal are ambiguous for spacing', () => {
+  const width = 800, height = 160, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    const lineY = 0.1 * (x + 0.5) + 50
+    for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+      if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+    }
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [{
+      kind: 'lineSpacing', color, spacing: 6, spacingTolerance: 0.05, parallelTolerance: 1,
+      regions: [{ x: 20, y: 49, width: 12, height: 12 }, { x: 720, y: 119, width: 12, height: 12 }],
+    }],
+  })
+  assert.equal(result.passed, false)
+  assert.match(result.reason ?? '', /disjoint support is consistent with a single line band/)
+})
+
 test('guide search excludes color in outward-rounded crop padding', () => {
   const size = { width: 25, height: 13 }, color: [number, number, number] = [31, 210, 52]
   const bitmap = makeBitmap(size.width, size.height, 0)

@@ -25,6 +25,7 @@ interface FittedGuide {
   direction: Point
   start: number
   end: number
+  band: [number, number]
   measurement: GuideMeasurement
 }
 
@@ -214,12 +215,14 @@ function fitGuide(
   const coverage = total ? supported / total : 0
   if (coverage < minCoverage) return coverageReason(coverage, minCoverage)
   const supportLength = supported / ((alongX ? scale.x : scale.y) * Math.abs(alongDirection))
-  const thickness = high - low + Math.abs(direction.y) / scale.x + Math.abs(direction.x) / scale.y
+  const halfPixel = (Math.abs(direction.y) / scale.x + Math.abs(direction.x) / scale.y) / 2
+  const band: [number, number] = [low - halfPixel, high + halfPixel]
+  const thickness = band[1] - band[0]
   const maxThickness = check.maxThickness ?? 4
   if (thickness > maxThickness) return `matching band thickness ${round(thickness)} exceeds ${maxThickness} CSS px`
-  if (Math.min(to - from, supportLength) < Math.max(8, 2 * thickness)) return 'insufficient straight-line support'
+  if (supported < 2 || Math.min(to - from, supportLength) < Math.max(8, 2 * thickness)) return 'insufficient straight-line support'
   return {
-    center, direction, start: supportStart, end: supportEnd,
+    center, direction, start: supportStart, end: supportEnd, band,
     measurement: { angle: wrapAngle(radians * 180 / Math.PI), coverage, thickness, supportLength },
   }
 }
@@ -277,6 +280,24 @@ export function measureAngledLine(
     && (separation(sharedStart) * separation(sharedEnd) <= 0
       || Math.min(Math.abs(separation(sharedStart)), Math.abs(separation(sharedEnd))) <= halfWidths)
   if (spacing <= halfWidths || overlaps) return { ...base, passed: false, reason: 'guides do not form two distinct line bands' }
+  if (sharedStart > sharedEnd) {
+    const possibleOffsets = (guide: FittedGuide, start: number, end: number): [number, number] => {
+      const projection = dot(guide.direction, axis)
+      const edge1 = guide.band[0] / projection, edge2 = guide.band[1] / projection
+      const low = Math.min(edge1, edge2), high = Math.max(edge1, edge2)
+      // A centerline can meet either edge at each end of the measured support.
+      // Its uncertainty grows by one projected band width per support length extrapolated.
+      const outside = Math.max(start - midpoint, midpoint - end, 0)
+      const uncertainty = (high - low) * outside / (end - start)
+      const offset = offsetAt(guide, midpoint)
+      return [offset + low - uncertainty, offset + high + uncertainty]
+    }
+    const [low1, high1] = possibleOffsets(first, start1, end1)
+    const [low2, high2] = possibleOffsets(second, start2, end2)
+    if (low1 <= high2 && low2 <= high1) {
+      return { ...base, passed: false, reason: 'disjoint support is consistent with a single line band' }
+    }
+  }
   const passed = Math.abs(spacing - check.spacing) <= check.spacingTolerance
   return {
     ...base, passed, measuredSpacing: round(spacing),
