@@ -643,6 +643,34 @@ if (!process.versions.electron) {
         assert.equal(unrelatedChildCommit.steps[0].data?.inspection, undefined)
         assert.ok(unrelatedChildCommit.steps[0].data?.discovery?.targets?.some(t => t.selector === '#raf-created'), 'top-frame discovery survives unrelated child commit')
       } finally { discoverPage.debugger.sendCommand = origSendUnrelated }
+
+      // Same-process iframe removed while verifyDiscovery is in flight -> Page.frameDetached evicts context
+      // and discards discovery as stale while keeping the click delivered.
+      discoverPage = await loadDiscoverAfter()
+      const childFrameD = await until(async () => (await browserCommand(['frames'])).frames.find(f => f.url === `${url}discover-child`), 'discover child frame D')
+      const origSendDetach = discoverPage.debugger.sendCommand
+      let detachedDuringVerify = false
+      discoverPage.debugger.sendCommand = async function (method, params, ...rest) {
+        const res = await origSendDetach.call(this, method, params, ...rest)
+        if (!detachedDuringVerify && method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('("verifyDiscovery",')) {
+          detachedDuringVerify = true
+          await discoverPage.executeJavaScript("document.querySelector('#child-nav-frame').remove()")
+          await delay(100)
+        }
+        return res
+      }
+      try {
+        const detachedChild = await execute([
+          { action: 'click', frame: childFrameD.id, selector: '#child-stay', discoverAfter: true },
+          { action: 'assert', selector: 'body', condition: 'visible' },
+        ])
+        assert.equal(detachedDuringVerify, true)
+        assert.equal(detachedChild.status, 'passed', JSON.stringify(detachedChild))
+        assert.equal(detachedChild.steps[0].delivery, 'delivered')
+        assert.equal(detachedChild.steps[0].data?.discovery, undefined, 'detached child frame targets must not be returned')
+        assert.equal(detachedChild.steps[0].data?.inspection?.status, 'stale')
+        assert.equal(detachedChild.steps[0].data?.inspection?.refsInvalidated, true)
+      } finally { discoverPage.debugger.sendCommand = origSendDetach }
       results.discoverAfter = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))

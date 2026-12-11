@@ -141,19 +141,27 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
   })
   assert.equal(exactFrac.passed, true, JSON.stringify(exactFrac))
 
-  // Integer-boundary snapping for color checks: at 1.25x with cssArea.x = 0.1, x = 0.7 has
-  // (0.1 + 0.7) * 1.25 = 0.9999999999999999 and must land in column 1 (red), while x = 0.69 stays in column 0 (black).
-  const boundaryBitmap = makeBitmap(10, 10, 0, [0, 0, 0])
-  fillRect(boundaryBitmap, 10, 1, 0, 1, 10, 0, [255, 0, 0])
+  // Integer-boundary snapping for color checks: at 1.25x with cssArea.x = 0.1, width = 3.1 (columns 0..3):
+  // - interior boundary x = 0.7 has (0.1 + 0.7) * 1.25 = 0.9999999999999999 -> snaps to column 1 (red)
+  // - x = 0.69 stays in column 0 (black)
+  // - outer crop edge x = 3.0999999999999996 scales to 3.9999999999999996 -> stays in column 3 (green) instead of failing out of bounds.
+  const fullBoundary = makeBitmap(10, 10, 0, [0, 0, 0])
+  fillRect(fullBoundary, 10, 1, 0, 1, 10, 0, [255, 0, 0])
+  fillRect(fullBoundary, 10, 3, 0, 1, 10, 0, [0, 255, 0])
+  const fracRegion = { x: 0.1, y: 0, width: 3.1, height: 8 }
+  const croppedBoundary = cropAndMask(fullBoundary, { width: 10, height: 10 }, { viewport: { width: 8, height: 8 }, rectangles: [] }, fracRegion, 'outward')
+  assert.ok(croppedBoundary)
+  assert.equal(croppedBoundary.size.width, 4)
   const boundaryCheck = measureImageGeometry({
-    bitmap: boundaryBitmap, size: { width: 10, height: 10 }, redIndex: 0,
-    cssArea: { x: 0.1, y: 0, width: 8, height: 8 },
-    cropOffset: { x: 0, y: 0 },
+    bitmap: croppedBoundary.bitmap, size: croppedBoundary.size, redIndex: 0,
+    cssArea: fracRegion,
+    cropOffset: { x: croppedBoundary.pixels.x, y: croppedBoundary.pixels.y },
     scale: { x: 1.25, y: 1.25 },
-    masks: [],
+    masks: croppedBoundary.masks,
     checks: [
       { kind: 'color', label: 'on-boundary', x: 0.7, y: 1, color: [255, 0, 0] },
       { kind: 'color', label: 'before-boundary', x: 0.69, y: 1, color: [0, 0, 0] },
+      { kind: 'color', label: 'outer-edge', x: 3.0999999999999996, y: 1, color: [0, 255, 0] },
     ],
   })
   assert.equal(boundaryCheck.passed, true, JSON.stringify(boundaryCheck))

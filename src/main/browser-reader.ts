@@ -439,7 +439,7 @@ export class BrowserReader {
       if (reason === 'target closed') { page.targetClosed = true; this.pageClosed(contents.id) }
       this.recorder?.detached(contents.id)
       page.testNetwork?.detached()
-      page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.runtimeUsers.clear()
+      page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.frameCommits.clear(); page.sessionCommits.clear(); page.runtimeUsers.clear()
       for (const pending of page.requests.values()) { pending.response.state = 'unavailable'; pending.response.reason = 'Debugger disconnected before the body was captured.' }
       page.requests.clear()
     })
@@ -450,6 +450,7 @@ export class BrowserReader {
       if (!details.isSameDocument && this.testPageId === contents.id) this.captureEpoch++
       if (details.isMainFrame && !details.isSameDocument) {
         page.contexts.clear()
+        page.frameCommits.clear()
         page.mainCommits++
         if (this.testPageId === contents.id) this.canvasCaptures.clear()
       }
@@ -596,6 +597,13 @@ export class BrowserReader {
     if (method === 'Input.dragIntercepted') { if (params.data) page.dragIntercepted?.(params.data as Params); return }
     if (method === 'Page.javascriptDialogOpening') { await this.dialogOpened(page, params, sessionId); return }
     if (method === 'Page.javascriptDialogClosed') { if (page.dialog?.sessionId === sessionId) page.dialog = null; return }
+    if (method === 'Page.frameDetached') {
+      const frameId = typeof params.frameId === 'string' ? params.frameId : null
+      if (frameId) {
+        page.contexts.delete(frameId)
+        page.frameCommits.set(frameId, (page.frameCommits.get(frameId) ?? 0) + 1)
+      }
+    }
     if (method === 'Page.frameNavigated') {
       const frameId = typeof params.frame?.id === 'string' ? params.frame.id : null
       if (frameId) {

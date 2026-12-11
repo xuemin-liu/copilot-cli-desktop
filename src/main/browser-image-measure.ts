@@ -180,8 +180,14 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
           results.push({ ...base, passed: false, reason: 'point is out of bounds' })
           continue
         }
-        const px = Math.floor(snapBoundary((cssArea.x + check.x) * scale.x, width + cropOffset.x)) - cropOffset.x
-        const py = Math.floor(snapBoundary((cssArea.y + check.y) * scale.y, height + cropOffset.y)) - cropOffset.y
+        const scaledX = (cssArea.x + check.x) * scale.x
+        const scaledY = (cssArea.y + check.y) * scale.y
+        const rawPx = Math.floor(scaledX) - cropOffset.x
+        const rawPy = Math.floor(scaledY) - cropOffset.y
+        const snappedPx = Math.floor(snapBoundary(scaledX, width + cropOffset.x)) - cropOffset.x
+        const snappedPy = Math.floor(snapBoundary(scaledY, height + cropOffset.y)) - cropOffset.y
+        const px = snappedPx === width && rawPx === width - 1 ? width - 1 : snappedPx
+        const py = snappedPy === height && rawPy === height - 1 ? height - 1 : snappedPy
         if (px < 0 || px >= width || py < 0 || py >= height) {
           results.push({ ...base, passed: false, reason: 'point is out of bounds' })
           continue
