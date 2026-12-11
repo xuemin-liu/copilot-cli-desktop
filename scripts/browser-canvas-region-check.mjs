@@ -54,7 +54,8 @@ if (!process.versions.electron) {
       #objpos{left:320px;top:700px;width:100.04px;height:60px;object-fit:contain;object-position:100000% 50%}
       #legacyclip{left:440px;top:700px;width:60px;height:60px;clip:rect(0px,45px,60px,0px)}
       #selfpopwrap{position:absolute;left:760px;top:700px;width:25px;height:25px;overflow:hidden}
-      #selfpop{width:100px;height:60px;border:0;padding:0}
+      #selfpop{width:100px;height:60px;border:0;padding:0;border-radius:20px}
+      #selfrounded{left:470px;top:490px;width:80px;height:40px;border-radius:20px;overflow:visible}
       #relcanvas{left:880px;top:600px;width:80px;height:40px}
       #reloverlay{position:absolute;left:880px;top:600px;width:40.2px;height:40px;z-index:10;display:none;background:rgba(0,0,255,.3)}
       #closedhost{position:absolute;left:880px;top:660px}
@@ -90,7 +91,8 @@ if (!process.versions.electron) {
     <div id="slothost"><canvas id="slotted" slot="c" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <canvas id="objpos" width="100" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="legacyclip" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
-    <div id="selfpopwrap"><canvas id="selfpop" popover="manual" width="100" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="selfpopwrap"><canvas id="selfpop" popover="manual" width="100" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1},{"name":"middle","x":0.3,"y":0.3,"width":0.4,"height":0.4}]'></canvas></div>
+    <canvas id="selfrounded" width="80" height="40" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1},{"name":"middle","x":0.3,"y":0.3,"width":0.4,"height":0.4},{"name":"percent-corner","x":0.1,"y":0,"width":0.2,"height":0.3},{"name":"percent-band","x":0,"y":0.1,"width":1,"height":0.4},{"name":"zoom-corner","x":0.21,"y":0,"width":0.3,"height":0.25}]'></canvas>
     <canvas id="relcanvas" width="80" height="40" data-downs="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas><div id="reloverlay" data-ups="0"></div>
     <div id="closedhost"><canvas id="closedslot" slot="c" width="60" height="40" data-wheels="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="privhost"><canvas id="privslot" slot="p" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
@@ -172,6 +174,8 @@ if (!process.versions.electron) {
       document.getElementById('slothost').attachShadow({ mode: 'open' }).innerHTML = '<div style="rotate:180deg"><slot name="c"></slot></div>'
       const selfpop = document.getElementById('selfpop')
       selfpop.addEventListener('click', () => { selfpop.dataset.clicks = String(Number(selfpop.dataset.clicks) + 1) })
+      const selfrounded = document.getElementById('selfrounded')
+      selfrounded.addEventListener('pointerdown', () => { selfrounded.dataset.presses = String(Number(selfrounded.dataset.presses) + 1) })
       // Pressing moves the canvas 0.40625 CSS px (under tolerance) and shows an overlay over the frozen release point only.
       const relcanvas = document.getElementById('relcanvas'), reloverlay = document.getElementById('reloverlay')
       relcanvas.addEventListener('pointerdown', () => { relcanvas.dataset.downs = String(Number(relcanvas.dataset.downs) + 1); relcanvas.style.left = '880.40625px'; reloverlay.style.display = 'block' })
@@ -321,9 +325,14 @@ if (!process.versions.electron) {
       const unmapped = await execute([{ action: 'inspect', selector: '#slotted', canvasRegion: 'all' }, { action: 'inspect', selector: '#objpos', canvasRegion: 'all' },
         { action: 'inspect', selector: '#legacyclip', canvasRegion: 'all' }]); pass(unmapped)
       assert.deepEqual(unmapped.steps.slice(0, 3).map(step => step.data.canvasRegion.code), ['unsupported-canvas', 'unsupported-canvas-fit', 'unsupported-canvas'])
-      // A canvas that is itself an open popover escapes its small overflow-hidden parent.
+      // A canvas that is itself an open popover escapes its small overflow-hidden parent and keeps its own rounded clip.
       await js(`document.getElementById('selfpop').showPopover()`)
-      const selfPopped = await execute([{ action: 'click', selector: '#selfpop', canvasRegion: 'all' },
+      const selfPopInspect = await execute([{ action: 'inspect', selector: '#selfpop', canvasRegion: 'all' },
+        { action: 'inspect', selector: '#selfpop', canvasRegion: 'middle' }]); pass(selfPopInspect)
+      assert.equal(selfPopInspect.steps[0].data.canvasRegion.code, 'clipped-region')
+      assert.equal(selfPopInspect.steps[1].data.canvasRegion.hit, 'self')
+      code(await execute([{ action: 'click', selector: '#selfpop', canvasRegion: 'all' }]), 'clipped-region')
+      const selfPopped = await execute([{ action: 'click', selector: '#selfpop', canvasRegion: 'middle' },
         { action: 'assert', selector: '#selfpop', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(selfPopped)
       await js(`document.getElementById('selfpop').hidePopover()`)
       // The click's release goes to the frozen point: once an overlay covers it, the release is sent away from the target.
@@ -339,6 +348,50 @@ if (!process.versions.electron) {
       assert.equal(await js(`document.getElementById('closedupright').dataset.clicks`), '0')
       const privateSlot = await execute([{ action: 'inspect', selector: '#privslot', canvasRegion: 'all' }]); pass(privateSlot)
       assert.equal(privateSlot.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(privateSlot.steps[0].data.canvasRegion.bounds, undefined)
+      // Replaced content is clipped by its own rounded corners even with overflow:visible.
+      const selfRoundedInspect = await execute([{ action: 'inspect', selector: '#selfrounded', canvasRegion: 'all' },
+        { action: 'inspect', selector: '#selfrounded', canvasRegion: 'middle' }]); pass(selfRoundedInspect)
+      assert.equal(selfRoundedInspect.steps[0].data.canvasRegion.code, 'clipped-region')
+      assert.equal(selfRoundedInspect.steps[1].data.canvasRegion.hit, 'self')
+      code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('selfrounded').dataset.presses`), '0')
+      // The center remains hittable when pointerenter rounds the canvas, but the full region no longer fits.
+      await js(`(() => {
+        const canvas = document.getElementById('selfrounded')
+        canvas.style.borderRadius = '0px'
+        canvas.addEventListener('pointerenter', () => { canvas.style.borderRadius = '20px' }, { once: true })
+      })()`)
+      code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('selfrounded').dataset.presses`), '0')
+      pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'middle' },
+        { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+      // A 20% radius on a 100×60 border box has a 20×12 corner box. The band starts 14px down.
+      await js(`Object.assign(document.getElementById('selfrounded').style, { border: '10px solid transparent', borderRadius: '20%' }); 0`)
+      const percentRounded = await execute([{ action: 'inspect', selector: '#selfrounded', canvasRegion: 'percent-corner' },
+        { action: 'inspect', selector: '#selfrounded', canvasRegion: 'percent-band' }]); pass(percentRounded)
+      assert.equal(percentRounded.steps[0].data.canvasRegion.code, 'clipped-region')
+      assert.equal(percentRounded.steps[1].data.canvasRegion.hit, 'self')
+      // CSS zoom makes the 20px radius reach past the region's left edge, 21 viewport pixels into the box.
+      await js(`Object.assign(document.getElementById('selfrounded').style, { border: '', borderRadius: '20px', zoom: '1.25' }); 0`)
+      code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'zoom-corner' }]), 'clipped-region')
+      // Overlapping corner curves are scaled down, so a large pill radius leaves its center usable.
+      await js(`Object.assign(document.getElementById('selfrounded').style, { zoom: '', borderRadius: '9999px' }); 0`)
+      pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'middle' },
+        { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
+      // Resolve both axes of mixed CSS math and keep the middle usable.
+      await js(`document.getElementById('selfrounded').style.borderRadius = 'calc(10% + 4px) / round(up, 23%, 4px)'`)
+      code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'percent-corner' }]), 'clipped-region')
+      pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'middle' },
+        { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '3' }]))
+      // Only the top-left corner is square, so this corner region can receive input and the full region is still clipped.
+      await js(`(() => {
+        const canvas = document.getElementById('selfrounded')
+        canvas.style.borderRadius = '20px'
+        canvas.style.setProperty('corner-top-left-shape', 'square')
+      })()`)
+      code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'all' }]), 'clipped-region')
+      pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'percent-corner' },
+        { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '4' }]))
       // Rounded clips cut corners; body clips its own box when html's overflow is not visible.
       code(await execute([{ action: 'click', selector: '#rounded', canvasRegion: 'all' }]), 'clipped-region')
       await js(`document.documentElement.style.overflow = 'hidden'; Object.assign(document.body.style, { position: 'relative', width: '70px', overflow: 'hidden' }); 0`)

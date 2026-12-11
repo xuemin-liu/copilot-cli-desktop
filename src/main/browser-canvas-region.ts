@@ -23,7 +23,7 @@ export function canvasRegionMessage(code: string, name: string | undefined, reas
     case 'invalid-regions': return `The canvas data-test-regions attribute is invalid${reason ? `: ${reason}` : '.'} No region of it is used.`
     case 'missing-region': return `The canvas publishes no region named "${name ?? ''}".`
     case 'region-too-small': return `The ${region} is smaller than one CSS pixel at the canvas's current size.`
-    case 'clipped-region': return `The ${region} is outside the viewport or clipped by an ancestor. Scroll first, then inspect the canvas region again.`
+    case 'clipped-region': return `Part of the ${region} is clipped by the viewport, an ancestor or the canvas's rounded edge. Bring the region into view or choose an inset region, then inspect it again.`
     case 'covered-region': return `The ${region} is covered at the input point; covers are never bypassed.`
     case 'region-path-outside': return `A point of the step is outside the ${region} (first point) or outside the canvas content box.`
     case 'unsupported-canvas': return 'Canvas regions need exactly one public canvas without transforms, clip paths, masks or zero opacity.'
