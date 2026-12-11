@@ -200,9 +200,11 @@ if (!process.versions.electron) {
       html{height:1600px}body{position:relative;margin:0;height:1600px}
       canvas{position:absolute;left:180px;width:200px;height:40px}
       #rootclip{top:540px}#rootscroll{top:1200px}
+      #rootcorner{left:20px;top:5px;width:90px;height:30px}
     </style>
     <canvas id="rootclip" width="200" height="40" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1},{"name":"inset","x":0.1,"y":0.1,"width":0.4,"height":0.8}]'></canvas>
     <canvas id="rootscroll" width="200" height="40" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="rootcorner" width="90" height="30" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <script>
       for (const canvas of document.querySelectorAll('canvas')) {
         canvas.addEventListener('pointerdown', () => { canvas.dataset.presses = String(Number(canvas.dataset.presses) + 1) })
@@ -265,6 +267,14 @@ if (!process.versions.electron) {
           { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
       }
 
+      const rootCorner = { selector: '#rootcorner', canvasRegion: 'all' }
+      // A rounded root paint clip cuts the corner region. A square corner shape keeps the same region usable.
+      await js(`document.documentElement.style.cssText = 'width:300px;contain:paint;border-radius:100px'`)
+      code(await execute([{ action: 'click', ...rootCorner }]), 'clipped-region')
+      await js(`document.documentElement.style.setProperty('corner-shape', 'square')`)
+      pass(await execute([{ action: 'click', ...rootCorner },
+        { action: 'assert', selector: rootCorner.selector, condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
       // The root is wide enough; style containment stops propagation of the narrower body's overflow.
       await js(`document.documentElement.style.cssText = 'width:950px;contain:style'; document.body.style.cssText = 'width:300px;overflow:hidden'`)
       code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
@@ -286,6 +296,14 @@ if (!process.versions.electron) {
       await js(`document.body.style.cssText = 'width:300px;padding-right:20px;overflow:clip;overflow-clip-margin:content-box 70px'`)
       code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
       assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+      // In either direction a one-axis body overflow clip leaves the rounded corner region usable.
+      await js(`document.body.style.cssText = 'width:300px;overflow-x:clip;overflow-y:visible;border-radius:100px'`)
+      pass(await execute([{ action: 'click', ...rootCorner },
+        { action: 'assert', selector: rootCorner.selector, condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
+      await js(`document.body.style.cssText = 'width:300px;overflow-x:visible;overflow-y:clip;border-radius:100px'`)
+      pass(await execute([{ action: 'click', ...rootCorner },
+        { action: 'assert', selector: rootCorner.selector, condition: 'attribute', attribute: 'data-presses', expected: '3' }]))
 
       // The root's scrolled clip edge comes from its box. Adding the viewport client height to the scrolled origin would reject this canvas.
       await js(`document.body.style.cssText = ''; document.documentElement.style.contain = 'paint'; scrollTo(0, 500)`)
