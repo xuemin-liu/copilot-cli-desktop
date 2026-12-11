@@ -2012,7 +2012,6 @@ export class BrowserReader {
         if (Date.now() >= stableUntil) throw new Error('Target did not stabilize before the drag.')
         start = fresh
       }
-      await regionCheck('pre-press settling')
       const geometry = ['width', 'height', 'targetLeft', 'targetTop', 'targetWidth', 'targetHeight', 'inputLeft', 'inputTop', 'inputWidth', 'inputHeight']
       const mapped: Params[] = []
       const stable = (point: Params): void => {
@@ -2029,6 +2028,8 @@ export class BrowserReader {
         check()
         const freshStart = await targetPoint(false, path[0], false, waypoint(0)); stable(freshStart)
         if (Math.abs(freshStart.x - start.x) >= 0.5 || Math.abs(freshStart.y - start.y) >= 0.5) throw new Error('Frame position changed before the drag.')
+        // Last, after every awaited waypoint check: the named region is still where the step resolved it.
+        await regionCheck('pre-press settling')
         pressed = true
         await this.command(page, 'Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, modifiers, clickCount: 1, x: start.x, y: start.y }, undefined, 10000, signal)
         const segmentMs = (step.durationMs ?? 500) / (path.length - 1)

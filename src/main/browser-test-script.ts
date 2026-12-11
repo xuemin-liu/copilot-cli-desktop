@@ -419,6 +419,60 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       for (let node: Element | null = element; node; node = parent(node)) if (privacy.masked(node)) return true
       return false
     }
+    /**
+     * Whether content-box fractions map linearly onto this canvas's bitmap and its input: a visible, untransformed canvas whose
+     * bitmap fills its content box without cropping, letterboxing or an offset. Checked whenever region input is placed.
+     */
+    const canvasMapping = (canvas: HTMLCanvasElement): 'unsupported-canvas' | 'unsupported-canvas-fit' | null => {
+      const content = canvasContent(canvas)
+      if (content.width < 1 || content.height < 1) return 'unsupported-canvas'
+      const style = styleOf(canvas), aspect = canvas.width / canvas.height
+      if (style.objectFit !== 'fill' && !((style.objectFit === 'contain' || style.objectFit === 'cover') && Math.abs(content.width / content.height - aspect) / aspect <= 0.01)) return 'unsupported-canvas-fit'
+      // A length object-position shifts even a filling bitmap; percentages of a zero leftover move nothing.
+      if (!style.objectPosition.split(' ').every(value => value === '0px' || /^-?\d+(?:\.\d+)?%$/.test(value))) return 'unsupported-canvas-fit'
+      for (let node: Element | null = canvas; node; node = parent(node)) {
+        const ancestor = styleOf(node)
+        if (Number(ancestor.opacity) === 0 || ancestor.transform !== 'none' || ancestor.scale !== 'none' || ancestor.rotate !== 'none'
+          || ancestor.clipPath !== 'none' || ancestor.maskImage !== 'none') return 'unsupported-canvas'
+        if (topLayer.includes(node)) break
+      }
+      return null
+    }
+    /**
+     * Whether the viewport or a clipping ancestor cuts any of the rectangle off. Only ancestors on the canvas's containing-block
+     * chain clip it (an absolutely positioned canvas escapes a static overflow wrapper), and paint containment clips like overflow.
+     */
+    const regionClipped = (canvas: Element, r: DOMRect): boolean => {
+      if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return true
+      const flow = (position: string): string => position === 'absolute' || position === 'fixed' ? position : 'static'
+      let position = flow(styleOf(canvas).position)
+      for (let node = parent(canvas); node; node = parent(node)) {
+        const style = styleOf(node)
+        const containsAll = [style.transform, style.scale, style.rotate, style.translate, style.perspective, style.filter, style.backdropFilter].some(value => value !== 'none')
+          || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
+        const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
+        if (containing) {
+          if (node !== document.documentElement && node !== document.body) {
+            const paint = /\b(?:paint|strict|content)\b/.test(style.contain)
+            const clipX = paint || style.overflowX !== 'visible', clipY = paint || style.overflowY !== 'visible'
+            if (clipX || clipY) {
+              const bounds = node.getBoundingClientRect()
+              const zoom = node.currentCSSZoom ?? 1
+              // Allow rounding in client metrics without extending past the fractional inner border edge.
+              const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
+              const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
+              const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
+              const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
+              if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
+            }
+          }
+          position = flow(style.position)
+        }
+        // A top-layer element escapes its ancestors' clipping.
+        if (topLayer.includes(node)) break
+      }
+      return false
+    }
     const plainRect = ({ x, y, width, height }: DOMRect): { x: number; y: number; width: number; height: number } => ({ x, y, width, height })
     if (operation === 'canvasRegion') {
       // Semantic canvas regions: the page opts in by publishing named rectangles on the canvas in data-test-regions, as
@@ -437,21 +491,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         if (args.requireReference ? !previous || previous.element !== canvas || previous.input !== canvas : previous && previous.element !== canvas) return unavailable('canvas-replaced')
         if (!previous) { if (records.size >= 4) records.delete(records.keys().next().value!); records.set(String(args.reference), { element: canvas, input: canvas }) }
       }
+      const unsupported = canvasMapping(canvas)
+      if (unsupported) return unavailable(unsupported)
       const content = canvasContent(canvas)
-      if (content.width < 1 || content.height < 1) return unavailable('unsupported-canvas')
-      // Content-box fractions are bitmap fractions only when the bitmap fills the box without cropping or letterboxing.
-      const fit = styleOf(canvas).objectFit
-      const aspect = canvas.width / canvas.height
-      if (fit !== 'fill' && !((fit === 'contain' || fit === 'cover') && Math.abs(content.width / content.height - aspect) / aspect <= 0.01)) return unavailable('unsupported-canvas-fit')
-      // A length object-position shifts even a filling bitmap; percentages of a zero leftover move nothing.
-      if (!styleOf(canvas).objectPosition.split(' ').every(value => value === '0px' || /^-?\d+(?:\.\d+)?%$/.test(value))) return unavailable('unsupported-canvas-fit')
-      // Transforms would map the fractions somewhere else, and an invisible canvas takes no meaningful input.
-      for (let node: Element | null = canvas; node; node = parent(node)) {
-        const style = styleOf(node)
-        if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
-          || style.clipPath !== 'none' || style.maskImage !== 'none') return unavailable('unsupported-canvas')
-        if (topLayer.includes(node)) break
-      }
       const raw = canvas.getAttribute('data-test-regions')
       if (raw === null) return unavailable('no-regions')
       const invalid = (reason: string): Record<string, any> => unavailable('invalid-regions', { reason })
@@ -475,34 +517,13 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const geometry = { content: plainRect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
       const place = (region: { x: number; y: number; width: number; height: number }): DOMRect => new DOMRect(content.x + content.width * region.x,
         content.y + content.height * region.y, content.width * region.width, content.height * region.height)
-      // The viewport or an ancestor's overflow can cut the region off.
-      const clipped = (r: DOMRect): string | null => {
-        if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return 'clipped-region'
-        for (let node: Element | null = canvas; node; node = parent(node)) {
-          const style = styleOf(node)
-          if (node !== canvas && node !== document.documentElement && node !== document.body && style.display !== 'contents') {
-            const bounds = node.getBoundingClientRect()
-            const zoom = node.currentCSSZoom ?? 1
-            const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
-            const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
-            const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
-            const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
-            if ((style.overflowX !== 'visible' && (r.left < clipLeft || r.right > clipRight))
-              || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return 'clipped-region'
-          }
-          // A top-layer element escapes its ancestors' clipping.
-          if (topLayer.includes(node)) break
-        }
-        return null
-      }
       if (args.list) return { ...geometry, regions: regions.map(region => ({ name: region.name, bounds: plainRect(place(region)) })) }
       const region = regions.find(candidate => candidate.name === args.canvasRegion)
       if (!region) return unavailable('missing-region', { names: regions.map(candidate => candidate.name) })
       const r = place(region)
       const bounds = plainRect(r)
       if (r.width < 1 || r.height < 1) return unavailable('region-too-small', { bounds, ...geometry })
-      const code = clipped(r)
-      if (code) return unavailable(code, { bounds, ...geometry })
+      if (regionClipped(canvas, r)) return unavailable('clipped-region', { bounds, ...geometry })
       const center = hitAt(r.left + r.width / 2, r.top + r.height / 2)
       const hit = center === canvas ? 'self' : 'covered'
       return { name: region.name, bounds, ...geometry, hit, ...(hit === 'covered' ? { coveredBy: center && protectedElement(center) ? { protected: true } : metadata(center) } : {}) }
@@ -898,6 +919,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       // A canvas-region point is an offset from the canvas content box, fixed when the step resolved the region. Each sample
       // is placed on the live canvas again: it must stay inside the canvas and the viewport and hit the canvas. No scrolling.
       if (operation !== 'target' || !(target instanceof HTMLCanvasElement) || target !== input || protectedElement(target)) return { error: 'Canvas region input needs the public canvas itself.', code: 'unsupported-canvas' }
+      // The mapping is checked at every input point, so a canvas that starts transforming or refitting mid-gesture fails.
+      const unsupported = canvasMapping(target)
+      if (unsupported) return { code: unsupported, error: `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'}: the canvas no longer maps region offsets onto its bitmap (transformed, refitted or hidden).` }
       const content = canvasContent(target)
       const px = content.left + canvasPoint.x, py = content.top + canvasPoint.y
       const at = (code: string, message: string, extra: Record<string, any> = {}): Record<string, any> => ({ code, ...extra,

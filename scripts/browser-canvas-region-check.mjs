@@ -34,6 +34,10 @@ if (!process.versions.electron) {
       #rotated{left:300px;top:420px;width:60px;height:60px;transform:rotate(10deg)}
       #rerender{left:500px;top:320px;width:60px;height:60px}
       #shifted{left:400px;top:420px;width:60px;height:60px;object-position:10px 0px}
+      #escaped{left:740px;top:420px;width:60px;height:60px}
+      #paint-box{position:absolute;left:820px;top:420px;width:40px;height:60px;contain:paint}
+      #painted{left:0;top:0;width:80px;height:60px}
+      #flipper{left:740px;top:520px;width:80px;height:60px}
       #private-box{position:absolute;left:300px;top:320px}
       #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
       #toolbar{position:absolute;display:none;background:#08f}
@@ -46,6 +50,9 @@ if (!process.versions.electron) {
     <canvas id="rerender" width="60" height="60" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="rotated" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="shifted" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div style="overflow:hidden;width:10px;height:10px"><canvas id="escaped" width="60" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="paint-box"><canvas id="painted" width="80" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="flipper" width="80" height="60" data-moves="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="hud"></div><div id="toolbar"></div>
     <iframe src="/frame"></iframe>
@@ -98,6 +105,12 @@ if (!process.versions.electron) {
       const rerender = () => { const current = document.getElementById('rerender'), next = current.cloneNode(true)
         next.dataset.presses = String(Number(current.dataset.presses) + 1); next.addEventListener('pointerdown', rerender); current.replaceWith(next) }
       document.getElementById('rerender').addEventListener('pointerdown', rerender)
+      const escaped = document.getElementById('escaped')
+      escaped.addEventListener('click', () => { escaped.dataset.clicks = String(Number(escaped.dataset.clicks) + 1) })
+      // Pressing turns the canvas upside down: the region fractions no longer map onto its bitmap.
+      const flipper = document.getElementById('flipper')
+      flipper.addEventListener('pointerdown', () => { flipper.style.transform = 'rotate(180deg)' })
+      flipper.addEventListener('pointermove', () => { flipper.dataset.moves = String(Number(flipper.dataset.moves) + 1) })
       window.publish = publish; publish()
     </script>`
     const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
@@ -202,6 +215,16 @@ if (!process.versions.electron) {
         { action: 'inspect', selector: '#shifted', canvasRegion: 'all' }]); pass(transformed)
       assert.equal(transformed.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(transformed.steps[1].data.canvasRegions, undefined)
       assert.equal(transformed.steps[2].data.canvasRegion.code, 'unsupported-canvas-fit')
+
+      // Clipping follows the containing block: an absolute canvas escapes a static overflow wrapper, but paint containment clips it.
+      const escapedClick = await execute([{ action: 'click', selector: '#escaped', canvasRegion: 'all' },
+        { action: 'assert', selector: '#escaped', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(escapedClick)
+      code(await execute([{ action: 'click', selector: '#painted', canvasRegion: 'all' }]), 'clipped-region')
+      // A canvas that transforms once pressed: the remaining drag samples stop, and the press is reported as delivered.
+      const flipped = code(await execute([{ action: 'drag', selector: '#flipper', canvasRegion: 'all', path: [{ x: 10, y: 30 }, { x: 60, y: 0 }] }]), 'unsupported-canvas')
+      assert.equal(flipped.delivery, 'partial')
+      assert.ok(Number(await js(`document.getElementById('flipper').dataset.moves`)) <= 2, 'no drag samples after the canvas transformed')
+      await js(`document.getElementById('flipper').style.transform = ''`)
 
       // A Shift handler that swaps in an identical canvas: the pinned canvas is gone, after the modifier was delivered.
       await js('window.swapOnShift = true')
