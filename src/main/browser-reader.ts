@@ -745,27 +745,35 @@ export class BrowserReader {
   private async evaluateInspect(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal): Promise<Params> {
     const objectGroup = `desktop-inspect-${randomBytes(16).toString('hex')}`
     const resolved = new Map<number, string | null>()
-    const read = async (inspect: boolean): Promise<{ modalIds: number[]; evidence: Params | null }> => {
+    const read = async (inspect: boolean, retry = true): Promise<{ modalIds: number[]; evidence: Params | null }> => {
       const { nodeIds } = await this.command(page, 'DOM.getTopLayerElements', {}, sessionId, 10000, signal) as { nodeIds: number[] }
       const ids: number[] = [], dialogs: { objectId: string }[] = []
-      for (const nodeId of nodeIds) {
-        let objectId = resolved.get(nodeId)
-        if (objectId === undefined) {
-          const { node } = await this.command(page, 'DOM.describeNode', { nodeId, depth: 0 }, sessionId, 10000, signal)
-          objectId = null
-          // Backdrops and other non-dialog top-layer elements cannot be the active HTML modal.
-          if (node.localName === 'dialog') {
-            const { object } = await this.command(page, 'DOM.resolveNode', { nodeId, executionContextId: contextId, objectGroup }, sessionId, 10000, signal)
-            // Chromium returns a null remote object when this world cannot access a node from another origin.
-            if (!(object?.subtype === 'null' && object.value === null)) {
-              const remoteId: unknown = object?.objectId
-              if (typeof remoteId !== 'string' || !remoteId) throw new Error('The browser could not resolve a top-layer dialog.')
-              objectId = remoteId
+      try {
+        for (const nodeId of nodeIds) {
+          let objectId = resolved.get(nodeId)
+          if (objectId === undefined) {
+            const { node } = await this.command(page, 'DOM.describeNode', { nodeId, depth: 0 }, sessionId, 10000, signal)
+            objectId = null
+            // Backdrops and other non-dialog top-layer elements cannot be the active HTML modal.
+            if (node.localName === 'dialog') {
+              const { object } = await this.command(page, 'DOM.resolveNode', { nodeId, executionContextId: contextId, objectGroup }, sessionId, 10000, signal)
+              // Chromium returns a null remote object when this world cannot access a node from another origin.
+              if (!(object?.subtype === 'null' && object.value === null)) {
+                const remoteId: unknown = object?.objectId
+                if (typeof remoteId !== 'string' || !remoteId) throw new Error('The browser could not resolve a top-layer dialog.')
+                objectId = remoteId
+              }
             }
+            resolved.set(nodeId, objectId)
           }
-          resolved.set(nodeId, objectId)
+          if (objectId) { ids.push(nodeId); dialogs.push({ objectId }) }
         }
-        if (objectId) { ids.push(nodeId); dialogs.push({ objectId }) }
+      } catch (error) {
+        // A disappearing node (such as a removed iframe's backdrop) can invalidate IDs after enumeration.
+        if (retry && !signal?.aborted && error instanceof Error && /(?:Could not find node with given id|No node with given id found)$/.test(error.message)) {
+          return read(inspect, false)
+        }
+        throw error
       }
       // The session can include several documents. Match HTML dialogs: fullscreen elements can also match :modal.
       const result = await this.command(page, 'Runtime.callFunctionOn', {

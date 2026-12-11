@@ -213,7 +213,9 @@ if (!process.versions.electron) {
       await changeDuringInspect("document.querySelector('iframe').contentDocument.querySelector('dialog').showModal()", async () => {
         await inspectInertness(['#in-first', true])
       })
-      await modalPage.executeJavaScript("document.querySelector('iframe').contentDocument.querySelector('dialog').close()")
+      await changeDuringInspect("document.querySelector('iframe').remove()", async () => {
+        await inspectInertness(['#in-first', true])
+      })
 
       await changeDuringInspect("document.querySelector('#second').showModal()", async () => {
         const staleInspect = await execute([{ action: 'inspect', selector: '#in-first' }, modalPageReady])
