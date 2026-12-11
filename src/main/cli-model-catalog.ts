@@ -78,7 +78,7 @@ export async function readCopilotModelCatalog(resolution: CopilotResolution, env
   })
 }
 
-/** Runs the CLI with these arguments and exchanges JSON lines with it, then ends it; its answer must come within 15 s. */
+/** Exchanges JSON lines with a CLI until the caller's deadline, defaulting to 15 seconds for catalog queries. */
 export async function readJsonLines<T>(
   resolution: { command: string; prefixArgs: readonly string[] },
   args: string[],
@@ -97,7 +97,7 @@ export async function readJsonLines<T>(
   const abort = (): void => { lines.close() }
   signal?.addEventListener('abort', abort, { once: true })
   const iterator = lines[Symbol.asyncIterator]()
-  const timer = setTimeout(() => lines.close(), TIMEOUT)
+  const timer = signal ? undefined : setTimeout(abort, TIMEOUT)
   let bytes = 0
   child.stdout.on('data', (chunk: Buffer) => {
     bytes += chunk.length

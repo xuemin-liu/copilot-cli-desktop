@@ -3964,7 +3964,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     })],
     cwd,
     env,
-    closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env },
+    ...(cli === 'claude' ? { closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env } } : {}),
     ...(toolEnv ? { toolEnv } : {}),
     spawnPty: spawnNodePty,
     sessionId: knownId,
@@ -10428,7 +10428,7 @@ async function prepareCloseSummary(tabId: string, requestId: string): Promise<Cl
   const launch = session?.closeSummaryLaunch
   const sessionId = session?.lastSessionId
   if (!tab || !session || !launch || !isForkSessionId(sessionId) || !isCatalogTab(tab, knownReviewerSessionIds)
-    || tab.cli === 'antigravity' || shuttingDown() || configWritesBlocked) return null
+    || shuttingDown() || configWritesBlocked) return null
   const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
   if (!nativeKey) return null
   const catalogId = desktopCatalogId(tab)

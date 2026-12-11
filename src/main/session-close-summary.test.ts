@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -30,7 +30,7 @@ test('Copilot uses the native model change and sends only redacted root messages
   assert.equal(extractCloseSummaryContext('copilot', log, log + jsonl({ type: 'session.model_change', data: { newModel: 'auto' } }), id), null)
 })
 
-test('Claude and Codex use their native model records and ignore tool content and other conversations', () => {
+test('Claude uses the native model record and ignores tool content and other conversations', () => {
   const claude = jsonl(
     { type: 'user', sessionId: id, message: { role: 'user', content: [{ type: 'text', text: 'Check the fixtures.' }, { type: 'tool_result', content: 'tool output' }] } },
     { type: 'assistant', sessionId: id, message: { role: 'assistant', model: 'claude-model', content: [{ type: 'text', text: 'One fixture needs updating.' }] } },
@@ -40,17 +40,6 @@ test('Claude and Codex use their native model records and ignore tool content an
   assert.deepEqual(extractCloseSummaryContext('claude', claude, claude, id), {
     model: 'claude-model', messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
   })
-  const codex = jsonl(
-    { type: 'session_meta', payload: { id, model_provider: 'openai' } },
-    { type: 'turn_context', payload: { model: 'codex-model' } },
-    { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Check the fixtures.' }] } },
-    { type: 'response_item', payload: { type: 'function_call_output', output: 'Do not send tool output' } },
-    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'One fixture needs updating.' }] } },
-  )
-  assert.deepEqual(extractCloseSummaryContext('codex', codex, codex, id), {
-    model: 'codex-model', messages: [{ role: 'user', text: 'Check the fixtures.' }, { role: 'assistant', text: 'One fixture needs updating.' }],
-  })
-  assert.equal(extractCloseSummaryContext('codex', codex.replace('openai', 'another-provider'), codex, id), null)
 })
 
 test('the preview is redacted before clipping and fits the archive without splitting emoji', () => {
@@ -60,7 +49,7 @@ test('the preview is redacted before clipping and fits the archive without split
   assert.match(cleanCloseSummary(`${'x'.repeat(254)} token=marker-do-not-display`), /token=\[REDACTED\]$/)
 })
 
-test('native provider settings that cannot carry over never launch a summary worker', async t => {
+test('unsupported CLI modes and mismatched provider settings never launch a summary worker', async t => {
   const home = await mkdtemp(join(tmpdir(), 'summary-route-test-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const called = join(home, 'called')
@@ -78,7 +67,6 @@ test('native provider settings that cannot carry over never launch a summary wor
   const codex = join(home, 'codex')
   const codexDay = join(codex, 'sessions', '2026', '12', '10')
   await mkdir(codexDay, { recursive: true })
-  await writeFile(join(codex, 'config.toml'), '"openai_base_url" = "https://custom.invalid/v1"\n')
   await writeFile(join(codexDay, `rollout-2026-12-10T12-00-00-${id}.jsonl`), jsonl(
     { type: 'session_meta', payload: { id, model_provider: 'openai' } },
     { type: 'turn_context', payload: { model: 'shared-model' } },
@@ -94,7 +82,11 @@ test('native provider settings that cannot carry over never launch a summary wor
   ))
   const signal = AbortSignal.timeout(5000)
   assert.equal(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot } }, signal), null)
+  const alternateProviders = join(copilot, 'custom-provider-registry.json')
+  await rename(join(copilot, 'providers.json'), alternateProviders)
+  assert.equal(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot, COPILOT_PROVIDERS_CONFIG: alternateProviders } }, signal), null)
   assert.equal(await generateCloseSummary('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
+  assert.equal(await generateCloseSummary('antigravity', id, { ...launch, env: {} }, signal), null)
   assert.equal(await generateCloseSummary('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), null)
   assert.equal(existsSync(called), false)
 })
@@ -138,7 +130,7 @@ test('a saved Copilot login is pinned and the worker skips generation without a 
     }
   `)
   const launch = { command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home, env: { COPILOT_HOME: home } }
-  const signal = AbortSignal.timeout(5000)
+  const signal = AbortSignal.timeout(15_000)
   assert.equal(await generateCloseSummary('copilot', id, launch, signal), null)
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native],
     copilotTokens: { 'github.com:fixture-user': 'gho_fixture_native', 'github.com:other-user': 'gho_fixture_other' } }))
