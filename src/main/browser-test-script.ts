@@ -310,9 +310,14 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           if (element.matches(':disabled')) return 'disabled'
           // Computed interactivity is Chromium's effective inertness, including through closed shadow roots.
           if (styleOf(element).getPropertyValue('interactivity') === 'inert') return 'inert'
+          // An open modal dialog makes everything outside it inert, and inertness from outside does not pass into it.
+          const modal = [...document.querySelectorAll('dialog')].reverse().find(dialog => dialog.matches(':modal')) ?? null
+          if (modal && !renderedWithin(modal, element)) return 'inert'
+          let inheritsInert = true
           for (let node: Element | null = element; node; node = rendered(node)) {
-            if (node.matches('[inert]')) return 'inert'
+            if (inheritsInert && node.matches('[inert]')) return 'inert'
             if (node.getAttribute('aria-disabled') === 'true') return 'aria-disabled'
+            if (node === modal) inheritsInert = false
           }
           return null
         })()

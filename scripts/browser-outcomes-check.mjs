@@ -52,6 +52,7 @@ if (!process.versions.electron) {
         <details><summary id="summary"><span id="summary-span">More</span><span id="summary-host"></span></summary><summary id="second-summary">Second</summary><button id="in-details">Inside details</button><details open><summary id="inner-summary">Inner</summary></details></details>
         <fieldset disabled><legend><button id="legend-button">Active</button></legend><button id="body-button">Inactive</button></fieldset>
         <div id="inspect-fixtures" style="position:absolute;top:320px;left:0"><input id="vanish" value="draft"><slotted-details id="slotted"><span slot="label" id="slotted-label">Label</span><button id="slotted-body">Body</button></slotted-details><closed-details id="closed-root"><button id="closed-root-body">Closed root body</button></closed-details><open-body id="open-body"><button id="open-body-button">Opened by CSS</button></open-body><inert-slot id="inert-slot"><button id="inert-slotted">Inert</button></inert-slot><clear-slot id="clear-slot"><button id="clear-slotted">Clear</button></clear-slot><div id="contents" style="display:contents"><span>Contents</span></div><inert-closed id="inert-closed"><button id="inert-closed-button">Inert closed</button></inert-closed><clear-closed id="clear-closed"><button id="clear-closed-button">Clear closed</button></clear-closed></div>
+        <div id="modal-fixtures" style="position:absolute;top:420px;left:0"><button id="open-modal" onclick="document.querySelector('#modal').showModal()">Open modal</button><button id="outside-modal">Outside</button><section inert><dialog id="modal"><button id="in-modal">Inside</button><div inert><button id="inert-in-modal">Inert inside</button></div></dialog></section></div>
         <div style="content-visibility:hidden"><button id="in-skipped">Skipped</button></div>
         <script>
           document.querySelector('#open').onclick = () => window.open('/viewer/1?study=secret')
@@ -259,6 +260,16 @@ if (!process.versions.electron) {
       assert.deepEqual([element(22).matches[0].enabled, element(22).matches[0].disabledReason], [false, 'inert'], 'inertness through a closed shadow root')
       assert.equal(element(23).matches[0].transparent, true, 'opacity through a closed shadow root')
       assert.ok(inspected.steps.slice(0, 24).every(step => step.outcome === 'observed' && step.delivery === 'not-attempted'))
+
+      // An open modal dialog makes the rest of the page inert, and inertness from outside stops at the modal.
+      await fresh()
+      const modal = await execute([{ action: 'click', selector: '#open-modal' }, { action: 'inspect', selector: '#outside-modal' }, { action: 'inspect', selector: '#in-modal' },
+        { action: 'inspect', selector: '#inert-in-modal' }, { action: 'assert', selector: '#in-modal', condition: 'visible' }])
+      assert.equal(modal.status, 'passed', JSON.stringify(modal))
+      const modalElement = index => modal.steps[index].data.element.matches[0]
+      assert.deepEqual([modalElement(1).enabled, modalElement(1).disabledReason], [false, 'inert'], 'outside the modal is inert')
+      assert.equal(modalElement(2).enabled, true, 'inside the modal is not inert, even under an inert section')
+      assert.deepEqual([modalElement(3).enabled, modalElement(3).disabledReason], [false, 'inert'], 'explicit inertness inside the modal holds')
       results.inspect = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))

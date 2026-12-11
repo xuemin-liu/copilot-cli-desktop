@@ -67,6 +67,8 @@ interface VisualSample { bitmap: Buffer; size: { width: number; height: number }
 interface TestPageMetrics { jsHeapUsedMb: number; jsHeapTotalMb: number; nodes: number; documents: number; listeners: number; garbageCollected: boolean }
 interface DialogRule { spec?: NonNullable<BrowserTestStep['dialog']>; handled: { type: string; message: string; accepted: boolean } | null }
 interface PageReader {
+  /** Chromium closed the target: the debugger detached because the page is going away. */
+  targetClosed?: boolean
   testNetwork: BrowserTestNetwork | null
   dialog: PendingDialog | null; dialogRule: DialogRule | null
   /** Set while a test drag intercepts HTML5 drag-and-drop, so no OS drag follows the real cursor. */
@@ -426,7 +428,9 @@ export class BrowserReader {
     }
     const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
     this.readers.set(contents.id, page)
-    contents.debugger.on('detach', () => {
+    contents.debugger.on('detach', (_event: unknown, reason: string) => {
+      // The page is closing: a run on it stops as closed, even before Electron reports the page destroyed.
+      if (reason === 'target closed') { page.targetClosed = true; this.pageClosed(contents.id) }
       this.recorder?.detached(contents.id)
       page.testNetwork?.detached()
       page.ready = null; page.capture = 'unavailable'; page.sessions.clear(); page.contexts.clear(); page.runtimeUsers.clear()
@@ -800,6 +804,7 @@ export class BrowserReader {
         data: { ...this.testDiagnostics, ...navigation, ...result.data } }
       return rule.handled ? { ...output, detail: [result.detail, `${rule.handled.type} dialog “${rule.handled.message}” was ${rule.handled.accepted ? 'accepted' : 'dismissed'}.`].filter(Boolean).join(' ') } : output
     } catch (error) {
+      await this.settleClosing(page)
       const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) ? { navigation: { occurred: true, sameOrigin: true } } : {}
       const carried = error as { delivery?: TestDelivery }
       throw Object.assign(new Error(this.testUnexpectedDialog ?? (error instanceof Error ? error.message : 'Test step failed.')),
@@ -1116,6 +1121,19 @@ export class BrowserReader {
     const since = condition.since ?? defaultPopupSince(this.testPlanSteps, this.testRunSteps, stepNumber)
     const result = this.testPopups.match(condition, this.testPageId ?? -1, since)
     return result.passed ? { passed: true, data: { popup: result.popup } } : { passed: false, reason: result.reason }
+  }
+
+  /**
+   * A step that failed while its page is being closed: a command in flight can be rejected before Electron reports the page
+   * destroyed. Wait briefly for the close to settle, so the run stops as page-closed instead of failing the step. A close that a
+   * beforeunload prompt cancels leaves the page open, and the failure stands.
+   */
+  private async settleClosing(page: PageReader): Promise<void> {
+    const id = page.contents.id
+    if (this.testPageId !== id || !(this.closeGuards.has(id) || page.targetClosed || page.contents.isDestroyed())) return
+    const end = Date.now() + 500
+    while (!page.contents.isDestroyed() && !page.targetClosed && this.closeGuards.has(id) && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 20))
+    if (page.contents.isDestroyed() || page.targetClosed) this.pageClosed(id)
   }
 
   /** What a step that threw after delivery still owed: a required check it had not passed, or an unexpected dialog. */
