@@ -9,6 +9,7 @@ import { constantTimeTokenEqual } from '../cli/runtime-core.js'
 import { HELPER_SHELL_FENCE, MEETING_HELPER_COMMAND, MEETING_HELPER_NOTE, MAX_MEETING_PATCH_CHARS, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHARS } from './meeting-messages.js'
 import { MEETING_ID_PATTERN, type MeetingDelivery } from './meeting.js'
 import { GUEST_COMMANDS, type GuestCommand } from './meeting-guests.js'
+import type { PrReviewerFinishOptions } from './pr-review-limit.js'
 
 /**
  * What a session needs to host a meeting: a PowerShell helper (no Node or desktop CLI needed, like `browser.ps1`), the
@@ -37,6 +38,8 @@ param(
   [switch]$Reviewers,
   [switch]$CoWork,
   [switch]$ConfirmedRemoteTags,
+  [string]$RecordId = '',
+  [switch]$ConfirmedRemoteRecord,
   [switch]$Changes
 )
 $ErrorActionPreference = 'Stop'
@@ -60,7 +63,7 @@ try {
   # Nonsecret routing metadata supplied by the CLI to its shell tools. The desktop independently verifies ownership.
   if ($env:COPILOT_AGENT_SESSION_ID) { $meetingBody.sessionId = $env:COPILOT_AGENT_SESSION_ID }
   if ($Action) {
-    if ($Command -ne 'pr-reviewers' -or @('start', 'status', 'wait', 'round', 'finish', 'stop') -notcontains $Action) { throw 'Usage: meeting.ps1 pr-reviewers -Action start|status|wait|round|finish|stop [-Pr <number|url>] [-Head <sha|ref>] [-Base <sha|ref>] [-File <path>] [-Wait <1..60>]' }
+    if ($Command -ne 'pr-reviewers' -or @('start', 'status', 'wait', 'round', 'finish', 'round-limit', 'stop') -notcontains $Action) { throw 'Usage: meeting.ps1 pr-reviewers -Action start|status|wait|round|finish|round-limit|stop' }
     $meetingBody.action = $Action.ToLowerInvariant()
   } elseif ($Command -eq 'pr-reviewers') {
     $meetingBody.action = 'status'
@@ -122,6 +125,11 @@ try {
     if ($Command -ne 'pr-reviewers' -or $meetingBody.action -ne 'finish') { throw 'Use -ConfirmedRemoteTags only with pr-reviewers -Action finish.' }
     $meetingBody.confirmed_remote_tags = '1'
   }
+  if ($Command -eq 'pr-reviewers' -and $meetingBody.action -eq 'round-limit') {
+    if ($RecordId -notmatch '\A[0-9A-Za-z_-]{1,64}\z') { throw 'Use pr-reviewers -Action round-limit -RecordId <note id>.' }
+    $meetingBody.record_id = $RecordId
+    if ($ConfirmedRemoteRecord) { $meetingBody.confirmed_remote_record = '1' }
+  } elseif ($RecordId -or $ConfirmedRemoteRecord) { throw 'Use -RecordId and -ConfirmedRemoteRecord only with pr-reviewers -Action round-limit.' }
   if ($Command -eq 'task-report') {
     $reportRoot = [IO.Path]::GetFullPath($env:COPILOT_DESKTOP_TASK_REPORT_DIR)
     $reportPath = [IO.Path]::GetFullPath($File)
@@ -182,7 +190,7 @@ fail() { printf 'Meeting command failed: %s\n' "$1" >&2; exit 1; }
 quote() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\r\n\t' '   '; }
 command=status
 if [ $# -gt 0 ]; then command=$1; shift; fi
-topic=''; file=''; changes=0; force=0; reviewers=0; co_work=0; confirmed_remote_tags=0; to=''; page=''; action=''; pr=''; head_rev=''; base_rev=''; wait_sec=''
+topic=''; file=''; changes=0; force=0; reviewers=0; co_work=0; confirmed_remote_tags=0; record_id=''; confirmed_remote_record=0; to=''; page=''; action=''; pr=''; head_rev=''; base_rev=''; wait_sec=''
 while [ $# -gt 0 ]; do
   case "$1" in
     -Topic) [ $# -ge 2 ] || fail 'Usage: -Topic "<one line>"'; topic=$2; shift 2 ;;
@@ -192,9 +200,11 @@ while [ $# -gt 0 ]; do
     -Reviewers) reviewers=1; shift ;;
     -CoWork) co_work=1; shift ;;
     -ConfirmedRemoteTags) confirmed_remote_tags=1; shift ;;
+    -RecordId) [ $# -ge 2 ] || fail 'Usage: -RecordId <note id>'; record_id=$2; shift 2 ;;
+    -ConfirmedRemoteRecord) confirmed_remote_record=1; shift ;;
     -Page) [ $# -ge 2 ] || fail 'Usage: pr-read -Page <number>'; page=$2; shift 2 ;;
     -To) [ $# -ge 2 ] || fail 'Usage: -To <comment id>|conversation'; to=$2; shift 2 ;;
-    -Action) [ $# -ge 2 ] || fail 'Usage: -Action start|status|wait|round|finish|stop'; action=$2; shift 2 ;;
+    -Action) [ $# -ge 2 ] || fail 'Usage: -Action start|status|wait|round|finish|round-limit|stop'; action=$2; shift 2 ;;
     -Pr) [ $# -ge 2 ] || fail 'Usage: -Pr <number|url>'; pr=$2; shift 2 ;;
     -Head) [ $# -ge 2 ] || fail 'Usage: -Head <sha|ref>'; head_rev=$2; shift 2 ;;
     -Base) [ $# -ge 2 ] || fail 'Usage: -Base <sha|ref>'; base_rev=$2; shift 2 ;;
@@ -214,7 +224,7 @@ fi
 if [ -n "$action" ]; then
   [ "$command" = pr-reviewers ] || fail 'Only pr-reviewers takes -Action.'
   action=$(printf '%s' "$action" | tr '[:upper:]' '[:lower:]')
-  case "$action" in start|status|wait|round|finish|stop) ;; *) fail 'Usage: meeting.sh pr-reviewers -Action start|status|wait|round|finish|stop' ;; esac
+  case "$action" in start|status|wait|round|finish|round-limit|stop) ;; *) fail 'Usage: meeting.sh pr-reviewers -Action start|status|wait|round|finish|round-limit|stop' ;; esac
 elif [ "$command" = pr-reviewers ]; then
   action=status
 fi
@@ -248,6 +258,12 @@ if [ "$co_work" -eq 1 ] && { [ "$command" != start ] || [ "$reviewers" -eq 1 ]; 
 fi
 if [ "$confirmed_remote_tags" -eq 1 ] && { [ "$command" != pr-reviewers ] || [ "$action" != finish ]; }; then
   fail 'Use -ConfirmedRemoteTags only with pr-reviewers -Action finish.'
+fi
+if [ "$command" = pr-reviewers ] && [ "$action" = round-limit ]; then
+  case "$record_id" in ''|*[!0-9A-Za-z_-]*) fail 'Use pr-reviewers -Action round-limit -RecordId <note id>.' ;; esac
+  [ "$(printf '%s' "$record_id" | wc -c)" -le 64 ] || fail 'Use pr-reviewers -Action round-limit -RecordId <note id>.'
+elif [ -n "$record_id" ] || [ "$confirmed_remote_record" -eq 1 ]; then
+  fail 'Use -RecordId and -ConfirmedRemoteRecord only with pr-reviewers -Action round-limit.'
 fi
 command -v curl >/dev/null 2>&1 || fail 'Meetings need curl. Install it and try again.'
 state=$COPILOT_DESKTOP_MEETING_STATE
@@ -312,6 +328,8 @@ if [ "$force" -eq 1 ]; then printf 'form-string = "force=1"\n' >> "$work/config"
 if [ "$reviewers" -eq 1 ]; then printf 'form-string = "reviewers=1"\n' >> "$work/config"; fi
 if [ "$co_work" -eq 1 ]; then printf 'form-string = "coWork=1"\n' >> "$work/config"; fi
 if [ "$confirmed_remote_tags" -eq 1 ]; then printf 'form-string = "confirmed_remote_tags=1"\n' >> "$work/config"; fi
+if [ -n "$record_id" ]; then printf 'form-string = "record_id=%s"\n' "$record_id" >> "$work/config"; fi
+if [ "$confirmed_remote_record" -eq 1 ]; then printf 'form-string = "confirmed_remote_record=1"\n' >> "$work/config"; fi
 if [ "$changes" -eq 1 ]; then
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail '-Changes needs a Git repository in the current folder.'
   : > "$work/changes"
@@ -455,11 +473,11 @@ export async function prepareMeetingSessionEnvironment(directory: string, contro
   }
 }
 
-export interface MeetingRequest { topic: string; text: string; changes: string | null; sessionId?: string
+export interface MeetingRequest extends PrReviewerFinishOptions { topic: string; text: string; changes: string | null; sessionId?: string
   /** pr-reply: the inline comment id to answer, or "conversation". */
   page?: string; to?: string
   /** pr-reviewers / pr-wait options. */
-  action?: string; pr?: string; head?: string; base?: string; wait?: number; force?: boolean; confirmedRemoteTags?: boolean
+  action?: string; pr?: string; head?: string; base?: string; wait?: number; force?: boolean
   /** start: have the desktop start hidden reviewer sessions for the meeting. */
   reviewers?: boolean
   coWork?: boolean }
@@ -581,12 +599,14 @@ export class MeetingControlServer {
             return
           }
           const confirmedRemoteTags = body.confirmed_remote_tags === true || body.confirmed_remote_tags === '1'
+          const confirmedRemoteRecord = body.confirmed_remote_record === true || body.confirmed_remote_record === '1'
           const answer = await this.handle(tabId, command as MeetingCommand, { topic: text('topic'), text: text('text'), changes: typeof body.changes === 'string' ? body.changes : null,
             ...(body.sessionId !== undefined ? { sessionId: text('sessionId') } : {}), ...(body.to !== undefined ? { to: text('to') } : {}), ...(body.page !== undefined ? { page: text('page') } : {}),
             ...(body.action !== undefined ? { action: text('action') } : {}), ...(body.pr !== undefined ? { pr: text('pr') } : {}),
             ...(body.head !== undefined ? { head: text('head') } : {}), ...(body.base !== undefined ? { base: text('base') } : {}),
             ...(wait !== undefined ? { wait } : {}), ...(force ? { force: true } : {}),
             ...(confirmedRemoteTags ? { confirmedRemoteTags: true } : {}), ...(reviewers ? { reviewers: true } : {}),
+            ...(body.record_id !== undefined ? { recordId: text('record_id') } : {}), ...(confirmedRemoteRecord ? { confirmedRemoteRecord: true } : {}),
             ...(coWork ? { coWork: true } : {}) }, gone.signal, startReceipt)
           const rawJsonCommand = command === 'pr-read' || command === 'pr-reviewers'
           if (rawJsonCommand && body.format === 'pr-json' && answer.ok) {

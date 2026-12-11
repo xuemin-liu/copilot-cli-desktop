@@ -20,6 +20,7 @@ import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
 import { MAX_MINOR_DEFERRAL_ROUNDS, MIN_MINOR_DEFERRAL_ROUNDS } from '../../main/review-deferral.js'
+import { MAX_PR_REVIEW_ROUNDS, MIN_PR_REVIEW_ROUNDS } from '../../main/pr-review-limit.js'
 import { DEFAULT_TIERED_REVIEW, REVIEW_TIERS, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, tierDefaults, usesChecker, type ReviewTier, type TieredReviewSettings } from '../../main/tiered-review-settings.js'
 import { MAX_MAX_SESSION_TABS } from '../../main/session-tab-limit.js'
 import { errorMessage } from '../errors.js'
@@ -1013,7 +1014,7 @@ export function SettingsApp(): JSX.Element | null {
   const updatePreference = (
     patch: Partial<Pick<
       DesktopSettingsSnapshot,
-      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
+      keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
     setSnapshot((previous) => (previous ? { ...previous, ...patch } : previous))
@@ -1290,6 +1291,39 @@ export function SettingsApp(): JSX.Element | null {
           already counts as the answer when only Copilot reviewers run. You are always asked for a pull request not verified
           as opened by your GitHub account, for a repository that has repo-local CLI or MCP configuration (hooks among it),
           and when the desktop could not read what the pull request changes.
+        </p>
+        <div className="settings-row settings-deferral-row">
+          <label className="settings-row-label">
+            <input
+              type="checkbox"
+              checked={snapshot.prReviewRoundLimit}
+              onChange={(event) => updatePreference({ prReviewRoundLimit: event.target.checked })}
+            />
+            Limit pull request reviews to
+          </label>
+          <input
+            key={snapshot.prReviewMaxRounds}
+            className="settings-inline-number"
+            type="number"
+            aria-label="Maximum pull request review rounds"
+            min={MIN_PR_REVIEW_ROUNDS}
+            max={MAX_PR_REVIEW_ROUNDS}
+            step={1}
+            required
+            disabled={!snapshot.prReviewRoundLimit}
+            defaultValue={snapshot.prReviewMaxRounds}
+            onBlur={(event) => {
+              const input = event.currentTarget
+              if (!input.reportValidity()) return
+              const rounds = input.valueAsNumber
+              if (rounds !== snapshot.prReviewMaxRounds) updatePreference({ prReviewMaxRounds: rounds })
+            }}
+          />
+          <span>rounds</span>
+        </div>
+        <p className="settings-disclaimer">
+          On by default with 9 rounds. When another review round would be needed, the author records the remaining findings
+          on the pull request and proceeds with the remaining workflow steps. Changes apply to new pull request reviews.
         </p>
         {/* Only the checkbox and its text are its label: a click by the round field must not toggle the setting. */}
         <div className="settings-row settings-deferral-row">

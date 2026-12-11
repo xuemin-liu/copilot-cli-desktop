@@ -4,6 +4,7 @@ import { cleanRole, CO_WORK_SCOPE, MAX_MEETING_POST_CHARS, MAX_MEETING_REPLY_CHA
 import { GUEST_QUIET_MS, type GuestContact } from './meeting-contact.js'
 import type { MeetingDelivery, MeetingTimers } from './meeting.js'
 import type { GrantOutcome } from './meeting-grants.js'
+import type { PrReviewerFinishOptions, PrReviewerFinishOutcome } from './pr-review-limit.js'
 
 /**
  * Outside agents in meetings (docs/meeting-guests-plan.md). A Copilot tab is driven by the desktop: it types the message
@@ -921,7 +922,7 @@ export interface GuestDeps {
   }): Promise<{ ok: boolean; message: string; hostKey?: string }>
   prReviewersWait?(hostKey: string | null, desktopTag: string | null, waitSeconds: number, signal?: AbortSignal): Promise<GuestResponse>
   prReviewersRound?(hostKey: string | null, desktopTag: string | null, options: { head: string; base?: string; summary: string; force?: boolean }): Promise<GuestResponse>
-  prReviewersFinish?(hostKey: string | null, desktopTag: string | null, outcome: 'approved' | 'stopped', confirmedRemoteTags: boolean): Promise<GuestResponse>
+  prReviewersFinish?(hostKey: string | null, desktopTag: string | null, outcome: PrReviewerFinishOutcome, options: PrReviewerFinishOptions): Promise<GuestResponse>
 }
 
 export interface GuestResponse { ok: boolean; message: string }

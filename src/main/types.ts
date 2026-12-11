@@ -229,7 +229,7 @@ export interface TempReviewerGroupView {
   head: string
   base: string
   stage: 'starting' | 'active' | 'ended'
-  outcome: 'approved' | 'merged' | 'closed' | 'stopped' | null
+  outcome: 'approved' | 'merged' | 'closed' | 'stopped' | 'round-limit' | null
   seats: TempReviewerSeatView[]
   notice: string | null
   /** Set for the hidden reviewers of a review meeting: the bar words itself for a meeting, not a pull request. */

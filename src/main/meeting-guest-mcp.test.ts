@@ -998,8 +998,12 @@ test('pr_reviewers_* MCP tools drive forge-agnostic PR review rounds and preserv
     recorded.push(`round:${opts.head}:${opts.summary}`)
     return { ok: true, message: JSON.stringify({ done: false, round: 2 }) }
   }
-  deps.prReviewersFinish = async (key, _tag, outcome) => {
+  deps.prReviewersFinish = async (key, _tag, outcome, options) => {
     if (key !== hostKey) return { ok: false, message: 'Invalid host_key.' }
+    if (outcome === 'round-limit') {
+      assert.equal(options.recordId, 'note-41')
+      assert.equal(options.confirmedRemoteRecord, true)
+    }
     recorded.push(`finish:${outcome}`)
     return { ok: true, message: JSON.stringify({ done: true, outcome }) }
   }
@@ -1035,12 +1039,17 @@ test('pr_reviewers_* MCP tools drive forge-agnostic PR review rounds and preserv
   assert.equal(rounded.isError, false)
   const finished = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'approved' })
   assert.equal(finished.isError, false)
+  const missingRecord = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'round-limit' })
+  assert.equal(missingRecord.isError, true)
+  const handedOff = await tool(reconnected, 'pr_reviewers_finish', { outcome: 'round-limit', record_id: 'note-41', confirmed_remote_record: true })
+  assert.equal(handedOff.isError, false)
 
   assert.deepEqual(recorded, [
     `start:D:\\daq-service:12:http://omaha:3001/daq/daq-service/pulls/12:${'a'.repeat(40)}:${'b'.repeat(40)}`,
     'wait:50',
     `round:${'c'.repeat(40)}:🤖 Fixed buffer wrap.`,
     'finish:approved',
+    'finish:round-limit',
   ])
 })
 

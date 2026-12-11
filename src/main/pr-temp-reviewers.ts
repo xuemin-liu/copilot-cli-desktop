@@ -11,6 +11,7 @@ import type { ReviewerArea } from './pr-review-launch.js'
 import type { ReviewReservation, ReviewReservations } from './pr-review-reservations.js'
 import { sessionCliLabel, type ReviewerCli } from './session-cli.js'
 import { minorDeferralActive, prReviewerDeferralSection, prReviewerPendingFollowUpsSection } from './review-deferral.js'
+import { DEFAULT_PR_REVIEW_ROUNDS, isPrReviewRecordId, type PrReviewerFinishOutcome } from './pr-review-limit.js'
 import type { ResolvedReviewer } from './reviewer-settings.js'
 import type {
   TempReviewerGroupView,
@@ -712,6 +713,7 @@ export interface TempReviewerGroup {
   consentGranted: boolean
   requireExactReviewerTags: boolean
   round: number
+  maxRounds: number | null
   head: string
   base: string
   initialBase: string
@@ -721,7 +723,9 @@ export interface TempReviewerGroup {
   origin: string
   deliveryTarget?: DeliveryTarget
   stage: 'starting' | 'active' | 'ended'
-  outcome: 'approved' | 'merged' | 'closed' | 'stopped' | null
+  outcome: TempReviewerGroupView['outcome']
+  roundLimitRecordId: string | null
+  dismissedReviewerTags: string[]
   notice: string | null
   /** When the run first ended; kept if it is ended again, so the strip's display expiry does not restart. */
   endedAt: number | null
@@ -743,6 +747,14 @@ export interface TempReviewerGroup {
   roundHistory: TempReviewerRoundRecord[]
   /** Seats that were still active when `advanceRound(..., { force: true })` superseded a round; blocks finish('approved') until retried or dismissed. */
   skippedSeatsForHead: Set<string>
+}
+
+export function prReviewRoundLimitReached(group: Pick<TempReviewerGroup, 'round' | 'maxRounds'>): boolean {
+  return group.maxRounds !== null && group.round >= group.maxRounds
+}
+
+export function prReviewRoundLimitHeading(group: Pick<TempReviewerGroup, 'marker' | 'id' | 'round' | 'head' | 'base'>): string {
+  return `${group.marker}Review round limit reached (run ${group.id}, round ${group.round}, reviewed head ${group.head}, reviewed base ${group.base})`
 }
 
 export function deriveSeatVerdict(seat: Pick<TempReviewerSeat, 'lifecycle'>): TempReviewerSeatVerdict {
@@ -863,6 +875,7 @@ export class TempReviewerRegistry {
     marker?: string
     head: string
     base: string
+    maxRounds?: number | null
     reviewers: readonly ResolvedReviewer[]
     allowAll: boolean
     origin: string
@@ -953,6 +966,7 @@ export class TempReviewerRegistry {
       consentGranted: false,
       requireExactReviewerTags: init.reviewers.length > 1,
       round: 1,
+      maxRounds: init.maxRounds === undefined ? DEFAULT_PR_REVIEW_ROUNDS : init.maxRounds,
       head: init.head,
       base: init.base,
       initialBase: init.base,
@@ -961,6 +975,8 @@ export class TempReviewerRegistry {
       ...(init.deliveryTarget ? { deliveryTarget: init.deliveryTarget } : {}),
       stage: 'starting',
       outcome: null,
+      roundLimitRecordId: null,
+      dismissedReviewerTags: [],
       notice: null,
       endedAt: null,
       endedOrder: 0,
@@ -987,6 +1003,7 @@ export class TempReviewerRegistry {
   ): TempReviewerGroup {
     const group = this.groups.get(groupId)
     if (!group || group.stage === 'ended') throw new Error('This temporary review group is no longer active.')
+    if (prReviewRoundLimitReached(group)) throw new Error(`The ${group.maxRounds}-round PR review limit has been reached.`)
     const head = nextHead.trim().toLowerCase()
     const base = (nextBase?.trim().toLowerCase() || group.base)
     if (!SHA_RE.test(head) || !SHA_RE.test(base)) {
@@ -1084,6 +1101,7 @@ export class TempReviewerRegistry {
     if (!group || group.stage === 'ended' || !seat) throw new Error('That reviewer seat is not active')
     this.revokeSeat(seat, 'stopped')
     group.requiredSeats.delete(seatId)
+    group.dismissedReviewerTags.push(seat.tag)
     group.skippedSeatsForHead.delete(seatId)
     group.lastObservedHostSettledKey = null
     let groupEnded = false
@@ -1099,7 +1117,7 @@ export class TempReviewerRegistry {
     return { removed: seat, groupEnded }
   }
 
-  endGroup(groupId: string, outcome: 'approved' | 'merged' | 'closed' | 'stopped', notice: string | null = null): TempReviewerSeat[] {
+  endGroup(groupId: string, outcome: NonNullable<TempReviewerGroupView['outcome']>, notice: string | null = null): TempReviewerSeat[] {
     const group = this.groups.get(groupId)
     if (!group) return []
     const seats = [...group.requiredSeats.values()]
@@ -1173,7 +1191,7 @@ export class TempReviewerRegistry {
     return true
   }
 
-  finishByHost(groupId: string, outcome: 'approved' | 'stopped'): { seats: TempReviewerSeat[]; view: TempReviewerGroupView } {
+  finishByHost(groupId: string, outcome: PrReviewerFinishOutcome, recordId?: string): { seats: TempReviewerSeat[]; view: TempReviewerGroupView } {
     const group = this.groups.get(groupId)
     if (!group) throw new Error('Unknown temporary review group.')
     if (group.stage === 'ended') {
@@ -1181,6 +1199,14 @@ export class TempReviewerRegistry {
     }
     if (outcome === 'stopped') {
       const seats = this.endGroup(groupId, 'stopped', 'Stopped by host session.')
+      return { seats, view: this.view(group) }
+    }
+    if (outcome === 'round-limit') {
+      if (!group.consentGranted || !prReviewRoundLimitReached(group) || !this.allSeatsSettledForRound(group) || !isPrReviewRecordId(recordId)) {
+        throw new Error('Finishing at the PR review round limit requires a settled final round and a confirmed PR note.')
+      }
+      group.roundLimitRecordId = recordId
+      const seats = this.endGroup(groupId, outcome, `Reached the ${group.maxRounds}-round review limit. Remaining findings are recorded on the PR (note ${recordId}).`)
       return { seats, view: this.view(group) }
     }
     const currentView = this.view(group)
@@ -1278,6 +1304,13 @@ export class TempReviewerRegistry {
     return JSON.stringify({
       done: group.stage === 'ended',
       outcome: group.outcome,
+      roundLimit: group.maxRounds === null ? null : {
+        maxRounds: group.maxRounds,
+        atLimit: prReviewRoundLimitReached(group),
+        recordHeading: prReviewRoundLimitHeading(group),
+        recordId: group.roundLimitRecordId,
+      },
+      dismissedReviewerTags: group.dismissedReviewerTags,
       allSeatsSettledForRound: this.allSeatsSettledForRound(group),
       allApprovedCurrentHead: this.allApprovedCurrentHead(group),
       skippedSeatsForHead: [...group.skippedSeatsForHead],
