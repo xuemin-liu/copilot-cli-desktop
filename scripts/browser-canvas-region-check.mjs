@@ -455,7 +455,10 @@ if (!process.versions.electron) {
         const report = await execute([...names.map(canvasRegion => ({ action: 'inspect', ...closedCanvas, canvasRegion })),
           { action: 'inspect', ...closedCanvas }]); pass(report)
         names.forEach((name, index) => checkRedactedRegion(report.steps[index], name))
-        assert.equal(report.steps.at(-1).data.canvasRegions, undefined)
+        const plain = report.steps[names.length]
+        assert.equal(plain.action, 'inspect')
+        assert.equal(plain.data.element.unique, true)
+        assert.equal(plain.data.canvasRegions, undefined)
       }
       await inspectClosedRegions(['all', 'missing', 'tiny'])
       for (const name of ['all', 'missing', 'tiny']) {
