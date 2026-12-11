@@ -923,6 +923,34 @@ export class BrowserReader {
     return outcome.evidence
   }
 
+  private async readBodyScrollport(page: PageReader, sessionId: string | undefined, contextId: number, signal?: AbortSignal): Promise<Params | null> {
+    // IntersectionObserver reports the actual scrollport, including a scrollbar only while it is present.
+    const result = await this.command(page, 'Runtime.evaluate', {
+      contextId, returnByValue: true, awaitPromise: true, userGesture: false,
+      expression: `new Promise(resolve => {
+        const body = document.body;
+        const canvas = globalThis.__desktopBodyScrollportCanvas;
+        delete globalThis.__desktopBodyScrollportCanvas;
+        if (!body || !canvas?.isConnected) { resolve(null); return; }
+        const observer = new IntersectionObserver(([entry]) => {
+          const clip = entry.rootBounds;
+          const bounds = body.getBoundingClientRect();
+          const style = getComputedStyle(body), scrollbar = getComputedStyle(body, '::-webkit-scrollbar');
+          finish(clip ? {
+            border: [bounds.left, bounds.top, bounds.right, bounds.bottom],
+            clip: [clip.left, clip.top, clip.right, clip.bottom],
+            metrics: [body.scrollWidth, body.scrollHeight, body.clientLeft, body.clientTop, style.overflowX, style.overflowY,
+              style.direction, style.writingMode, style.scrollbarGutter, style.scrollbarWidth, scrollbar.display, scrollbar.width, scrollbar.height],
+          } : null);
+        }, { root: body });
+        const finish = value => { observer.disconnect(); clearTimeout(timer); resolve(value); };
+        const timer = setTimeout(() => finish(null), 500);
+        observer.observe(canvas);
+      })`,
+    }, sessionId, 1500, signal)
+    return result.exceptionDetails ? null : result.result?.value ?? null
+  }
+
   private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal): Promise<any> {
     this.assertNoDialog(page)
     const sessionId = page.sessions.get(frameId)
@@ -930,10 +958,15 @@ export class BrowserReader {
     const inspect = testing && operation === 'inspectElement'
     // Canvas-region input points share the top-layer context of region resolution, so both stop their ancestor walks alike.
     const canvasBounds = testing && (operation === 'canvasBounds' || operation === 'canvasRegion' || operation === 'target' && !!args.canvasPoint)
-    const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
+    const expressionFor = (values: Params): string => `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...values, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
+    const expression = expressionFor(args)
     if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     if (canvasBounds) {
-      const result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target')
+      let result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target')
+      if (result.code === 'body-scrollport-needed') {
+        const bodyScrollport = await this.readBodyScrollport(page, sessionId, contextId, signal)
+        result = await this.evaluateCanvasBounds(page, sessionId, contextId, expressionFor({ ...args, bodyScrollport }), signal, operation === 'target')
+      }
       if (operation !== 'target' || !result.code || result.error) return result
       return result.code === 'canvas-moved'
         ? { code: 'stale-geometry', error: 'The top layer changed during the action. Inspect the canvas region again.' }
