@@ -1068,30 +1068,57 @@ export class BrowserReader {
     if (result?.code === 'canvas-moved') return { code: 'stale-geometry' }
     if (result?.code) return result
     // Ancestry the page cannot see (a slot in a closed shadow root) can still rotate or mirror the canvas: verify how it renders.
-    return await this.canvasRendersUpright(page, frameId, signal) ? result : { code: 'unsupported-canvas', reason: 'The canvas is rendered rotated, mirrored or skewed.' }
+    const unverified = await this.canvasRenderingUnverified(page, frameId, signal)
+    return unverified ? { code: 'unsupported-canvas', reason: unverified } : result
   }
 
-  /** Whether the canvas the last region resolution found renders as one upright, axis-aligned quad (no rotation or mirroring). */
-  private async canvasRendersUpright(page: PageReader, frameId: string, signal: AbortSignal): Promise<boolean> {
+  /**
+   * Why the rendering of the canvas the last region resolution found cannot be trusted, or null. Chromium, not the page,
+   * reports slot assignment (including slots in closed shadow roots, whose wrappers the page cannot inspect) and the rendered
+   * quad, which must be one upright, axis-aligned rectangle.
+   */
+  private async canvasRenderingUnverified(page: PageReader, frameId: string, signal: AbortSignal): Promise<string | null> {
     const sessionId = page.sessions.get(frameId)
     const contextId = await this.isolatedContext(page, frameId, signal)
     const handle = await this.command(page, 'Runtime.evaluate', { contextId, returnByValue: false,
       expression: '(() => { const canvas = globalThis.__desktopRegionCanvas ?? null; delete globalThis.__desktopRegionCanvas; return canvas })()' }, sessionId, 10000, signal)
     const objectId: unknown = handle.result?.objectId
-    if (typeof objectId !== 'string' || !objectId) return false
+    if (typeof objectId !== 'string' || !objectId) return 'The canvas could not be verified.'
+    const objectGroup = `desktop-canvas-ancestry-${randomBytes(16).toString('hex')}`
     try {
+      // Every ancestor the page walked to through its DOM parent (it saw no assigned slot) must be unslotted for Chromium too.
+      const chain = await this.command(page, 'Runtime.callFunctionOn', { objectId, objectGroup, returnByValue: false,
+        functionDeclaration: `function () {
+          const chain = [];
+          for (let node = this; node;) {
+            if (node.assignedSlot) { node = node.assignedSlot; continue }
+            chain.push(node);
+            const root = node.getRootNode();
+            node = node.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
+          }
+          return chain;
+        }` }, sessionId, 10000, signal)
+      const chainId: unknown = chain.result?.objectId
+      if (typeof chainId !== 'string' || chain.exceptionDetails) return 'The canvas ancestry could not be verified.'
+      const { result: entries } = await this.command(page, 'Runtime.getProperties', { objectId: chainId, ownProperties: true }, sessionId, 10000, signal) as { result?: Params[] }
+      const elements = (entries ?? []).filter(entry => /^\d+$/.test(String(entry.name)) && typeof entry.value?.objectId === 'string').map(entry => String(entry.value.objectId))
+      if (!elements.length) return 'The canvas ancestry could not be verified.'
+      const described = await Promise.all(elements.map(id => this.command(page, 'DOM.describeNode', { objectId: id, depth: 0 }, sessionId, 10000, signal) as Promise<{ node?: Params }>))
+      if (described.some(({ node }) => !node || node.assignedSlot)) return 'The canvas is rendered through a slot in a closed shadow root, whose wrappers cannot be checked.'
       const { quads } = await this.command(page, 'DOM.getContentQuads', { objectId }, sessionId, 10000, signal) as { quads?: number[][] }
-      if (!Array.isArray(quads) || quads.length !== 1) return false
+      if (!Array.isArray(quads) || quads.length !== 1) return 'The canvas is not rendered as one rectangle.'
       const [x1, y1, x2, y2, x3, y3, x4, y4] = quads[0]!
       // Corners come in the element's own order (top-left, top-right, bottom-right, bottom-left), so any rotation shows.
-      return [x1, y1, x2, y2, x3, y3, x4, y4].every(value => Number.isFinite(value))
+      const upright = [x1, y1, x2, y2, x3, y3, x4, y4].every(value => Number.isFinite(value))
         && x2! > x1! && x3! > x4! && y4! > y1! && y3! > y2!
         && Math.abs(y2! - y1!) < 0.5 && Math.abs(y3! - y4!) < 0.5 && Math.abs(x4! - x1!) < 0.5 && Math.abs(x3! - x2!) < 0.5
+      return upright ? null : 'The canvas is rendered rotated, mirrored or skewed.'
     } catch (error) {
       if (signal.aborted) throw error
-      return false
+      return 'The canvas rendering could not be verified.'
     } finally {
       void this.command(page, 'Runtime.releaseObject', { objectId }, sessionId, 1000).catch(() => {})
+      void this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
     }
   }
 

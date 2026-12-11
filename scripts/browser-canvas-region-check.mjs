@@ -63,6 +63,8 @@ if (!process.versions.electron) {
       #roundwrap{position:absolute;left:800px;top:740px;width:60px;height:50px;overflow:hidden;border-radius:20px}
       #rounded{left:0;top:0;width:60px;height:50px}
       #zeroer{left:40px;top:750px;width:80px;height:40px}
+      #closedhost2{position:absolute;left:140px;top:750px}
+      #closedupright{position:static;display:block;width:60px;height:40px}
       #private-box{position:absolute;left:300px;top:320px}
       #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
       #toolbar{position:absolute;display:none;background:#08f}
@@ -94,6 +96,7 @@ if (!process.versions.electron) {
     <div id="privhost"><canvas id="privslot" slot="p" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="roundwrap"><canvas id="rounded" width="60" height="50" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <canvas id="zeroer" width="80" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div id="closedhost2"><canvas id="closedupright" slot="d" width="60" height="40" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="hud"></div><div id="toolbar"></div>
     <iframe src="/frame"></iframe>
@@ -177,6 +180,10 @@ if (!process.versions.electron) {
       document.getElementById('closedhost').attachShadow({ mode: 'closed' }).innerHTML = '<div style="rotate:180deg"><slot name="c"></slot></div>'
       const closedslot = document.getElementById('closedslot')
       closedslot.addEventListener('wheel', event => { event.preventDefault(); closedslot.dataset.wheels = String(Number(closedslot.dataset.wheels) + 1) }, { passive: false })
+      // An upright but private wrapper in a closed shadow root: unverifiable ancestry, so refused.
+      document.getElementById('closedhost2').attachShadow({ mode: 'closed' }).innerHTML = '<div data-private><slot name="d"></slot></div>'
+      const closedupright = document.getElementById('closedupright')
+      closedupright.addEventListener('click', () => { closedupright.dataset.clicks = String(Number(closedupright.dataset.clicks) + 1) })
       // A slot inside a private wrapper in an open shadow root.
       document.getElementById('privhost').attachShadow({ mode: 'open' }).innerHTML = '<div data-private><slot name="p"></slot></div>'
       // Pressing clears the bitmap while the CSS box stays.
@@ -325,6 +332,11 @@ if (!process.versions.electron) {
       // Closed-root slot ancestry is verified from the rendered quad; private rendered wrappers protect slotted canvases.
       code(await execute([{ action: 'wheel', selector: '#closedslot', canvasRegion: 'all', deltaY: 10 }]), 'unsupported-canvas')
       assert.equal(await js(`document.getElementById('closedslot').dataset.wheels`), '0')
+      const closedUpright = await execute([{ action: 'inspect', selector: '#closedupright', canvasRegion: 'all' }, { action: 'inspect', selector: '#closedupright' }]); pass(closedUpright)
+      assert.equal(closedUpright.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(closedUpright.steps[0].data.canvasRegion.bounds, undefined)
+      assert.equal(closedUpright.steps[1].data.canvasRegions, undefined)
+      code(await execute([{ action: 'click', selector: '#closedupright', canvasRegion: 'all' }]), 'unsupported-canvas')
+      assert.equal(await js(`document.getElementById('closedupright').dataset.clicks`), '0')
       const privateSlot = await execute([{ action: 'inspect', selector: '#privslot', canvasRegion: 'all' }]); pass(privateSlot)
       assert.equal(privateSlot.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(privateSlot.steps[0].data.canvasRegion.bounds, undefined)
       // Rounded clips cut corners; body clips its own box when html's overflow is not visible.
@@ -333,6 +345,11 @@ if (!process.versions.electron) {
       const bodyClipped = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }]); pass(bodyClipped)
       assert.equal(bodyClipped.steps[0].data.canvasRegion.code, 'clipped-region', JSON.stringify(bodyClipped.steps[0].data))
       await js(`document.documentElement.style.overflow = ''; Object.assign(document.body.style, { position: '', width: '', overflow: '' }); 0`)
+      // Paint containment on body clips its box even while html's overflow is visible.
+      await js(`Object.assign(document.body.style, { width: '70px', contain: 'paint' }); 0`)
+      const bodyPainted = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }]); pass(bodyPainted)
+      assert.equal(bodyPainted.steps[0].data.canvasRegion.code, 'clipped-region', JSON.stringify(bodyPainted.steps[0].data))
+      await js(`Object.assign(document.body.style, { width: '', contain: '' }); 0`)
       // A bitmap cleared on press stops the drag.
       const zeroed = code(await execute([{ action: 'drag', selector: '#zeroer', canvasRegion: 'all', path: [{ x: 10, y: 20 }, { x: 40, y: 0 }] }]), 'unsupported-canvas')
       assert.equal(zeroed.delivery, 'partial')

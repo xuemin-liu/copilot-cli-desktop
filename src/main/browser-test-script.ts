@@ -466,7 +466,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       if (topLayer.includes(canvas)) return false
       // body's overflow clips body's own box only when html's overflow is visible-only; otherwise it goes to the viewport.
       const htmlStyle = styleOf(document.documentElement)
-      const bodyClips = htmlStyle.overflowX !== 'visible' || htmlStyle.overflowY !== 'visible'
+      const bodyOverflowClips = htmlStyle.overflowX !== 'visible' || htmlStyle.overflowY !== 'visible'
       for (let node = renderedParent(canvas); node; node = renderedParent(node)) {
         const style = styleOf(node)
         // content-visibility other than visible applies layout and paint containment without changing computed contain.
@@ -475,9 +475,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
-          if (node !== document.documentElement && (node !== document.body || bodyClips)) {
+          if (node !== document.documentElement) {
+            // Paint containment clips body's box regardless; its overflow does only when it does not propagate to the viewport.
             const paint = contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain)
-            const clipX = paint || style.overflowX !== 'visible', clipY = paint || style.overflowY !== 'visible'
+            const overflow = node !== document.body || bodyOverflowClips
+            const clipX = paint || overflow && style.overflowX !== 'visible', clipY = paint || overflow && style.overflowY !== 'visible'
             if (clipX || clipY) {
               const bounds = node.getBoundingClientRect()
               const zoom = node.currentCSSZoom ?? 1
