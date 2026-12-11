@@ -624,12 +624,6 @@ async function insertToolPrompt(entry: ToolWindowEntry<BrowserWindow>, request: 
   })
 }
 
-/**
- * Put text from a tool's own window into a session's prompt box, unsent: after the person confirms in that window, and
- * once the session's window accepts it. `current` says whether the tool and what it pastes for still hold, and is asked
- * again at each step; `accept` may refuse at the last moment, and otherwise calls `write` once. One confirmation at a time
- * per window.
- */
 /** Save JSON for a browser recording, asked in the window whose review it came from. */
 async function saveBrowserRecording(window: BaseWindow, name: string, json: string): Promise<boolean> {
   const file = name.replace(/[^\w .-]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80) || 'browser-recording'
@@ -639,6 +633,12 @@ async function saveBrowserRecording(window: BaseWindow, name: string, json: stri
   return true
 }
 
+/**
+ * Put text from a tool's own window into a session's prompt box, unsent: after the person confirms in that window, and
+ * once the session's window accepts it. `current` says whether the tool and what it pastes for still hold, and is asked
+ * again at each step; `accept` may refuse at the last moment, and otherwise calls `write` once. One confirmation at a time
+ * per window.
+ */
 async function deliverPromptToSession(window: BaseWindow, profileId: string, targetId: string, paste: string, current: () => boolean,
   accept: (write: () => void) => ToolPromptResult | null): Promise<ToolPromptResult> {
   const refused = (message: string): ToolPromptResult => ({ result: 'refused', message })
