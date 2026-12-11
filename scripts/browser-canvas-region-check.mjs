@@ -370,22 +370,40 @@ if (!process.versions.electron) {
       assert.equal(missedRegion.data.pointer.x, 80)
       // The final sample may reach the inclusive region tolerance while the acknowledged inset point stays usable.
       const sendHoverCommand = wc.debugger.sendCommand
-      let movedBeforeHoverCheck = false
+      let finalHoverLeft = 160.5, finalHoverChecks = 0
+      const insetHover = { action: 'hover', selector: '#hoverinset', canvasRegion: 'middle' }
       wc.debugger.sendCommand = async function (method, params, ...rest) {
         if (method === 'Runtime.callFunctionOn' && params.arguments?.[0]?.value === true
           && params.functionDeclaration.includes('"acknowledgedHover":true')) {
-          await js(`document.getElementById('hoverinset').style.left = '160.5px'`)
-          movedBeforeHoverCheck = true
+          await js(`document.getElementById('hoverinset').style.left = '${finalHoverLeft}px'`)
+          finalHoverChecks += 1
         }
         return sendHoverCommand.call(this, method, params, ...rest)
       }
-      let hoverInset
       try {
-        hoverInset = await execute([{ action: 'hover', selector: '#hoverinset', canvasRegion: 'middle' },
+        const hoverInset = await execute([insetHover,
           { action: 'assert', selector: '#hoverinset', condition: 'attribute', attribute: 'data-entered', expected: '1' }]); pass(hoverInset)
+        assert.equal(hoverInset.steps[0].data.pointer.x, 200)
+        finalHoverLeft = 161.25
+        const movedRegion = code(await execute([insetHover]), 'stale-geometry')
+        assert.equal(movedRegion.delivery, 'partial')
+        assert.match(movedRegion.reason, /The live region bounds differ from the resolved bounds/)
       } finally { wc.debugger.sendCommand = sendHoverCommand }
-      assert.equal(movedBeforeHoverCheck, true)
-      assert.equal(hoverInset.steps[0].data.pointer.x, 200)
+      assert.equal(finalHoverChecks, 2)
+      // A settling timeout still reports the last acknowledged pointer, alongside the separate layout samples.
+      await js(`(() => {
+        const canvas = document.getElementById('hoverinset')
+        canvas.style.left = '160px'
+        canvas.onpointermove = event => {
+          canvas.dataset.lastPointerX = String(event.clientX)
+          canvas.style.left = canvas.style.left === '160px' ? '161px' : '160px'
+        }
+      })()`)
+      const unsettledHover = failed(await execute([insetHover]))
+      assert.match(unsettledHover.reason, /Target did not stabilize during pointer settling/)
+      assert.equal(unsettledHover.delivery, 'partial')
+      assert.equal(unsettledHover.data.pointer.x, Number(await js(`document.getElementById('hoverinset').dataset.lastPointerX`)))
+      await js(`document.getElementById('hoverinset').onpointermove = null`)
       // A canvas in an open popover escapes its transformed ancestor for both inspection and input.
       await js(`document.getElementById('pop').showPopover()`)
       const popped = await execute([{ action: 'inspect', selector: '#popcanvas', canvasRegion: 'all' }, { action: 'click', selector: '#popcanvas', canvasRegion: 'all' },

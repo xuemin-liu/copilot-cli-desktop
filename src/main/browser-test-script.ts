@@ -1042,7 +1042,10 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         if (!live) return at('missing-region', `The canvas no longer declares the region "${expected.name}".`)
         const r = new DOMRect(content.x + content.width * live.x, content.y + content.height * live.y, content.width * live.width, content.height * live.height)
         const before = expected.bounds, after = plainRect(r)
-        if (['x', 'y', 'width', 'height'].some(key => Math.abs(after[key as 'x'] - before[key as 'x']) > 0.5)) return at('stale-geometry', 'The named region moved before the input.', { before, after })
+        if (['x', 'y', 'width', 'height'].some(key => Math.abs(after[key as 'x'] - before[key as 'x']) > 0.5)) {
+          return at('stale-geometry', hoverPoint ? 'The live region bounds differ from the resolved bounds.'
+            : 'The named region moved before the input.', { before, after })
+        }
         // The exact event coordinates, including an acknowledged hover, must lie in the live region and hit the canvas.
         const [dx, dy] = dispatch ? [dispatch.x, dispatch.y] : [px, py]
         const epsilon = 1e-6

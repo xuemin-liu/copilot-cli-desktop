@@ -2385,21 +2385,21 @@ export class BrowserReader {
     let lastHoverPointer: Params | undefined
     const settlingGeometry = step.viewportPoint || step.relativePoint ? geometry : ['x', 'y']
     const stableUntil = Date.now() + 2000
-    while (true) {
-      check()
-      await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: point.x, y: point.y }, undefined, 10000, signal)
-      lastMoved = point
-      if (regionRun && step.action === 'hover') lastHoverPointer = this.testDiagnostics.pointer
-      if (!(await evaluate('settle')).painted) notPainting()
-      const fresh = await targetPoint(false, step.point, false); samples++
-      if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
-      if (Date.now() >= stableUntil) {
-        geometryFailure(settling, first, fresh, changed(first, fresh), { samples, windowMs: 2000 })
-        throw new Error(`Target did not stabilize during ${settling}: it kept moving for 2 seconds of pointer movement over it.${pressless ? '' : ' No button press was sent.'} Changed: ${changed(first, fresh).join(', ') || 'point'}. See data.geometry; a stable condition before this step can wait for the layout to settle.`)
-      }
-      point = fresh
-    }
     try {
+      while (true) {
+        check()
+        await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: point.x, y: point.y }, undefined, 10000, signal)
+        lastMoved = point
+        if (regionRun && step.action === 'hover') lastHoverPointer = this.testDiagnostics.pointer
+        if (!(await evaluate('settle')).painted) notPainting()
+        const fresh = await targetPoint(false, step.point, false); samples++
+        if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
+        if (Date.now() >= stableUntil) {
+          geometryFailure(settling, first, fresh, changed(first, fresh), { samples, windowMs: 2000 })
+          throw new Error(`Target did not stabilize during ${settling}: it kept moving for 2 seconds of pointer movement over it.${pressless ? '' : ' No button press was sent.'} Changed: ${changed(first, fresh).join(', ') || 'point'}. See data.geometry; a stable condition before this step can wait for the layout to settle.`)
+        }
+        point = fresh
+      }
       await regionCheck(settling)
       if (regionRun && step.action !== 'wheel') {
         // A hover has already moved the pointer. A press will use the new sample.
