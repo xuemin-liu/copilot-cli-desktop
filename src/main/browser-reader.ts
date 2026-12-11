@@ -1065,7 +1065,34 @@ export class BrowserReader {
     const result = await this.evaluate(page, frameId, 'canvasRegion', { ...step, reference, requireReference, allowedOrigin: this.testOrigin, ...extra }, true, signal) as Params
     if (result?.error) throw new Error(String(result.error))
     // The top layer changed while it was read: whatever the region was then, it is not current.
-    return result?.code === 'canvas-moved' ? { code: 'stale-geometry' } : result
+    if (result?.code === 'canvas-moved') return { code: 'stale-geometry' }
+    if (result?.code) return result
+    // Ancestry the page cannot see (a slot in a closed shadow root) can still rotate or mirror the canvas: verify how it renders.
+    return await this.canvasRendersUpright(page, frameId, signal) ? result : { code: 'unsupported-canvas', reason: 'The canvas is rendered rotated, mirrored or skewed.' }
+  }
+
+  /** Whether the canvas the last region resolution found renders as one upright, axis-aligned quad (no rotation or mirroring). */
+  private async canvasRendersUpright(page: PageReader, frameId: string, signal: AbortSignal): Promise<boolean> {
+    const sessionId = page.sessions.get(frameId)
+    const contextId = await this.isolatedContext(page, frameId, signal)
+    const handle = await this.command(page, 'Runtime.evaluate', { contextId, returnByValue: false,
+      expression: '(() => { const canvas = globalThis.__desktopRegionCanvas ?? null; delete globalThis.__desktopRegionCanvas; return canvas })()' }, sessionId, 10000, signal)
+    const objectId: unknown = handle.result?.objectId
+    if (typeof objectId !== 'string' || !objectId) return false
+    try {
+      const { quads } = await this.command(page, 'DOM.getContentQuads', { objectId }, sessionId, 10000, signal) as { quads?: number[][] }
+      if (!Array.isArray(quads) || quads.length !== 1) return false
+      const [x1, y1, x2, y2, x3, y3, x4, y4] = quads[0]!
+      // Corners come in the element's own order (top-left, top-right, bottom-right, bottom-left), so any rotation shows.
+      return [x1, y1, x2, y2, x3, y3, x4, y4].every(value => Number.isFinite(value))
+        && x2! > x1! && x3! > x4! && y4! > y1! && y3! > y2!
+        && Math.abs(y2! - y1!) < 0.5 && Math.abs(y3! - y4!) < 0.5 && Math.abs(x4! - x1!) < 0.5 && Math.abs(x3! - x2!) < 0.5
+    } catch (error) {
+      if (signal.aborted) throw error
+      return false
+    } finally {
+      void this.command(page, 'Runtime.releaseObject', { objectId }, sessionId, 1000).catch(() => {})
+    }
   }
 
   /**
@@ -1973,13 +2000,14 @@ export class BrowserReader {
      * dispatch: the final lookup before a press or event, given the exact viewport point that will be sent. On a region step it
      * checks the named region against the step's baseline, its clipping, and that this point is inside it and hits the canvas.
      */
-    const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget, dispatch?: { x: number; y: number }): Promise<Params> => {
+    const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget, dispatch?: { x: number; y: number; release?: boolean }): Promise<Params> => {
       const relativeOffset = (other ? other.relativePoint : step.relativePoint) ?? null
       // A region point is an offset from the canvas content box, fixed from the region resolved before any input.
       const canvasPoint = regionRun && !other ? regionCanvasPoint(regionRun.baseline, step, offset) : undefined
       const point = await evaluate('target', { ...(other ? { ...other.args, reference: other.reference } : step.targetRef ? {} : { selector: step.selector ?? 'html' }),
         requireReference: other ? other.prepared : prepared, ...(canvasPoint ? { canvasPoint, offset: null, relativeOffset: null, scroll: false } : { offset, relativeOffset, scroll }), dragPoint,
-        ...(canvasPoint && dispatch ? { region: { name: step.canvasRegion, bounds: regionRun!.baseline.bounds }, dispatch: { x: dispatch.x, y: dispatch.y } } : {}) })
+        ...(canvasPoint && dispatch ? dispatch.release ? { releaseAt: { x: dispatch.x, y: dispatch.y } }
+          : { region: { name: step.canvasRegion, bounds: regionRun!.baseline.bounds }, dispatch: { x: dispatch.x, y: dispatch.y } } : {}) })
       if (other) other.prepared = true; else prepared = true
       let current = frame
       // Check every embedding frame for overlays. Coordinates from each frame's
@@ -2081,7 +2109,7 @@ export class BrowserReader {
           last = point
           html5Started()
         }
-        check(); stable(await targetPoint(false, path.at(-1), false, waypoint(path.length - 1))); html5Started(); completed = true
+        check(); stable(await targetPoint(false, path.at(-1), false, waypoint(path.length - 1), undefined, { x: last.x, y: last.y, release: true })); html5Started(); completed = true
       } finally {
         if (html5 && !page.contents.isDestroyed()) await this.command(page, 'Input.dispatchDragEvent', { type: 'dragCancel', x: last.x, y: last.y, data: html5, modifiers }, undefined, 1000).catch(() => {})
         if (pressed && !page.contents.isDestroyed()) {
@@ -2367,7 +2395,7 @@ export class BrowserReader {
         try {
           await this.command(page, 'Input.dispatchMouseEvent', { type: 'mousePressed', button, buttons, modifiers, clickCount: count, x: point.x, y: point.y }, undefined, 10000, signal)
           let fresh: Params
-          try { fresh = await targetPoint(false, step.point, false) }
+          try { fresh = await targetPoint(false, step.point, false, undefined, undefined, { x: point.x, y: point.y, release: true }) }
           catch (error) { if (inspectionStatus(error, this.stepNavigated)) inspectionError = error; throw error }
           stable(fresh, 'after press', count); releaseOnTarget = true
         }

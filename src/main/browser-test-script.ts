@@ -419,6 +419,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     const protectedElement = (element: Element): boolean => {
       if (privateContent(element)) return true
       for (let node: Element | null = element; node; node = parent(node)) if (privacy.masked(node)) return true
+      // Slotted content is also private or masked when a rendered (slot) ancestor is.
+      for (let node: Element | null = element; node; node = renderedParent(node)) if (node.hasAttribute('data-private') || privacy.masked(node)) return true
       return false
     }
     /**
@@ -427,7 +429,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
      */
     const canvasMapping = (canvas: HTMLCanvasElement): 'unsupported-canvas' | 'unsupported-canvas-fit' | null => {
       const content = canvasContent(canvas)
-      if (content.width < 1 || content.height < 1) return 'unsupported-canvas'
+      if (!canvas.width || !canvas.height || content.width < 1 || content.height < 1) return 'unsupported-canvas'
       const style = styleOf(canvas)
       let gapX = 0, gapY = 0
       if (style.objectFit !== 'fill') {
@@ -462,6 +464,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       let position = flow(styleOf(canvas).position)
       // A canvas in the top layer escapes every ancestor's clip.
       if (topLayer.includes(canvas)) return false
+      // body's overflow clips body's own box only when html's overflow is visible-only; otherwise it goes to the viewport.
+      const htmlStyle = styleOf(document.documentElement)
+      const bodyClips = htmlStyle.overflowX !== 'visible' || htmlStyle.overflowY !== 'visible'
       for (let node = renderedParent(canvas); node; node = renderedParent(node)) {
         const style = styleOf(node)
         // content-visibility other than visible applies layout and paint containment without changing computed contain.
@@ -470,7 +475,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
-          if (node !== document.documentElement && node !== document.body) {
+          if (node !== document.documentElement && (node !== document.body || bodyClips)) {
             const paint = contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain)
             const clipX = paint || style.overflowX !== 'visible', clipY = paint || style.overflowY !== 'visible'
             if (clipX || clipY) {
@@ -482,6 +487,17 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
               const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
               if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
+              // A rounded clip cuts its corners: a region reaching into any rounded corner's box is treated as clipped.
+              const corners: [string, number, number][] = [[style.borderTopLeftRadius, bounds.left, bounds.top], [style.borderTopRightRadius, bounds.right, bounds.top],
+                [style.borderBottomRightRadius, bounds.right, bounds.bottom], [style.borderBottomLeftRadius, bounds.left, bounds.bottom]]
+              for (const [radius, cornerX, cornerY] of corners) {
+                const [rx = 0, ry = rx] = radius.split(' ').map(value => value.endsWith('%') ? NaN : parseFloat(value) * zoom)
+                if (!Number.isFinite(rx) || !Number.isFinite(ry)) return true
+                if (rx <= 0 || ry <= 0) continue
+                const [x0, x1] = cornerX === bounds.left ? [cornerX, cornerX + rx] : [cornerX - rx, cornerX]
+                const [y0, y1] = cornerY === bounds.top ? [cornerY, cornerY + ry] : [cornerY - ry, cornerY]
+                if (r.left < x1 && r.right > x0 && r.top < y1 && r.bottom > y0) return true
+              }
             }
           }
           position = flow(style.position)
@@ -541,6 +557,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const geometry = { content: plainRect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
       const place = (region: { x: number; y: number; width: number; height: number }): DOMRect => new DOMRect(content.x + content.width * region.x,
         content.y + content.height * region.y, content.width * region.width, content.height * region.height)
+      // The reader verifies the canvas's rendered orientation (DOM.getContentQuads) through this handle.
+      Object.assign(globalThis, { __desktopRegionCanvas: canvas })
       if (args.list) return { ...geometry, regions: regions.map(region => ({ name: region.name, bounds: plainRect(place(region)) })) }
       const region = regions.find(candidate => candidate.name === args.canvasRegion)
       if (!region) return unavailable('missing-region', { names: regions.map(candidate => candidate.name) })
@@ -952,6 +970,17 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         error: `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${px}, ${py}): ${message}` })
       if (!(canvasPoint.x >= 0 && canvasPoint.y >= 0 && canvasPoint.x < content.width && canvasPoint.y < content.height)) return at('region-path-outside', 'The point is outside the canvas content box.')
       if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) return at('clipped-region', 'The point is outside the viewport. Scroll first, then inspect the canvas region again.')
+      // A release goes to coordinates frozen at the press: that exact point must still be in the live content box and hit the canvas.
+      const releaseAt = args.releaseAt as { x: number; y: number } | undefined
+      if (releaseAt) {
+        const inside = releaseAt.x >= content.left && releaseAt.x < content.right && releaseAt.y >= content.top && releaseAt.y < content.bottom
+          && releaseAt.x >= 0 && releaseAt.y >= 0 && releaseAt.x < innerWidth && releaseAt.y < innerHeight
+        const releaseHit = inside ? hitAt(releaseAt.x, releaseAt.y) : null
+        if (releaseHit !== target) {
+          const coveredBy = releaseHit && protectedElement(releaseHit) ? { protected: true } : releaseHit ? metadata(releaseHit) : null
+          return at(inside ? 'covered-region' : 'region-path-outside', `The release point (${releaseAt.x}, ${releaseAt.y}) no longer hits the canvas; the release is sent away from it.`, { coveredBy })
+        }
+      }
       // Before a press (or another press or wheel event) the named region is checked in this same lookup: it must not have
       // moved, and the point that will be dispatched must lie inside the live region.
       const expected = args.region as { name: string; bounds: { x: number; y: number; width: number; height: number } } | undefined

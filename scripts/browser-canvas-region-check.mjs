@@ -55,6 +55,14 @@ if (!process.versions.electron) {
       #legacyclip{left:440px;top:700px;width:60px;height:60px;clip:rect(0px,45px,60px,0px)}
       #selfpopwrap{position:absolute;left:760px;top:700px;width:25px;height:25px;overflow:hidden}
       #selfpop{width:100px;height:60px;border:0;padding:0}
+      #relcanvas{left:880px;top:600px;width:80px;height:40px}
+      #reloverlay{position:absolute;left:880px;top:600px;width:40.2px;height:40px;z-index:10;display:none;background:rgba(0,0,255,.3)}
+      #closedhost{position:absolute;left:880px;top:660px}
+      #privhost{position:absolute;left:880px;top:720px}
+      #closedslot,#privslot{position:static;display:block;width:60px;height:40px}
+      #roundwrap{position:absolute;left:800px;top:740px;width:60px;height:50px;overflow:hidden;border-radius:20px}
+      #rounded{left:0;top:0;width:60px;height:50px}
+      #zeroer{left:40px;top:750px;width:80px;height:40px}
       #private-box{position:absolute;left:300px;top:320px}
       #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
       #toolbar{position:absolute;display:none;background:#08f}
@@ -81,6 +89,11 @@ if (!process.versions.electron) {
     <canvas id="objpos" width="100" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="legacyclip" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <div id="selfpopwrap"><canvas id="selfpop" popover="manual" width="100" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="relcanvas" width="80" height="40" data-downs="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas><div id="reloverlay" data-ups="0"></div>
+    <div id="closedhost"><canvas id="closedslot" slot="c" width="60" height="40" data-wheels="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="privhost"><canvas id="privslot" slot="p" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="roundwrap"><canvas id="rounded" width="60" height="50" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="zeroer" width="80" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="hud"></div><div id="toolbar"></div>
     <iframe src="/frame"></iframe>
@@ -156,6 +169,19 @@ if (!process.versions.electron) {
       document.getElementById('slothost').attachShadow({ mode: 'open' }).innerHTML = '<div style="rotate:180deg"><slot name="c"></slot></div>'
       const selfpop = document.getElementById('selfpop')
       selfpop.addEventListener('click', () => { selfpop.dataset.clicks = String(Number(selfpop.dataset.clicks) + 1) })
+      // Pressing moves the canvas 0.40625 CSS px (under tolerance) and shows an overlay over the frozen release point only.
+      const relcanvas = document.getElementById('relcanvas'), reloverlay = document.getElementById('reloverlay')
+      relcanvas.addEventListener('pointerdown', () => { relcanvas.dataset.downs = String(Number(relcanvas.dataset.downs) + 1); relcanvas.style.left = '880.40625px'; reloverlay.style.display = 'block' })
+      reloverlay.addEventListener('pointerup', () => { reloverlay.dataset.ups = String(Number(reloverlay.dataset.ups) + 1) })
+      // A slot in a closed shadow root under a rotated wrapper: the page cannot see this ancestry.
+      document.getElementById('closedhost').attachShadow({ mode: 'closed' }).innerHTML = '<div style="rotate:180deg"><slot name="c"></slot></div>'
+      const closedslot = document.getElementById('closedslot')
+      closedslot.addEventListener('wheel', event => { event.preventDefault(); closedslot.dataset.wheels = String(Number(closedslot.dataset.wheels) + 1) }, { passive: false })
+      // A slot inside a private wrapper in an open shadow root.
+      document.getElementById('privhost').attachShadow({ mode: 'open' }).innerHTML = '<div data-private><slot name="p"></slot></div>'
+      // Pressing clears the bitmap while the CSS box stays.
+      const zeroer = document.getElementById('zeroer')
+      zeroer.addEventListener('pointerdown', () => { zeroer.width = 0 })
       window.publish = publish; publish()
     </script>`
     const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
@@ -293,6 +319,23 @@ if (!process.versions.electron) {
       const selfPopped = await execute([{ action: 'click', selector: '#selfpop', canvasRegion: 'all' },
         { action: 'assert', selector: '#selfpop', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(selfPopped)
       await js(`document.getElementById('selfpop').hidePopover()`)
+      // The click's release goes to the frozen point: once an overlay covers it, the release is sent away from the target.
+      const released = code(await execute([{ action: 'click', selector: '#relcanvas', canvasRegion: 'all' }]), 'covered-region')
+      assert.equal(await js(`document.getElementById('relcanvas').dataset.downs`), '1'); assert.equal(await js(`document.getElementById('reloverlay').dataset.ups`), '0', JSON.stringify(released))
+      // Closed-root slot ancestry is verified from the rendered quad; private rendered wrappers protect slotted canvases.
+      code(await execute([{ action: 'wheel', selector: '#closedslot', canvasRegion: 'all', deltaY: 10 }]), 'unsupported-canvas')
+      assert.equal(await js(`document.getElementById('closedslot').dataset.wheels`), '0')
+      const privateSlot = await execute([{ action: 'inspect', selector: '#privslot', canvasRegion: 'all' }]); pass(privateSlot)
+      assert.equal(privateSlot.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(privateSlot.steps[0].data.canvasRegion.bounds, undefined)
+      // Rounded clips cut corners; body clips its own box when html's overflow is not visible.
+      code(await execute([{ action: 'click', selector: '#rounded', canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.documentElement.style.overflow = 'hidden'; Object.assign(document.body.style, { position: 'relative', width: '70px', overflow: 'hidden' }); 0`)
+      const bodyClipped = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }]); pass(bodyClipped)
+      assert.equal(bodyClipped.steps[0].data.canvasRegion.code, 'clipped-region', JSON.stringify(bodyClipped.steps[0].data))
+      await js(`document.documentElement.style.overflow = ''; Object.assign(document.body.style, { position: '', width: '', overflow: '' }); 0`)
+      // A bitmap cleared on press stops the drag.
+      const zeroed = code(await execute([{ action: 'drag', selector: '#zeroer', canvasRegion: 'all', path: [{ x: 10, y: 20 }, { x: 40, y: 0 }] }]), 'unsupported-canvas')
+      assert.equal(zeroed.delivery, 'partial')
       // A canvas that transforms once pressed: the remaining drag samples stop, and the press is reported as delivered.
       const flipped = code(await execute([{ action: 'drag', selector: '#flipper', canvasRegion: 'all', path: [{ x: 10, y: 30 }, { x: 60, y: 0 }] }]), 'unsupported-canvas')
       assert.equal(flipped.delivery, 'partial')
