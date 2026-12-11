@@ -7,7 +7,7 @@ import { SESSION_CLIS, type SessionCli } from './session-cli.js'
 
 import { PR_WORKFLOW_SKILL_NAMES, type PrWorkflowSkillName } from './bundled-skills.js'
 
-/** The pull request and review meeting skills the desktop installs for every CLI; the session skills picker lists the same. */
+/** The bundled skills the desktop installs for every CLI; the session skills picker lists the same. */
 export { PR_WORKFLOW_SKILL_NAMES, type PrWorkflowSkillName }
 
 export const MANAGED_SKILL_MARKER_FILE = '.copilot-desktop-managed.json'
@@ -269,7 +269,7 @@ export function provisionPrWorkflowSkillsForCli(
 }
 
 /**
- * At Desktop startup, provisions the four bundled skills into every CLI config directory that already exists on disk,
+ * At Desktop startup, provisions the bundled skills into every CLI config directory that already exists on disk,
  * without creating config directories for CLIs the user has never installed.
  */
 export async function provisionExistingCliPrWorkflowSkills(
