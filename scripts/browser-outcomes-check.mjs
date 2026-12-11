@@ -108,7 +108,11 @@ if (!process.versions.electron) {
           document.querySelector('#warn').onclick = () => setTimeout(() => { document.querySelector('#warning').hidden = false }, 300)
         </script>`)
     })
-    await new Promise(accept => site.listen(0, accept))
+    const foreignModalSite = createServer((_request, response) => {
+      response.setHeader('content-type', 'text/html')
+      response.end('<!doctype html><button id="outside">Foreign outside</button><dialog><button id="inside">Foreign inside</button></dialog><script>document.querySelector("dialog").showModal()</script>')
+    })
+    await Promise.all([new Promise(accept => site.listen(0, accept)), new Promise(accept => foreignModalSite.listen(0, accept))])
     const url = `http://127.0.0.1:${site.address().port}/`
     const window = new BrowserWindow({ show: false, width: 1000, height: 800 })
     await window.loadURL('data:text/html,<title>Browser outcomes fixture</title>')
@@ -177,7 +181,38 @@ if (!process.versions.electron) {
       await modalPage.executeJavaScript("document.querySelector('iframe').contentDocument.querySelector('dialog').close(); document.querySelector('#first').showModal()")
       await inspectInertness(['#outside', false], ['#outside', true, frame])
 
+      const foreignModalUrl = `http://127.0.0.1:${foreignModalSite.address().port}/modal-frame`
+      await modalPage.executeJavaScript(`new Promise(resolve => {
+        document.querySelector('#first').close();
+        const foreign = document.createElement('iframe');
+        foreign.id = 'foreign-modal-frame';
+        foreign.src = ${JSON.stringify(foreignModalUrl)};
+        foreign.addEventListener('load', resolve, { once: true });
+        document.body.append(foreign);
+      })`)
+      const foreignFrame = await until(async () => (await browserCommand(['frames'])).frames.find(frame => frame.url === foreignModalUrl), 'foreign modal frame')
+      await inspectInertness(['#outside', true], ['#outside', false, foreignFrame.id], ['#inside', true, foreignFrame.id])
+      await modalPage.executeJavaScript("document.querySelector('#foreign-modal-frame').remove(); document.querySelector('#first').showModal()")
+
       const sendCommand = modalPage.debugger.sendCommand
+      let openedAnotherModal = false
+      modalPage.debugger.sendCommand = async function (method, ...args) {
+        const result = await sendCommand.call(this, method, ...args)
+        if (method === 'DOM.getTopLayerElements' && !openedAnotherModal) {
+          openedAnotherModal = true
+          await modalPage.executeJavaScript("document.querySelector('#second').showModal()")
+        }
+        return result
+      }
+      try {
+        const staleInspect = await execute([{ action: 'inspect', selector: '#in-first' }, modalPageReady])
+        assert.equal(staleInspect.status, 'failed', JSON.stringify(staleInspect))
+        assert.match(staleInspect.steps[0].reason, /top layer changed/i)
+        assert.equal(staleInspect.steps[0].data?.element, undefined)
+      } finally { modalPage.debugger.sendCommand = sendCommand }
+      await inspectInertness(['#in-first', false], ['#in-second', true])
+      await modalPage.executeJavaScript("document.querySelector('#second').close()")
+
       modalPage.debugger.sendCommand = function (method, ...args) {
         return method === 'DOM.getTopLayerElements' ? Promise.reject(new Error('Fixture top layer unavailable')) : sendCommand.call(this, method, ...args)
       }
@@ -371,6 +406,7 @@ if (!process.versions.electron) {
     } finally {
       await browser.dispose()
       window.destroy(); site.closeAllConnections(); site.close()
+      foreignModalSite.closeAllConnections(); foreignModalSite.close()
       app.quit()
     }
   }

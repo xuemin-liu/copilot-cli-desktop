@@ -744,24 +744,30 @@ export class BrowserReader {
 
   private async evaluateInspect(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal): Promise<Params> {
     const objectGroup = `desktop-inspect-${randomBytes(16).toString('hex')}`
+    let result: Params
+    let topLayerChanged: boolean
     try {
       await this.command(page, 'DOM.enable', {}, sessionId, 10000, signal)
       // The DOM agent needs a bound document before it can return frontend node IDs.
       await this.command(page, 'DOM.getDocument', { depth: 0 }, sessionId, 10000, signal)
-      const { nodeIds } = await this.command(page, 'DOM.getTopLayerElements', {}, sessionId, 10000, signal)
+      const { nodeIds } = await this.command(page, 'DOM.getTopLayerElements', {}, sessionId, 10000, signal) as { nodeIds: number[] }
       const dialogs: { objectId: string }[] = []
-      for (const nodeId of nodeIds as number[]) {
+      for (const nodeId of nodeIds) {
         const { node } = await this.command(page, 'DOM.describeNode', { nodeId, depth: 0 }, sessionId, 10000, signal)
         // Backdrops and other non-dialog top-layer elements cannot be the active HTML modal.
         if (node.localName !== 'dialog') continue
         const { object } = await this.command(page, 'DOM.resolveNode', { nodeId, executionContextId: contextId, objectGroup }, sessionId, 10000, signal)
+        // Chromium returns a null remote object when this world cannot access a node from another origin.
+        if (object?.subtype === 'null' && object.value === null) continue
         if (!object?.objectId) throw new Error('The browser could not resolve a top-layer dialog.')
         dialogs.push({ objectId: object.objectId })
       }
-      return await this.command(page, 'Runtime.callFunctionOn', {
+      result = await this.command(page, 'Runtime.callFunctionOn', {
         executionContextId: contextId, arguments: dialogs, functionDeclaration: `function (...topLayer) { return ${expression} }`,
         returnByValue: true, userGesture: false,
       }, sessionId, 10000, signal)
+      const current = await this.command(page, 'DOM.getTopLayerElements', {}, sessionId, 10000, signal)
+      topLayerChanged = current.nodeIds.length !== nodeIds.length || nodeIds.some((id, index) => id !== current.nodeIds[index])
     } catch (error) {
       if (signal?.aborted) throw error
       throw new Error('The browser could not inspect the modal top layer. Read the frame again.', { cause: error })
@@ -769,6 +775,8 @@ export class BrowserReader {
       await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
       await this.command(page, 'DOM.disable', {}, sessionId, 1000).catch(() => {})
     }
+    if (topLayerChanged) throw new Error('The modal top layer changed during inspection. Read the frame again.')
+    return result
   }
 
   private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal): Promise<any> {
