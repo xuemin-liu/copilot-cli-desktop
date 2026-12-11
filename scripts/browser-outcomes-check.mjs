@@ -27,7 +27,7 @@ if (!process.versions.electron) {
     assert.equal(JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8')).passed, true)
   } finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow } = await import('electron')
+  const { app, BrowserWindow, webContents } = await import('electron')
   app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
   app.setPath('userData', join(artifacts, `profile-${Date.now()}`))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -41,6 +41,42 @@ if (!process.versions.electron) {
       if (request.url === '/redirect') { response.writeHead(302, { location: '/elsewhere' }); response.end(); return }
       if (request.url?.startsWith('/viewer')) { response.end('<p id="viewer-ready">Viewer</p>'); return }
       if (request.url === '/next') { response.end('<p id="next">Next document</p>'); return }
+      if (request.url === '/modal-frame') {
+        response.end('<!doctype html><button id="outside">Frame outside</button><dialog><button id="inside">Frame inside</button></dialog>')
+        return
+      }
+      if (request.url === '/modal-inspect') {
+        response.end(`<!doctype html>
+          <button id="outside">Page outside</button>
+          <dialog id="first"><button id="in-first">First</button></dialog>
+          <dialog id="second"><button id="in-second">Second</button></dialog>
+          <div popover="manual">Popover</div>
+          <iframe src="/modal-frame"></iframe>
+          <section>
+            <div id="shadow-host">
+              <div><button id="slotted">Slotted</button></div>
+              <button id="inert-slotted" slot="inert">Inert slotted</button>
+              <button id="outside-slotted" slot="outside">Outside slotted</button>
+            </div>
+            <div id="forwarding-host"><button id="forwarded">Forwarded</button></div>
+          </section>
+          <script>
+            const makeShadowModal = mode => {
+              const root = document.querySelector('#shadow-host').attachShadow({ mode });
+              root.innerHTML = '<dialog><slot></slot><section inert><slot name="inert"></slot></section></dialog><slot name="outside"></slot>';
+              root.querySelector('dialog').showModal();
+              return document.querySelector('#slotted').parentElement.assignedSlot === null;
+            };
+            const showForwardedModal = () => {
+              const outer = document.querySelector('#forwarding-host').attachShadow({ mode: 'closed' });
+              outer.innerHTML = '<div><slot></slot></div>';
+              const inner = outer.firstElementChild.attachShadow({ mode: 'closed' });
+              inner.innerHTML = '<dialog><slot></slot></dialog>';
+              inner.querySelector('dialog').showModal();
+            };
+          </script>`)
+        return
+      }
       response.end(`<!doctype html><style>#cover{position:fixed;left:0;top:200px;width:300px;height:60px;background:#fff}</style>
         <button id="open">Open viewer</button><button id="open-later">Open viewer later</button><button id="open-redirect">Open redirect</button><button id="alert-open">Alert then open</button><button id="late-alert-open">Late alert then open</button>
         <button id="warn">Show warning</button><section id="warning" hidden><p>Study warning</p></section>
@@ -72,7 +108,11 @@ if (!process.versions.electron) {
           document.querySelector('#warn').onclick = () => setTimeout(() => { document.querySelector('#warning').hidden = false }, 300)
         </script>`)
     })
-    await new Promise(accept => site.listen(0, accept))
+    const foreignModalSite = createServer((_request, response) => {
+      response.setHeader('content-type', 'text/html')
+      response.end('<!doctype html><button id="outside">Foreign outside</button><dialog><button id="inside">Foreign inside</button></dialog><script>document.querySelector("dialog").showModal()</script>')
+    })
+    await Promise.all([new Promise(accept => site.listen(0, accept)), new Promise(accept => foreignModalSite.listen(0, accept))])
     const url = `http://127.0.0.1:${site.address().port}/`
     const window = new BrowserWindow({ show: false, width: 1000, height: 800 })
     await window.loadURL('data:text/html,<title>Browser outcomes fixture</title>')
@@ -106,6 +146,108 @@ if (!process.versions.electron) {
     try {
       browser.setBounds({ x: 0, y: 0, width: 1000, height: 700 }); window.showInactive()
       await browser.open()
+
+      // Start on a fresh debugger session with two modals already open, the earlier DOM sibling on top.
+      const modalUrl = `${url}modal-inspect`
+      const loadModals = async () => {
+        await browser.navigate(modalUrl)
+        await until(() => !browser.snapshot.loading && browser.snapshot.url === modalUrl, 'modal page loaded')
+        return webContents.fromId(browser.snapshot.activePageId)
+      }
+      const modalPageReady = { action: 'assert', selector: 'body', condition: 'visible' }
+      const inspectInertness = async (...targets) => {
+        const report = await execute([...targets.map(([selector, , frame]) => ({ action: 'inspect', selector, frame })), modalPageReady])
+        assert.equal(report.status, 'passed', JSON.stringify(report))
+        assert.deepEqual(report.steps.slice(0, targets.length).map(step => {
+          const element = step.data.element.matches[0]
+          return [element.enabled, element.disabledReason, step.outcome, step.delivery]
+        }), targets.map(([, enabled]) => [enabled, enabled ? undefined : 'inert', 'observed', 'not-attempted']))
+      }
+      let modalPage = await loadModals()
+      await modalPage.executeJavaScript(`
+        document.querySelector('#second').showModal();
+        document.querySelector('#first').showModal();
+        document.querySelector('[popover]').showPopover();
+      `)
+      await inspectInertness(['#in-first', true], ['#in-second', false], ['#outside', false])
+      await modalPage.executeJavaScript("document.querySelector('#first').close()")
+      await inspectInertness(['#in-second', true], ['#outside', false])
+      await modalPage.executeJavaScript("document.querySelector('#second').close(); document.querySelector('[popover]').showPopover()")
+      await inspectInertness(['#outside', true])
+
+      const frame = (await browserCommand(['frames'])).frames.find(frame => frame.url === `${url}modal-frame`).id
+      await modalPage.executeJavaScript("document.querySelector('iframe').contentDocument.querySelector('dialog').showModal()")
+      await inspectInertness(['#outside', true], ['#outside', false, frame], ['#inside', true, frame])
+      await modalPage.executeJavaScript("document.querySelector('iframe').contentDocument.querySelector('dialog').close(); document.querySelector('#first').showModal()")
+      await inspectInertness(['#outside', false], ['#outside', true, frame])
+
+      const foreignModalUrl = `http://127.0.0.1:${foreignModalSite.address().port}/modal-frame`
+      await modalPage.executeJavaScript(`new Promise(resolve => {
+        document.querySelector('#first').close();
+        const foreign = document.createElement('iframe');
+        foreign.id = 'foreign-modal-frame';
+        foreign.src = ${JSON.stringify(foreignModalUrl)};
+        foreign.addEventListener('load', resolve, { once: true });
+        document.body.append(foreign);
+      })`)
+      const foreignFrame = await until(async () => (await browserCommand(['frames'])).frames.find(frame => frame.url === foreignModalUrl), 'foreign modal frame')
+      await inspectInertness(['#outside', true], ['#outside', false, foreignFrame.id], ['#inside', true, foreignFrame.id])
+      await modalPage.executeJavaScript("document.querySelector('#foreign-modal-frame').remove(); document.querySelector('#first').showModal()")
+
+      const sendCommand = modalPage.debugger.sendCommand
+      const changeDuringInspect = async (script, inspect) => {
+        let changed = false
+        modalPage.debugger.sendCommand = async function (method, ...args) {
+          const result = await sendCommand.call(this, method, ...args)
+          if (method === 'DOM.getTopLayerElements' && !changed) {
+            changed = true
+            await modalPage.executeJavaScript(script)
+          }
+          return result
+        }
+        try {
+          await inspect()
+          assert.equal(changed, true)
+        } finally { modalPage.debugger.sendCommand = sendCommand }
+      }
+      await changeDuringInspect("document.querySelector('iframe').contentDocument.querySelector('dialog').showModal()", async () => {
+        await inspectInertness(['#in-first', true])
+      })
+      await changeDuringInspect("document.querySelector('iframe').remove()", async () => {
+        await inspectInertness(['#in-first', true])
+      })
+
+      await changeDuringInspect("document.querySelector('#second').showModal()", async () => {
+        const staleInspect = await execute([{ action: 'inspect', selector: '#in-first' }, modalPageReady])
+        assert.equal(staleInspect.status, 'failed', JSON.stringify(staleInspect))
+        assert.match(staleInspect.steps[0].reason, /top layer changed/i)
+        assert.equal(staleInspect.steps[0].data?.element, undefined)
+      })
+      await inspectInertness(['#in-first', false], ['#in-second', true])
+      await modalPage.executeJavaScript("document.querySelector('#second').close()")
+
+      modalPage.debugger.sendCommand = function (method, ...args) {
+        return method === 'DOM.getTopLayerElements' ? Promise.reject(new Error('Fixture top layer unavailable')) : sendCommand.call(this, method, ...args)
+      }
+      try {
+        const failedInspect = await execute([{ action: 'inspect', selector: '#outside' }, modalPageReady])
+        assert.equal(failedInspect.status, 'failed', JSON.stringify(failedInspect))
+        assert.match(failedInspect.steps[0].reason, /modal|top layer/i)
+        assert.equal(failedInspect.steps[0].data?.element, undefined)
+      } finally { modalPage.debugger.sendCommand = sendCommand }
+      await inspectInertness(['#in-first', true])
+
+      for (const mode of ['open', 'closed']) {
+        modalPage = await loadModals()
+        assert.equal(await modalPage.executeJavaScript(`makeShadowModal(${JSON.stringify(mode)})`), mode === 'closed')
+        await inspectInertness(['#slotted', true], ['#inert-slotted', false], ['#outside-slotted', false], ['#outside', false])
+        await modalPage.executeJavaScript("document.querySelector('#shadow-host').parentElement.inert = true")
+        await inspectInertness(['#slotted', true], ['#inert-slotted', false])
+      }
+      modalPage = await loadModals()
+      await modalPage.executeJavaScript('showForwardedModal()')
+      await inspectInertness(['#forwarded', true], ['#outside', false])
+      results.modalInertness = true
 
       // A click that opens a popup: the click stays delivered, and the popup branch of the final assertion passes.
       let opener = await fresh()
@@ -277,6 +419,7 @@ if (!process.versions.electron) {
     } finally {
       await browser.dispose()
       window.destroy(); site.closeAllConnections(); site.close()
+      foreignModalSite.closeAllConnections(); foreignModalSite.close()
       app.quit()
     }
   }

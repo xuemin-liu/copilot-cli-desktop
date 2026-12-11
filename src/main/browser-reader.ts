@@ -742,13 +742,89 @@ export class BrowserReader {
     return contextId
   }
 
+  private async evaluateInspect(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal): Promise<Params> {
+    const objectGroup = `desktop-inspect-${randomBytes(16).toString('hex')}`
+    const resolved = new Map<number, string | null>()
+    const read = async (inspect: boolean, retry = true): Promise<{ modalIds: number[]; evidence: Params | null }> => {
+      const { nodeIds } = await this.command(page, 'DOM.getTopLayerElements', {}, sessionId, 10000, signal) as { nodeIds: number[] }
+      const ids: number[] = [], dialogs: { objectId: string }[] = []
+      try {
+        for (const nodeId of nodeIds) {
+          let objectId = resolved.get(nodeId)
+          if (objectId === undefined) {
+            const { node } = await this.command(page, 'DOM.describeNode', { nodeId, depth: 0 }, sessionId, 10000, signal)
+            objectId = null
+            // Backdrops and other non-dialog top-layer elements cannot be the active HTML modal.
+            if (node.localName === 'dialog') {
+              const { object } = await this.command(page, 'DOM.resolveNode', { nodeId, executionContextId: contextId, objectGroup }, sessionId, 10000, signal)
+              // Chromium returns a null remote object when this world cannot access a node from another origin.
+              if (!(object?.subtype === 'null' && object.value === null)) {
+                const remoteId: unknown = object?.objectId
+                if (typeof remoteId !== 'string' || !remoteId) throw new Error('The browser could not resolve a top-layer dialog.')
+                objectId = remoteId
+              }
+            }
+            resolved.set(nodeId, objectId)
+          }
+          if (objectId) { ids.push(nodeId); dialogs.push({ objectId }) }
+        }
+      } catch (error) {
+        // A disappearing node (such as a removed iframe's backdrop) can invalidate IDs after enumeration.
+        if (retry && !signal?.aborted && error instanceof Error && /(?:Could not find node with given id|No node with given id found)$/.test(error.message)) {
+          return read(inspect, false)
+        }
+        throw error
+      }
+      // The session can include several documents. Match HTML dialogs: fullscreen elements can also match :modal.
+      const result = await this.command(page, 'Runtime.callFunctionOn', {
+        executionContextId: contextId, arguments: [{ value: inspect }, { value: ids }, ...dialogs],
+        functionDeclaration: `function (inspect, ids, ...dialogs) {
+          const modalIds = [];
+          let modal = null;
+          for (const [index, node] of dialogs.entries()) {
+            if (node.ownerDocument === document && node.isConnected && node.namespaceURI === 'http://www.w3.org/1999/xhtml'
+              && node.matches('dialog:modal')) {
+              modalIds.push(ids[index]);
+              modal = node;
+            }
+          }
+          return { modalIds, evidence: inspect ? ${expression} : null };
+        }`,
+        returnByValue: true, userGesture: false,
+      }, sessionId, 10000, signal)
+      if (result.exceptionDetails || !result.result?.value) throw new Error('The inspected document is unavailable.')
+      return result.result.value
+    }
+    let before: Awaited<ReturnType<typeof read>>, after: Awaited<ReturnType<typeof read>>
+    try {
+      await this.command(page, 'DOM.enable', {}, sessionId, 10000, signal)
+      // The DOM agent needs a bound document before it can return frontend node IDs.
+      await this.command(page, 'DOM.getDocument', { depth: 0 }, sessionId, 10000, signal)
+      before = await read(true)
+      after = await read(false)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw new Error('The browser could not inspect the modal top layer. Read the frame again.', { cause: error })
+    } finally {
+      await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
+      await this.command(page, 'DOM.disable', {}, sessionId, 1000).catch(() => {})
+    }
+    if (before.modalIds.length !== after.modalIds.length || before.modalIds.some((id, index) => id !== after.modalIds[index])) {
+      throw new Error('The modal top layer changed during inspection. Read the frame again.')
+    }
+    if (!before.evidence) throw new Error('The inspected document is unavailable.')
+    return before.evidence
+  }
+
   private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal): Promise<any> {
     this.assertNoDialog(page)
     const sessionId = page.sessions.get(frameId)
     const contextId = await this.isolatedContext(page, frameId, signal)
+    const inspect = testing && operation === 'inspectElement'
+    const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : ''})`
+    if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     const result = await this.command(page, 'Runtime.evaluate', {
-      expression: `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)}))`,
-      contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
+      expression, contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
     }, sessionId, operation === 'mask' || testing && operation === 'settle' ? 1500 : 10000, signal)
     if (result.exceptionDetails) throw new Error('Control or snapshot is stale or unavailable. Read the frame again.')
     return result.result?.value

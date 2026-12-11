@@ -1,7 +1,7 @@
 import type { browserPrivateElements } from './browser-read-script.js'
 
 /** Serialized fixed browser operations. Selectors and values are data, never source code. */
-export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>): Record<string, any> | Promise<Record<string, any>> {
+export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>, modal: Element | null = null): Record<string, any> | Promise<Record<string, any>> {
   if (Date.now() > args.deadline) return { error: 'Test operation expired.' }
   if (args.allowedOrigin && location.origin !== args.allowedOrigin) return { error: 'Test input frame is outside the enabled origin.' }
   const parent = (element: Element): Element | null => element.parentElement
@@ -253,11 +253,23 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     if (operation === 'inspectElement') {
       // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
       // (viewport, opacity, the element at the centre) are reported beside it, since they do not make an element hidden.
+      // assignedSlot hides closed roots. Follow the modal's enclosing roots to recover actual assignments, including
+      // a slot that is itself assigned to a slot in a nested shadow root.
+      const closedSlots = new WeakMap<Element, HTMLSlotElement>()
+      for (let root = modal?.getRootNode(); root && 'host' in root;) {
+        const shadow = root as ShadowRoot
+        if (shadow.mode === 'closed') {
+          for (const slot of shadow.querySelectorAll('slot')) {
+            for (const element of slot.assignedElements()) closedSlots.set(element, slot)
+          }
+        }
+        root = shadow.host.getRootNode()
+      }
       // Content the page does not render although it keeps boxes: inside a closed details, apart from that details' first summary
       // and what it contains, or under an ancestor with content-visibility: hidden (the ancestor's own box stays shown).
       // Rendering ancestors follow slot assignment (the flat tree): slotted content is rendered where its slot is, so a closed
       // details inside a component's shadow tree skips the light-DOM content assigned to its body slot.
-      const rendered = (node: Element): Element | null => node.assignedSlot ?? parent(node)
+      const rendered = (node: Element): Element | null => node.assignedSlot ?? closedSlots.get(node) ?? parent(node)
       const renderedWithin = (ancestor: Element, node: Element): boolean => {
         for (let current: Element | null = node; current; current = rendered(current)) if (current === ancestor) return true
         return false
@@ -308,10 +320,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         const disabledReason = (() => {
           // Native :disabled already follows fieldsets, exempting controls in a disabled fieldset's first legend.
           if (element.matches(':disabled')) return 'disabled'
-          // Computed interactivity is Chromium's effective inertness, including through closed shadow roots.
+          // Computed interactivity also sees inherited inertness through closed shadow roots.
           if (styleOf(element).getPropertyValue('interactivity') === 'inert') return 'inert'
           // An open modal dialog makes everything outside it inert, and inertness from outside does not pass into it.
-          const modal = [...document.querySelectorAll('dialog')].reverse().find(dialog => dialog.matches(':modal')) ?? null
           if (modal && !renderedWithin(modal, element)) return 'inert'
           let inheritsInert = true
           for (let node: Element | null = element; node; node = rendered(node)) {
