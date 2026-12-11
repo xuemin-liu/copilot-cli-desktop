@@ -216,6 +216,15 @@ export function platformState(assets, platform, expected) {
 }
 
 /**
+ * Tag names that only drafts use. A name a published release also uses is not in it, so a draft cannot make the order
+ * check skip a published release that lost its tag.
+ */
+export function draftOnlyTags(releases) {
+  const published = new Set(releases.filter((release) => !release.draft).map((release) => release.tag_name))
+  return new Set(releases.filter((release) => release.draft && !published.has(release.tag_name)).map((release) => release.tag_name))
+}
+
+/**
  * The one release for a tag, or null. GitHub allows several releases (drafts) with the same tag; which of them a
  * check or `gh release edit` would act on is not defined, so that is refused.
  */

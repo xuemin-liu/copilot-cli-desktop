@@ -21,6 +21,7 @@ import {
   ORDER_RECOVERY,
   checkReleaseCommitShape,
   checkReleaseOrder,
+  draftOnlyTags,
   highestVersionTag,
   isActiveRun,
   isVersionTag,
@@ -141,7 +142,7 @@ async function tagCommand(options) {
       const sha = tags.get(name)
       return sha ? baseOfCommit(sha, root) : null
     }
-    const drafts = new Set(releases.filter((release) => release.draft).map((release) => release.tag_name))
+    const drafts = draftOnlyTags(releases)
     const problems = await checkReleaseOrder({
       tag,
       tagBase: base,

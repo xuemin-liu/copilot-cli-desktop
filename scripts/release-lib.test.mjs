@@ -6,6 +6,7 @@ import {
   checkReleaseOrder,
   classifyAsset,
   compareVersionTags,
+  draftOnlyTags,
   expectedInventory,
   formatSha256Sums,
   highestVersionTag,
@@ -167,6 +168,19 @@ test('a draft without a tag reserves its number but is skipped for the base chec
   assert.match((await order('v0.1.200', 'm1', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199'])).join(), /newest release v0\.1\.198/)
   // A published release whose tag is gone fails closed.
   assert.match((await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' })).join(), /published release v0\.1\.199 has no tag/)
+})
+
+test('a name a published release also uses is not draft-only, so the published release is still checked', async () => {
+  const releases = [
+    { tag_name: 'v0.1.199', draft: false },
+    { tag_name: 'v0.1.199', draft: true },
+    { tag_name: 'v0.1.200', draft: true },
+    { tag_name: 'v0.1.198', draft: false },
+  ]
+  assert.deepEqual([...draftOnlyTags(releases)], ['v0.1.200'])
+  // With v0.1.199 published (its tag lost) and also drafted, v0.1.201 fails closed rather than skipping it.
+  const problems = await order('v0.1.201', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' }, [...draftOnlyTags(releases)])
+  assert.match(problems.join(), /published release v0\.1\.199 has no tag/)
 })
 
 test('the order rule refuses a base that is not on main', async () => {

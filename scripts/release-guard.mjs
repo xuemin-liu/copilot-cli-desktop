@@ -21,6 +21,7 @@ import {
   checkReleaseCommitShape,
   checkReleaseOrder,
   classifyAsset,
+  draftOnlyTags,
   expectedInventory,
   formatSha256Sums,
   isVersionTag,
@@ -133,7 +134,7 @@ async function orderCommand({ repo, tag }) {
       }
       return bases.get(name)
     }
-    const drafts = new Set(releases.filter((release) => release.draft).map((release) => release.tag_name))
+    const drafts = draftOnlyTags(releases)
     problems.push(
       ...(await checkReleaseOrder({
         tag,
