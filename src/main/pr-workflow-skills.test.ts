@@ -305,3 +305,10 @@ test('bundled skills name only helper flags, meeting tools and paths that exist'
     assert.doesNotMatch(text, /worktree add[^`\n]*\s["']?\.git[\\/]/, `${name} adds a worktree under a plain .git path`)
   }
 })
+
+test('the Desktop feedback guide names its fixed destination and requires approval before posting', async () => {
+  const guide = await readFile(resolve('resources/pr-workflows/skills/report-desktop-issue/SKILL.md'), 'utf8')
+  assert.match(guide, /gh issue create --repo github\.com\/xuemin-liu\/copilot-cli-desktop /)
+  assert.match(guide, /Get explicit confirmation of that exact draft before creating any issue/)
+  assert.match(guide, /Do not retry or hand off a draft for manual submission while the outcome is uncertain/)
+})
