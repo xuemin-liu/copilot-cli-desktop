@@ -2,8 +2,8 @@
 import type { SessionCli } from './session-cli.js'
 import { sessionCliLabel } from './session-cli.js'
 
-/** The pull request and review meeting skills the desktop installs for every CLI. The picker and the installer share it. */
-export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr'] as const
+/** The bundled skills the desktop installs for every CLI. The picker and the installer share this list. */
+export const PR_WORKFLOW_SKILL_NAMES = ['review-pr', 'fix-pr', 'review-and-fix-pr', 'review-meeting', 'host-meeting', 'co-work', 'deliver-pr', 'report-desktop-issue'] as const
 export type PrWorkflowSkillName = (typeof PR_WORKFLOW_SKILL_NAMES)[number]
 
 export function isPrWorkflowSkillName(value: unknown): value is PrWorkflowSkillName {
@@ -46,6 +46,10 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
   'deliver-pr': {
     summary: 'Take one task from a reviewed plan to a merged pull request: plan meeting, implementation, PR review and merge.',
     argument: { hint: 'the task to deliver', example: 'add a dark mode toggle to the settings page' },
+  },
+  'report-desktop-issue': {
+    summary: 'Draft a Copilot CLI Desktop bug report or feature request and file it on GitHub after you approve it.',
+    argument: { hint: 'what happened or what you would like Desktop to do', example: 'the Skills menu closes when I switch sessions' },
   },
 }
 

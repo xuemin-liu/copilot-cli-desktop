@@ -1,6 +1,6 @@
 import { redactBrowserValue } from './browser-read-privacy.js'
 import { randomUUID } from 'node:crypto'
-import type { BrowserTestPlan, BrowserTestReport, BrowserTestStep, TestDelivery, TestStepConsole } from './browser-test-plan.js'
+import { testStopMessage, type BrowserTestPlan, type BrowserTestReport, type BrowserTestStep, type TestDelivery, type TestStepConsole, type TestStop } from './browser-test-plan.js'
 import type { ConsoleErrorRecord } from './browser-test-console.js'
 
 export interface TestObservation { passed: boolean; skipped?: boolean; delivery?: TestDelivery; reason?: string; detail?: string; data?: Record<string, unknown>; screenshot?: BrowserTestReport['screenshots'][number]
@@ -18,6 +18,24 @@ export function assertionStep(step: BrowserTestStep): boolean {
     || step.action === 'measure' && (step.maxMs !== undefined || step.minPerSecond !== undefined || step.maxPerSecond !== undefined)
     || step.action === 'metrics' && (step.maxHeapGrowthMb !== undefined || step.maxNodeGrowth !== undefined)
 }
+/**
+ * Whether an error raised after a step's input was acknowledged is only an inspection result: a read that timed out, or found
+ * the document, context or target replaced (`page-navigated` when the top document was replaced within its origin). Errors a
+ * step raises as its own check are marked `contract` and are never inspection results.
+ */
+export function inspectionStatus(error: unknown, navigated: boolean): 'timed-out' | 'stale' | 'page-navigated' | null {
+  if (!(error instanceof Error) || (error as { contract?: boolean }).contract) return null
+  if (navigated && /stale|replaced|document changed|unavailable|timed out|still loading|Execution context|Cannot find context/i.test(error.message)) return 'page-navigated'
+  if (/^Browser inspection timed out/.test(error.message)) return 'timed-out'
+  if (/^(Control or snapshot is stale or unavailable|Target was replaced during the action|Target document changed during the action|Frame is unavailable in the selected page|Page is still loading)/.test(error.message)) return 'stale'
+  return null
+}
+/** A waitFor or assert that can match a popup: its own condition, or one of its alternatives. */
+export function popupStep(step: BrowserTestStep): boolean {
+  return (step.action === 'waitFor' || step.action === 'assert') && (step.condition === 'popupOpened' || Boolean(step.any?.some(condition => condition.condition === 'popupOpened')))
+}
+/** Steps that only read the page: they never deliver input. */
+export const OBSERVATION_ACTIONS: readonly string[] = ['discover', 'inspect', 'capture', 'captureCanvas', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics']
 export function testInputs(plan: BrowserTestPlan): string[] {
   return plan.steps.filter(step => step.action === 'fill' || step.action === 'select').map(step => step.value!).filter(Boolean).sort((a, b) => b.length - a.length)
 }
@@ -63,6 +81,13 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
   execute: (step: BrowserTestStep, signal: AbortSignal) => Promise<TestObservation>
   progress: (index: number, total: number, label: string) => void
   checkpoint?: (report: BrowserTestReport, current: { id: string; action: string; delivery: TestDelivery } | null) => void
+  /** Why the run stopped, once it has: the reason recorded where it happened, or one derived from the page's state. */
+  stopReason?: () => TestStop
+  /** After a stop that selected a popup the test page opened: judges a popupOpened step without the stopped page.
+   * Resolves null when the stop was not such a popup; never sends input. `deadline` is the step's end, in epoch ms. */
+  popupBranch?: (step: BrowserTestStep, stepNumber: number, deadline: number) => Promise<TestObservation | null>
+  /** A dialog the run did not expect, once the page opened one: it fails the step it arrived in, even after the run stopped. */
+  unexpectedDialog?: () => string | null
   /** The test page's console: sequence marks, per-step slices, and errors latched by failOnConsoleError. */
   console?: { mark: () => number; slice: (after: number) => TestStepConsole; takeErrors: () => { errors: ConsoleErrorRecord[]; more: number } }
 }, cancelled: AbortSignal): Promise<BrowserTestReport> {
@@ -76,7 +101,8 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
     : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, value]) => [key, clean(value)])) : value
   const report: BrowserTestReport = { runId: randomUUID(), completed: false, description: safe(plan.description), expected: safe(plan.expected), pageId,
     status: 'passed', startedAt: new Date(started).toISOString(), durationMs: 0, steps: [], screenshots: [] }
-  const check = (): void => { if (signal.aborted || !executor.active()) throw new Error(expired.signal.aborted ? 'Test timed out.' : 'Test stopped or the selected page changed.') }
+  const stopped = (): TestStop => expired.signal.aborted ? { reason: 'timed-out' } : executor.stopReason?.() ?? { reason: 'unknown' }
+  const check = (): void => { if (signal.aborted || !executor.active()) throw new Error(testStopMessage(stopped())) }
   // A console error fails the step it arrived in at a safe boundary: a wait stops at its next
   // poll, and an action finishes delivering first. It is never retried.
   let latched: { errors: ConsoleErrorRecord[]; more: number } | null = null
@@ -95,6 +121,56 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
     const slice = executor.console.slice(after)
     return slice.total || !slice.complete ? { console: clean(slice) } : {}
   }
+  /** A wait or assertion is checked within its step's deadline: a check still running then fails the step, not the run. */
+  const bounded = async (step: BrowserTestStep, end: number): Promise<TestObservation> => {
+    if (step.action !== 'waitFor' && step.action !== 'assert') return executor.execute(step, signal)
+    const deadline = new AbortController()
+    const timer = setTimeout(() => deadline.abort(), Math.max(0, end - Date.now()))
+    try { return await executor.execute(step, AbortSignal.any([signal, deadline.signal])) }
+    catch (error) {
+      if (deadline.signal.aborted && !signal.aborted) return { passed: false, reason: 'The condition could not be checked before the step timeout.' }
+      throw error
+    } finally { clearTimeout(timer) }
+  }
+  const skipRest = (from: number, reason?: string): void => {
+    for (const [offset, skipped] of plan.steps.slice(from).entries()) report.steps.push({ id: `${report.runId}:${from + offset + 1}`, action: skipped.action, label: safe(skipped.label),
+      status: 'skipped', outcome: 'skipped', delivery: 'not-attempted', durationMs: 0, ...(reason ? { reason: safe(reason) } : {}) })
+  }
+  /** Records a popupOpened step judged after the run stopped on the popup, then skips the rest. True when it applied. */
+  /** `stepDeadline` is the step's own end: the one it was already running against, or a new one for a step not yet started.
+   * The plan's deadline still caps it, and a plan that expires while waiting for the popup times out. */
+  const popupHandoff = async (index: number, stop: TestStop, stepDeadline?: number): Promise<boolean> => {
+    const step = plan.steps[index]
+    if (!step || !popupStep(step) || stop.reason !== 'popup-selected' || !executor.popupBranch) return false
+    const stepStart = Date.now(), id = `${report.runId}:${index + 1}`
+    const planDeadline = started + (plan.timeoutMs ?? 120000)
+    let observed = await executor.popupBranch(step, index + 1, Math.min(planDeadline, stepDeadline ?? stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000))))
+    if (!observed) return false
+    if (!observed.passed && Date.now() >= planDeadline) { observed = { ...observed, reason: testStopMessage({ reason: 'timed-out' }) }; report.stop = { reason: 'timed-out' } }
+    // failOnConsoleError still holds while the popup is validated: an error the opener logged meanwhile fails this step.
+    if (latch() && latched) {
+      const { errors, more } = latched as { errors: ConsoleErrorRecord[]; more: number }
+      report.steps.push({ id, action: step.action, label: safe(step.label), status: 'failed', outcome: assertionStep(step) ? 'assertion-failed' : 'failed', delivery: 'not-attempted',
+        durationMs: Date.now() - stepStart, reason: safe(`Console error during this step: ${errors[0]!.message}${errors.length + more > 1 ? ` (and ${errors.length + more - 1} more)` : ''}`),
+        data: clean({ ...observed.data, consoleErrors: { errors, more } }) })
+      report.status = 'failed'
+      skipRest(index + 1)
+      executor.checkpoint?.(report, null)
+      return true
+    }
+    const assertion = assertionStep(step)
+    report.steps.push({ id, action: step.action, label: safe(step.label), status: observed.passed ? 'passed' : 'failed',
+      outcome: observed.passed ? assertion ? 'assertion-passed' : 'observed' : assertion ? 'assertion-failed' : 'failed', delivery: 'not-attempted', durationMs: Date.now() - stepStart,
+      ...(!observed.passed && observed.reason ? { reason: safe(observed.reason) } : {}), ...(observed.data ? { data: clean(observed.data) } : {}) })
+    if (observed.passed) {
+      report.continuation = { pageId: stop.pageId!, openerId: stop.openerId!, matchedStep: index + 1 }
+      // Passed only when the popup branch ends the plan and an assertion held: no required step was left unrun.
+      report.status = index === plan.steps.length - 1 && report.steps.some(result => result.outcome === 'assertion-passed') ? 'passed' : 'cancelled'
+    } else report.status = 'failed'
+    skipRest(index + 1, observed.passed ? `The test page opened popup page ${stop.pageId}; continue the test in page ${stop.pageId}.` : undefined)
+    executor.checkpoint?.(report, null)
+    return true
+  }
   try {
     for (const [index, step] of plan.steps.entries()) {
       const stepStart = Date.now(); const label = safe(step.label)
@@ -107,8 +183,8 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
       latched = null
       try {
         check()
-        result = await executor.execute(step, signal)
         const end = stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000))
+        result = await bounded(step, end)
         while (!result.passed && ['waitFor', 'assert'].includes(step.action) && Date.now() < end && !latch()) {
           check()
           await new Promise<void>((resolve, reject) => {
@@ -119,7 +195,7 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
           })
           check()
           if (Date.now() >= end) break
-          result = await executor.execute(step, signal)
+          result = await bounded(step, end)
         }
         check()
         if (latch() && latched) {
@@ -135,7 +211,7 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
         for (const image of result.screenshots ?? []) report.screenshots.push({ ...image, step: index + 1 })
         imagesKept = true
         measured(result)
-        const observation = ['discover', 'capture', 'captureCanvas', 'screenshot', 'waitFor', 'measure', 'metrics', 'networkSummary', 'sampleMetrics'].includes(step.action)
+        const observation = OBSERVATION_ACTIONS.includes(step.action)
         const assertion = assertionStep(step)
         report.steps.push({ id, action: step.action, label, status: continued ? 'failed' : result.skipped ? 'skipped' : 'passed',
           outcome: continued ? (assertion ? 'assertion-failed' : 'failed') : result.skipped ? 'skipped' : assertion ? 'assertion-passed' : observation ? 'observed' : 'delivered',
@@ -144,15 +220,57 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
           ...(result.detail ? { detail: safe(result.detail) } : {}), ...(result.data ? { data: clean(result.data) } : {}), ...stepConsole(consoleStart) })
         executor.checkpoint?.(report, null)
       } catch (error) {
-        report.status = expired.signal.aborted ? 'failed' : signal.aborted || !executor.active() ? 'cancelled' : 'failed'
+        const earlierPassed = report.status === 'passed'
+        const cancelled = !expired.signal.aborted && (signal.aborted || !executor.active())
+        report.status = cancelled ? 'cancelled' : 'failed'
+        const stop = cancelled || expired.signal.aborted ? stopped() : undefined
+        if (stop) report.stop = stop
         // A failed comparison keeps its capture and diff: they are the evidence of what differed.
         if (!imagesKept) { for (const image of result?.screenshots ?? []) report.screenshots.push({ ...image, step: index + 1 }); measured(result) }
         const failure = { delivery: result?.delivery, data: result?.data, ...error as { delivery?: TestDelivery; data?: Record<string, unknown> } }
+        // An unexpected dialog the page opened before the stop fails the step it arrived in, whatever stopped the run afterwards.
+        const dialogFailure = cancelled ? executor.unexpectedDialog?.() ?? null : null
+        if (dialogFailure) {
+          report.status = 'failed'
+          report.steps.push({ id, action: step.action, label, status: 'failed', outcome: assertionStep(step) ? 'assertion-failed' : 'failed',
+            delivery: failure.delivery ?? 'not-attempted', ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart,
+            reason: safe(`${dialogFailure} ${testStopMessage(stop!)}`), ...stepConsole(consoleStart) })
+          skipRest(index + 1)
+          executor.checkpoint?.(report, null)
+          break
+        }
+        // A popup selected while its own wait was running: that wait is judged on the popup instead of being cancelled.
+        if (cancelled && earlierPassed && stop && !latch() && await popupHandoff(index, stop, stepStart + (step.timeoutMs ?? (step.action === 'waitFor' ? 30000 : 5000)))) break
+        // Input fully acknowledged before the run stopped stays a delivered action; the stop is the run's, not the step's.
+        const deliveredBeforeStop = cancelled && failure.delivery === 'delivered' && !latch()
+        // A dialog the step expects is its own check: stopped before it was seen, the step is delivered but not verified.
+        // A step stopped before its own checks passed (an expected dialog, readiness, a drop's receipt) or after an unexpected dialog
+        // is delivered but not verified: it fails, and the run never hands off. A step that returned passed has passed them all.
+        const unverified = result?.passed ? undefined : (error as { unverified?: string }).unverified
+        if (deliveredBeforeStop && unverified) {
+          report.steps.push({ id, action: step.action, label, status: 'failed', outcome: 'failed', delivery: 'delivered',
+            ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart,
+            reason: safe(`${testStopMessage(stop!)} The input was delivered, but ${unverified} before the stop.`), ...stepConsole(consoleStart) })
+          skipRest(index + 1)
+          executor.checkpoint?.(report, null)
+          break
+        }
+        if (deliveredBeforeStop) {
+          report.steps.push({ id, action: step.action, label, status: 'passed', outcome: 'delivered', delivery: 'delivered',
+            ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart, reason: safe(testStopMessage(stop!)), ...stepConsole(consoleStart) })
+          executor.checkpoint?.(report, null)
+          if (earlierPassed && await popupHandoff(index + 1, stop!)) break
+          skipRest(index + 1)
+          executor.checkpoint?.(report, null)
+          break
+        }
+        const consoleFailure = latched && cancelled ? latched as { errors: ConsoleErrorRecord[]; more: number } : null
+        if (consoleFailure) report.status = 'failed'
         report.steps.push({ id, action: step.action, label, status: 'failed',
           outcome: failure.delivery === 'uncertain' ? 'uncertain' : report.status === 'cancelled' ? 'cancelled' : assertionStep(step) ? 'assertion-failed' : 'failed',
-          delivery: failure.delivery ?? 'not-attempted', ...(failure.data ? { data: clean(failure.data) } : {}), durationMs: Date.now() - stepStart,
-          reason: safe(expired.signal.aborted ? 'Test timed out.' : error instanceof Error ? error.message : 'Step failed.'), ...stepConsole(consoleStart) })
-        for (const [offset, skipped] of plan.steps.slice(index + 1).entries()) report.steps.push({ id: `${report.runId}:${index + offset + 2}`, action: skipped.action, label: safe(skipped.label), status: 'skipped', outcome: 'skipped', delivery: 'not-attempted', durationMs: 0 })
+          delivery: failure.delivery ?? 'not-attempted', ...(failure.data || consoleFailure ? { data: clean({ ...failure.data, ...(consoleFailure ? { consoleErrors: consoleFailure } : {}) }) } : {}), durationMs: Date.now() - stepStart,
+          reason: safe(consoleFailure ? `Console error during this step: ${consoleFailure.errors[0]!.message}` : stop ? testStopMessage(stop) : error instanceof Error ? error.message : 'Step failed.'), ...stepConsole(consoleStart) })
+        skipRest(index + 1)
         executor.checkpoint?.(report, null)
         break
       }

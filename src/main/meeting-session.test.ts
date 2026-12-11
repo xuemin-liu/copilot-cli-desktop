@@ -313,7 +313,7 @@ test('the helper sends a PR review file and a PR read, and pr-review needs its f
   } finally { await server.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
-test('ordinary local chats discover both packaged PR skills and preserve existing skill directories', async () => {
+test('ordinary local chats discover packaged skills and preserve existing skill directories', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pr-chat-'))
   try {
     const tools = join(process.cwd(), 'resources', 'pr-workflows')
@@ -323,6 +323,8 @@ test('ordinary local chats discover both packaged PR skills and preserve existin
     const env = await prepareMeetingSessionEnvironment(directory, control, {COPILOT_SKILLS_DIRS: 'existing'}, capability, {tools, state})
     assert.equal(env.COPILOT_SKILLS_DIRS, 'existing,' + join(tools, 'skills'))
     assert.equal(env.COPILOT_DESKTOP_PR_STATE, state)
+    const instructions = await readFile(join(directory, '.github', 'instructions', 'meeting.instructions.md'), 'utf8')
+    assert.match(instructions, /invokes \/report-desktop-issue .*--guide report-desktop-issue/)
     for (const name of PR_WORKFLOW_SKILL_NAMES) {
       const guide = await readFile(join(tools, 'skills', name, 'SKILL.md'), 'utf8')
       assert.match(guide, new RegExp('name: ' + name))

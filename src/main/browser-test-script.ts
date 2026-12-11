@@ -250,6 +250,89 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       return report
     }
     const found = args.targetRef ? [fromRef(String(args.targetRef))] : find(String(args.selector))
+    if (operation === 'inspectElement') {
+      // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
+      // (viewport, opacity, the element at the centre) are reported beside it, since they do not make an element hidden.
+      // Content the page does not render although it keeps boxes: inside a closed details, apart from that details' first summary
+      // and what it contains, or under an ancestor with content-visibility: hidden (the ancestor's own box stays shown).
+      // Rendering ancestors follow slot assignment (the flat tree): slotted content is rendered where its slot is, so a closed
+      // details inside a component's shadow tree skips the light-DOM content assigned to its body slot.
+      const rendered = (node: Element): Element | null => node.assignedSlot ?? parent(node)
+      const renderedWithin = (ancestor: Element, node: Element): boolean => {
+        for (let current: Element | null = node; current; current = rendered(current)) if (current === ancestor) return true
+        return false
+      }
+      // Chromium's own rendered visibility decides whether content is skipped (it sees closed shadow roots and CSS that opens a closed
+      // details' body); the ancestor walk names the reason when it can.
+      const skipped = (element: Element): string | null => {
+        const reason = skippedBy(element)
+        const check = (element as Element & { checkVisibility?: () => boolean }).checkVisibility
+        if (typeof check !== 'function') return reason
+        // checkVisibility() is also false for an element with no box (display: contents, an option in a closed select): that is no-box.
+        return check.call(element) ? null : reason ?? (element.getClientRects().length ? 'content-visibility' : null)
+      }
+      const skippedBy = (element: Element): string | null => {
+        for (let node = rendered(element); node; node = rendered(node)) {
+          if (node.localName === 'details' && !node.hasAttribute('open')) {
+            const summary = [...node.children].find(child => child.localName === 'summary')
+            if (!summary || !renderedWithin(summary, element)) return 'closed-details'
+          }
+          if (styleOf(node).contentVisibility === 'hidden') return 'content-visibility'
+        }
+        return null
+      }
+      const seen = (element: Element): boolean => visible(element) && !skipped(element)
+      const hiddenReason = (element: Element): string | null => {
+        if (element.getAttribute('aria-hidden') === 'true') return 'aria-hidden'
+        for (let node: Element | null = element; node; node = parent(node)) {
+          const style = styleOf(node)
+          if (style.display === 'none') return 'display-none'
+          if (node.hasAttribute('hidden')) return 'hidden-attribute'
+          if (style.visibility === 'hidden') return 'visibility-hidden'
+          if (node.getAttribute('aria-hidden') === 'true') return 'aria-hidden'
+        }
+        return skipped(element) ?? (element.getClientRects().length ? null : 'no-box')
+      }
+      const describe = (element: Element): Record<string, any> => {
+        const rect = element.getBoundingClientRect(), shown = seen(element), protectedContent = privateRegion(element)
+        let transparent = false
+        for (let node: Element | null = element; node; node = rendered(node)) if (Number(styleOf(node).opacity) === 0) { transparent = true; break }
+        // Chromium's opacity-aware check also sees ancestors a closed shadow root hides from the walk.
+        const checkVisibility = (element as Element & { checkVisibility?: (options?: Record<string, boolean>) => boolean }).checkVisibility
+        if (!transparent && shown && typeof checkVisibility === 'function' && checkVisibility.call(element) && !checkVisibility.call(element, { opacityProperty: true })) transparent = true
+        const left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom)
+        const inViewport = shown && right > left && bottom > top
+        // The clamped visible centre, as a click without a point would use it.
+        const hit = inViewport ? hitAt((left + right) / 2, (top + bottom) / 2) : null
+        const covered = inViewport && !contains(element, hit)
+        const disabledReason = (() => {
+          // Native :disabled already follows fieldsets, exempting controls in a disabled fieldset's first legend.
+          if (element.matches(':disabled')) return 'disabled'
+          // Computed interactivity is Chromium's effective inertness, including through closed shadow roots.
+          if (styleOf(element).getPropertyValue('interactivity') === 'inert') return 'inert'
+          // An open modal dialog makes everything outside it inert, and inertness from outside does not pass into it.
+          const modal = [...document.querySelectorAll('dialog')].reverse().find(dialog => dialog.matches(':modal')) ?? null
+          if (modal && !renderedWithin(modal, element)) return 'inert'
+          let inheritsInert = true
+          for (let node: Element | null = element; node; node = rendered(node)) {
+            if (inheritsInert && node.matches('[inert]')) return 'inert'
+            if (node.getAttribute('aria-disabled') === 'true') return 'aria-disabled'
+            if (node === modal) inheritsInert = false
+          }
+          return null
+        })()
+        return {
+          visible: shown, ...(shown ? {} : { hiddenReason: hiddenReason(element) ?? 'no-box' }),
+          enabled: disabledReason === null, ...(disabledReason ? { disabledReason } : {}),
+          bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }, zeroSize: rect.width === 0 || rect.height === 0,
+          inViewport, transparent, hit: !inViewport ? 'not-tested' : covered ? 'covered' : 'self',
+          ...(covered ? { coveredBy: hit && privateRegion(hit) ? { protected: true } : metadata(hit) } : {}),
+          tag: element.localName, role: protectedContent ? null : element.getAttribute('role'), name: name(element),
+        }
+      }
+      const shown = found.filter(seen)
+      return { count: found.length, visibleCount: shown.length, unique: found.length === 1, matches: found.slice(0, 5).map(describe), truncated: found.length > 5 }
+    }
     const matches = found.filter(visible)
     if (operation === 'sampleMetrics' || operation === 'assertMeasurement') {
       if (matches.length !== 1) return { error: 'Sampling needs exactly one visible public target.' }

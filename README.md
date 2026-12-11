@@ -226,9 +226,10 @@ with isolated homes, and a local executable fixture for `agy`.
 ## Bundled skills picker
 
 Each session's header has a **Skills** menu that lists the skills the desktop installs for every CLI:
-`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work` and `deliver-pr`. For each skill it shows what the skill
-does, an example and the input you add, such as a pull request URL. Choosing one puts the skill's invocation in that
-session's own prompt box: `/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
+`review-pr`, `fix-pr`, `review-and-fix-pr`, `review-meeting`, `host-meeting`, `co-work`, `deliver-pr` and
+`report-desktop-issue`. For each skill it shows what the skill does, an example and the input you add, such as a pull
+request URL. Choosing one puts the skill's invocation in that session's own prompt box. For example, it inserts
+`/review-pr ` in Copilot CLI, Claude Code and Antigravity CLI, and `$review-pr ` in Codex CLI.
 It is never sent: add your input and press Enter.
 
 - Text you already typed stays. Copilot CLI and Codex CLI take the invocation at the cursor, after a space. Claude Code
@@ -241,6 +242,10 @@ It is never sent: add your input and press Enter.
   (close it with Esc). Restricted (read-only) Copilot sessions cannot run the skills, and side chats, remote sessions and
   reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
+
+To report a Desktop bug or request a feature, select `report-desktop-issue` and describe your experience. The skill drafts a
+public GitHub issue for [Copilot CLI Desktop](https://github.com/xuemin-liu/copilot-cli-desktop/issues) and asks you to approve
+the title and body before it posts. If automatic filing is unavailable, you can submit the draft on GitHub.
 
 ## Session windows
 

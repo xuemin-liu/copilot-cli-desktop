@@ -6,6 +6,7 @@ import { certificateCanProceed, certificateProblem } from '../../main/browser-ce
 import { errorMessage } from '../errors.js'
 import { BrowserActivity } from './BrowserActivity.js'
 import { BrowserRecordingPanel, RecordButton, type RecordingOptions } from './BrowserRecording.js'
+import { BrowserToolbar } from './BrowserToolbar.js'
 import { ConsoleErrorsIcon, PickElementIcon, ScreenshotIcon } from './Icons.js'
 import { attachClipboardImage, insertIntoPrompt } from '../prompt-insert.js'
 import { formatBrowserContext } from '../../main/browser-context-format.js'
@@ -82,7 +83,7 @@ export function BrowserPanel({
   promptTargetId?: string | null; dock?: { openInWindow: () => void; settings: JSX.Element }
 }): JSX.Element {
   const [state, setState] = useState(EMPTY_BROWSER)
-  const [url, setUrl] = useState('')
+  const [addressDraft, setAddressDraft] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [picking, setPicking] = useState(false)
   const [selecting, setSelecting] = useState(false)
@@ -116,8 +117,15 @@ export function BrowserPanel({
   }, [promptTargetId])
   const viewport = useRef<HTMLDivElement>(null)
   const urlInput = useRef<HTMLInputElement>(null)
-  const lastUrl = useRef('')
-  const lastPageId = useRef(0)
+  const goButton = useRef<HTMLButtonElement>(null)
+  const addressRevision = useRef(0)
+  const pendingAddressRevision = useRef<number | null>(null)
+  const lastAddress = useRef({ pageId: 0, url: '' })
+  const discardAddressDraft = (): void => {
+    addressRevision.current++
+    pendingAddressRevision.current = null
+    setAddressDraft(null)
+  }
   // Only desktop:browser-state reports this session's recording; other replies keep the last one it reported.
   const recordingState = useRef<BrowserDebugState['recording']>(undefined)
   const accept = (next: BrowserDebugState, withRecording = false): void => {
@@ -125,12 +133,13 @@ export function BrowserPanel({
     else { const { recording: _recording, ...rest } = next; next = recordingState.current ? { ...rest, recording: recordingState.current } : rest }
     if (independent) next = { ...next, console: next.console.filter(entry => entry.pageId === next.activePageId), network: next.network.filter(entry => entry.pageId === next.activePageId) }
     setState(next)
-    const switchedPage = lastPageId.current !== next.activePageId
-    lastPageId.current = next.activePageId
-    if (switchedPage || lastUrl.current !== next.url) {
-      const previous = lastUrl.current
-      lastUrl.current = next.url
-      setUrl(value => switchedPage || document.activeElement !== urlInput.current || value === previous ? next.url : value)
+    const previous = lastAddress.current
+    lastAddress.current = { pageId: next.activePageId, url: next.url }
+    const focused = document.activeElement
+    const editing = document.hasFocus() && (focused === urlInput.current || focused === goButton.current)
+    // A new page or a later navigation replaces an abandoned draft. Focus changes alone keep it available.
+    if (previous.pageId !== next.activePageId || (previous.url !== next.url && !editing && pendingAddressRevision.current === null)) {
+      discardAddressDraft()
     }
   }
   const refreshRecording = (): void => { void window.copilotDesktop.browserState(tabId).then(next => accept(next, true), error => setError(errorMessage(error))) }
@@ -140,6 +149,26 @@ export function BrowserPanel({
       accept(next)
       if (focusAddress) urlInput.current?.focus()
     }).catch(error => setError(errorMessage(error)))
+  }
+  const submitAddress = (): void => {
+    closeControls()
+    const revision = ++addressRevision.current
+    pendingAddressRevision.current = revision
+    const address = urlInput.current?.value.trim() ?? ''
+    setError(null)
+    void window.copilotDesktop.browserNavigate(tabId, address).then(next => {
+      accept(next)
+      // A completed submission shows the committed address, unless the person edited or submitted it again.
+      if (addressRevision.current === revision) setAddressDraft(null)
+    }).catch(error => {
+      if (pendingAddressRevision.current === revision) setError(errorMessage(error))
+    }).finally(() => {
+      if (pendingAddressRevision.current === revision) pendingAddressRevision.current = null
+    })
+  }
+  const navigateCurrentPage = (action: 'back' | 'forward' | 'reload' | 'hard-reload'): void => {
+    discardAddressDraft()
+    run(window.copilotDesktop.browserAction(tabId, action))
   }
   useEffect(() => {
     // Unload frees the main-process BrowserDebug while retaining this panel's fields.
@@ -310,25 +339,22 @@ export function BrowserPanel({
       }
     }}>
     {hiddenNotice && <p className="browser-notice" role="status">{hiddenNotice} <button type="button" aria-label="Dismiss browser interruption notice" onClick={() => setHiddenNotice(null)}>Dismiss</button></p>}
-    <form className="browser-toolbar" onSubmit={event => { event.preventDefault(); closeControls(); run(window.copilotDesktop.browserNavigate(tabId, url.trim())) }}>
-      <button type="button" title="Back" aria-label="Browser back" disabled={!state.canGoBack} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'back'))}>←</button>
-      <button type="button" title="Forward" aria-label="Browser forward" disabled={!state.canGoForward} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'forward'))}>→</button>
-      <button type="button" title="Reload (Shift+click or Ctrl+Shift+R: hard reload that bypasses the cache)" aria-label="Reload browser" aria-keyshortcuts="Control+Shift+R" disabled={!state.url}
-        onClick={event => run(window.copilotDesktop.browserAction(tabId, event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload'))}>↻</button>
-      {state.certificateBypass && <span className="browser-not-secure" role="img" aria-label="Not secure"
-        title="Not secure. You proceeded past a certificate warning for this site. The warning comes back when the app restarts.">
-        <span aria-hidden="true">⚠</span><span className="browser-not-secure-text" aria-hidden="true"> Not secure</span>
-      </span>}
-      <input ref={urlInput} aria-label="Web app URL" list={`browser-history-${tabId}`} type="text" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} required maxLength={8192} placeholder="localhost:3000 or example.com" value={url} onChange={event => setUrl(event.target.value)} />
-      <button type="submit" aria-label="Go" title="Go to address">↵</button>
-      <datalist id={`browser-history-${tabId}`}>{state.history.slice(0, 50).map(address => <option key={address} value={address} />)}</datalist>
-      <button type="button" className="browser-tools-toggle" aria-label={showingPage ? BROWSER_VIEWS.devtools : 'Return to Page'} data-active={!showingPage}
-        title={showingPage ? 'DevTools / Overrides (F12)' : `Return to Page from ${BROWSER_VIEWS[state.view]}`}
-        onClick={() => showView(showingPage ? 'devtools' : 'page')}>{showingPage ? '{ }' : '▣'}</button>
-      {dock && <button type="button" aria-label="Open in window" title="Open in window" onClick={dock.openInWindow}>↗</button>}
-      <button type="button" ref={controlsButton} aria-label="More browser controls" title="More browser controls"
-        aria-expanded={controlsOpen} aria-controls={controlsId} onClick={() => setControlsOpen(open => !open)}>⋯</button>
-    </form>
+    <BrowserToolbar onSubmit={event => { event.preventDefault(); submitAddress() }}
+      address={{ ref: urlInput, list: `browser-history-${tabId}`, value: addressDraft ?? state.url, onChange: event => {
+        addressRevision.current++
+        setAddressDraft(event.target.value)
+      } }} history={state.history}
+      canGoBack={state.canGoBack} canGoForward={state.canGoForward} canReload={Boolean(state.url)} loading={state.loading}
+      certificateBypass={state.certificateBypass} toolsOpen={!showingPage} returnToPageTitle={`Return to Page from ${BROWSER_VIEWS[state.view]}`}
+      placement={dock ? 'panel' : undefined} controlsId={controlsId} controlsOpen={controlsOpen} buttons={{
+        back: { onClick: () => navigateCurrentPage('back') },
+        forward: { onClick: () => navigateCurrentPage('forward') },
+        reload: { onClick: event => navigateCurrentPage(event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload') },
+        go: { ref: goButton },
+        devtools: { onClick: () => showView(showingPage ? 'devtools' : 'page') },
+        ...(dock && { move: { onClick: dock.openInWindow } }),
+        more: { ref: controlsButton, onClick: () => setControlsOpen(open => !open) },
+      }} />
     <div id={controlsId} ref={controls} className="browser-controls" hidden={!controlsOpen}>
       <div className="browser-tabs" role="group" aria-label="Browser views">
         {BROWSER_VIEW_NAMES.map(name => <button type="button" key={name} aria-pressed={state.view === name} onClick={() => showView(name)}>
@@ -409,7 +435,7 @@ export function BrowserPanel({
       <span role="status" title={testingMessage}>{testingMessage || (state.loading ? 'Loading…' : independent ? 'Browser control follows tab ownership.' : 'This session’s browser activity is available to Copilot CLI.')}</span>
       {state.testing?.running && <button type="button" onClick={() => run(window.copilotDesktop.browserAction(tabId, 'testing:off'))}>Stop test</button>}
     </div>
-      {state.testing?.report && <details className="browser-test-report"><summary>Last test: {state.testing.report.status}</summary>
+      {state.testing?.report && <details className="browser-test-report"><summary>{state.testing.report.pageId !== state.activePageId ? `Last test on page ${state.testing.report.pageId}` : 'Last test'}: {state.testing.report.status}</summary>
         <p>{state.testing.report.description}</p><p>Expected: {state.testing.report.expected}</p>
         <ol>{state.testing.report.steps.map((step, index) => <li key={index}>{step.outcome?.replaceAll('-', ' ') ?? step.status}: {step.label}{step.reason ? ` — ${step.reason}` : ''}</li>)}</ol>
       </details>}
