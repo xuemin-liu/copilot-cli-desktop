@@ -31,6 +31,8 @@ if (!process.versions.electron) {
       #tall{left:520px;top:60px;width:200px;height:1600px}
       #swap{left:40px;top:320px;width:120px;height:60px}
       #bad{left:200px;top:320px;width:60px;height:60px}
+      #rotated{left:300px;top:420px;width:60px;height:60px;transform:rotate(10deg)}
+      #shifted{left:400px;top:420px;width:60px;height:60px;object-position:10px 0px}
       #private-box{position:absolute;left:300px;top:320px}
       #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
       #toolbar{position:absolute;display:none;background:#08f}
@@ -40,6 +42,8 @@ if (!process.versions.electron) {
     <canvas id="tall" width="200" height="1600" data-clicks="0" data-test-regions='[{"name":"top","x":0.1,"y":0.02,"width":0.5,"height":0.03},{"name":"below-fold","x":0.1,"y":0.9,"width":0.5,"height":0.03}]'></canvas>
     <canvas id="swap" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="bad" width="60" height="60" data-test-regions='[{"name":"a","x":0,"y":0,"width":2,"height":1}]'></canvas>
+    <canvas id="rotated" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="shifted" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="hud"></div><div id="toolbar"></div>
     <iframe src="/frame"></iframe>
@@ -187,12 +191,24 @@ if (!process.versions.electron) {
       assert.equal(secret.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(secret.steps[0].data.canvasRegion.protected, true)
       assert.equal(secret.steps[1].data.canvasRegions, undefined)
       code(await execute([{ action: 'click', selector: '#secret', canvasRegion: 'all' }]), 'unsupported-canvas')
+      // A transformed canvas is refused before listing or clipping; a length object-position shifts the bitmap.
+      const transformed = await execute([{ action: 'inspect', selector: '#rotated', canvasRegion: 'all' }, { action: 'inspect', selector: '#rotated' },
+        { action: 'inspect', selector: '#shifted', canvasRegion: 'all' }]); pass(transformed)
+      assert.equal(transformed.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(transformed.steps[1].data.canvasRegions, undefined)
+      assert.equal(transformed.steps[2].data.canvasRegion.code, 'unsupported-canvas-fit')
 
       // A Shift handler that swaps in an identical canvas: the pinned canvas is gone, after the modifier was delivered.
       await js('window.swapOnShift = true')
       const swapped = code(await execute([{ action: 'click', selector: '#swap', canvasRegion: 'all', modifiers: ['Shift'] }]), 'canvas-replaced')
       assert.equal(await js('window.swapped'), true)
       assert.equal(swapped.delivery, 'partial')
+      // The same through a discovered targetRef: the stale reference reports canvas-replaced, not a generic stale-target error.
+      const discovered = await execute([{ action: 'discover' }]); pass(discovered)
+      const ref = discovered.steps[0].data.discovery.targets.find(target => target.selector === '#swap')?.ref
+      assert.ok(ref, 'discovered the swap canvas')
+      await js('window.swapped = false')
+      code(await execute([{ action: 'click', targetRef: ref, canvasRegion: 'all', modifiers: ['Shift'] }]), 'canvas-replaced')
+      assert.equal(await js('window.swapped'), true)
       await js('window.swapOnShift = false')
 
       // Child frames: plain inspect is unchanged and lists no regions.

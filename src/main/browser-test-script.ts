@@ -267,6 +267,15 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       if (args.stop) watch.stop()
       return report
     }
+    // A canvas-region step pinned its canvas before any input. If that canvas is gone (removed, replaced, or the document
+    // navigated) the step reports canvas-replaced, before a stale targetRef or an empty match could hide why.
+    if ((operation === 'canvasRegion' || args.canvasPoint) && args.requireReference && args.reference) {
+      const pinned = (globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element; input: Element }> })
+        .__desktopTestTargets?.get(String(args.reference))?.element
+      if (!pinned || !pinned.isConnected || pinned.ownerDocument !== document) {
+        return { code: 'canvas-replaced', ...(operation === 'canvasRegion' ? {} : { error: 'The pinned canvas was replaced or removed during the action. Inspect the canvas region again.' }) }
+      }
+    }
     const found = args.targetRef ? [fromRef(String(args.targetRef))] : find(String(args.selector))
     if (operation === 'inspectElement') {
       // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
@@ -431,6 +440,15 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const fit = styleOf(canvas).objectFit
       const aspect = canvas.width / canvas.height
       if (fit !== 'fill' && !((fit === 'contain' || fit === 'cover') && Math.abs(content.width / content.height - aspect) / aspect <= 0.01)) return unavailable('unsupported-canvas-fit')
+      // A length object-position shifts even a filling bitmap; percentages of a zero leftover move nothing.
+      if (!styleOf(canvas).objectPosition.split(' ').every(value => value === '0px' || /^-?\d+(?:\.\d+)?%$/.test(value))) return unavailable('unsupported-canvas-fit')
+      // Transforms would map the fractions somewhere else, and an invisible canvas takes no meaningful input.
+      for (let node: Element | null = canvas; node; node = parent(node)) {
+        const style = styleOf(node)
+        if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
+          || style.clipPath !== 'none' || style.maskImage !== 'none') return unavailable('unsupported-canvas')
+        if (topLayer.includes(node)) break
+      }
       const raw = canvas.getAttribute('data-test-regions')
       if (raw === null) return unavailable('no-regions')
       const invalid = (reason: string): Record<string, any> => unavailable('invalid-regions', { reason })
@@ -454,13 +472,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const geometry = { content: plainRect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
       const place = (region: { x: number; y: number; width: number; height: number }): DOMRect => new DOMRect(content.x + content.width * region.x,
         content.y + content.height * region.y, content.width * region.width, content.height * region.height)
-      // Transforms would make the fractions map somewhere else; an ancestor's overflow or the viewport can cut the region off.
+      // The viewport or an ancestor's overflow can cut the region off.
       const clipped = (r: DOMRect): string | null => {
         if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return 'clipped-region'
         for (let node: Element | null = canvas; node; node = parent(node)) {
           const style = styleOf(node)
-          if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
-            || style.clipPath !== 'none' || style.maskImage !== 'none') return 'unsupported-canvas'
           if (node !== canvas && node !== document.documentElement && node !== document.body && style.display !== 'contents') {
             const bounds = node.getBoundingClientRect()
             const zoom = node.currentCSSZoom ?? 1
@@ -847,6 +863,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     const relativeOffset = args.relativeOffset as { x: number; y: number } | null | undefined
     const coordinate = dragging || Boolean(args.offset || relativeOffset || viewportPoint)
     if (operation === 'guardClick' && matches.length === 0) return { skip: 'The optional click target did not appear.' }
+    if (args.canvasPoint && matches.length !== 1) return { code: matches.length > 1 ? 'ambiguous-canvas' : 'hidden-canvas', error: 'Canvas region input needs exactly one visible canvas.' }
     if (matches.length !== 1 || (!pointer && !(matches[0] instanceof HTMLElement))) return { error: `${args.action === 'dragTo' ? `Drag ${args.dragPoint}: ` : ''}Action needs exactly one visible element; ${matches.length > 1 ? 'selector is ambiguous' : found.length ? 'target is hidden' : 'no matching target exists'}. Refine the selector or discover a reference.` }
     const target = matches[0]!
     const inputs = coordinate && args.inputRef ? [fromRef(String(args.inputRef))].filter(visible) : coordinate && args.inputSelector ? find(String(args.inputSelector), false).filter(visible) : [target]
