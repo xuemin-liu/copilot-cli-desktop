@@ -520,9 +520,13 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       let position = flow(canvasStyle.position)
       // A canvas in the top layer escapes every ancestor's clip.
       if (topLayer.includes(canvas)) return false
-      // body's overflow clips body's own box only when html's overflow is visible-only; otherwise it goes to the viewport.
-      const htmlStyle = styleOf(document.documentElement)
-      const bodyOverflowClips = htmlStyle.overflowX !== 'visible' || htmlStyle.overflowY !== 'visible'
+      const root = document.documentElement, body = document.body
+      const rootStyle = styleOf(root)
+      const hasContainment = (style: CSSStyleDeclaration): boolean =>
+        /\b(?:size|inline-size|layout|style|paint|strict|content)\b/.test(style.contain) || (style.contentVisibility ?? 'visible') !== 'visible'
+      // Body overflow propagates to the viewport only with visible root overflow and no containment on either box.
+      const bodyOverflowClips = rootStyle.overflowX !== 'visible' || rootStyle.overflowY !== 'visible'
+        || hasContainment(rootStyle) || (body !== null && hasContainment(styleOf(body)))
       for (let node = renderedParent(canvas); node; node = renderedParent(node)) {
         const style = styleOf(node)
         // content-visibility other than visible applies layout and paint containment without changing computed contain.
@@ -531,22 +535,26 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
-          if (node !== document.documentElement) {
-            // Paint containment clips body's box regardless; its overflow does only when it does not propagate to the viewport.
-            const paint = contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain)
-            const overflow = node !== document.body || bodyOverflowClips
-            const clipX = paint || overflow && style.overflowX !== 'visible', clipY = paint || overflow && style.overflowY !== 'visible'
-            if (clipX || clipY) {
-              const bounds = node.getBoundingClientRect()
-              const zoom = node.currentCSSZoom ?? 1
-              // Allow rounding in client metrics without extending past the fractional inner border edge.
-              const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
-              const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
-              const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
-              const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
-              if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
-              if (roundedCornerClips(style, bounds, zoom, r)) return true
+          // Paint containment clips the box independently of any overflow propagated to the viewport.
+          const paint = contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain)
+          const overflow = node !== root && (node !== body || bodyOverflowClips)
+          const clipX = paint || overflow && style.overflowX !== 'visible', clipY = paint || overflow && style.overflowY !== 'visible'
+          if (clipX || clipY) {
+            const bounds = node.getBoundingClientRect()
+            const zoom = node.currentCSSZoom ?? 1
+            let clipLeft = bounds.left + parseFloat(style.borderLeftWidth) * zoom
+            let clipTop = bounds.top + parseFloat(style.borderTopWidth) * zoom
+            let clipRight = bounds.right - parseFloat(style.borderRightWidth) * zoom
+            let clipBottom = bounds.bottom - parseFloat(style.borderBottomWidth) * zoom
+            // The root's client dimensions can describe the viewport. For other boxes, account for scrollbars and client rounding.
+            if (node !== root) {
+              clipLeft = Math.max(clipLeft, bounds.left + (node.clientLeft - 0.5) * zoom)
+              clipTop = Math.max(clipTop, bounds.top + (node.clientTop - 0.5) * zoom)
+              clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
+              clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
             }
+            if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
+            if (roundedCornerClips(style, bounds, zoom, r)) return true
           }
           position = flow(style.position)
         }

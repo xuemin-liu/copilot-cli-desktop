@@ -196,7 +196,22 @@ if (!process.versions.electron) {
       window.publish = publish; publish()
     </script>`
     const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
-    const server = createServer((req, res) => { res.setHeader('Cache-Control', 'no-store'); res.end(req.url === '/frame' ? frameHtml : html) })
+    const rootClipHtml = `<!doctype html><style>
+      html{height:1600px}body{position:relative;margin:0;height:1600px}
+      canvas{position:absolute;left:180px;width:200px;height:40px}
+      #rootclip{top:540px}#rootscroll{top:1200px}
+    </style>
+    <canvas id="rootclip" width="200" height="40" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1},{"name":"inset","x":0.1,"y":0.1,"width":0.4,"height":0.8}]'></canvas>
+    <canvas id="rootscroll" width="200" height="40" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <script>
+      for (const canvas of document.querySelectorAll('canvas')) {
+        canvas.addEventListener('pointerdown', () => { canvas.dataset.presses = String(Number(canvas.dataset.presses) + 1) })
+      }
+    </script>`
+    const server = createServer((req, res) => {
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(req.url === '/frame' ? frameHtml : req.url === '/root-clip' ? rootClipHtml : html)
+    })
     let window, reader
     const reports = []
     try {
@@ -213,8 +228,7 @@ if (!process.versions.electron) {
       reader = new BrowserReader({ pages: () => [wc], active: () => wc.id, select: () => {}, owner: () => hidden ? shown : window, recording: () => false, visible: () => true,
         console: { mark: () => buffer.mark(), slice: (id, after, through, max) => buffer.slice(id, after, through, max), watch: () => () => {} } })
       reader.add(wc)
-      const load = async () => { await wc.loadURL(origin); window.restore(); window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 200)) }
-      await load(); await reader.capturing(wc)
+      const load = async (path = '') => { await wc.loadURL(origin + path); window.restore(); window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 200)) }
       const execute = async steps => {
         // Every plan asserts something; a trailing visibility check keeps the step indices below unchanged.
         const report = await reader.test({ description: 'Canvas region acceptance', expected: 'Named canvas regions take safe pointer input',
@@ -225,6 +239,54 @@ if (!process.versions.electron) {
       const failed = report => { assert.equal(report.status, 'failed', JSON.stringify(report.steps, null, 1)); return report.steps.find(step => step.status === 'failed') }
       const code = (report, expected) => { const step = failed(report); assert.equal(step.data?.canvasRegion?.code, expected, JSON.stringify(step)); return step }
       const js = expression => wc.executeJavaScript(expression)
+
+      await load('/root-clip'); await reader.capturing(wc)
+      const rootCanvas = { selector: '#rootclip' }
+      // Root overflow alone goes to the viewport, so a region may extend outside the root box.
+      await js(`document.documentElement.style.cssText = 'width:300px;overflow:hidden'`)
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
+      let rootPresses = 1
+      for (const containment of ['contain:paint', 'content-visibility:auto']) {
+        await js(`(async () => {
+          document.documentElement.style.cssText = 'width:300px;${containment}'
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        })()`)
+        assert.equal(await js(`document.elementFromPoint(280, 560)?.id`), 'rootclip')
+        const clippedRoot = await execute([{ action: 'inspect', ...rootCanvas, canvasRegion: 'all' },
+          { action: 'inspect', ...rootCanvas, canvasRegion: 'inset' }]); pass(clippedRoot)
+        assert.equal(clippedRoot.steps[0].data.canvasRegion.code, 'clipped-region')
+        assert.equal(clippedRoot.steps[1].data.canvasRegion.hit, 'self')
+        code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+        assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+        rootPresses += 1
+        pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'inset' },
+          { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      }
+
+      // The root is wide enough; style containment stops propagation of the narrower body's overflow.
+      await js(`document.documentElement.style.cssText = 'width:950px;contain:style'; document.body.style.cssText = 'width:300px;overflow:hidden'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.documentElement.style.contain = ''`)
+      rootPresses += 1
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+
+      // The root's scrolled clip edge comes from its box. Adding the viewport client height to the scrolled origin would reject this canvas.
+      await js(`document.body.style.cssText = ''; document.documentElement.style.contain = 'paint'; scrollTo(0, 500)`)
+      assert.equal(await js('scrollY'), 500)
+      pass(await execute([{ action: 'click', selector: '#rootscroll', canvasRegion: 'all' },
+        { action: 'assert', selector: '#rootscroll', condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
+      // Narrow the paint clip on pointer entry while keeping the canvas and the center point in place.
+      await js(`scrollTo(0, 0); document.getElementById('rootclip').addEventListener('pointerenter', () => {
+        document.documentElement.style.width = '300px'
+      }, { once: true })`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+      await load()
       const editor = { selector: '#editor' }
 
       // Inspect: one region's bounds, and the list for the canvas.
