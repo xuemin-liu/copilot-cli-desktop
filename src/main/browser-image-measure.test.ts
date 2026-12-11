@@ -343,6 +343,23 @@ test('floating-point projection preserves an exact spacing check for vertical gu
   assert.equal(result.image.checks[1]?.passed, false)
 })
 
+test('fractional searches preserve the exact minimum guide support length', () => {
+  const width = 30, height = 30, color: [number, number, number] = [31, 210, 52]
+  const bitmap = makeBitmap(width, height, 0)
+  for (const y of [10, 20]) fillRect(bitmap, width, 0, y, width, 1, 0, color)
+  const region = { x: 0.2, y: 5, width: 8, height: 10 }
+  const check: ImageCheck = { kind: 'lineAngle', color, region, angle: 0, angleTolerance: 0, minCoverage: 1 }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, region: { ...region, width: 7.999999 } },
+      { kind: 'lineSpacing', color, regions: [region, { ...region, y: 15 }], spacing: 10, spacingTolerance: 0, parallelTolerance: 0, minCoverage: 1 }],
+  })
+  assert.equal(result.image.checks[0]?.passed, true, JSON.stringify(result))
+  assert.match(result.image.checks[1]?.reason ?? '', /insufficient straight-line support/)
+  assert.equal(result.image.checks[2]?.passed, true, JSON.stringify(result))
+})
+
 test('both guides and their second measurement passes share the image visit budget', () => {
   const width = 1500, height = 1000, color: [number, number, number] = [25, 219, 63]
   const bitmap = makeBitmap(width, height, 0)

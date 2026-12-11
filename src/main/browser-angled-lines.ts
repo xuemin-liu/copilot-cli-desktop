@@ -223,7 +223,11 @@ function fitGuide(
   const thickness = band[1] - band[0]
   const maxThickness = check.maxThickness ?? 4
   if (thickness - maxThickness > roundoff(thickness, maxThickness)) return `matching band thickness ${round(thickness)} exceeds ${maxThickness} CSS px`
-  if (supported < 2 || Math.min(to - from, supportLength) < Math.max(8, 2 * thickness)) return 'insufficient straight-line support'
+  const minimumSupport = Math.max(8, 2 * thickness)
+  const availableSupport = Math.min(to - from, supportLength)
+  if (supported < 2 || minimumSupport - availableSupport > roundoff(from, to, supportLength, minimumSupport)) {
+    return 'insufficient straight-line support'
+  }
   return {
     center, direction, start: supportStart, end: supportEnd, band,
     measurement: { angle: wrapAngle(radians * 180 / Math.PI), coverage, thickness, supportLength },
