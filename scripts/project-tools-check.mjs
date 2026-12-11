@@ -378,13 +378,13 @@ if (!process.versions.electron) {
     const registryAdd = tools.recordings.add.bind(tools.recordings)
     const added = []
     tools.recordings.add = (...args) => { added.push(args[2].id); return registryAdd(...args) }
-    const [stopped] = await Promise.all([tools.stopRecording(reopened.resource), control.stop(reopened.pageId), tools.stopRecording(reopened.resource)])
+    const [concurrentStop] = await Promise.all([tools.stopRecording(reopened.resource), control.stop(reopened.pageId), tools.stopRecording(reopened.resource)])
     tools.recordings.add = registryAdd
-    assert.deepEqual(added, [stopped.id], 'concurrent stops hand the log to review once')
-    assert.equal(tools.recordingState(reopened.resource).review?.id, stopped.id)
+    assert.deepEqual(added, [concurrentStop.id], 'concurrent stops hand the log to review once')
+    assert.equal(tools.recordingState(reopened.resource).review?.id, concurrentStop.id)
     assert.equal(control.state(reopened.pageId), 'idle')
     await until(() => shows(reopened.pageId, 'record-form'), 'the page window offers Record again')
-    tools.closeRecordingReview(reopened.resource, stopped.id, true)
+    tools.closeRecordingReview(reopened.resource, concurrentStop.id, true)
     // A run started anywhere (here from the panel) clears what an earlier Record or Stop in a page window came to.
     const windowChrome = browser.pages.get(reopened.pageId).chrome
     windowChrome.notice = 'Recording stopped. Review it in a Browser tab of this session (Return to panel).'

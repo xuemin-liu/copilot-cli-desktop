@@ -175,7 +175,7 @@ if (!process.versions.electron) {
       assert.equal(await ui('document.querySelectorAll(".browser-workspace-toolbar").length'), 0, 'no window-wide browser toolbar')
       await ui('document.querySelector(".session-pane-visible .session-browser-toggle").click()')
       await until(() => ui('Boolean(document.querySelector(".browser-panel"))'), 'browser pane')
-      // Exercise the address bar's native validation and Go submission, not just IPC.
+      // Exercise the address field and Go through the form.
       await ui(`(() => {
         const input = document.querySelector('[aria-label="Web app URL"]');
         // Typing happens in a focused field. Unfocused, the 1-second state poll may reset the value to the page URL first.
@@ -516,11 +516,12 @@ if (!process.versions.electron) {
       const settledFrom = polled.count
       await until(() => polled.count >= settledFrom + 2 && polled.activePageId === browser.snapshot.activePageId && polled.url === browser.snapshot.url, 'renderer caught up with the current page')
       await delay(150)
+      window.focus(); window.webContents.focus()
       await ui(`(() => {
         const input = document.querySelector('[aria-label="Web app URL"]'); input.focus();
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'http://localhost:3000/typing');
-        input.dispatchEvent(new Event('input', {bubbles:true}));
+        input.select();
       })()`)
+      await window.webContents.insertText('http://localhost:3000/typing')
       await browser.view.webContents.executeJavaScript('history.pushState({}, "", "/new-route")')
       await delay(1200)
       assert.equal(await ui('document.querySelector("[aria-label=\\"Web app URL\\"]").value'), 'http://localhost:3000/typing')

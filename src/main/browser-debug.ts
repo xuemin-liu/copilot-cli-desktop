@@ -36,7 +36,7 @@ import { CertificateExceptions, certificateCanProceed, certificateHost, type Cer
 import { BrowserZoom, nextZoomFactor, zoomSite } from './browser-zoom.js'
 import { contextMenuItems, type ContextMenuId, type ContextMenuInput } from './browser-context-menu.js'
 import { BrowserHistory } from './browser-history.js'
-import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, type BrowserPopoutToolbar, type ToolbarCommand, type ToolbarRecording } from './browser-popout-toolbar.js'
+import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, toolbarHeight, type BrowserPopoutToolbar, type ToolbarCommand, type ToolbarRecording } from './browser-popout-toolbar.js'
 import { OVERRIDES_SCRIPT, POPUP_OVERRIDES_LOADED_SCRIPT, POPUP_OVERRIDES_READY_SCRIPT, overridesFromDevtools, overridesFromPreferences, popupOverrideResponseScript, type OverridesSetting } from './browser-overrides.js'
 import { ConsoleBuffer } from './browser-console-buffer.js'
 import { BrowserRecorder } from './browser-recorder.js'
@@ -107,6 +107,8 @@ interface BrowserPage {
 interface WindowChrome {
   readonly window: BaseWindow
   readonly toolbar: BrowserPopoutToolbar
+  controlsOpen: boolean
+  height: number
   /** An address the toolbar refused, shown until the next accepted one. */
   addressError: string | null
   /** A Record or Stop from this window still under way: further ones are ignored until it settles. */
@@ -293,7 +295,9 @@ export class BrowserDebug {
     // Another browser changing a site's zoom changes it here too, as in one Chrome profile.
     this.unsubscribeZoom = this.zoom.subscribe((site, factor) => {
       for (const page of this.pages.values()) {
-        if (!page.contents.isDestroyed() && zoomSite(page.contents.getURL()) === site && page.contents.getZoomFactor() !== factor) page.contents.setZoomFactor(factor)
+        if (page.contents.isDestroyed() || zoomSite(page.contents.getURL()) !== site || page.contents.getZoomFactor() === factor) continue
+        page.contents.setZoomFactor(factor)
+        this.syncWindow(page)
       }
     })
   }
@@ -678,13 +682,17 @@ export class BrowserDebug {
     }, (event, input) => {
       if (page.window !== window || this.disposed || contents.isDestroyed()) return
       // Escape gives up the typed address, and with it the reason it was refused.
-      if (input.type === 'keyDown' && input.key === 'Escape') this.dropAddressError(page)
+      if (input.type === 'keyDown' && input.key === 'Escape') {
+        this.dropAddressError(page)
+        this.setWindowControls(page, false)
+      }
       if (this.windowShortcut(page, input)) event.preventDefault()
     }, this.reportError)
     const fit = (): void => {
       if (window.isDestroyed()) return
       const [width = 0, height = 0] = window.getContentSize()
-      const top = Math.min(BROWSER_POPOUT_TOOLBAR_HEIGHT, height)
+      // Keep some page visible in a short window. The chrome can scroll if both extra rows don't fit.
+      const top = Math.min(chrome.height, Math.max(0, height - 32))
       const rest = Math.max(0, height - top)
       toolbar.view.setBounds({ x: 0, y: 0, width, height: top })
       // Docked DevTools takes the bottom of the window, so the page's viewport shrinks while it is open, as in Chrome.
@@ -709,17 +717,23 @@ export class BrowserDebug {
     }
     const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
     let disposed = false
-    const chrome: WindowChrome = { window, toolbar, addressError: null, pending: null, notice: null, noticeContext: null, fit, dispose: () => {
+    const chrome: WindowChrome = { window, toolbar, controlsOpen: false, height: BROWSER_POPOUT_TOOLBAR_HEIGHT,
+      addressError: null, pending: null, notice: null, noticeContext: null, fit, dispose: () => {
       if (disposed) return
       disposed = true
       // The page outlives a window it returns from, so it keeps none of this window's listeners.
       if (!contents.isDestroyed()) { contents.off('will-prevent-unload', preventedUnload); contents.off('page-title-updated', titled) }
-      if (!toolbar.view.webContents.isDestroyed()) toolbar.view.webContents.close()
       if (page.chrome === chrome) page.chrome = null
+      if (!toolbar.view.webContents.isDestroyed()) toolbar.view.webContents.close()
     } }
     page.chrome = chrome
     // Leaving the toolbar gives up a typed address (the field shows the page's again), and with it why it was refused.
-    toolbar.view.webContents.on('blur', () => this.dropAddressError(page))
+    toolbar.view.webContents.on('blur', () => {
+      if (page.chrome !== chrome) return
+      this.dropAddressError(page)
+      this.setWindowControls(page, false)
+      toolbar.endEdit()
+    })
     window.contentView.addChildView(view)
     window.contentView.addChildView(toolbar.view)
     window.on('focus', () => { if (page.window === window && !this.disposed) this.onPageFocus?.(contents.id) })
@@ -764,7 +778,9 @@ export class BrowserDebug {
       case 'reload': page.error = null; if (command.hard) contents.reloadIgnoringCache(); else contents.reload(); return
       case 'back': if (history.canGoBack()) history.goBack(); return
       case 'forward': if (history.canGoForward()) history.goForward(); return
-      case 'devtools': this.toggleWindowDevtools(page); return
+      case 'devtools': this.setWindowControls(page, false); this.toggleWindowDevtools(page); return
+      case 'more': this.setWindowControls(page, !page.chrome?.controlsOpen); return
+      case 'zoom-reset': this.zoomPage(page, 'reset'); this.setWindowControls(page, false); return
       case 'navigate': if (page.chrome) page.chrome.notice = null; this.navigateWindow(page, command.address); return
       case 'record': case 'stop-recording': this.windowRecording(page, command.type === 'record'); return
     }
@@ -776,6 +792,7 @@ export class BrowserDebug {
     const control = this.recordControl
     if (!chrome || !control || chrome.pending) return
     const pageId = page.contents.id
+    chrome.controlsOpen = false
     chrome.pending = start ? 'starting' : 'stopping'
     chrome.notice = null
     this.syncWindow(page)
@@ -823,6 +840,13 @@ export class BrowserDebug {
     this.syncWindow(page)
   }
 
+  private setWindowControls(page: BrowserPage, open: boolean): void {
+    const chrome = page.chrome
+    if (!chrome || chrome.controlsOpen === open) return
+    chrome.controlsOpen = open
+    this.syncWindow(page)
+  }
+
   /**
    * Keys a page window takes wherever its focus is: in the page, its toolbar or its docked DevTools. Ctrl+L stays with
    * DevTools (its Clear console), as in Chrome.
@@ -833,6 +857,11 @@ export class BrowserDebug {
     const command = input.control || input.meta
     if (key === 'f12' || (command && input.shift && key === 'i')) { this.toggleWindowDevtools(page); return true }
     if (command && !input.shift && key === 'l' && !fromDevtools) { page.chrome?.toolbar.focusAddress(); return true }
+    if (command && !fromDevtools) {
+      if (key === '=' || key === '+') { this.zoomPage(page, 'in'); return true }
+      if (key === '-' || key === '_') { this.zoomPage(page, 'out'); return true }
+      if (key === '0') { this.zoomPage(page, 'reset'); return true }
+    }
     if (command && !input.shift && key === 'w') { page.window.close(); return true }
     return false
   }
@@ -844,11 +873,15 @@ export class BrowserDebug {
     const history = page.contents.navigationHistory
     const warning = page.certificateWarning
     const recording = chrome.pending ?? this.windowRecordingState(page.contents.id)
+    const height = toolbarHeight(chrome.controlsOpen, recording)
+    if (height !== chrome.height) { chrome.height = height; chrome.fit() }
+    const url = shownUrl(page)
     // A notice is about the state it settled in: once the run starts, ends or changes hands elsewhere, it no longer applies.
     if (chrome.notice && !chrome.pending && this.windowNoticeContext(page.contents.id) !== chrome.noticeContext) chrome.notice = null
-    chrome.toolbar.update({ url: shownUrl(page), canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
+    chrome.toolbar.update({ url, canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
       loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
-      recording, notice: chrome.notice,
+      controlsOpen: chrome.controlsOpen, certificateBypass: !warning && certificateExceptions(page.contents.session).coversHost(url),
+      zoomFactor: page.contents.getZoomFactor(), recording, notice: chrome.notice,
       error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
   }
 
@@ -860,6 +893,14 @@ export class BrowserDebug {
     let context = ''
     try { context = this.recordControl?.context(pageId) ?? '' } catch {}
     return `${this.windowRecordingState(pageId)}\u0000${context}`
+  }
+
+  private zoomPage(page: BrowserPage, direction: 'in' | 'out' | 'reset'): void {
+    const { contents } = page
+    const factor = nextZoomFactor(contents.getZoomFactor(), direction)
+    contents.setZoomFactor(factor)
+    this.zoom.set(contents.getURL(), factor)
+    this.syncWindow(page)
   }
 
   /**
@@ -1661,12 +1702,7 @@ export class BrowserDebug {
       case 'reload': this.activePage.error = null; contents.reload(); break
       // Re-fetch every resource instead of trusting the HTTP cache, like Ctrl+Shift+R in Chrome.
       case 'hard-reload': this.activePage.error = null; contents.reloadIgnoringCache(); break
-      case 'zoom-in': case 'zoom-out': case 'zoom-reset': {
-        const factor = nextZoomFactor(contents.getZoomFactor(), action.slice(5) as 'in' | 'out' | 'reset')
-        contents.setZoomFactor(factor)
-        this.zoom.set(contents.getURL(), factor)
-        break
-      }
+      case 'zoom-in': case 'zoom-out': case 'zoom-reset': this.zoomPage(this.activePage, action.slice(5) as 'in' | 'out' | 'reset'); break
       case 'clear': this.consoleBuffer.clear(); this.state.console = this.consoleBuffer.entries; this.state.network = []; this.started.clear(); this.reader.clear(); break
       case 'clear-console': this.consoleBuffer.clear(); this.state.console = this.consoleBuffer.entries; break
       case 'clear-network': this.state.network = []; this.started.clear(); this.reader.clear(); break
