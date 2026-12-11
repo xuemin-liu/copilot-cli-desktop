@@ -524,6 +524,8 @@ test('a failed preference save restores the values it changed but not a newer ch
     reviewerEntries: config.reviewerEntries.map((entry) => ({ ...entry })),
     reviewerAllowAll: config.reviewerAllowAll,
     reviewerStartPrompt: config.reviewerStartPrompt,
+    prReviewRoundLimit: config.prReviewRoundLimit,
+    prReviewMaxRounds: config.prReviewMaxRounds,
     minorFindingDeferral: config.minorFindingDeferral,
     minorFindingDeferralRounds: config.minorFindingDeferralRounds,
     showCliUsage: config.showCliUsage,
@@ -542,6 +544,19 @@ test('a failed preference save restores the values it changed but not a newer ch
   const appliedReviewers = { ...before, reviewerEntries: [{ id: 'new', cli: 'codex' as const }] }
   assert.deepEqual(preferenceRollback(before, appliedReviewers, structuredClone(appliedReviewers)), { reviewerEntries: before.reviewerEntries })
   assert.deepEqual(preferenceRollback(before, appliedReviewers, { ...appliedReviewers, reviewerEntries: [{ id: 'new', cli: 'codex', model: 'edited' }] }), {})
+})
+
+test('the PR review round limit defaults to nine and persists opt-out and a custom count', async () => {
+  await withTempFile(async filename => {
+    await writeFile(filename, JSON.stringify({ prReviewMaxRounds: 0 }))
+    const config = await readDesktopConfig(filename)
+    assert.equal(config.prReviewRoundLimit, true)
+    assert.equal(config.prReviewMaxRounds, 9)
+    await writeDesktopConfig(filename, { ...config, prReviewRoundLimit: false, prReviewMaxRounds: 3 })
+    const saved = await readDesktopConfig(filename)
+    assert.equal(saved.prReviewRoundLimit, false)
+    assert.equal(saved.prReviewMaxRounds, 3)
+  })
 })
 
 test('a save queued behind a failing one does not write the rejected preference', async () => {

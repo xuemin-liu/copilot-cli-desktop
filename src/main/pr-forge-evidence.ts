@@ -46,6 +46,20 @@ export interface ForgePullEvidenceSnapshot {
   }
 }
 
+export function hasPrReviewLimitRecord(snapshot: ForgePullEvidenceSnapshot, recordId: string, heading: string): boolean {
+  return snapshot.items.some((item) => {
+    if (item.kind !== 'issue' || String(item.id) !== recordId) return false
+    if (snapshot.actorId !== null && item.userId !== null) {
+      if (String(snapshot.actorId) !== String(item.userId)) return false
+    } else if (snapshot.actorId !== null || snapshot.actorLogin) {
+      if (!snapshot.actorLogin || item.user.toLowerCase() !== snapshot.actorLogin.toLowerCase()) return false
+    }
+    const [first, head, base, ...body] = item.body.split(/\r?\n/)
+    return first === heading && head === `Live head: ${snapshot.head}` && base === `Live base: ${snapshot.base}`
+      && body.some((line) => line.trim().length > 0)
+  })
+}
+
 export interface ParsedForgeEndpoint {
   forge: SupportedForge | 'probe'
   httpOrigin: string

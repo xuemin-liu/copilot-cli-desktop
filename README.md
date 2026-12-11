@@ -440,6 +440,9 @@ Each row follows that workspace's model and reasoning settings unless you choose
   new meeting, so reviewers can join the restored one by its id, or the host ends it and starts a new meeting with
   hidden reviewers.
 - A workspace runs one set of hidden reviewers at a time, for a meeting or for a pull request.
+- **Settings → Reviewers** limits pull request reviews to nine rounds by default. If another round is needed, the author
+  records the remaining findings and review coverage on the PR, then continues with the workflow's checks and reporting.
+  A merge still requires current approvals and cleared findings. Change the limit or turn it off for future PR review runs.
 - Claude Code shows its work in a hidden tab only in a project it already trusts, and Antigravity CLI's print mode is
   silent until it finishes: a blank Peek for those two is not a stuck reviewer. Check its seat in the meeting's details.
 
