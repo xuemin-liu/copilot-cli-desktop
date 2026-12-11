@@ -292,6 +292,12 @@ if (!process.versions.electron) {
       }
       hidden = false; window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 300))
 
+      // Last, since it reloads the fixture: a press that navigates is reported as delivered, never as a top-layer retry.
+      await js(`(() => { const c = document.getElementById('drift'); c.dataset.presses = '0'; c.addEventListener('pointerdown', () => { location.href = '/?navigated' }) })()`)
+      const navigated = failed(await execute([{ action: 'click', selector: '#drift', canvasRegion: 'button' }]))
+      assert.doesNotMatch(navigated.reason, /top layer/); assert.match(navigated.reason, /Press 1 of the click was delivered/)
+      assert.equal(navigated.data.inspection.status, 'page-navigated', JSON.stringify(navigated))
+
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, runs: reports.length, scale, pageNotPainting: painting }))
       console.log(`Canvas region acceptance passed (${reports.length} runs, ${scale}, page-not-painting ${painting}).`)
       reader.dispose(); window.destroy(); server.close(); app.exit(0)

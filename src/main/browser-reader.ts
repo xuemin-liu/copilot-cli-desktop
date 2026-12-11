@@ -877,7 +877,12 @@ export class BrowserReader {
     return outcome.evidence
   }
 
-  private async evaluateCanvasBounds(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal): Promise<Params> {
+  /**
+   * input: a canvas-region input point. Its lookup may run after a press, so only a failure to read the top layer itself becomes
+   * top-layer-unavailable; timeouts, lost contexts and a gone document keep messages the runner classifies (press delivered,
+   * page navigated) instead of being collapsed into a retry-the-inspection code.
+   */
+  private async evaluateCanvasBounds(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal, input = false): Promise<Params> {
     let outcome: { changed: boolean; evidence: Params | null }
     try {
       outcome = await this.evaluateWithTopLayer(page, sessionId, contextId, {
@@ -898,6 +903,11 @@ export class BrowserReader {
       }, signal)
     } catch (error) {
       if (signal?.aborted) throw error
+      if (input) {
+        const message = error instanceof Error ? error.message : ''
+        if (message === 'The inspected document is unavailable.') throw new Error('Control or snapshot is stale or unavailable. Read the frame again.', { cause: error })
+        if (!/^The browser (?:could not resolve a top-layer element|returned an invalid top-layer element list)\./.test(message)) throw error
+      }
       return { code: 'top-layer-unavailable' }
     }
     if (outcome.changed) return { code: 'canvas-moved' }
@@ -915,7 +925,7 @@ export class BrowserReader {
     const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
     if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     if (canvasBounds) {
-      const result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal)
+      const result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target')
       if (operation !== 'target' || !result.code || result.error) return result
       return result.code === 'canvas-moved'
         ? { code: 'stale-geometry', error: 'The top layer changed during the action. Inspect the canvas region again.' }
