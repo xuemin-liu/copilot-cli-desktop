@@ -537,26 +537,30 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         }
         return true
       }
-      // Hit tests retarget at a shadow host. Check the painted stack on both sides of each boundary.
+      // Hit tests retarget at a shadow host. Check the painted stack across every root along the flat tree.
       const layers: { root: Document | ShadowRoot; target: Element }[] = []
       const layerRoots = new Set<Document | ShadowRoot>()
-      for (let target: Element | null = canvas; target;) {
-        const root = target.getRootNode() as Document | ShadowRoot
-        layers.push({ root, target })
-        layerRoots.add(root)
-        target = root instanceof ShadowRoot ? root.host : null
+      for (let node: Element | null = canvas; node; node = flatParent(node)) {
+        const root = node.getRootNode() as Document | ShadowRoot
+        if (!layerRoots.has(root)) {
+          layerRoots.add(root)
+          layers.push({ root, target: canvas })
+        }
       }
       const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element): Element | null => {
         for (const element of root.elementsFromPoint(x, y)) {
-          if (element.getRootNode() !== root) continue
           const elementRank = layerRankOf(element)
-          if (target && flatContains(element, target) && elementRank <= canvasTopLayerRank) break
-          if (elementRank >= canvasTopLayerRank && paintedCover(element, styleOf(element))) return element
+          const containsTarget = Boolean(target && flatContains(element, target))
           const shadowRoot = element.shadowRoot ?? closedShadows.get(element)
           if (shadowRoot && !layerRoots.has(shadowRoot)) {
             const shadow = paintedAt(shadowRoot, x, y, target)
             if (shadow) return shadow
           }
+          // Check the target boundary before filtering out other roots: shadowRoot.elementsFromPoint returns
+          // a slotted light-DOM canvas ahead of shadow siblings painted behind its <slot>.
+          if (containsTarget && elementRank <= canvasTopLayerRank) break
+          if (element.getRootNode() !== root) continue
+          if (elementRank >= canvasTopLayerRank && paintedCover(element, styleOf(element))) return element
         }
         return null
       }

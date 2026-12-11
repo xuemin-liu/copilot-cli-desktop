@@ -462,17 +462,32 @@ if (!process.versions.electron) {
         await wc.executeJavaScript('document.querySelector("#top-layer-image").style.width="calc(100% + 20px)"')
         const clippedInTopLayer = await execute([topLayerCapture, layout('viewer')])
         assert.deepEqual(clippedInTopLayer.steps[0].data.canvas, { state: 'unavailable', code: 'clipped-canvas' })
-        // geometryOnly recheck (triggered by an unrelated non-overlapping pseudo-element) must still recognize top-layer membership.
+        // geometryOnly recheck (triggered by a higher-rank non-overlapping popover pseudo-element) must keep top-layer membership.
         await wc.executeJavaScript(`(() => {
           document.querySelector('#top-layer-image').style.width = '100%'
           const badge = document.createElement('div')
           badge.id = 'top-layer-nonoverlap-badge'
-          badge.style.cssText = 'position:fixed;top:4px;left:4px;width:12px;height:12px'
+          badge.popover = 'manual'
+          badge.style.cssText = 'position:fixed;inset:auto;top:4px;left:4px;width:12px;height:12px;margin:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none'
           document.body.append(badge)
           document.querySelector('#pseudo-cover-style').textContent +=
-            '#top-layer-nonoverlap-badge::before{content:"";position:absolute;inset:0;background:green}'
+            '#top-layer-nonoverlap-badge::backdrop{background:transparent}'
+            + '#top-layer-nonoverlap-badge::before{content:"";position:absolute;inset:0;background:green}'
+          badge.showPopover()
         })()`)
-        pass(await execute([topLayerCapture, layout('viewer')]))
+        {
+          let boxModelCalls = 0, topLayerCalls = 0
+          wc.debugger.sendCommand = function (method, ...args) {
+            if (method === 'DOM.getBoxModel') boxModelCalls++
+            if (method === 'DOM.getTopLayerElements') topLayerCalls++
+            return sendCommand.call(this, method, ...args)
+          }
+          try {
+            pass(await execute([topLayerCapture, layout('viewer')]))
+          } finally { wc.debugger.sendCommand = sendCommand }
+          assert.ok(boxModelCalls >= 2, `generated-box measurement ran on both before and after phases (got ${boxModelCalls})`)
+          assert.ok(topLayerCalls >= 8, `geometryOnly rechecks also ran with top-layer lookup (got ${topLayerCalls})`)
+        }
         await wc.executeJavaScript('document.querySelector("#top-layer-nonoverlap-badge").remove()')
         // Two open popovers in both opening orders + pointer-transparent viewer above pointer-active lower popover.
         await wc.executeJavaScript(`(() => {
@@ -616,6 +631,63 @@ if (!process.versions.electron) {
         const closedShadowCover = await execute([topLayerCapture, layout('viewer')])
         assert.deepEqual(closedShadowCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
         await wc.executeJavaScript('document.querySelector("#closed-shadow-cover-host").remove()')
+        // Light-DOM canvas slotted through an open or closed shadow root with an opaque pointer-active top-layer popover in that root.
+        await wc.executeJavaScript('document.querySelector("#viewer-test-popover").hidePopover()')
+        for (const mode of ['open', 'closed']) {
+          await wc.executeJavaScript(`(() => {
+            const host = document.createElement('div')
+            host.id = 'slotted-shadow-host'
+            host.style.cssText = 'position:fixed;left:180px;top:240px;width:300px;height:160px;z-index:10;background:transparent'
+            const slotted = document.createElement('canvas')
+            slotted.id = 'slotted-top-canvas'; slotted.width = 300; slotted.height = 160
+            slotted.style.cssText = 'display:block;width:100%;height:100%'
+            const ctx = slotted.getContext('2d')
+            ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 150, 160); ctx.fillStyle = '#e44'; ctx.fillRect(150, 0, 150, 160)
+            host.append(slotted)
+            const shadow = host.attachShadow({ mode: ${JSON.stringify(mode)} })
+            shadow.innerHTML = '<style>'
+              + '.slot-wrap{position:relative;width:300px;height:160px}'
+              + '.behind-slot{position:absolute;inset:0;background:#113355;z-index:0}'
+              + '.slot-front{position:relative;z-index:1;width:300px;height:160px}'
+              + '.shadow-cover::backdrop{background:transparent}'
+              + '</style>'
+              + '<div class="slot-wrap"><div class="behind-slot"></div><div class="slot-front"><slot></slot></div>'
+              + '<div class="shadow-cover" popover="manual" style="position:fixed;margin:0;padding:0;border:0;left:180px;top:240px;width:300px;height:160px;pointer-events:auto;background:linear-gradient(90deg,#090 50%,#009 50%)"></div></div>'
+            document.body.append(host)
+            const cover = shadow.querySelector('.shadow-cover')
+            cover.showPopover()
+            window.__hideSlottedCover = () => { cover.hidePopover(); cover.getBoundingClientRect() }
+          })()`)
+          const slottedCapture = { ...capture, selector: '#slotted-top-canvas' }
+          const slottedCovered = await execute([slottedCapture, layout('viewer')])
+          assert.deepEqual(slottedCovered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' }, `${mode} shadow root cover blocks capture`)
+          // Once the cover popover hides, the opaque shadow sibling painted behind <slot> must not falsely block capture.
+          await wc.executeJavaScript('window.__hideSlottedCover()')
+          pass(await execute([slottedCapture, layout('viewer')]))
+          await wc.executeJavaScript('delete window.__hideSlottedCover; document.querySelector("#slotted-shadow-host").remove()')
+        }
+        // Light-DOM canvas slotted into a lower popover beneath a higher pointer-active popover in the same closed shadow root.
+        await wc.executeJavaScript(`(() => {
+          const host = document.createElement('div')
+          host.id = 'slotted-popovers-host'
+          host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;background:transparent'
+          const slotted = document.createElement('canvas')
+          slotted.id = 'slotted-popovers-canvas'; slotted.width = 300; slotted.height = 160
+          slotted.style.cssText = 'display:block;width:100%;height:100%'
+          const ctx = slotted.getContext('2d')
+          ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 150, 160); ctx.fillStyle = '#2a8'; ctx.fillRect(150, 0, 150, 160)
+          host.append(slotted)
+          const shadow = host.attachShadow({ mode: 'closed' })
+          shadow.innerHTML = '<style>div::backdrop{background:transparent}</style>'
+            + '<div class="lower" popover="manual" style="position:fixed;margin:0;padding:0;border:0;left:180px;top:240px;width:300px;height:160px;background:transparent"><slot></slot></div>'
+            + '<div class="upper" popover="manual" style="position:fixed;margin:0;padding:0;border:0;left:180px;top:240px;width:300px;height:160px;pointer-events:auto;background:linear-gradient(90deg,#808 50%,#880 50%)"></div>'
+          document.body.append(host)
+          shadow.querySelector('.lower').showPopover()
+          shadow.querySelector('.upper').showPopover()
+        })()`)
+        const slottedPopoversCovered = await execute([{ ...capture, selector: '#slotted-popovers-canvas' }, layout('viewer')])
+        assert.deepEqual(slottedPopoversCovered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#slotted-popovers-host").remove(); document.querySelector("#viewer-test-popover").showPopover()')
         // Unrelated same-origin iframe top-layer activity must not spuriously trigger canvas-moved.
         await wc.executeJavaScript(`(() => {
           const iframe = document.createElement('iframe')
