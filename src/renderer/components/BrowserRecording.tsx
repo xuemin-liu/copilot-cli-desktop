@@ -95,7 +95,9 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
   const summary = recording.review
   const id = reviewId
   const rename = (): void => {
-    if (!nameDirty || !name.trim() || name === summary.name) return
+    if (!nameDirty) return
+    // A blank name or the recording's own renames nothing: the field follows the recording's name again.
+    if (!name.trim() || name === summary.name) { setNameDirty(false); setName(summary.name); return }
     const typed = name
     renaming.current = renaming.current.then(() => window.copilotDesktop.browserRecordRename(tabId, id, typed))
       // Renamed: the field follows the recording's (normalized) name again, unless the person typed on meanwhile.

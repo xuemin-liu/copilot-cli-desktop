@@ -842,7 +842,11 @@ export class BrowserDebug {
       this.syncWindow(page)
       return
     }
-    if (command.type === 'review-rename') { chrome.notice = null; rename(command.name); this.syncWindow(page); return }
+    if (command.type === 'review-rename') {
+      if (command.name.trim() && command.name !== current.name) { chrome.notice = null; rename(command.name) }
+      this.syncWindow(page)
+      return
+    }
     if (chrome.reviewBusy) return
     chrome.notice = null
     review.labels = command.labels && current.labelsAvailable
@@ -886,12 +890,11 @@ export class BrowserDebug {
       if (page.chrome !== chrome) return
       // The review this window's Stop created shows here, unless the window acts for another owner by now. A Stop that
       // joined one made elsewhere leaves the review to where it was made.
-      if (stopped && stopped.initiated) {
-        let review: WindowReview | null = null
-        try { review = control.review(pageId, stopped.owner, stopped.reviewId) } catch {}
-        if (review) chrome.review = { owner: stopped.owner, id: stopped.reviewId, labels: review.labelsAvailable, lines: null }
-      }
-      settle(stopped && !stopped.initiated ? STOPPED_ELSEWHERE : null)
+      // Either way, only while the window still acts for the owner it stopped and that review still waits.
+      let review: WindowReview | null = null
+      if (stopped) try { review = control.review(pageId, stopped.owner, stopped.reviewId) } catch {}
+      if (review && stopped?.initiated) chrome.review = { owner: stopped.owner, id: stopped.reviewId, labels: review.labelsAvailable, lines: null }
+      settle(review && !stopped?.initiated ? STOPPED_ELSEWHERE : null)
       if (start && !page.contents.isDestroyed()) page.contents.focus()
     }, error => { if (page.chrome === chrome) settle(sanitizedText(error instanceof Error ? error.message : String(error))) })
   }

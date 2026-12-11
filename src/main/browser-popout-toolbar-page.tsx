@@ -241,14 +241,19 @@ const fill=name=>{
   const labels=$(name+'-labels');if(labels)labels.value=reviewLabels.checked?'1':'0'
 }
 const submit=name=>{if(current)$(name+'-form').requestSubmit()}
-for(const name of ['review-labels','review-rename',...${JSON.stringify(REVIEW_ACTIONS)}])$(name+'-form').addEventListener('submit',()=>fill(name))
-reviewName.addEventListener('input',()=>{nameDirty=true;renameFrom=null})
-reviewName.addEventListener('change',()=>{
-  if(!nameDirty||!current)return
-  // A blank or unchanged name renames nothing: the field shows the recording's name again.
-  if(!reviewName.value.trim()||reviewName.value===current.name){nameDirty=false;renameFrom=null;reviewName.value=current.name;return}
-  renameFrom=current.name;submit('review-rename')
+for(const name of ['review-labels',...${JSON.stringify(REVIEW_ACTIONS)}])$(name+'-form').addEventListener('submit',()=>fill(name))
+// The name as the recording keeps it: control characters as spaces, trimmed, at most ${MAX_REVIEW_NAME} characters.
+const normalName=value=>value.replace(/[\\u0000-\\u001f\\u007f]+/g,' ').trim().slice(0,${MAX_REVIEW_NAME})
+// Leaving the field and Enter (which submits this form without a change event) both rename here. A blank name or one the
+// recording already has renames nothing, and the field shows the recording's name again.
+$('review-rename-form').addEventListener('submit',event=>{
+  if(!current||!nameDirty){event.preventDefault();return}
+  const typed=normalName(reviewName.value)
+  if(!typed||typed===current.name){event.preventDefault();nameDirty=false;renameFrom=null;reviewName.value=current.name;return}
+  renameFrom=current.name;fill('review-rename')
 })
+reviewName.addEventListener('input',()=>{nameDirty=true;renameFrom=null})
+reviewName.addEventListener('change',()=>submit('review-rename'))
 reviewLabels.addEventListener('change',()=>submit('review-labels'))
 globalThis.toolbarReview=next=>{
   if(!next||!current||next.id!==current.id){nameDirty=false;renameFrom=null}

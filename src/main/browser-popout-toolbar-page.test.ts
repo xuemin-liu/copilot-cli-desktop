@@ -57,7 +57,11 @@ function fakeToolbar() {
       appendChild: (child: { textContent: string; className: string }) => { children.push(child); return child },
       removeChild: (child: unknown) => { children.splice(children.indexOf(child as never), 1); return child },
       // A form's submission: its submit listeners run first, as in a browser, then the command it would navigate to.
-      requestSubmit: () => { listeners.get(`${id}:submit`)?.({}); submitted.push(id) },
+      requestSubmit: () => {
+        let prevented = false
+        listeners.get(`${id}:submit`)?.({ preventDefault: () => { prevented = true } })
+        if (!prevented) submitted.push(id)
+      },
       setAttribute: (name: string, value: string) => { attributes.set(name, value) },
       getAttribute: (name: string) => attributes.get(name) ?? null,
       contains: () => false,
@@ -362,12 +366,23 @@ test('the window review shows page text as text and keeps a name being typed', (
   assert.equal(el['review-name']!.value, 'Typed (normalized)', 'the landed rename shows')
   toolbar.review({ ...sampleReview, name: 'Renamed in the panel' })
   assert.equal(el['review-name']!.value, 'Renamed in the panel', 'an untouched field follows a rename made elsewhere')
-  // A blank name renames nothing.
-  el['review-name']!.value = '  '
+  // A blank name renames nothing, nor one the recording already has once normalized, nor Enter (a submit with no change).
+  for (const typed of ['  ', '  Renamed in the panel  ']) {
+    el['review-name']!.value = typed
+    toolbar.fire('review-name:input')
+    el['review-rename-form']!.requestSubmit()
+    assert.deepEqual(toolbar.submitted, ['review-rename-form'], `nothing renamed for ${JSON.stringify(typed)}`)
+    assert.equal(el['review-name']!.value, 'Renamed in the panel')
+  }
+  // Enter with a name that normalizes differently renames, and the field shows the recording's name once it lands.
+  el['review-name']!.value = '  Padded  '
   toolbar.fire('review-name:input')
-  toolbar.fire('review-name:change')
-  assert.deepEqual(toolbar.submitted, ['review-rename-form'])
-  assert.equal(el['review-name']!.value, 'Renamed in the panel')
+  el['review-rename-form']!.requestSubmit()
+  assert.deepEqual(toolbar.submitted, ['review-rename-form', 'review-rename-form'])
+  toolbar.review({ ...sampleReview, name: 'Padded' })
+  assert.equal(el['review-name']!.value, 'Padded', 'the normalized name shows')
+  toolbar.review({ ...sampleReview, name: 'Renamed in the panel' })
+  assert.equal(el['review-name']!.value, 'Renamed in the panel', 'and the field follows later renames')
   // An action carries the name as typed (renamed only when typed) and the labels choice, so it cannot overtake them.
   el['review-name']!.value = 'Before saving'
   toolbar.fire('review-name:input')
