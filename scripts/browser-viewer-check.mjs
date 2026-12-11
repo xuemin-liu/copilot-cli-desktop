@@ -687,7 +687,19 @@ if (!process.versions.electron) {
         })()`)
         const slottedPopoversCovered = await execute([{ ...capture, selector: '#slotted-popovers-canvas' }, layout('viewer')])
         assert.deepEqual(slottedPopoversCovered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
-        await wc.executeJavaScript('document.querySelector("#slotted-popovers-host").remove(); document.querySelector("#viewer-test-popover").showPopover()')
+        await wc.executeJavaScript('document.querySelector("#slotted-popovers-host").remove()')
+        // Unpainted open-shadow overlay component overlapping a separate canvas must not recurse or block capture.
+        await wc.executeJavaScript(`(() => {
+          const box = document.querySelector('#presented-image').getBoundingClientRect()
+          const overlay = document.createElement('div')
+          overlay.id = 'transparent-open-shadow-overlay'
+          overlay.style.cssText = 'position:fixed;z-index:10;background:transparent;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+          overlay.attachShadow({ mode: 'open' }).innerHTML = '<div style="width:100%;height:100%;background:transparent"></div>'
+          document.body.append(overlay)
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#transparent-open-shadow-overlay").remove(); document.querySelector("#viewer-test-popover").showPopover()')
         // Unrelated same-origin iframe top-layer activity must not spuriously trigger canvas-moved.
         await wc.executeJavaScript(`(() => {
           const iframe = document.createElement('iframe')

@@ -547,19 +547,21 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           layers.push({ root, target: canvas })
         }
       }
-      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element): Element | null => {
+      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element, visited = new Set<Document | ShadowRoot>()): Element | null => {
+        visited.add(root)
         for (const element of root.elementsFromPoint(x, y)) {
           const elementRank = layerRankOf(element)
           const containsTarget = Boolean(target && flatContains(element, target))
-          const shadowRoot = element.shadowRoot ?? closedShadows.get(element)
-          if (shadowRoot && !layerRoots.has(shadowRoot)) {
-            const shadow = paintedAt(shadowRoot, x, y, target)
+          const inRoot = element.getRootNode() === root
+          const shadowRoot = inRoot ? element.shadowRoot ?? closedShadows.get(element) : null
+          if (shadowRoot && !layerRoots.has(shadowRoot) && !visited.has(shadowRoot)) {
+            const shadow = paintedAt(shadowRoot, x, y, target, visited)
             if (shadow) return shadow
           }
           // Check the target boundary before filtering out other roots: shadowRoot.elementsFromPoint returns
           // a slotted light-DOM canvas ahead of shadow siblings painted behind its <slot>.
           if (containsTarget && elementRank <= canvasTopLayerRank) break
-          if (element.getRootNode() !== root) continue
+          if (!inRoot) continue
           if (elementRank >= canvasTopLayerRank && paintedCover(element, styleOf(element))) return element
         }
         return null
