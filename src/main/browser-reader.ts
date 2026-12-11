@@ -24,6 +24,7 @@ import { compareBitmaps, everyPixelIgnored, ignorePixels, pngSize } from './brow
 import { MAX_IMAGE_MEASURE_PIXELS, measureImageGeometry } from './browser-image-measure.js'
 import { canvasCoverEvidence, compareCanvasPresentation, MAX_CANVAS_PIXELS, MAX_CANVAS_VIEWPORT_PIXELS, uniformCanvas, type CanvasCapture, type CanvasCover } from './browser-canvas-compare.js'
 import { testKey, type KeyInfo } from './browser-test-keys.js'
+import { canvasRegionMessage, PAGE_NOT_PAINTING, regionCanvasPoint, regionPathOutside, sameRegionBounds, type ResolvedRegion } from './browser-canvas-region.js'
 import { sanitizedText } from './browser-privacy.js'
 import { BrowserTestViewport } from './browser-test-viewport.js'
 import type { TestViewport } from './browser-test-viewport.js'
@@ -153,6 +154,8 @@ export class BrowserReader {
   private stepMetrics = new Map<number, TestPageMetrics>()
   private testInputUncertain = false
   private testDiagnostics: Params = {}
+  /** The canvas region a pointer step resolved before any input: its pinned canvas reference and its bounds then. */
+  private regionRun: { reference: string; frameId: string; baseline: ResolvedRegion } | null = null
   private picker: { pageId: number; choose: (backendNodeId: number | null) => void; next: () => Promise<number | null> } | null = null
   private pickAbort: AbortController | null = null
   private progressPageId: number | null = null
@@ -907,7 +910,7 @@ export class BrowserReader {
     const sessionId = page.sessions.get(frameId)
     const contextId = await this.isolatedContext(page, frameId, signal)
     const inspect = testing && operation === 'inspectElement'
-    const canvasBounds = testing && operation === 'canvasBounds'
+    const canvasBounds = testing && (operation === 'canvasBounds' || operation === 'canvasRegion')
     const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
     if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     if (canvasBounds) return this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal)
@@ -1031,8 +1034,73 @@ export class BrowserReader {
     }
   }
 
+  /** Resolves the step's canvas region in the top frame. `reference` pins the canvas: a replaced canvas reports canvas-replaced. */
+  private async resolveCanvasRegion(page: PageReader, frameId: string, step: BrowserTestStep, reference: string | undefined, requireReference: boolean,
+    signal: AbortSignal, extra: Params = {}): Promise<Params> {
+    const result = await this.evaluate(page, frameId, 'canvasRegion', { ...step, reference, requireReference, allowedOrigin: this.testOrigin, ...extra }, true, signal) as Params
+    if (result?.error) throw new Error(String(result.error))
+    // The top layer changed while it was read: whatever the region was then, it is not current.
+    return result?.code === 'canvas-moved' ? { code: 'stale-geometry' } : result
+  }
+
+  /** Fails the step with a canvas-region code; data.canvasRegion carries the code and what was observed. */
+  private regionFailure(step: BrowserTestStep, result: Params, extra: Params = {}): never {
+    const { code, reason, error: _error, ...observed } = result
+    this.testDiagnostics.canvasRegion = { ...this.testDiagnostics.canvasRegion, name: step.canvasRegion, ...observed, ...extra, code }
+    throw new Error(canvasRegionMessage(String(code), step.canvasRegion, typeof reason === 'string' ? reason : undefined))
+  }
+
+  /**
+   * Before any input of a canvas-region pointer step (modifier keys included): the page must be shown and painting, the region
+   * must resolve on exactly one public canvas in the top frame of the enabled origin, match regionBounds when given, and the
+   * first input point must be on that canvas, inside the viewport and uncovered. The canvas is pinned for the rest of the step.
+   */
+  private async canvasRegionPreflight(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<void> {
+    const ensure = (): void => {
+      if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
+      if (signal.aborted || this.disposed || page.contents.isDestroyed() || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) throw new Error('Test stopped or the selected page changed.')
+      if (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isDestroyed() || this.options.owner(page.contents.id).isMinimized()
+        || !this.options.owner(page.contents.id).isVisible()) throw new Error('Show the selected page to run test interactions.')
+      if (this.testBlocked) throw new Error('Test navigation outside the enabled origin was blocked.')
+      this.checkTestOrigin(page.contents.getURL())
+    }
+    ensure()
+    const frames = await this.frames(page, signal)
+    const top = frames[0]
+    if (!top || top.parentId || top.securityOrigin !== this.testOrigin || this.httpOrigin(top.url) !== this.testOrigin) throw new Error('Test input frame is outside the enabled origin.')
+    ensure()
+    if (!(await this.evaluate(page, top.id, 'settle', {}, true, signal) as Params).painted) {
+      this.testDiagnostics.painting = { code: 'page-not-painting' }
+      this.regionFailure(step, { code: 'page-not-painting' }, { phase: 'before input' })
+    }
+    ensure()
+    const reference = randomBytes(16).toString('hex')
+    const region = await this.resolveCanvasRegion(page, top.id, step, reference, false, signal)
+    ensure()
+    if (region.code) this.regionFailure(step, region, { phase: 'before input' })
+    const baseline: ResolvedRegion = { name: String(region.name), bounds: region.bounds, content: region.content }
+    this.testDiagnostics.canvasRegion = { name: baseline.name, bounds: baseline.bounds, content: baseline.content, viewportWidth: region.viewportWidth,
+      viewportHeight: region.viewportHeight, devicePixelRatio: region.devicePixelRatio, hit: region.hit }
+    if (step.regionBounds) {
+      const { tolerance = 0.5, ...expected } = step.regionBounds
+      if (!sameRegionBounds(baseline.bounds, expected, tolerance)) this.regionFailure(step, { code: 'stale-geometry' }, { phase: 'before input', expected, tolerance })
+    }
+    if (step.action === 'drag') {
+      const outside = regionPathOutside(baseline, step.path!)
+      if (outside !== null) this.regionFailure(step, { code: 'region-path-outside' }, { phase: 'before input', pathPoint: outside + 1 })
+    }
+    const first = regionCanvasPoint(baseline, step, step.action === 'drag' ? step.path![0] : undefined)
+    const point = await this.evaluate(page, top.id, 'target', { ...step, reference, requireReference: true, allowedOrigin: this.testOrigin,
+      canvasPoint: first, offset: null, relativeOffset: null, scroll: false, dragPoint: step.action === 'drag' ? 'path point 1' : undefined }, true, signal) as Params
+    ensure()
+    if (point?.code) this.regionFailure(step, point, { phase: 'before input' })
+    if (point?.error) throw new Error(String(point.error))
+    this.regionRun = { reference, frameId: top.id, baseline }
+  }
+
   private async testStep(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
     this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.testPendingCheck = null; this.stepNavigated = false
+    this.regionRun = null
     const stepCaptureEpoch = this.captureEpoch
     const initialContexts = step.discoverAfter ? new Map(page.contexts) : null
     const initialSessions = step.discoverAfter ? new Map(page.sessions) : null
@@ -1069,6 +1137,8 @@ export class BrowserReader {
       if (this.testProgress.currentAction) this.testProgress.currentAction.delivery = 'delivered'
     }
     try {
+      // A canvas region is resolved and checked before any input, modifier keys included.
+      if (step.canvasRegion !== undefined && step.action !== 'inspect') await this.canvasRegionPreflight(page, step, signal)
       if (step.modifiers?.length && (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isMinimized() || !this.options.owner(page.contents.id).isVisible())) throw new Error('Show the selected page to run test interactions.')
       for (const modifier of step.modifiers ?? []) {
         const key = modifiers[modifier]; held.push(key)
@@ -1760,14 +1830,33 @@ export class BrowserReader {
         runScope: `${this.testProgress.runId}:${this.captureEpoch}`, stepNumber: this.testProgress.step,
         ...(interaction ? { allowedOrigin: this.testOrigin } : {}), ...args }, true, signal) as Params
       check()
+      if (result?.error && result.code && step.canvasRegion !== undefined) this.regionFailure(step, result)
       if (result?.error) throw new Error(String(result.error))
       return result
     }
+    // Canvas regions are read only in the top frame of the origin the run is bound to.
+    const regionFrame = !frame.parentId && frame.securityOrigin === this.testOrigin && this.httpOrigin(frame.url) === this.testOrigin
     if (step.action === 'inspect') {
+      if (step.canvasRegion !== undefined) {
+        if (!regionFrame) throw new Error('Canvas regions are inspected only in the top frame of the enabled origin.')
+        const { error: _error, ...canvasRegion } = await this.resolveCanvasRegion(page, frame.id, step, undefined, false, signal)
+        check()
+        // An observation: an unavailable region is reported with its code, as an inspected hidden element is.
+        return { passed: true, data: { canvasRegion: { name: step.canvasRegion, ...canvasRegion,
+          ...(canvasRegion.code ? { reason: canvasRegionMessage(String(canvasRegion.code), step.canvasRegion, typeof canvasRegion.reason === 'string' ? canvasRegion.reason : undefined) } : {}) } } }
+      }
       const { error: _error, ...element } = await evaluate('inspectElement')
       // In a child frame, viewport and hit are the frame's own: whether the embedding page covers the frame is not tested.
       const scope = frame?.parentId ? { scope: 'frame', embedding: 'not-tested' } : { scope: 'page' }
-      return { passed: true, data: { element: { ...element, ...scope } } }
+      const only = element.unique === true && Array.isArray(element.matches) ? element.matches[0] as Params | undefined : undefined
+      let canvasRegions: Params | undefined
+      if (regionFrame && only?.tag === 'canvas' && only.visible === true) {
+        const listed = await this.resolveCanvasRegion(page, frame.id, step, undefined, false, signal, { list: true }).catch(() => null)
+        check()
+        if (Array.isArray(listed?.regions)) canvasRegions = { regions: listed!.regions, content: listed!.content }
+        else if (listed?.code === 'invalid-regions') canvasRegions = { code: 'invalid-regions', reason: canvasRegionMessage('invalid-regions', undefined, listed.reason) }
+      }
+      return { passed: true, data: { element: { ...element, ...scope }, ...(canvasRegions ? { canvasRegions } : {}) } }
     }
     if (step.action === 'capture') {
       const result = await evaluate('capture')
@@ -1808,6 +1897,40 @@ export class BrowserReader {
     if (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isMinimized() || !this.options.owner(page.contents.id).isVisible()) throw new Error('Show the selected page to run test interactions.')
     reference = randomBytes(16).toString('hex')
     let prepared = false
+    const regionRun = this.regionRun
+    if (regionRun) {
+      // The canvas pinned before any input is the only surface this step may hit.
+      if (regionRun.frameId !== frame.id) throw new Error('Test input frame changed during the action.')
+      reference = regionRun.reference; prepared = true
+    }
+    const notPainting = (): never => {
+      this.testDiagnostics.painting = { code: 'page-not-painting' }
+      if (regionRun) this.testDiagnostics.canvasRegion = { ...this.testDiagnostics.canvasRegion, code: 'page-not-painting' }
+      throw new Error(PAGE_NOT_PAINTING)
+    }
+    // Before a press (or a further wheel event or press), the region must still be exactly what the step resolved.
+    const regionCheck = async (phase: string, extra: Params = {}): Promise<void> => {
+      if (!regionRun) return
+      check()
+      const live = await this.resolveCanvasRegion(page, frame.id, step, regionRun.reference, true, signal)
+      check()
+      if (live.code) this.regionFailure(step, live, { phase, ...extra, delivery: this.testDelivery })
+      if (!sameRegionBounds(regionRun.baseline.bounds, live.bounds) || !sameRegionBounds(regionRun.baseline.content, live.content)) {
+        this.regionFailure(step, { code: 'stale-geometry' }, { phase, ...extra, before: regionRun.baseline.bounds, after: live.bounds, delivery: this.testDelivery })
+      }
+    }
+    // After delivery the region may legitimately have moved with the gesture: it is reported, never a failure.
+    const regionAfter = async (): Promise<void> => {
+      if (!regionRun) return
+      let after: Params | null = null
+      if (!this.stepNavigated) {
+        try {
+          const live = await this.resolveCanvasRegion(page, frame.id, step, regionRun.reference, true, signal)
+          after = live.code ? null : live.bounds
+        } catch { after = null }
+      }
+      this.testDiagnostics.canvasRegion = { ...this.testDiagnostics.canvasRegion, after }
+    }
     // A second target (dragTo's drop target) keeps its own reference, so replacing either element is detected.
     interface OtherTarget { args: Params; reference: string; prepared: boolean; relativePoint: BrowserTestStep['dropRelativePoint'] }
     if (step.onlyIf) {
@@ -1817,8 +1940,10 @@ export class BrowserReader {
     }
     const targetPoint = async (requireFocus = false, offset: { x: number; y: number } | null | undefined = step.point, scroll = true, dragPoint?: string, other?: OtherTarget): Promise<Params> => {
       const relativeOffset = (other ? other.relativePoint : step.relativePoint) ?? null
+      // A region point is an offset from the canvas content box, fixed from the region resolved before any input.
+      const canvasPoint = regionRun && !other ? regionCanvasPoint(regionRun.baseline, step, offset) : undefined
       const point = await evaluate('target', { ...(other ? { ...other.args, reference: other.reference } : step.targetRef ? {} : { selector: step.selector ?? 'html' }),
-        requireReference: other ? other.prepared : prepared, offset, relativeOffset, scroll, dragPoint })
+        requireReference: other ? other.prepared : prepared, ...(canvasPoint ? { canvasPoint, offset: null, relativeOffset: null, scroll: false } : { offset, relativeOffset, scroll }), dragPoint })
       if (other) other.prepared = true; else prepared = true
       let current = frame
       // Check every embedding frame for overlays. Coordinates from each frame's
@@ -1863,7 +1988,7 @@ export class BrowserReader {
       }
       check()
       this.testDiagnostics.pointer = { x: point.x, y: point.y, hit: point.hit, frame: frame.id, devicePixelRatio: point.devicePixelRatio,
-        zoomFactor: page.contents.getZoomFactor(), coordinateSystem: step.viewportPoint
+        zoomFactor: page.contents.getZoomFactor(), coordinateSystem: canvasPoint ? 'Canvas region offsets mapped to top viewport CSS pixels' : step.viewportPoint
           ? 'Frame viewport fractions mapped to top viewport CSS pixels'
           : relativeOffset ? 'Element box fractions mapped to top viewport CSS pixels' : 'CSS pixels relative to target; mapped to top viewport' }
       return point
@@ -1878,12 +2003,13 @@ export class BrowserReader {
       while (true) {
         check()
         await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: start.x, y: start.y }, undefined, 10000, signal)
-        if (!(await evaluate('settle')).painted) throw new Error('Page is not painting. Show the page and retry the test.')
+        if (!(await evaluate('settle')).painted) notPainting()
         const fresh = await targetPoint(false, path[0], false, waypoint(0))
         if (Math.abs(fresh.x - start.x) < 0.5 && Math.abs(fresh.y - start.y) < 0.5) { start = fresh; break }
         if (Date.now() >= stableUntil) throw new Error('Target did not stabilize before the drag.')
         start = fresh
       }
+      await regionCheck('pre-press settling')
       const geometry = ['width', 'height', 'targetLeft', 'targetTop', 'targetWidth', 'targetHeight', 'inputLeft', 'inputTop', 'inputWidth', 'inputHeight']
       const mapped: Params[] = []
       const stable = (point: Params): void => {
@@ -1931,7 +2057,7 @@ export class BrowserReader {
         page.dragIntercepted = null
         if (!page.contents.isDestroyed()) await this.command(page, 'Input.setInterceptDrags', { enabled: false }, undefined, 1000).catch(() => {})
       }
-      if (releasedOnTarget) await this.markDelivered()
+      if (releasedOnTarget) { await this.markDelivered(); await regionAfter() }
       check(); return { passed: true }
     }
     if (step.action === 'dragTo') {
@@ -1953,7 +2079,7 @@ export class BrowserReader {
       while (true) {
         check()
         await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: start.x, y: start.y }, undefined, 10000, signal)
-        if (!(await evaluate('settle')).painted) throw new Error('Page is not painting. Show the page and retry the test.')
+        if (!(await evaluate('settle')).painted) notPainting()
         const freshStart = await source(false), freshEnd = await destination(false)
         if (!moved(freshStart, start) && !moved(freshEnd, end)) { start = freshStart; end = freshEnd; break }
         if (Date.now() >= stableUntil) throw new Error('Drag source or drop target did not stabilize before the drag.')
@@ -2124,7 +2250,7 @@ export class BrowserReader {
     while (true) {
       check()
       await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: point.x, y: point.y }, undefined, 10000, signal)
-      if (!(await evaluate('settle')).painted) throw new Error('Page is not painting. Show the page and retry the test.')
+      if (!(await evaluate('settle')).painted) notPainting()
       const fresh = await targetPoint(false, step.point, false); samples++
       if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
       if (Date.now() >= stableUntil) {
@@ -2133,6 +2259,7 @@ export class BrowserReader {
       }
       point = fresh
     }
+    await regionCheck(settling)
     if (step.action === 'hover') { await this.markDelivered(); check(); return { passed: true } }
     if (step.action === 'wheel') {
       // Native wheel events at one point. Each is hit-tested first; a target that moved fails
@@ -2151,6 +2278,7 @@ export class BrowserReader {
           if (remaining > 0) await abortable(new Promise(resolve => setTimeout(resolve, remaining)), signal)
           check()
         }
+        if (event > 1) await regionCheck('between wheel events', { eventsSent: wheel.sent })
         let fresh: Params
         try { fresh = await targetPoint(false, step.point, false) }
         catch (error) {
@@ -2172,7 +2300,7 @@ export class BrowserReader {
         await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: point.x, y: point.y, deltaX: wheel.deltaX, deltaY: wheel.deltaY, modifiers }, undefined, 10000, signal)
         wheel.sent = event
         if (event === events) await this.markDelivered()
-        if (step.intervalMs === undefined && !(await evaluate('settle')).painted) throw new Error('Page is not painting. Show the page and retry the test.')
+        if (step.intervalMs === undefined && !(await evaluate('settle')).painted) notPainting()
       }
       check(); return { passed: true, data: { wheel } }
     }
@@ -2186,6 +2314,7 @@ export class BrowserReader {
     let releasedOnTarget = false
     for (let count = 1; count <= (step.action === 'doubleClick' ? 2 : 1); count++) {
       if (count === 2) {
+        await regionCheck('between double-click presses', { pressesSent: 1 })
         stable(await targetPoint(false, step.point, false), 'between double-click presses', count)
       }
       check()
@@ -2220,7 +2349,7 @@ export class BrowserReader {
           ? 'the release was sent away from the target' : 'the release could not be confirmed and delivery is uncertain'}. The ${noun} may still have taken effect: verify the application state before any retry.`)
       }
     }
-    if (releasedOnTarget) await this.markDelivered()
+    if (releasedOnTarget) { await this.markDelivered(); await regionAfter() }
     check(); return { passed: true }
   }
 

@@ -389,17 +389,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       state.values.set(args.name, { value, element: matches[0]!, attribute: args.attribute, step: args.stepNumber })
       return { passed: true, value }
     }
-    if (operation === 'canvasBounds') {
-      const unavailable = (code: string): Record<string, string> => ({ code })
-      if (matches.length !== 1) return unavailable(matches.length > 1 ? 'ambiguous-canvas' : 'hidden-canvas')
-      const canvas = matches[0]!
-      if (!(canvas instanceof HTMLCanvasElement) || !canvas.width || !canvas.height || privateContent(canvas)) return unavailable('unsupported-canvas')
-      if (args.requireReference && (scope.__desktopTestCanvas?.key !== args.reference || scope.__desktopTestCanvas?.element !== canvas)) return unavailable('canvas-replaced')
-      const protectedCover = (element: Element): boolean => {
-        if (privateContent(element)) return true
-        for (let node: Element | null = element; node; node = parent(node)) if (privacy.masked(node)) return true
-        return false
-      }
+    // A canvas's content box in viewport CSS pixels: its border box less borders and padding, which CSS zoom scales.
+    const canvasContent = (canvas: Element): DOMRect => {
       const box = canvas.getBoundingClientRect()
       const canvasStyle = styleOf(canvas)
       const zoom = canvas.currentCSSZoom ?? 1
@@ -408,7 +399,104 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const right = inset(canvasStyle.borderRightWidth, canvasStyle.paddingRight)
       const top = inset(canvasStyle.borderTopWidth, canvasStyle.paddingTop)
       const bottom = inset(canvasStyle.borderBottomWidth, canvasStyle.paddingBottom)
-      const content = new DOMRect(box.x + left, box.y + top, box.width - left - right, box.height - top - bottom)
+      return new DOMRect(box.x + left, box.y + top, box.width - left - right, box.height - top - bottom)
+    }
+    // Private content, or anything the screenshot mask hides, is never described, targeted or named.
+    const protectedElement = (element: Element): boolean => {
+      if (privateContent(element)) return true
+      for (let node: Element | null = element; node; node = parent(node)) if (privacy.masked(node)) return true
+      return false
+    }
+    const plainRect = ({ x, y, width, height }: DOMRect): { x: number; y: number; width: number; height: number } => ({ x, y, width, height })
+    if (operation === 'canvasRegion') {
+      // Semantic canvas regions: the page opts in by publishing named rectangles on the canvas in data-test-regions, as
+      // fractions of the canvas content box. Only that attribute is read: no page code runs and no pixels are read.
+      const unavailable = (code: string, extra: Record<string, any> = {}): Record<string, any> => ({ code, ...extra })
+      if (document.visibilityState !== 'visible') return unavailable('page-not-painting')
+      if (matches.length !== 1) return unavailable(matches.length > 1 ? 'ambiguous-canvas' : 'hidden-canvas')
+      const canvas = matches[0]!
+      if (!(canvas instanceof HTMLCanvasElement) || !canvas.width || !canvas.height) return unavailable('unsupported-canvas')
+      if (protectedElement(canvas)) return unavailable('unsupported-canvas', { protected: true })
+      if (args.reference) {
+        // The canvas this step resolved is the one every later input point must hit: a replacement fails, never retargets.
+        const targets = globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element; input: Element }> }
+        const records = targets.__desktopTestTargets ??= new Map()
+        const previous = records.get(String(args.reference))
+        if (args.requireReference ? !previous || previous.element !== canvas || previous.input !== canvas : previous && previous.element !== canvas) return unavailable('canvas-replaced')
+        if (!previous) { if (records.size >= 4) records.delete(records.keys().next().value!); records.set(String(args.reference), { element: canvas, input: canvas }) }
+      }
+      const content = canvasContent(canvas)
+      if (content.width < 1 || content.height < 1) return unavailable('unsupported-canvas')
+      // Content-box fractions are bitmap fractions only when the bitmap fills the box without cropping or letterboxing.
+      const fit = styleOf(canvas).objectFit
+      const aspect = canvas.width / canvas.height
+      if (fit !== 'fill' && !((fit === 'contain' || fit === 'cover') && Math.abs(content.width / content.height - aspect) / aspect <= 0.01)) return unavailable('unsupported-canvas-fit')
+      const raw = canvas.getAttribute('data-test-regions')
+      if (raw === null) return unavailable('no-regions')
+      const invalid = (reason: string): Record<string, any> => unavailable('invalid-regions', { reason })
+      if (new TextEncoder().encode(raw).length > 8192) return invalid('data-test-regions exceeds 8 KiB.')
+      let declared: unknown
+      try { declared = JSON.parse(raw) } catch { return invalid('data-test-regions is not JSON.') }
+      if (!Array.isArray(declared) || declared.length < 1 || declared.length > 32) return invalid('data-test-regions must be an array of 1–32 regions.')
+      const regions: { name: string; x: number; y: number; width: number; height: number }[] = []
+      for (const entry of declared as unknown[]) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return invalid('Each region must be an object.')
+        const keys = Object.keys(entry)
+        if (keys.length !== 5 || !['name', 'x', 'y', 'width', 'height'].every(key => keys.includes(key))) return invalid('Each region has exactly name, x, y, width and height.')
+        const { name: regionName, x, y, width, height } = entry as Record<string, unknown>
+        if (typeof regionName !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(regionName)) return invalid('Region names are 1–64 letters, digits, underscores or hyphens.')
+        if (regions.some(other => other.name === regionName)) return invalid('Region names must be unique.')
+        if (![x, y, width, height].every(value => typeof value === 'number' && Number.isFinite(value))) return invalid('Region coordinates must be finite numbers.')
+        const [rx, ry, rw, rh] = [x, y, width, height] as number[]
+        if (rx! < 0 || ry! < 0 || rw! <= 0 || rh! <= 0 || rx! + rw! > 1 || ry! + rh! > 1) return invalid('Regions must be positive rectangles within the content-box fractions 0–1.')
+        regions.push({ name: regionName, x: rx!, y: ry!, width: rw!, height: rh! })
+      }
+      const geometry = { content: plainRect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
+      const place = (region: { x: number; y: number; width: number; height: number }): DOMRect => new DOMRect(content.x + content.width * region.x,
+        content.y + content.height * region.y, content.width * region.width, content.height * region.height)
+      // Transforms would make the fractions map somewhere else; an ancestor's overflow or the viewport can cut the region off.
+      const clipped = (r: DOMRect): string | null => {
+        if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return 'clipped-region'
+        for (let node: Element | null = canvas; node; node = parent(node)) {
+          const style = styleOf(node)
+          if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
+            || style.clipPath !== 'none' || style.maskImage !== 'none') return 'unsupported-canvas'
+          if (node !== canvas && node !== document.documentElement && node !== document.body && style.display !== 'contents') {
+            const bounds = node.getBoundingClientRect()
+            const zoom = node.currentCSSZoom ?? 1
+            const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
+            const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
+            const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
+            const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
+            if ((style.overflowX !== 'visible' && (r.left < clipLeft || r.right > clipRight))
+              || (style.overflowY !== 'visible' && (r.top < clipTop || r.bottom > clipBottom))) return 'clipped-region'
+          }
+          // A top-layer element escapes its ancestors' clipping.
+          if (topLayer.includes(node)) break
+        }
+        return null
+      }
+      if (args.list) return { ...geometry, regions: regions.map(region => ({ name: region.name, bounds: plainRect(place(region)) })) }
+      const region = regions.find(candidate => candidate.name === args.canvasRegion)
+      if (!region) return unavailable('missing-region', { names: regions.map(candidate => candidate.name) })
+      const r = place(region)
+      const bounds = plainRect(r)
+      if (r.width < 1 || r.height < 1) return unavailable('region-too-small', { bounds, ...geometry })
+      const code = clipped(r)
+      if (code) return unavailable(code, { bounds, ...geometry })
+      const center = hitAt(r.left + r.width / 2, r.top + r.height / 2)
+      const hit = center === canvas ? 'self' : 'covered'
+      return { name: region.name, bounds, ...geometry, hit, ...(hit === 'covered' ? { coveredBy: center && protectedElement(center) ? { protected: true } : metadata(center) } : {}) }
+    }
+    if (operation === 'canvasBounds') {
+      const unavailable = (code: string): Record<string, string> => ({ code })
+      if (matches.length !== 1) return unavailable(matches.length > 1 ? 'ambiguous-canvas' : 'hidden-canvas')
+      const canvas = matches[0]!
+      if (!(canvas instanceof HTMLCanvasElement) || !canvas.width || !canvas.height || privateContent(canvas)) return unavailable('unsupported-canvas')
+      if (args.requireReference && (scope.__desktopTestCanvas?.key !== args.reference || scope.__desktopTestCanvas?.element !== canvas)) return unavailable('canvas-replaced')
+      const protectedCover = protectedElement
+      const canvasStyle = styleOf(canvas)
+      const content = canvasContent(canvas)
       if (content.width < 1 || content.height < 1 || content.left < 0 || content.top < 0 || content.right > innerWidth || content.bottom > innerHeight) return unavailable('clipped-canvas')
       const objectFit = canvasStyle.objectFit
       const position = canvasStyle.objectPosition.split(' ')
@@ -724,10 +812,10 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           }
           const op = ref?.op ?? 'equal'
           if (ref && value === null) return { passed: false, reason: 'Compared attribute is missing.' }
-          const numeric = args.condition === 'numericValue' || typeof expected === 'number' || ref?.numeric === true || op === 'greater' || op === 'within'
+          const numeric = args.condition === 'numericValue' || typeof expected === 'number' || ref?.numeric === true || op === 'greater' || op === 'less' || op === 'within'
           if (numeric && (value === null || !String(value).trim() || !String(expected).trim() || !Number.isFinite(Number(value)) || !Number.isFinite(Number(expected)))) return { passed: false, reason: 'Numeric comparison needs nonblank finite values.' }
           const same = numeric ? Math.abs(Number(value) - Number(expected)) <= (args.tolerance ?? 0) : value === expected
-          const passed = op === 'greater' ? Number(value) > Number(expected) : op === 'changed' ? !same : same
+          const passed = op === 'greater' ? Number(value) > Number(expected) : op === 'less' ? Number(value) < Number(expected) : op === 'changed' ? !same : same
           return { passed, ...(!passed ? { reason: `Scalar ${numeric ? 'numeric' : 'string'} ${op} comparison did not match${ref?.captured ? ` capture ${ref.captured}` : ''}.` } : {}) }
         }
         case 'text': return { passed: (target as HTMLElement).innerText?.includes(args.expected) === true }
@@ -770,9 +858,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const scope = globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element; input: Element }> }
       const records = scope.__desktopTestTargets ??= new Map()
       const previous = records.get(String(args.reference))
-      if (args.requireReference && !previous) return { error: 'Target document changed during the action. Inspect the page again.' }
-      if (previous && previous.element !== target) return { error: 'Target was replaced during the action. Inspect the page again.' }
-      if (previous && previous.input !== input) return { error: 'Drag input surface was replaced during the action. Inspect the page again.' }
+      // A canvas region step pinned its canvas before any input; losing it is that step's canvas-replaced failure.
+      const replaced = args.canvasPoint ? { code: 'canvas-replaced' } : {}
+      if (args.requireReference && !previous) return { ...replaced, error: 'Target document changed during the action. Inspect the page again.' }
+      if (previous && previous.element !== target) return { ...replaced, error: 'Target was replaced during the action. Inspect the page again.' }
+      if (previous && previous.input !== input) return { ...replaced, error: 'Drag input surface was replaced during the action. Inspect the page again.' }
       if (!previous) { if (records.size >= 4) records.delete(records.keys().next().value!); records.set(String(args.reference), { element: target, input }) }
     }
     if (args.onlyIf === 'unchecked') {
@@ -783,6 +873,28 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     if (operation === 'guardClick') return { passed: true }
     if (operation === 'focused') return (target.getRootNode() as Document | ShadowRoot).activeElement === target
       ? { passed: true } : { error: 'Input focus changed during the action.' }
+    const canvasPoint = args.canvasPoint as { x: number; y: number } | undefined
+    if (canvasPoint) {
+      // A canvas-region point is an offset from the canvas content box, fixed when the step resolved the region. Each sample
+      // is placed on the live canvas again: it must stay inside the canvas and the viewport and hit the canvas. No scrolling.
+      if (operation !== 'target' || !(target instanceof HTMLCanvasElement) || target !== input || protectedElement(target)) return { error: 'Canvas region input needs the public canvas itself.', code: 'unsupported-canvas' }
+      const content = canvasContent(target)
+      const px = content.left + canvasPoint.x, py = content.top + canvasPoint.y
+      const at = (code: string, message: string, extra: Record<string, any> = {}): Record<string, any> => ({ code, ...extra,
+        error: `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${px}, ${py}): ${message}` })
+      if (!(canvasPoint.x >= 0 && canvasPoint.y >= 0 && canvasPoint.x < content.width && canvasPoint.y < content.height)) return at('region-path-outside', 'The point is outside the canvas content box.')
+      if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) return at('clipped-region', 'The point is outside the viewport. Scroll first, then inspect the canvas region again.')
+      const pointHit = hitAt(px, py)
+      if (pointHit !== target) {
+        const coveredBy = pointHit && protectedElement(pointHit) ? { protected: true } : metadata(pointHit)
+        return at('covered-region', `The canvas is covered at this point; covers are never bypassed. Hit element: ${JSON.stringify(coveredBy)}.`, { coveredBy })
+      }
+      const box = target.getBoundingClientRect()
+      return { x: px, y: py, width: innerWidth, height: innerHeight, hit: metadata(pointHit), devicePixelRatio,
+        targetLeft: box.left, targetTop: box.top, targetWidth: box.width, targetHeight: box.height,
+        inputLeft: box.left, inputTop: box.top, inputWidth: box.width, inputHeight: box.height,
+        contentLeft: content.left, contentTop: content.top, contentWidth: content.width, contentHeight: content.height }
+    }
     const pointAt = (rect: DOMRect): { x: number; y: number } => {
       if (viewportPoint) return { x: viewportPoint.x * innerWidth, y: viewportPoint.y * innerHeight }
       if (relativeOffset) return { x: rect.left + relativeOffset.x * rect.width, y: rect.top + relativeOffset.y * rect.height }

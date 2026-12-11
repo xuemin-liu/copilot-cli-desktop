@@ -769,6 +769,66 @@ canvas, not on an item that scrolls with it. `data.wheel` reports the events sen
 { "action": "wheel", "selector": "#viewport-1", "deltaY": 120, "repeat": 3, "modifiers": ["Control"] }
 ```
 
+#### Semantic canvas regions
+
+A canvas application can publish named hit regions so tests target a rotate handle, move
+point or guide by name instead of by recorded coordinates. The page sets `data-test-regions`
+on its `<canvas>` to a JSON array (at most 8 KiB, 1–32 entries):
+
+```html
+<canvas id="editor" data-angle="30"
+  data-test-regions='[{"name":"rotate-handle","x":0.62,"y":0.08,"width":0.04,"height":0.05}]'></canvas>
+```
+
+- `name` is unique, 1–64 letters, digits, `_` or `-`; `x`, `y`, `width`, `height` are fractions
+  of the canvas CSS content box (inside border and padding). With the default `object-fit: fill`
+  they equal bitmap fractions such as `handleX / canvas.width`. `contain` or `cover` are accepted
+  only when they neither crop nor letterbox; anything else is `unsupported-canvas-fit`.
+- Exactly those five keys, finite values and a positive rectangle within 0–1. One malformed
+  entry makes the whole attribute `invalid-regions`; no part of it is used.
+- Only the attribute is read, in the isolated test world. No page script runs, no canvas pixels
+  are read, and canvases in private or masked content are refused.
+
+`inspect` with `canvasRegion` reports `data.canvasRegion` (`bounds` and `content` in top-viewport
+CSS pixels, `viewportWidth`, `viewportHeight`, `devicePixelRatio`, `hit`, `coveredBy`), or a `code`
+when the region is unavailable. Inspecting a canvas without `canvasRegion` lists its regions in
+`data.canvasRegions`. Regions are read only in the top frame of the origin the run is bound to.
+
+`click`, `doubleClick`, `hover`, `wheel` and `drag` accept `canvasRegion` with a `selector` or
+`targetRef` naming the canvas. `relativePoint` is a fraction of the region (default: its center).
+Drag `path` points are CSS pixels from the region's top-left corner: the first point lies inside
+the region, later points may be negative but stay inside the canvas content box.
+
+```json
+{ "action": "capture", "name": "angle0", "selector": "#editor", "attribute": "data-angle" },
+{ "action": "drag", "selector": "#editor", "canvasRegion": "rotate-handle", "path": [{ "x": 4, "y": 4 }, { "x": -60, "y": 40 }] },
+{ "action": "assert", "selector": "#editor", "condition": "attribute", "attribute": "data-angle", "expected": { "captured": "angle0", "op": "less" } }
+```
+
+A delivered gesture proves nothing about what it changed, so assert public state the application
+publishes (`greater`, `less`, `within`, or `changed` with `numeric: true`).
+
+The runner keeps real pointer input and never bypasses a cover:
+
+- Before any input, modifier keys included, the page must be shown and painting, the region must
+  resolve on exactly one public, untransformed canvas, and the first point is hit-tested.
+  `regionBounds: {x, y, width, height, tolerance}` (tolerance 0–50, default 0.5 CSS px), copied from
+  an earlier `inspect`, fails the step as `stale-geometry` when the live region differs. Region
+  steps never scroll, so any scroll or resize after that inspect invalidates it.
+- The canvas is pinned for the step: a replaced canvas fails as `canvas-replaced`.
+- The region must not change while the pointer settles before the press, between double-click
+  presses, or between wheel events (`stale-geometry`). To wheel-zoom a canvas whose regions rescale,
+  wheel the canvas without `canvasRegion`. Hover-resized or hover-revealed regions are not supported.
+- Once a drag is pressed it follows the canvas, not the region, so an app may move its handle with
+  the gesture; `data.canvasRegion.after` reports where the region ended (or `null`).
+- Each input point must hit the canvas itself. A toolbar or scrollbar that intercepts the pointer
+  fails as `covered-region`; a `pointer-events: none` overlay does not intercept and is allowed.
+
+Codes in `data.canvasRegion.code`: `page-not-painting`, `no-regions`, `invalid-regions`,
+`missing-region`, `region-too-small`, `clipped-region`, `covered-region`, `region-path-outside`,
+`unsupported-canvas`, `unsupported-canvas-fit`, `canvas-replaced`, `stale-geometry`. None is
+retried automatically: inspect the region again.
+
 Optional `intervalMs` (integer 0–1000) sets the requested minimum interval between
 wheel dispatches. Zero adds no deliberate delay. When specified, the runner skips
 the per-event paint wait but still hit-tests before every event and stops on
@@ -895,12 +955,12 @@ digits, underscores or hyphens. Capture steps are observations; include an asser
 
 For `attribute` and `numericValue`, `expected` can name an earlier capture or a live
 attribute (`selector` or `targetRef`, plus `attribute`). The live source is in the
-same document as the assertion target. `op` is `equal` (default), `changed`, `greater`
-or `within`. `greater` and `within` use numbers; `numeric: true` also selects numeric
+same document as the assertion target. `op` is `equal` (default), `changed`, `greater`,
+`less` or `within`. `greater`, `less` and `within` use numbers; `numeric: true` also selects numeric
 mode. A numeric literal on `attribute` enables numeric comparison; a string literal
 keeps exact string equality. `numericValue` always uses numbers. Numeric comparisons
 reject missing, blank and nonfinite values. `tolerance` is an absolute difference,
-defaults to zero, and is unavailable for strings or strict `greater`. Numeric
+defaults to zero, and is unavailable for strings or strict `greater` and `less`. Numeric
 `changed` means the difference exceeds that tolerance.
 
 Both operands must be visible and public. A captured source is rechecked when used;

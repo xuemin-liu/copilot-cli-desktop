@@ -42,7 +42,7 @@ export interface TestNetworkConditions { latencyMs?: number; downloadKbps?: numb
 /** One bounded scalar from this run, or a public attribute in the same document. */
 export interface TestValueReference {
   captured?: string; selector?: string; targetRef?: string; attribute?: string
-  op?: 'equal' | 'changed' | 'greater' | 'within'
+  op?: 'equal' | 'changed' | 'greater' | 'less' | 'within'
   numeric?: boolean
 }
 export interface BrowserTestCondition {
@@ -97,6 +97,10 @@ export interface BrowserTestStep extends BrowserTestCondition {
   point?: { x: number; y: number }
   /** Fractions of the selected element's current CSS bounding box. */
   relativePoint?: { x: number; y: number }
+  /** A named region the page publishes on the target canvas in data-test-regions. Pointer points become region-relative. */
+  canvasRegion?: string
+  /** The region's top-viewport CSS-pixel bounds as an earlier inspect reported them; a different live region fails before any input. */
+  regionBounds?: { x: number; y: number; width: number; height: number; tolerance?: number }
   /** Fractions of the selected frame's current CSS viewport. */
   viewportPoint?: { x: number; y: number }
   modifiers?: ('Alt' | 'Control' | 'Meta' | 'Shift')[]
@@ -368,12 +372,12 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
         if (typeof reference.captured !== 'string' || !captures.has(reference.captured)) fail('captured must name an earlier capture.')
         if ([reference.selector, reference.targetRef, reference.attribute].some(x => x !== undefined)) fail('use a captured value or a live attribute, not both.')
       } else { target(reference, true); attribute(reference.attribute) }
-      if (reference.op !== undefined && !['equal', 'changed', 'greater', 'within'].includes(String(reference.op))) fail('unsupported comparison operator.')
+      if (reference.op !== undefined && !['equal', 'changed', 'greater', 'less', 'within'].includes(String(reference.op))) fail('unsupported comparison operator.')
       if (reference.numeric !== undefined && typeof reference.numeric !== 'boolean') fail('numeric must be boolean.')
-      if (reference.numeric === false && (v.condition === 'numericValue' || ['greater', 'within'].includes(String(reference.op)))) fail('this comparison requires numeric mode.')
+      if (reference.numeric === false && (v.condition === 'numericValue' || ['greater', 'less', 'within'].includes(String(reference.op)))) fail('this comparison requires numeric mode.')
     }
-    const numeric = v.condition === 'numericValue' || v.condition === 'attribute' && (typeof v.expected === 'number' || reference?.numeric === true || ['greater', 'within'].includes(String(reference?.op)))
-    if (v.tolerance !== undefined && (!(numeric || v.condition === 'stable') || reference?.op === 'greater' || typeof v.tolerance !== 'number' || !Number.isFinite(v.tolerance) || v.tolerance < 0
+    const numeric = v.condition === 'numericValue' || v.condition === 'attribute' && (typeof v.expected === 'number' || reference?.numeric === true || ['greater', 'less', 'within'].includes(String(reference?.op)))
+    if (v.tolerance !== undefined && (!(numeric || v.condition === 'stable') || reference?.op === 'greater' || reference?.op === 'less' || typeof v.tolerance !== 'number' || !Number.isFinite(v.tolerance) || v.tolerance < 0
       || v.tolerance > (v.condition === 'stable' ? 50 : 1e12))) fail(v.condition === 'stable' ? 'stable tolerance must be within 0–50 CSS pixels.' : 'invalid numeric tolerance.')
     if (v.stableMs !== undefined && (v.condition !== 'stable' || typeof v.stableMs !== 'number' || !Number.isInteger(v.stableMs) || v.stableMs < 100 || v.stableMs > 5000)) fail('stableMs requires the stable condition and must be within 100–5000 milliseconds.')
     if (reference) { /* Validated above; the document resolves the operand. */ }
@@ -427,23 +431,24 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
   for (const [index, raw] of (plan.steps as unknown[]).entries()) {
     const step = object(raw)
     const pointer = ['selector', 'targetRef', 'inputSelector', 'inputRef', 'point', 'text', 'frame', 'modifiers']
+    const regionFields = ['canvasRegion', 'regionBounds']
     const extra: Record<string, string[]> = {
-      navigate: ['url', 'dialog', 'discoverAfter'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'], inspect: ['selector', 'targetRef', 'text', 'frame'],
+      navigate: ['url', 'dialog', 'discoverAfter'], reload: ['all', 'timeoutMs', 'dialog'], discover: ['frame'], inspect: ['selector', 'targetRef', 'text', 'frame', 'canvasRegion'],
       capture: ['name', 'selector', 'targetRef', 'text', 'frame', 'attribute'],
       frameSequence: ['sequence'], resizeViewport: ['viewport'],
       networkSummary: ['networkMatch', 'minRequests', 'maxRequests', 'maxBytes', 'minCacheHits', 'maxFailures'],
       sampleMetrics: ['selector', 'targetRef', 'frame', 'samples', 'since'],
       assertMeasurement: ['selector', 'targetRef', 'frame', 'expected', 'tolerance', 'unit'],
-      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'onlyIf', 'discoverAfter'],
-      doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'discoverAfter'],
-      hover: [...pointer, 'discoverAfter'],
-      drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs', 'discoverAfter'],
+      click: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'onlyIf', 'discoverAfter', ...regionFields],
+      doubleClick: [...pointer, 'relativePoint', 'viewportPoint', 'button', 'dialog', 'discoverAfter', ...regionFields],
+      hover: [...pointer, 'discoverAfter', ...regionFields, ...(step.canvasRegion !== undefined ? ['relativePoint'] : [])],
+      drag: [...pointer.filter(field => field !== 'point'), 'button', 'path', 'durationMs', 'discoverAfter', ...regionFields],
       dragTo: ['selector', 'targetRef', 'text', 'frame', 'point', 'relativePoint', 'modifiers', 'dropSelector', 'dropRef', 'dropText', 'dropPoint', 'dropRelativePoint', 'durationMs', 'dialog', 'discoverAfter'],
       fill: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog', 'discoverAfter'],
       select: ['selector', 'targetRef', 'text', 'frame', 'value', 'dialog', 'discoverAfter'],
       press: ['selector', 'targetRef', 'text', 'frame', 'key', 'modifiers', 'dialog', 'scope', 'discoverAfter'],
       scroll: ['selector', 'targetRef', 'text', 'frame', 'pixels', 'discoverAfter'],
-      wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs', 'discoverAfter'],
+      wheel: [...pointer, 'deltaX', 'deltaY', 'repeat', 'intervalMs', 'discoverAfter', ...regionFields, ...(step.canvasRegion !== undefined ? ['relativePoint'] : [])],
       waitFor: [...conditionFields, 'all', 'any', 'timeoutMs'], assert: [...conditionFields, 'all', 'any', 'timeoutMs'], screenshot: ['region', 'selector', 'targetRef', 'text'],
       compareScreenshot: ['region', 'selector', 'targetRef', 'text', 'baseline', 'baselineStep', 'baselineImage', 'ignore', 'imageTolerance'],
       captureCanvas: ['selector', 'targetRef', 'relativeRegion', 'onUnavailable'],
@@ -627,6 +632,20 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     }
     if (step.action !== 'drag' && (step.inputSelector !== undefined || step.inputRef !== undefined)
       && step.point === undefined && step.viewportPoint === undefined && step.relativePoint === undefined) fail('pointer input surface requires a point.')
+    if (step.canvasRegion !== undefined) {
+      if (typeof step.canvasRegion !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(step.canvasRegion)) fail('canvasRegion must be 1–64 letters, digits, underscores or hyphens.')
+      if (step.selector === undefined && step.targetRef === undefined) fail('canvasRegion needs a selector or targetRef for the canvas.')
+      for (const field of ['point', 'viewportPoint', 'inputSelector', 'inputRef', 'text', 'frame', 'onlyIf']) {
+        if (step[field] !== undefined) fail(`canvasRegion cannot be combined with ${field}: the canvas in the top frame is the input surface.`)
+      }
+    }
+    if (step.regionBounds !== undefined) {
+      if (step.canvasRegion === undefined) fail('regionBounds requires canvasRegion.')
+      const bounds = object(step.regionBounds); fields(bounds, ['x', 'y', 'width', 'height', 'tolerance'])
+      if (![bounds.x, bounds.y, bounds.width, bounds.height].every(value => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) < 100000)
+        || Number(bounds.width) <= 0 || Number(bounds.height) <= 0) fail('regionBounds needs finite CSS-pixel x, y and a positive width and height.')
+      if (bounds.tolerance !== undefined && (typeof bounds.tolerance !== 'number' || !Number.isFinite(bounds.tolerance) || bounds.tolerance < 0 || bounds.tolerance > 50)) fail('regionBounds tolerance must be within 0–50 CSS pixels.')
+    }
     if (step.modifiers !== undefined && (!Array.isArray(step.modifiers) || step.modifiers.length > 4 || new Set(step.modifiers).size !== step.modifiers.length || step.modifiers.some(m => !['Alt', 'Control', 'Meta', 'Shift'].includes(String(m))))) fail('invalid modifiers.')
     if (step.button !== undefined && !['left', 'middle', 'right'].includes(String(step.button))) fail('unsupported pointer button.')
     if (step.dialog !== undefined) {
@@ -637,7 +656,12 @@ export function validateBrowserTestPlan(value: unknown): BrowserTestPlan {
     if (step.action === 'navigate') { string(step.url, 8192); parseSafeHttpUrl(step.url as string) }
     if (step.action === 'drag') {
       if (!Array.isArray(step.path) || step.path.length < 2 || step.path.length > 100) fail('drag requires 2–100 path points.')
-      for (const rawPoint of step.path as unknown[]) point(rawPoint)
+      for (const [pathIndex, rawPoint] of (step.path as unknown[]).entries()) {
+        // A region drag starts inside the region and may then move left or up from it, within the canvas.
+        if (step.canvasRegion === undefined || pathIndex === 0) { point(rawPoint); continue }
+        const p = object(rawPoint); fields(p, ['x', 'y'])
+        if (![p.x, p.y].every(value => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) < 20000)) fail('region drag points after the first must be finite CSS pixels within ±19999 of the region.')
+      }
     }
     if (step.action === 'dragTo') {
       if (step.dropSelector !== undefined) string(step.dropSelector, 512)

@@ -1,0 +1,219 @@
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { resolve, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+// Acceptance for semantic canvas regions (data-test-regions): real pointer input on named regions, with covers,
+// staleness, clipping and replacement failing before or without redirecting input.
+const scale = process.argv.find(arg => arg.startsWith('--force-device-scale-factor=')) ?? '--force-device-scale-factor=1'
+assert.match(scale, /^--force-device-scale-factor=(1|1.25|2)$/)
+const artifacts = resolve('test-results/browser-canvas-region', scale.split('=')[1])
+await mkdir(artifacts, { recursive: true })
+if (!process.versions.electron) {
+  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
+  const child = spawn((await import('electron')).default, [scale, fileURLToPath(import.meta.url), scale], { env, windowsHide: true, stdio: 'inherit' })
+  const timer = setTimeout(() => child.kill(), 120000)
+  try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
+  finally { clearTimeout(timer) }
+} else {
+  void run()
+  async function run() {
+    const { app, BrowserWindow } = await import('electron')
+    app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+    app.setPath('userData', join(artifacts, `profile-${Date.now()}`))
+    const html = `<!doctype html><style>
+      body{margin:0;height:2400px;font:12px sans-serif}
+      canvas{position:absolute}
+      #editor{left:40px;top:60px;width:400px;height:200px;border:3px solid #333;padding:5px}
+      #tall{left:520px;top:60px;width:200px;height:1600px}
+      #swap{left:40px;top:320px;width:120px;height:60px}
+      #bad{left:200px;top:320px;width:60px;height:60px}
+      #private-box{position:absolute;left:300px;top:320px}
+      #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
+      #toolbar{position:absolute;display:none;background:#08f}
+      iframe{position:absolute;left:40px;top:420px;width:200px;height:120px;border:0}
+    </style>
+    <canvas id="editor" width="400" height="200" data-angle="-90" data-toggled="0"></canvas>
+    <canvas id="tall" width="200" height="1600" data-clicks="0" data-test-regions='[{"name":"top","x":0.1,"y":0.02,"width":0.5,"height":0.03},{"name":"below-fold","x":0.1,"y":0.9,"width":0.5,"height":0.03}]'></canvas>
+    <canvas id="swap" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="bad" width="60" height="60" data-test-regions='[{"name":"a","x":0,"y":0,"width":2,"height":1}]'></canvas>
+    <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="hud"></div><div id="toolbar"></div>
+    <iframe src="/frame"></iframe>
+    <script>
+      const editor = document.getElementById('editor'), hud = document.getElementById('hud'), toolbar = document.getElementById('toolbar')
+      const W = 400, H = 200, C = { x: 200, y: 100 }, R = 80
+      const state = window.fixture = { angle: -90, handle: 16, grip: 20, toggle: { x: 20, y: 150 }, dragging: false, wheelGrow: 0, moves: 0 }
+      const handleAt = () => ({ x: C.x + R * Math.cos(state.angle * Math.PI / 180), y: C.y + R * Math.sin(state.angle * Math.PI / 180) })
+      const publish = () => {
+        const h = handleAt(), s = state.handle + state.wheelGrow
+        const regions = [
+          { name: 'rotate-handle', x: (h.x - s / 2) / W, y: (h.y - s / 2) / H, width: s / W, height: s / H },
+          { name: 'grip', x: 340 / W, y: 20 / H, width: state.grip / W, height: state.grip / H },
+          { name: 'toggle', x: state.toggle.x / W, y: state.toggle.y / H, width: 30 / W, height: 30 / H },
+        ]
+        editor.setAttribute('data-test-regions', JSON.stringify(regions))
+        editor.dataset.angle = String(Math.round(state.angle))
+        const box = editor.getBoundingClientRect(), left = box.left + 3 + 5 + scrollX, top = box.top + 3 + 5 + scrollY
+        hud.style.cssText += ';left:' + (left + state.toggle.x) + 'px;top:' + (top + state.toggle.y) + 'px;width:30px;height:30px'
+        toolbar.style.left = (left + state.toggle.x - 5) + 'px'; toolbar.style.top = (top + state.toggle.y - 5) + 'px'
+        toolbar.style.width = '40px'; toolbar.style.height = '40px'
+        const c = editor.getContext('2d'); c.fillStyle = '#eee'; c.fillRect(0, 0, W, H); c.fillStyle = '#c00'; c.fillRect(h.x - s / 2, h.y - s / 2, s, s)
+      }
+      const local = e => { const r = editor.getBoundingClientRect(); return { x: (e.clientX - r.left - 8) * W / (r.width - 16), y: (e.clientY - r.top - 8) * H / (r.height - 16) } }
+      const inside = (p, x, y, w, h) => p.x >= x && p.y >= y && p.x < x + w && p.y < y + h
+      editor.addEventListener('pointerdown', e => {
+        const p = local(e), h = handleAt(), s = state.handle
+        if (inside(p, h.x - s / 2, h.y - s / 2, s, s)) { state.dragging = true; editor.setPointerCapture(e.pointerId) }
+        if (inside(p, state.toggle.x, state.toggle.y, 30, 30)) editor.dataset.toggled = String(Number(editor.dataset.toggled) + 1)
+      })
+      editor.addEventListener('pointermove', e => {
+        const p = local(e)
+        if (state.dragging) { state.moves++; state.angle = Math.atan2(p.y - C.y, p.x - C.x) * 180 / Math.PI; publish(); return }
+        // The grip grows while the pointer hovers it, and republishes its larger rectangle.
+        const grow = inside(p, 340, 20, 20, 20) ? 30 : 20
+        if (grow !== state.grip) { state.grip = grow; publish() }
+      })
+      editor.addEventListener('pointerup', () => { state.dragging = false })
+      editor.addEventListener('wheel', e => { e.preventDefault(); state.wheelGrow += 6; publish() }, { passive: false })
+      const tall = document.getElementById('tall')
+      tall.addEventListener('pointerdown', () => { tall.dataset.clicks = String(Number(tall.dataset.clicks) + 1) })
+      const swapCanvas = document.getElementById('swap')
+      swapCanvas.getContext('2d').fillRect(0, 0, 120, 60)
+      addEventListener('keydown', e => {
+        if (e.key !== 'Shift' || !window.swapOnShift) return
+        const current = document.getElementById('swap'), next = current.cloneNode(true)
+        next.getContext('2d').fillRect(0, 0, 120, 60); current.replaceWith(next); window.swapped = true
+      })
+      window.publish = publish; publish()
+    </script>`
+    const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
+    const server = createServer((req, res) => { res.setHeader('Cache-Control', 'no-store'); res.end(req.url === '/frame' ? frameHtml : html) })
+    let window, reader
+    const reports = []
+    try {
+      await app.whenReady(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      const origin = `http://127.0.0.1:${server.address().port}`
+      window = new BrowserWindow({ width: 1000, height: 800, useContentSize: true, show: true })
+      const wc = window.webContents
+      const { BrowserReader } = await import('../dist/src/main/browser-reader.js')
+      const { ConsoleBuffer } = await import('../dist/src/main/browser-console-buffer.js')
+      const buffer = new ConsoleBuffer()
+      // While hidden is set, the window is hidden but reported as shown, so the page stops painting during an active run.
+      let hidden = false
+      const shown = { isDestroyed: () => false, isMinimized: () => false, isVisible: () => true }
+      reader = new BrowserReader({ pages: () => [wc], active: () => wc.id, select: () => {}, owner: () => hidden ? shown : window, recording: () => false, visible: () => true,
+        console: { mark: () => buffer.mark(), slice: (id, after, through, max) => buffer.slice(id, after, through, max), watch: () => () => {} } })
+      reader.add(wc)
+      const load = async () => { await wc.loadURL(origin); window.restore(); window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 200)) }
+      await load(); await reader.capturing(wc)
+      const execute = async steps => {
+        // Every plan asserts something; a trailing visibility check keeps the step indices below unchanged.
+        const report = await reader.test({ description: 'Canvas region acceptance', expected: 'Named canvas regions take safe pointer input',
+          steps: [...steps, { action: 'assert', selector: 'body', condition: 'visible' }] }, new AbortController().signal)
+        reports.push(report); await writeFile(join(artifacts, `report-${reports.length}.json`), JSON.stringify(report, null, 2)); return report
+      }
+      const pass = report => assert.equal(report.status, 'passed', JSON.stringify(report.steps, null, 1))
+      const failed = report => { assert.equal(report.status, 'failed', JSON.stringify(report.steps, null, 1)); return report.steps.find(step => step.status === 'failed') }
+      const code = (report, expected) => { const step = failed(report); assert.equal(step.data?.canvasRegion?.code, expected, JSON.stringify(step)); return step }
+      const js = expression => wc.executeJavaScript(expression)
+      const editor = { selector: '#editor' }
+
+      // Inspect: one region's bounds, and the list for the canvas.
+      const inspected = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }, { action: 'inspect', ...editor }])
+      pass(inspected)
+      const region = inspected.steps[0].data.canvasRegion
+      assert.equal(region.hit, 'self'); assert.equal(region.name, 'rotate-handle')
+      // Borders snap to device pixels (3px is 2.4 CSS px at 1.25), so the expected inset comes from computed style.
+      const box = await js(`(() => { const e = document.getElementById('editor'), r = e.getBoundingClientRect(), s = getComputedStyle(e)
+        return { x: r.x + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft), y: r.y + parseFloat(s.borderTopWidth) + parseFloat(s.paddingTop) } })()`)
+      assert.ok(Math.abs(region.content.x - box.x) < 0.01 && Math.abs(region.content.y - box.y) < 0.01, 'content box excludes border and padding')
+      assert.ok(Math.abs(region.bounds.x - (region.content.x + 192)) < 0.01 && Math.abs(region.bounds.y - (region.content.y + 12)) < 0.01, JSON.stringify(region))
+      assert.deepEqual(inspected.steps[1].data.canvasRegions.regions.map(entry => entry.name), ['rotate-handle', 'grip', 'toggle'])
+
+      // Drag right/down, then left/up: the handle republishes its rectangle on every pointermove, and the drag follows the canvas.
+      const capture = name => ({ action: 'capture', name, ...editor, attribute: 'data-angle' })
+      const angle = (name, op) => ({ action: 'assert', ...editor, condition: 'attribute', attribute: 'data-angle', expected: { captured: name, op } })
+      const rotated = await execute([capture('a0'), { action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 8, y: 8 }, { x: 88, y: 88 }] }, angle('a0', 'greater'),
+        capture('a1'), { action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 8, y: 8 }, { x: -72, y: -72 }] }, angle('a1', 'less')])
+      pass(rotated)
+      assert.ok(await js('window.fixture.moves') > 4, 'the handle moved with the gesture')
+      assert.notDeepEqual(rotated.steps[1].data.canvasRegion.after, rotated.steps[1].data.canvasRegion.bounds, 'the region after the drag is reported')
+      assert.match(rotated.steps[1].data.pointer.coordinateSystem, /Canvas region/)
+
+      // A pointer-events:none overlay is not a cover; an intercepting toolbar is.
+      const toggled = await execute([{ action: 'click', ...editor, canvasRegion: 'toggle' },
+        { action: 'assert', ...editor, condition: 'attribute', attribute: 'data-toggled', expected: '1' }])
+      pass(toggled)
+      await js(`document.getElementById('toolbar').style.display = 'block'`)
+      code(await execute([{ action: 'click', ...editor, canvasRegion: 'toggle' }]), 'covered-region')
+      assert.equal(await js(`document.getElementById('editor').dataset.toggled`), '1', 'no input reached a covered region')
+      await js(`document.getElementById('toolbar').style.display = 'none'`)
+
+      // regionBounds from an earlier inspect: a region that moved since fails before any input.
+      const seen = (await execute([{ action: 'inspect', ...editor, canvasRegion: 'toggle' }])).steps[0].data.canvasRegion.bounds
+      await js('window.fixture.toggle = { x: 60, y: 150 }; window.publish(); 0')
+      const stale = code(await execute([{ action: 'click', ...editor, canvasRegion: 'toggle', modifiers: ['Shift'], regionBounds: seen }]), 'stale-geometry')
+      assert.equal(stale.delivery, 'not-attempted')
+      assert.equal(await js(`document.getElementById('editor').dataset.toggled`), '1')
+
+      // A region that grows while the pointer hovers it is stale before the press.
+      const grown = code(await execute([{ action: 'click', ...editor, canvasRegion: 'grip' }]), 'stale-geometry')
+      assert.match(grown.data.canvasRegion.phase, /settling/)
+
+      // Wheel events after the first need the region unchanged: this one grows the handle on every event.
+      const wheeled = code(await execute([{ action: 'wheel', ...editor, canvasRegion: 'rotate-handle', deltaY: 60, repeat: 2 }]), 'stale-geometry')
+      assert.equal(wheeled.data.canvasRegion.eventsSent, 1)
+      assert.equal(wheeled.data.canvasRegion.phase, 'between wheel events')
+      // The canvas without canvasRegion keeps wheeling at one fixed point.
+      pass(await execute([{ action: 'wheel', ...editor, deltaY: 60, repeat: 2 }]))
+
+      // A canvas taller than the viewport: a visible region works, one below the fold is clipped (never scrolled to).
+      pass(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'top' }, { action: 'assert', selector: '#tall', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]))
+      code(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'below-fold' }]), 'clipped-region')
+      assert.equal(await js('scrollY'), 0)
+
+      // Contract and plan errors.
+      const bad = await execute([{ action: 'inspect', selector: '#bad', canvasRegion: 'a' }, { action: 'inspect', selector: '#bad' }]); pass(bad)
+      assert.equal(bad.steps[0].data.canvasRegion.code, 'invalid-regions'); assert.equal(bad.steps[1].data.canvasRegions.code, 'invalid-regions')
+      code(await execute([{ action: 'click', selector: '#bad', canvasRegion: 'a' }]), 'invalid-regions')
+      code(await execute([{ action: 'click', ...editor, canvasRegion: 'nope' }]), 'missing-region')
+      code(await execute([{ action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 40, y: 40 }, { x: 50, y: 50 }] }]), 'region-path-outside')
+      code(await execute([{ action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 4, y: 4 }, { x: 4, y: 900 }] }]), 'region-path-outside')
+      const secret = await execute([{ action: 'inspect', selector: '#secret', canvasRegion: 'all' }, { action: 'inspect', selector: '#secret' }]); pass(secret)
+      assert.equal(secret.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(secret.steps[0].data.canvasRegion.protected, true)
+      assert.equal(secret.steps[1].data.canvasRegions, undefined)
+      code(await execute([{ action: 'click', selector: '#secret', canvasRegion: 'all' }]), 'unsupported-canvas')
+
+      // A Shift handler that swaps in an identical canvas: the pinned canvas is gone, after the modifier was delivered.
+      await js('window.swapOnShift = true')
+      const swapped = code(await execute([{ action: 'click', selector: '#swap', canvasRegion: 'all', modifiers: ['Shift'] }]), 'canvas-replaced')
+      assert.equal(await js('window.swapped'), true)
+      assert.equal(swapped.delivery, 'partial')
+      await js('window.swapOnShift = false')
+
+      // Child frames: plain inspect is unchanged and lists no regions.
+      const frames = await reader.read('frames', [])
+      const child = frames.frames.find(frame => frame.parentId)
+      assert.ok(child, 'fixture frame')
+      const framed = await execute([{ action: 'inspect', selector: '#inner', frame: child.id }]); pass(framed)
+      assert.equal(framed.steps[0].data.element.unique, true); assert.equal(framed.steps[0].data.canvasRegions, undefined)
+
+      // A page that stops painting during an active run fails before any input, modifiers included.
+      let painting = 'not exercised'
+      hidden = true; window.hide(); await new Promise(resolve => setTimeout(resolve, 500))
+      if (await js('document.visibilityState') === 'hidden') {
+        const notPainting = code(await execute([{ action: 'click', ...editor, canvasRegion: 'toggle', modifiers: ['Shift'] }]), 'page-not-painting')
+        assert.equal(notPainting.delivery, 'not-attempted'); painting = 'exercised'
+      }
+      hidden = false; window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 300))
+
+      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, runs: reports.length, scale, pageNotPainting: painting }))
+      console.log(`Canvas region acceptance passed (${reports.length} runs, ${scale}, page-not-painting ${painting}).`)
+      reader.dispose(); window.destroy(); server.close(); app.exit(0)
+    } catch (error) { console.error(error); reader?.dispose(); window?.destroy(); server.close(); app.exit(1) }
+  }
+}
