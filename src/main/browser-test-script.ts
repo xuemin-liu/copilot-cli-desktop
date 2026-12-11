@@ -466,7 +466,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       return [value, value]
     }
     /** Treat any intersection with a rounded corner's box as clipped. */
-    const roundedCornerClips = (style: CSSStyleDeclaration, bounds: DOMRect, zoom: number, r: DOMRect, ownCanvas = false): boolean => {
+    const roundedCornerClips = (style: CSSStyleDeclaration, bounds: DOMRect, zoom: number, r: DOMRect, ownCanvas = false,
+      clip?: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom'>): boolean => {
       const resolve = (value: string, size: number): number => {
         if (/^-?\d+(?:\.\d+)?%$/.test(value)) return parseFloat(value) / 100 * size
         if (/^-?\d+(?:\.\d+)?px$/.test(value)) return parseFloat(value) * zoom
@@ -501,8 +502,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       ] as const
       for (const [x, y, [rx, ry]] of corners) {
         if (rx === 0 || ry === 0) continue
-        const [left, right] = x === bounds.left ? [x, x + rx * scale] : [x - rx * scale, x]
-        const [top, bottom] = y === bounds.top ? [y, y + ry * scale] : [y - ry * scale, y]
+        // Extend the outer side of the conservative corner box to an expanded overflow clip edge.
+        const [left, right] = x === bounds.left ? [Math.min(x, clip?.left ?? x), x + rx * scale] : [x - rx * scale, Math.max(x, clip?.right ?? x)]
+        const [top, bottom] = y === bounds.top ? [Math.min(y, clip?.top ?? y), y + ry * scale] : [y - ry * scale, Math.max(y, clip?.bottom ?? y)]
         if (r.left < right && r.right > left && r.top < bottom && r.bottom > top) return true
       }
       return false
@@ -523,7 +525,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const root = document.documentElement, body = document.body
       const rootStyle = styleOf(root)
       const hasContainment = (style: CSSStyleDeclaration): boolean =>
-        /\b(?:size|inline-size|layout|style|paint|strict|content)\b/.test(style.contain) || (style.contentVisibility ?? 'visible') !== 'visible'
+        /\b(?:size|inline-size|layout|style|paint|strict|content)\b/.test(style.contain)
+        || /(?:^|\s)(?:inline-size|size)(?:\s|$)/.test(style.containerType)
+        || (style.contentVisibility ?? 'visible') !== 'visible'
       // Body overflow propagates to the viewport only with visible root overflow and no containment on either box.
       const bodyOverflowClips = rootStyle.overflowX !== 'visible' || rootStyle.overflowY !== 'visible'
         || hasContainment(rootStyle) || (body !== null && hasContainment(styleOf(body)))
@@ -546,15 +550,29 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
             let clipTop = bounds.top + parseFloat(style.borderTopWidth) * zoom
             let clipRight = bounds.right - parseFloat(style.borderRightWidth) * zoom
             let clipBottom = bounds.bottom - parseFloat(style.borderBottomWidth) * zoom
-            // The root's client dimensions can describe the viewport. For other boxes, account for scrollbars and client rounding.
-            if (node !== root) {
+            // A two-axis body clip can use an overflow clip edge outside the default padding box.
+            const bodyClipMargin = node === body && overflow && style.overflowX === 'clip' && style.overflowY === 'clip'
+              ? style.getPropertyValue('overflow-clip-margin') : ''
+            if (bodyClipMargin && bodyClipMargin !== '0px') {
+              const components = bodyClipMargin.split(' ')
+              if (components.includes('border-box')) {
+                clipLeft = bounds.left; clipTop = bounds.top; clipRight = bounds.right; clipBottom = bounds.bottom
+              } else if (components.includes('content-box')) {
+                clipLeft += parseFloat(style.paddingLeft) * zoom; clipTop += parseFloat(style.paddingTop) * zoom
+                clipRight -= parseFloat(style.paddingRight) * zoom; clipBottom -= parseFloat(style.paddingBottom) * zoom
+              }
+              const margin = (parseFloat(components.find(component => component.endsWith('px')) ?? '0') || 0) * zoom
+              clipLeft -= margin; clipTop -= margin; clipRight += margin; clipBottom += margin
+            } else if (node !== root) {
+              // The root's client dimensions can describe the viewport. Other boxes can have local scrollbars.
               clipLeft = Math.max(clipLeft, bounds.left + (node.clientLeft - 0.5) * zoom)
               clipTop = Math.max(clipTop, bounds.top + (node.clientTop - 0.5) * zoom)
               clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
               clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
             }
             if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
-            if (roundedCornerClips(style, bounds, zoom, r)) return true
+            const clip = bodyClipMargin ? { left: clipLeft, top: clipTop, right: clipRight, bottom: clipBottom } : undefined
+            if (roundedCornerClips(style, bounds, zoom, r, false, clip)) return true
           }
           position = flow(style.position)
         }

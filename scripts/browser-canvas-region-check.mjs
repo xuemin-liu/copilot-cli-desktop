@@ -268,10 +268,24 @@ if (!process.versions.electron) {
       // The root is wide enough; style containment stops propagation of the narrower body's overflow.
       await js(`document.documentElement.style.cssText = 'width:950px;contain:style'; document.body.style.cssText = 'width:300px;overflow:hidden'`)
       code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
-      await js(`document.documentElement.style.contain = ''`)
+      // Size query containers stop propagation even when the computed contain property is none.
+      await js(`document.documentElement.style.cssText = 'width:950px;container-type:inline-size'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.documentElement.style.containerType = ''; document.body.style.containerType = 'size'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.body.style.containerType = ''`)
       rootPresses += 1
       pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
         { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+
+      // The body's local clip margin can retain the full region or cut it off when the margin shrinks.
+      await js(`document.documentElement.style.contain = 'style'; document.body.style.cssText = 'width:300px;overflow:clip;overflow-clip-margin:100px'`)
+      rootPresses += 1
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      await js(`document.body.style.cssText = 'width:300px;padding-right:20px;overflow:clip;overflow-clip-margin:content-box 70px'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
 
       // The root's scrolled clip edge comes from its box. Adding the viewport client height to the scrolled origin would reject this canvas.
       await js(`document.body.style.cssText = ''; document.documentElement.style.contain = 'paint'; scrollTo(0, 500)`)
