@@ -85,13 +85,15 @@ test('unsupported CLI modes and mismatched provider settings never launch a summ
   const alternateProviders = join(copilot, 'custom-provider-registry.json')
   await rename(join(copilot, 'providers.json'), alternateProviders)
   assert.equal(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot, COPILOT_PROVIDERS_CONFIG: alternateProviders } }, signal), null)
+  assert.equal(await generateCloseSummary('copilot', id, { ...launch, env: { COPILOT_HOME: copilot,
+    COPILOT_PROVIDER_BASE_URL: 'https://custom.invalid/v1', COPILOT_PROVIDER_TYPE: 'openai', COPILOT_PROVIDER_API_KEY_COMMAND: 'credential-helper' } }, signal), null)
   assert.equal(await generateCloseSummary('codex', id, { ...launch, env: { CODEX_HOME: codex } }, signal), null)
   assert.equal(await generateCloseSummary('antigravity', id, { ...launch, env: {} }, signal), null)
   assert.equal(await generateCloseSummary('claude', id, { ...launch, env: { CLAUDE_CONFIG_DIR: claude } }, signal), null)
   assert.equal(existsSync(called), false)
 })
 
-test('a saved Copilot login is pinned and the worker skips generation without a verified account', async t => {
+test('Copilot sends conversation only to the worker with the verified account, policy, tools and model', async t => {
   const home = await mkdtemp(join(tmpdir(), 'summary-copilot-auth-test-'))
   t.after(() => rm(home, { recursive: true, force: true }))
   const native = { host: 'github.com', login: 'fixture-user' }
@@ -109,27 +111,61 @@ test('a saved Copilot login is pinned and the worker skips generation without a 
     assert.equal(process.env.COPILOT_GH_HOST, 'github.com')
     assert.equal(process.env.GH_CONFIG_DIR, require('node:path').join(process.env.COPILOT_HOME, 'gh'))
     assert.ok(!process.argv.includes('gho_fixture_native'))
-    if (process.argv.includes('--headless')) {
+    assert.ok(process.argv.includes('--headless'))
+    assert.equal(process.env.COPILOT_GITHUB_TOKEN, process.env.CODESPACES ? 'github_pat_fixture' : process.env.SUMMARY_FIXTURE_ACCOUNT ? undefined : 'gho_fixture_native')
+    assert.equal(process.env.GITHUB_TOKEN, undefined)
+    assert.equal(process.env.OTEL_EXPORTER_OTLP_ENDPOINT, undefined)
+    if (process.env.SUMMARY_FIXTURE_ACCOUNT) {
       const staged = JSON.parse(fs.readFileSync(require('node:path').join(process.env.COPILOT_HOME, 'config.json'), 'utf8'))
       assert.deepEqual(staged.lastLoggedInUser, { host: 'github.com', login: 'fixture-user' })
       assert.equal(staged.copilotTokens, undefined)
-      process.stdin.on('data', () => {
-        const body = JSON.stringify({ jsonrpc: '2.0', id: 1, result: {
-          isAuthenticated: true, authType: 'user', host: 'github.com', login: process.env.SUMMARY_FIXTURE_ACCOUNT,
-        } })
-        process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body)
-      })
-    } else if (process.argv.includes('--help')) {
-      console.log('--model --output-format --available-tools --disable-builtin-mcps --no-custom-instructions --no-ask-user --sync-session --trust-folder')
-    } else {
-      assert.equal(process.env.COPILOT_GITHUB_TOKEN, process.env.CODESPACES ? 'github_pat_fixture' : process.env.SUMMARY_FIXTURE_ACCOUNT ? undefined : 'gho_fixture_native')
-      assert.equal(process.env.GITHUB_TOKEN, undefined)
-      fs.appendFileSync(${JSON.stringify(called)}, 'prompt\\n')
-      console.log(JSON.stringify({ type: 'assistant.message', data: { content: 'Summary from pinned login.' } }))
-      console.log(JSON.stringify({ type: 'result' }))
     }
+    const policy = { source: 'none', failClosed: false, deviceManaged: false, serverManaged: false, managedKeys: [] }
+    const mode = process.env.SUMMARY_FIXTURE_POLICY
+    const requests = []
+    let buffer = Buffer.alloc(0)
+    process.stdin.on('data', chunk => {
+      buffer = Buffer.concat([buffer, chunk])
+      for (;;) {
+        const end = buffer.indexOf('\\r\\n\\r\\n')
+        if (end === -1) return
+        const size = Number(buffer.subarray(0, end).toString().split(':')[1])
+        if (buffer.length < end + 4 + size) return
+        const request = JSON.parse(buffer.subarray(end + 4, end + 4 + size))
+        buffer = buffer.subarray(end + 4 + size)
+        requests.push(request.method)
+        const responses = {
+          ping: { protocolVersion: mode === 'protocol' ? 3 : 4 },
+          'auth.getStatus': { isAuthenticated: true, host: 'github.com', login: process.env.SUMMARY_FIXTURE_ACCOUNT || 'fixture-user' },
+          'managedSettings.resolve': { account: 'resolved', resolved: mode === 'server' ? { ...policy, serverManaged: true } : policy,
+            diagnostics: mode === 'unverified' ? [{ severity: 'warning' }] : [] },
+          'session.create': { sessionId: '${id}' },
+          'session.managedSettings.get': mode === 'session' ? { ...policy, source: 'server' } : policy,
+          'session.model.getCurrent': { modelId: mode === 'model' ? 'unexpected-model' : 'fixture-model' },
+          'session.tools.initializeAndValidate': {},
+          'session.tools.getCurrentMetadata': { tools: mode === 'tool' ? [{ name: 'unexpected-tool' }] : [] },
+          'session.sendAndWait': { aborted: false, response: { type: 'assistant.message', data: { content: 'Summary from pinned login.' } } },
+        }
+        if (request.method === 'session.create') {
+          assert.deepEqual(request.params.policy.allowedModels, ['fixture-model'])
+          assert.deepEqual(request.params.tools.availableTools, [])
+          assert.equal(request.params.enableConfigDiscovery, false)
+          assert.equal(request.params.github.telemetryEnabled, false)
+        }
+        if (request.method === 'session.sendAndWait') {
+          assert.deepEqual(requests, Object.keys(responses))
+          assert.match(request.params.prompt, /Summary input/)
+          fs.appendFileSync(${JSON.stringify(called)}, 'prompt\\n')
+        } else {
+          assert.doesNotMatch(JSON.stringify(request), /Summary input/)
+        }
+        const body = JSON.stringify({ jsonrpc: '2.0', id: request.id, result: responses[request.method] })
+        process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body)
+      }
+    })
   `)
-  const launch = { command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home, env: { COPILOT_HOME: home } }
+  const launch = { command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home,
+    env: { COPILOT_HOME: home, OTEL_EXPORTER_OTLP_ENDPOINT: 'https://collector.invalid/' } }
   const signal = AbortSignal.timeout(15_000)
   assert.equal(await generateCloseSummary('copilot', id, launch, signal), null)
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native],
@@ -137,6 +173,9 @@ test('a saved Copilot login is pinned and the worker skips generation without a 
   assert.equal(await generateCloseSummary('copilot', id, launch, signal), 'Summary from pinned login.')
   const codespaces = { ...launch, env: { ...launch.env, CODESPACES: 'true', GITHUB_TOKEN: 'github_pat_fixture', COPILOT_GH_HOST: 'github.com' } }
   assert.equal(await generateCloseSummary('copilot', id, codespaces, signal), 'Summary from pinned login.')
+  for (const policy of ['protocol', 'server', 'unverified', 'session', 'model', 'tool']) {
+    assert.equal(await generateCloseSummary('copilot', id, { ...launch, env: { ...launch.env, SUMMARY_FIXTURE_POLICY: policy } }, signal), null)
+  }
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native] }))
   const keychain = (login: string) => ({ ...launch, env: { ...launch.env, SUMMARY_FIXTURE_ACCOUNT: login } })
   assert.equal(await generateCloseSummary('copilot', id, keychain('different-user'), signal), null)

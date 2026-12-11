@@ -6,7 +6,7 @@ import { promisify } from 'node:util'
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
 import { claudeConfigRoot } from './agent-cli.js'
 import { readJsonLines } from './cli-model-catalog.js'
-import { CopilotRpc } from './copilot-rpc.js'
+import { CopilotRpc, isForkSessionId } from './copilot-rpc.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
@@ -192,7 +192,8 @@ async function routeSupported(cli: CloseSummaryCli, { cwd, env }: CloseSummaryLa
   if (cli === 'copilot') {
     const home = dirname(copilotSessionRoot(env))
     // Native models added with /model are registered separately from the CLI settings files.
-    if (env.COPILOT_PROVIDERS_CONFIG || await readSettings(join(home, 'providers.json')) || await hasCopilotDevicePolicy(env, signal)) return false
+    if (env.COPILOT_PROVIDER_API_KEY_COMMAND || env.COPILOT_PROVIDERS_CONFIG
+      || await readSettings(join(home, 'providers.json')) || await hasCopilotDevicePolicy(env, signal)) return false
     if (env.COPILOT_PROVIDER_BASE_URL) return Boolean(env.COPILOT_PROVIDER_TYPE)
     // A native BYOK configuration cannot be reproduced by an empty Copilot home.
     for (const name of ['config.json', 'settings.json']) {
@@ -215,17 +216,19 @@ async function routeSupported(cli: CloseSummaryCli, { cwd, env }: CloseSummaryLa
   return true
 }
 
-async function configureCopilotSummaryWorker(launch: CloseSummaryLaunch, directory: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<boolean> {
+async function prepareCopilotSummaryWorker(directory: string, env: NodeJS.ProcessEnv): Promise<void> {
   env.COPILOT_HOME = directory
   env.COPILOT_PLUGIN_DIR_ONLY = 'true'
   env.COPILOT_AUTO_UPDATE = 'false'
+  env.COPILOT_TELEMETRY_DISABLED = 'true'
   delete env.COPILOT_ALLOW_ALL
-  await writeFile(join(directory, 'settings.json'), JSON.stringify({ disableAllHooks: true }), { mode: 0o600 })
-  if (env.COPILOT_PROVIDER_BASE_URL) {
-    // The explicit route can be used without falling back to a GitHub account.
-    env.COPILOT_OFFLINE = 'true'
-    return true
+  for (const key of Object.keys(env)) {
+    if (/^(COPILOT_OTEL_|OTEL_)/i.test(key)) delete env[key]
   }
+  await writeFile(join(directory, 'settings.json'), JSON.stringify({ disableAllHooks: true }), { mode: 0o600 })
+}
+
+async function stageCopilotAccount(launch: CloseSummaryLaunch, directory: string, env: NodeJS.ProcessEnv): Promise<{ host?: string; login?: string } | null> {
   // The worker must never fall back to the GitHub CLI account if Copilot auth fails.
   env.GH_CONFIG_DIR = join(directory, 'gh')
   await mkdir(env.GH_CONFIG_DIR, { mode: 0o700 })
@@ -235,25 +238,38 @@ async function configureCopilotSummaryWorker(launch: CloseSummaryLaunch, directo
   delete env.GITHUB_TOKEN
   if (explicit) {
     env.COPILOT_GITHUB_TOKEN = explicit
-    return true
+    return {}
   }
   const config = parseSettings(await readSettings(join(dirname(copilotSessionRoot(launch.env)), 'config.json')))
   const account = row(config.lastLoggedInUser)
   const { host, login } = account
   if (typeof host !== 'string' || !/^(github\.com|[a-z0-9-]+\.ghe\.com)$/i.test(host)
-    || typeof login !== 'string' || !/^[a-z0-9_-]+$/i.test(login)) return false
+    || typeof login !== 'string' || !/^[a-z0-9_-]+$/i.test(login)) return null
   const suppliedHost = env.COPILOT_GH_HOST || env.GH_HOST
-  if (suppliedHost && suppliedHost.toLowerCase() !== host.toLowerCase()) return false
+  if (suppliedHost && suppliedHost.toLowerCase() !== host.toLowerCase()) return null
   env.COPILOT_GH_HOST = host
   const users = Array.isArray(config.loggedInUsers) ? config.loggedInUsers.map(row) : []
   const owner = users.find(user => user.host === host && user.login === login)
   const token = row(config.copilotTokens)[`${host}:${login}`] ?? owner?.token
   if (typeof token === 'string' && /^gho_[a-z0-9_]+$/i.test(token)) {
     env.COPILOT_GITHUB_TOKEN = token
-    return true
+  } else {
+    // Only the account selector is copied. The normal OS keychain remains the credential source.
+    await writeFile(join(directory, 'config.json'), JSON.stringify({ lastLoggedInUser: { host, login }, loggedInUsers: [{ host, login }] }), { mode: 0o600 })
   }
-  // Only the account selector is copied. The normal OS keychain remains the credential source.
-  await writeFile(join(directory, 'config.json'), JSON.stringify({ lastLoggedInUser: { host, login }, loggedInUsers: [{ host, login }] }), { mode: 0o600 })
+  return { host, login }
+}
+
+function hasNoCopilotManagedPolicy(value: unknown): boolean {
+  const policy = row(value)
+  return policy.source === 'none' && policy.failClosed === false && policy.deviceManaged === false
+    && policy.serverManaged === false && Array.isArray(policy.managedKeys) && policy.managedKeys.length === 0
+    && policy.clientManaged !== true && policy.policyHelperManaged !== true && policy.policyHelperFailure === undefined
+}
+
+async function summarizeWithGitHubCopilot(launch: CloseSummaryLaunch, directory: string, env: NodeJS.ProcessEnv, model: string, input: string, signal: AbortSignal): Promise<string | null> {
+  const account = await stageCopilotAccount(launch, directory, env)
+  if (!account) return null
   signal.throwIfAborted()
   const rpc = new CopilotRpc({ kind: 'direct', command: launch.command, prefixArgs: [...launch.prefixArgs],
     version: launch.version, resolvedPath: null, error: null }, directory, env)
@@ -262,8 +278,36 @@ async function configureCopilotSummaryWorker(launch: CloseSummaryLaunch, directo
   const abort = (): void => { void stop() }
   signal.addEventListener('abort', abort, { once: true })
   try {
+    // Protocol 4 defines the nested tool allowlist and options used below.
+    if (row(await rpc.request('ping')).protocolVersion !== 4) return null
     const status = row(await rpc.request('auth.getStatus', {}, 5_000))
-    return status.isAuthenticated === true && status.authType === 'user' && status.host === host && status.login === login
+    if (status.isAuthenticated !== true || (account.host && (status.host !== account.host || status.login !== account.login))) return null
+
+    // Check account policy before creating an SDK session, then inspect the applied policy in that same worker.
+    const policy = row(await rpc.request('managedSettings.resolve'))
+    if (typeof policy.account !== 'string' || !policy.account || !hasNoCopilotManagedPolicy(policy.resolved)
+      || !Array.isArray(policy.diagnostics) || policy.diagnostics.length !== 0) return null
+    const result = row(await rpc.request('session.create', {
+      model, workingDirectory: directory, enableConfigDiscovery: false,
+      policy: { allowedModels: [model] }, tools: { availableTools: [] }, agents: { includedBuiltinAgents: [] },
+      hooks: { enableRepositoryHooks: false }, skills: { enabled: false }, git: { enableHostGitOperations: false },
+      mcp: { disabledServers: ['github-mcp-server', 'githubiq'] }, github: { telemetryEnabled: false },
+      state: { enableCrossSessionStore: false, skipEmbeddingRetrieval: true, infiniteSessions: { enabled: false } },
+    }))
+    const { sessionId } = result
+    if (!isForkSessionId(sessionId)) return null
+    const session = { sessionId }
+    if (!hasNoCopilotManagedPolicy(await rpc.request('session.managedSettings.get', session))) return null
+    if (row(await rpc.request('session.model.getCurrent', session)).modelId !== model) return null
+    await rpc.request('session.tools.initializeAndValidate', session)
+    const { tools } = row(await rpc.request('session.tools.getCurrentMetadata', session))
+    if (!Array.isArray(tools) || tools.length !== 0) return null
+
+    signal.throwIfAborted()
+    const completion = row(await rpc.request('session.sendAndWait', { ...session, prompt: input }))
+    const response = row(completion.response)
+    const message = row(response.data).content
+    return completion.aborted === false && response.type === 'assistant.message' && typeof message === 'string' ? message : null
   } finally {
     signal.removeEventListener('abort', abort)
     await stop()
@@ -310,8 +354,13 @@ export async function generateCloseSummary(cli: SessionCli, sessionId: string, l
     let args: string[]
     const input = `${instruction}\n\nConversation:\n${JSON.stringify(context.messages)}`
     if (cli === 'copilot') {
-      if (!await configureCopilotSummaryWorker(launch, directory, env, signal)) return null
+      await prepareCopilotSummaryWorker(directory, env)
       env.COPILOT_MODEL = context.model
+      if (!env.COPILOT_PROVIDER_BASE_URL) {
+        return cleanCloseSummary(await summarizeWithGitHubCopilot(launch, directory, env, context.model, input, signal) ?? '') || null
+      }
+      // Use the explicit provider without falling back to a GitHub account.
+      env.COPILOT_OFFLINE = 'true'
       args = [...secretEnvArgs(env), '--model', context.model, '--output-format', 'json', '--available-tools=desktop_no_tools', '--disable-builtin-mcps',
         '--no-custom-instructions', '--no-ask-user', '--sync-session=off', '--no-auto-update', '--trust-folder']
     } else {
