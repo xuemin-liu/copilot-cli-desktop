@@ -195,21 +195,32 @@ if (!process.versions.electron) {
       await modalPage.executeJavaScript("document.querySelector('#foreign-modal-frame').remove(); document.querySelector('#first').showModal()")
 
       const sendCommand = modalPage.debugger.sendCommand
-      let openedAnotherModal = false
-      modalPage.debugger.sendCommand = async function (method, ...args) {
-        const result = await sendCommand.call(this, method, ...args)
-        if (method === 'DOM.getTopLayerElements' && !openedAnotherModal) {
-          openedAnotherModal = true
-          await modalPage.executeJavaScript("document.querySelector('#second').showModal()")
+      const changeDuringInspect = async (script, inspect) => {
+        let changed = false
+        modalPage.debugger.sendCommand = async function (method, ...args) {
+          const result = await sendCommand.call(this, method, ...args)
+          if (method === 'DOM.getTopLayerElements' && !changed) {
+            changed = true
+            await modalPage.executeJavaScript(script)
+          }
+          return result
         }
-        return result
+        try {
+          await inspect()
+          assert.equal(changed, true)
+        } finally { modalPage.debugger.sendCommand = sendCommand }
       }
-      try {
+      await changeDuringInspect("document.querySelector('iframe').contentDocument.querySelector('dialog').showModal()", async () => {
+        await inspectInertness(['#in-first', true])
+      })
+      await modalPage.executeJavaScript("document.querySelector('iframe').contentDocument.querySelector('dialog').close()")
+
+      await changeDuringInspect("document.querySelector('#second').showModal()", async () => {
         const staleInspect = await execute([{ action: 'inspect', selector: '#in-first' }, modalPageReady])
         assert.equal(staleInspect.status, 'failed', JSON.stringify(staleInspect))
         assert.match(staleInspect.steps[0].reason, /top layer changed/i)
         assert.equal(staleInspect.steps[0].data?.element, undefined)
-      } finally { modalPage.debugger.sendCommand = sendCommand }
+      })
       await inspectInertness(['#in-first', false], ['#in-second', true])
       await modalPage.executeJavaScript("document.querySelector('#second').close()")
 

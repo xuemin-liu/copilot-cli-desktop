@@ -1,7 +1,7 @@
 import type { browserPrivateElements } from './browser-read-script.js'
 
 /** Serialized fixed browser operations. Selectors and values are data, never source code. */
-export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>, topLayer: readonly Element[] = []): Record<string, any> | Promise<Record<string, any>> {
+export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>, modal: Element | null = null): Record<string, any> | Promise<Record<string, any>> {
   if (Date.now() > args.deadline) return { error: 'Test operation expired.' }
   if (args.allowedOrigin && location.origin !== args.allowedOrigin) return { error: 'Test input frame is outside the enabled origin.' }
   const parent = (element: Element): Element | null => element.parentElement
@@ -253,10 +253,6 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     if (operation === 'inspectElement') {
       // Read-only: no scrolling, focus or input. Visibility is exactly what visible and click use; the other observations
       // (viewport, opacity, the element at the centre) are reported beside it, since they do not make an element hidden.
-      // CDP can return top-layer nodes from multiple documents. A dialog cannot enter fullscreen, so :modal on it
-      // identifies Chromium's modal state, even if its open attribute was removed by a script.
-      const modal = topLayer.findLast(node => node.ownerDocument === document && node.isConnected
-        && node.namespaceURI === 'http://www.w3.org/1999/xhtml' && node.matches('dialog:modal')) ?? null
       // assignedSlot hides closed roots. Follow the modal's enclosing roots to recover actual assignments, including
       // a slot that is itself assigned to a slot in a nested shadow root.
       const closedSlots = new WeakMap<Element, HTMLSlotElement>()
