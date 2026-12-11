@@ -305,11 +305,15 @@ if (!process.versions.electron) {
       pass(await execute([{ action: 'click', ...rootCorner },
         { action: 'assert', selector: rootCorner.selector, condition: 'attribute', attribute: 'data-presses', expected: '3' }]))
 
-      // The inline body still positions the canvas, but does not apply a local overflow clip.
-      await js(`document.body.style.cssText = 'display:inline;overflow:hidden'`)
-      rootPresses += 1
-      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
-        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      // These body boxes can position an absolute canvas without applying local overflow.
+      for (const display of ['inline', 'ruby', 'table-row', 'table-row-group']) {
+        await js(`document.body.style.cssText = 'display:${display};overflow:hidden'`)
+        rootPresses += 1
+        pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+          { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      }
+      await js(`document.body.style.cssText = 'display:block ruby;width:300px;overflow:hidden'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
 
       // The root's scrolled clip edge comes from its box. Adding the viewport client height to the scrolled origin would reject this canvas.
       await js(`document.body.style.cssText = ''; document.documentElement.style.contain = 'paint'; scrollTo(0, 500)`)

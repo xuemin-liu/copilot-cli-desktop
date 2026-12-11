@@ -524,6 +524,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       if (topLayer.includes(canvas)) return false
       const root = document.documentElement, body = document.body
       const rootStyle = styleOf(root)
+      const bodyOverflowDisplays = [
+        'block', 'flow-root', 'inline-block', 'list-item', 'flow-root list-item', 'inline flow-root list-item', 'block ruby',
+        'flex', 'inline-flex', '-webkit-box', '-webkit-inline-box', 'grid', 'inline-grid',
+        'table', 'inline-table', 'table-cell', 'table-caption',
+      ]
       const hasContainment = (style: CSSStyleDeclaration): boolean =>
         /\b(?:size|inline-size|layout|style|paint|strict|content)\b/.test(style.contain)
         || /(?:^|\s)(?:inline-size|size)(?:\s|$)/.test(style.containerType)
@@ -539,8 +544,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
-          // Non-atomic inline boxes can position a canvas without clipping its overflow.
-          const clipsOverflow = style.display !== 'inline' && style.display !== 'inline list-item'
+          // Inline and internal table boxes can position a canvas without applying local overflow.
+          const clipsOverflow = node === body ? bodyOverflowDisplays.includes(style.display)
+            : style.display !== 'inline' && style.display !== 'inline list-item'
           // Paint containment clips the box independently of any overflow propagated to the viewport.
           const paint = clipsOverflow && (contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain))
           const overflow = clipsOverflow && node !== root && (node !== body || bodyOverflowClips)
