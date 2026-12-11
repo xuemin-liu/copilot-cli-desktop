@@ -222,9 +222,6 @@ async function prepareCopilotSummaryWorker(directory: string, env: NodeJS.Proces
   env.COPILOT_AUTO_UPDATE = 'false'
   env.COPILOT_TELEMETRY_DISABLED = 'true'
   delete env.COPILOT_ALLOW_ALL
-  for (const key of Object.keys(env)) {
-    if (/^(COPILOT_OTEL_|OTEL_)/i.test(key)) delete env[key]
-  }
   await writeFile(join(directory, 'settings.json'), JSON.stringify({ disableAllHooks: true }), { mode: 0o600 })
 }
 
@@ -346,9 +343,10 @@ export async function generateCloseSummary(cli: SessionCli, sessionId: string, l
   signal.throwIfAborted()
   const directory = await mkdtemp(join(tmpdir(), 'desktop-close-summary-'))
   const env: NodeJS.ProcessEnv = { ...launch.env, NO_COLOR: '1' }
-  // Keep provider auth, but never give the worker Desktop helper credentials or enable shell startup hooks.
+  // Keep provider auth and omit Desktop helper credentials, startup hooks and inherited telemetry exporters.
   for (const key of Object.keys(env)) {
-    if (/^(COPILOT_DESKTOP_|COPILOT_AGENT_SESSION_ID$|NODE_OPTIONS$|BASH_ENV$|ENV$)/i.test(key)) delete env[key]
+    if (/^(COPILOT_DESKTOP_|COPILOT_AGENT_SESSION_ID$|NODE_OPTIONS$|BASH_ENV$|ENV$)/i.test(key)
+      || /^(OTEL_|COPILOT_OTEL_|BETA_TRACING_|CLAUDE_CODE_ENABLE_TELEMETRY$|CLAUDE_CODE_ENHANCED_TELEMETRY_BETA$)/i.test(key)) delete env[key]
   }
   try {
     let args: string[]
@@ -364,6 +362,7 @@ export async function generateCloseSummary(cli: SessionCli, sessionId: string, l
       args = [...secretEnvArgs(env), '--model', context.model, '--output-format', 'json', '--available-tools=desktop_no_tools', '--disable-builtin-mcps',
         '--no-custom-instructions', '--no-ask-user', '--sync-session=off', '--no-auto-update', '--trust-folder']
     } else {
+      env.CLAUDE_CODE_ENABLE_TELEMETRY = '0'
       const settings = join(directory, 'settings.json')
       await writeFile(settings, JSON.stringify({ disableAllHooks: true }), { mode: 0o600 })
       args = ['--print', '--tools', '', '--restricted', '--strict-mcp-config', '--settings', settings,

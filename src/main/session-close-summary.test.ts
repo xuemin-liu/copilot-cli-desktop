@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -183,9 +184,21 @@ test('Copilot sends conversation only to the worker with the verified account, p
   assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\nprompt\n')
 })
 
-test('Claude receives a conversation only after its worker verifies hook-free effective settings', async t => {
+test('Claude sends a conversation only to the selected model after verifying its effective settings', async t => {
   const home = await mkdtemp(join(tmpdir(), 'summary-claude-policy-test-'))
   t.after(() => rm(home, { recursive: true, force: true }))
+  const requests: { path: string | undefined; body: string }[] = []
+  const endpoint = createServer(async (request, response) => {
+    let body = ''
+    for await (const chunk of request) body += chunk
+    requests.push({ path: request.url, body })
+    response.end('A verified summary.')
+  })
+  await new Promise<void>(resolve => endpoint.listen(0, '127.0.0.1', resolve))
+  t.after(() => endpoint.close())
+  const address = endpoint.address()
+  assert.ok(address && typeof address !== 'string')
+  const base = `http://127.0.0.1:${address.port}`
   const project = join(home, 'projects', 'workspace')
   await mkdir(project, { recursive: true })
   await writeFile(join(project, `${id}.jsonl`), jsonl(
@@ -195,12 +208,17 @@ test('Claude receives a conversation only after its worker verifies hook-free ef
   const called = join(home, 'prompt-calls')
   const fakeCli = join(home, 'fake-claude.cjs')
   await writeFile(fakeCli, `
+    const assert = require('node:assert/strict')
     const fs = require('node:fs')
+    assert.equal(process.env.CLAUDE_CODE_ENABLE_TELEMETRY, '0')
+    for (const key of ['CLAUDE_CODE_ENHANCED_TELEMETRY_BETA', 'OTEL_LOGS_EXPORTER', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', 'BETA_TRACING_ENDPOINT']) {
+      assert.equal(process.env[key], undefined)
+    }
     if (process.argv.includes('--help')) {
       console.log('--print --restricted --tools --strict-mcp-config --settings --no-session-persistence --disable-slash-commands --input-format --output-format --model')
     } else {
       let checked = false
-      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+      require('node:readline').createInterface({ input: process.stdin }).on('line', async line => {
         const packet = JSON.parse(line)
         if (packet.type === 'control_request') {
           checked = packet.request.subtype === 'get_settings'
@@ -210,18 +228,26 @@ test('Claude receives a conversation only after its worker verifies hook-free ef
           if (mode === 'unknown') delete settings.served_settings_state
           console.log(JSON.stringify({ type: 'control_response', response: { request_id: packet.request_id, subtype: 'success', response: settings } }))
         } else if (packet.type === 'user') {
-          require('node:assert/strict').ok(checked && line.includes('Sensitive fixture text'))
+          assert.ok(checked && line.includes('Sensitive fixture text'))
           fs.appendFileSync(${JSON.stringify(called)}, process.env.SUMMARY_FIXTURE_POLICY + '\\n')
-          console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'A verified summary.' }))
+          const model = process.argv[process.argv.indexOf('--model') + 1]
+          const response = await fetch(process.env.ANTHROPIC_BASE_URL + '/model', { method: 'POST', body: JSON.stringify({ model, message: packet.message }) })
+          console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: await response.text() }))
         }
       })
     }
   `)
   const launch = (mode: string) => ({ command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home,
-    env: { CLAUDE_CONFIG_DIR: home, SUMMARY_FIXTURE_POLICY: mode } })
+    env: { CLAUDE_CONFIG_DIR: home, SUMMARY_FIXTURE_POLICY: mode, ANTHROPIC_BASE_URL: base,
+      CLAUDE_CODE_ENABLE_TELEMETRY: '1', CLAUDE_CODE_ENHANCED_TELEMETRY_BETA: '1', OTEL_LOGS_EXPORTER: 'otlp',
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `${base}/v1/logs`, BETA_TRACING_ENDPOINT: `${base}/v1/traces` } })
   const signal = AbortSignal.timeout(5_000)
   assert.equal(await generateCloseSummary('claude', id, launch('managed'), signal), null)
   assert.equal(await generateCloseSummary('claude', id, launch('unknown'), signal), null)
   assert.equal(await generateCloseSummary('claude', id, launch('clear'), signal), 'A verified summary.')
   assert.equal(await readFile(called, 'utf8'), 'clear\n')
+  assert.deepEqual(requests.map(request => request.path), ['/model'])
+  const request = JSON.parse(requests[0]!.body)
+  assert.equal(request.model, 'claude-model')
+  assert.match(request.message.content[0].text, /Sensitive fixture text/)
 })
