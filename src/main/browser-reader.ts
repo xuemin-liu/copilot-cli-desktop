@@ -742,14 +742,45 @@ export class BrowserReader {
     return contextId
   }
 
+  private async evaluateInspect(page: PageReader, sessionId: string | undefined, contextId: number, expression: string, signal?: AbortSignal): Promise<Params> {
+    const objectGroup = `desktop-inspect-${randomBytes(16).toString('hex')}`
+    try {
+      await this.command(page, 'DOM.enable', {}, sessionId, 10000, signal)
+      // The DOM agent needs a bound document before it can return frontend node IDs.
+      await this.command(page, 'DOM.getDocument', { depth: 0 }, sessionId, 10000, signal)
+      const { nodeIds } = await this.command(page, 'DOM.getTopLayerElements', {}, sessionId, 10000, signal)
+      const dialogs: { objectId: string }[] = []
+      for (const nodeId of nodeIds as number[]) {
+        const { node } = await this.command(page, 'DOM.describeNode', { nodeId, depth: 0 }, sessionId, 10000, signal)
+        // Backdrops and other non-dialog top-layer elements cannot be the active HTML modal.
+        if (node.localName !== 'dialog') continue
+        const { object } = await this.command(page, 'DOM.resolveNode', { nodeId, executionContextId: contextId, objectGroup }, sessionId, 10000, signal)
+        if (!object?.objectId) throw new Error('The browser could not resolve a top-layer dialog.')
+        dialogs.push({ objectId: object.objectId })
+      }
+      return await this.command(page, 'Runtime.callFunctionOn', {
+        executionContextId: contextId, arguments: dialogs, functionDeclaration: `function (...topLayer) { return ${expression} }`,
+        returnByValue: true, userGesture: false,
+      }, sessionId, 10000, signal)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      throw new Error('The browser could not inspect the modal top layer. Read the frame again.', { cause: error })
+    } finally {
+      await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
+      await this.command(page, 'DOM.disable', {}, sessionId, 1000).catch(() => {})
+    }
+  }
+
   private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal): Promise<any> {
     this.assertNoDialog(page)
     const sessionId = page.sessions.get(frameId)
     const contextId = await this.isolatedContext(page, frameId, signal)
-    const result = await this.command(page, 'Runtime.evaluate', {
-      expression: `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)}))`,
-      contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
-    }, sessionId, operation === 'mask' || testing && operation === 'settle' ? 1500 : 10000, signal)
+    const inspect = testing && operation === 'inspectElement'
+    const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',topLayer' : ''})`
+    const result = inspect ? await this.evaluateInspect(page, sessionId, contextId, expression, signal)
+      : await this.command(page, 'Runtime.evaluate', {
+        expression, contextId, returnByValue: true, awaitPromise: operation === 'mask' || testing && operation === 'settle', userGesture: false,
+      }, sessionId, operation === 'mask' || testing && operation === 'settle' ? 1500 : 10000, signal)
     if (result.exceptionDetails) throw new Error('Control or snapshot is stale or unavailable. Read the frame again.')
     return result.result?.value
   }
