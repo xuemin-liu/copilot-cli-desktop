@@ -378,6 +378,20 @@ if (!process.versions.electron) {
       await js(`Object.assign(document.getElementById('selfrounded').style, { zoom: '', borderRadius: '9999px' }); 0`)
       pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'middle' },
         { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
+      // Resolve both axes of mixed CSS math and keep the middle usable.
+      await js(`document.getElementById('selfrounded').style.borderRadius = 'calc(10% + 4px) / min(25%, 12px)'`)
+      code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'percent-corner' }]), 'clipped-region')
+      pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'middle' },
+        { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '3' }]))
+      // Only the top-left corner is square, so this corner region can receive input and the full region is still clipped.
+      await js(`(() => {
+        const canvas = document.getElementById('selfrounded')
+        canvas.style.borderRadius = '20px'
+        canvas.style.setProperty('corner-top-left-shape', 'square')
+      })()`)
+      code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'all' }]), 'clipped-region')
+      pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'percent-corner' },
+        { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '4' }]))
       // Rounded clips cut corners; body clips its own box when html's overflow is not visible.
       code(await execute([{ action: 'click', selector: '#rounded', canvasRegion: 'all' }]), 'clipped-region')
       await js(`document.documentElement.style.overflow = 'hidden'; Object.assign(document.body.style, { position: 'relative', width: '70px', overflow: 'hidden' }); 0`)

@@ -454,22 +454,43 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       }
       return null
     }
+    /** Split the two resolved radius components at whitespace outside any CSS math functions. */
+    const splitRadius = (value: string): [string, string] => {
+      let depth = 0
+      for (let index = 0; index < value.length; index++) {
+        const char = value[index]
+        if (char === '(') depth++
+        if (char === ')') depth--
+        if (char === ' ' && depth === 0) return [value.slice(0, index), value.slice(index + 1)]
+      }
+      return [value, value]
+    }
     /** Treat any intersection with a rounded corner's box as clipped. */
-    const roundedCornerClips = (style: CSSStyleDeclaration, bounds: DOMRect, zoom: number, r: DOMRect, fitRadii = false): boolean => {
-      // Percentages resolve against the border box in viewport pixels. Unparsed radii such as calc() fail closed.
-      const resolve = (value: string, size: number): number => /^-?\d+(?:\.\d+)?%$/.test(value) ? parseFloat(value) / 100 * size
-        : /^-?\d+(?:\.\d+)?px$/.test(value) ? parseFloat(value) * zoom : NaN
-      const radius = (value: string): [number, number] => {
-        const [horizontal = '0px', vertical = horizontal] = value.split(' ')
+    const roundedCornerClips = (style: CSSStyleDeclaration, bounds: DOMRect, zoom: number, r: DOMRect, ownCanvas = false): boolean => {
+      const resolve = (value: string, size: number): number => {
+        if (/^-?\d+(?:\.\d+)?%$/.test(value)) return parseFloat(value) / 100 * size
+        if (/^-?\d+(?:\.\d+)?px$/.test(value)) return parseFloat(value) * zoom
+        if (!ownCanvas) return NaN
+        // The browser can evaluate the computed math once its percentages have a border-box basis in unzoomed CSS pixels.
+        const lengths = value.replace(/[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?%/gi, percent => `${parseFloat(percent) / 100 * size / zoom}px`)
+        try { return CSSNumericValue.parse(lengths).to('px').value * zoom }
+        catch { return NaN }
+      }
+      const radius = (value: string, corner: string): [number, number] => {
+        if (ownCanvas) {
+          const shape = style.getPropertyValue(`corner-${corner}-shape`)
+          if (shape === 'square' || shape === 'superellipse(infinity)') return [0, 0]
+        }
+        const [horizontal = '0px', vertical = horizontal] = ownCanvas ? splitRadius(value) : value.split(' ')
         const x = resolve(horizontal, bounds.width), y = resolve(vertical, bounds.height)
         if (!Number.isFinite(x) || !Number.isFinite(y)) return [NaN, NaN]
         return x <= 0 || y <= 0 ? [0, 0] : [x, y]
       }
-      const topLeft = radius(style.borderTopLeftRadius), topRight = radius(style.borderTopRightRadius)
-      const bottomRight = radius(style.borderBottomRightRadius), bottomLeft = radius(style.borderBottomLeftRadius)
+      const topLeft = radius(style.borderTopLeftRadius, 'top-left'), topRight = radius(style.borderTopRightRadius, 'top-right')
+      const bottomRight = radius(style.borderBottomRightRadius, 'bottom-right'), bottomLeft = radius(style.borderBottomLeftRadius, 'bottom-left')
       if (![topLeft, topRight, bottomRight, bottomLeft].every(([x]) => Number.isFinite(x))) return true
       // For the canvas's own edge, reduce all radii together when adjacent curves would overlap.
-      const scale = fitRadii ? Math.min(1, bounds.width / (topLeft[0] + topRight[0]), bounds.width / (bottomLeft[0] + bottomRight[0]),
+      const scale = ownCanvas ? Math.min(1, bounds.width / (topLeft[0] + topRight[0]), bounds.width / (bottomLeft[0] + bottomRight[0]),
         bounds.height / (topLeft[1] + bottomLeft[1]), bounds.height / (topRight[1] + bottomRight[1])) : 1
       const corners = [
         [bounds.left, bounds.top, topLeft],
