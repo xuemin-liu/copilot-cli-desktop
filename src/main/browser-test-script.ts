@@ -513,15 +513,15 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
      * Whether the viewport, the canvas's rounded content edge, or a clipping ancestor cuts off any of the region.
      * Ancestor clipping follows the canvas's containing-block chain, and paint containment clips like overflow.
      */
-    const regionClipped = (canvas: Element, r: DOMRect): boolean => {
-      if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return true
+    const regionClipCode = (canvas: Element, r: DOMRect): 'clipped-region' | 'body-scrollport-needed' | null => {
+      if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return 'clipped-region'
       const canvasStyle = styleOf(canvas)
       // The canvas's rendered content is clipped by its own rounded edge even in the top layer.
-      if (roundedCornerClips(canvasStyle, canvas.getBoundingClientRect(), canvas.currentCSSZoom ?? 1, r, true)) return true
+      if (roundedCornerClips(canvasStyle, canvas.getBoundingClientRect(), canvas.currentCSSZoom ?? 1, r, true)) return 'clipped-region'
       const flow = (position: string): string => position === 'absolute' || position === 'fixed' ? position : 'static'
       let position = flow(canvasStyle.position)
       // A canvas in the top layer escapes every ancestor's clip.
-      if (topLayer.includes(canvas)) return false
+      if (topLayer.includes(canvas)) return null
       const root = document.documentElement, body = document.body
       const rootStyle = styleOf(root)
       const nonClippingDisplays = [
@@ -581,6 +581,14 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
                   const height = parseFloat(style.height) + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
                   if (Number.isFinite(width)) clientWidth = width
                   if (Number.isFinite(height)) clientHeight = height
+                } else if ([style.overflowX, style.overflowY].some(value => value === 'scroll' || value === 'auto')) {
+                  // Border-box resolved sizes still include local scrollbars. The DevTools content quad excludes them.
+                  if (args.bodyScrollport === undefined) return 'body-scrollport-needed'
+                  const measured = args.bodyScrollport as { border: number[]; contentWidth: number; contentHeight: number } | null
+                  if (!measured || [bounds.left, bounds.top, bounds.right, bounds.bottom]
+                    .some((edge, index) => Math.abs(edge - measured.border[index]!) > 0.01)) return 'clipped-region'
+                  clientWidth = measured.contentWidth / zoom + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
+                  clientHeight = measured.contentHeight / zoom + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
                 }
               }
               clipLeft = Math.max(clipLeft, bounds.left + (node.clientLeft - 0.5) * zoom)
@@ -588,17 +596,17 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + clientWidth) * zoom)
               clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + clientHeight) * zoom)
             }
-            if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
+            if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return 'clipped-region'
             const clip = bodyClipMargin ? { left: clipLeft, top: clipTop, right: clipRight, bottom: clipBottom } : undefined
             // A one-axis overflow clip is rectangular.
-            if (clipX && clipY && roundedCornerClips(style, bounds, zoom, r, node === root || node === body, clip)) return true
+            if (clipX && clipY && roundedCornerClips(style, bounds, zoom, r, node === root || node === body, clip)) return 'clipped-region'
           }
           position = flow(style.position)
         }
         // A top-layer element escapes its ancestors' clipping.
         if (topLayer.includes(node)) break
       }
-      return false
+      return null
     }
     /** The canvas's declared regions, 'no-regions' when it declares none, or why the declaration is invalid. */
     const parseRegions = (canvas: Element): { name: string; x: number; y: number; width: number; height: number }[] | string => {
@@ -658,7 +666,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const r = place(region)
       const bounds = plainRect(r)
       if (r.width < 1 || r.height < 1) return unavailable('region-too-small', { bounds, ...geometry })
-      if (regionClipped(canvas, r)) return unavailable('clipped-region', { bounds, ...geometry })
+      const clipCode = regionClipCode(canvas, r)
+      if (clipCode) return unavailable(clipCode, clipCode === 'clipped-region' ? { bounds, ...geometry } : {})
       const center = hitAt(r.left + r.width / 2, r.top + r.height / 2)
       const hit = center === canvas ? 'self' : 'covered'
       return { name: region.name, bounds, ...geometry, hit, ...(hit === 'covered' ? { coveredBy: center && protectedElement(center) ? { protected: true } : metadata(center) } : {}) }
@@ -1092,7 +1101,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx < r.left - epsilon || dx > r.right + epsilon || dy < r.top - epsilon || dy > r.bottom + epsilon) {
           return at('stale-geometry', 'The point to be dispatched is no longer inside the named region.', { before, after })
         }
-        if (regionClipped(target, r)) return at('clipped-region', 'Part of the named region is now clipped by the viewport, an ancestor or the canvas\'s rounded edge. Bring the region into view or choose an inset region, then inspect it again.', { bounds: after })
+        const clipCode = regionClipCode(target, r)
+        if (clipCode === 'body-scrollport-needed') return { code: clipCode }
+        if (clipCode) return at(clipCode, 'Part of the named region is now clipped by the viewport, an ancestor or the canvas\'s rounded edge. Bring the region into view or choose an inset region, then inspect it again.', { bounds: after })
         if (dispatch && hitAt(dx, dy) !== target) {
           const hit = hitAt(dx, dy)
           const coveredBy = hit && protectedElement(hit) ? { protected: true } : metadata(hit)

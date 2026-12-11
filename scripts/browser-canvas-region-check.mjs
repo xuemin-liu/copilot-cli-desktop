@@ -346,6 +346,22 @@ if (!process.versions.electron) {
       code(await execute([{ action: 'click', ...quirksCanvas }]), 'clipped-region')
       assert.equal(await js(`document.getElementById('rootscroll').dataset.presses`), '0')
 
+      // A border-box body in quirks mode can have a local scrollbar inside its fixed width.
+      await js(`(async () => {
+        scrollTo(0, 0)
+        const style = document.createElement('style')
+        style.textContent = 'body::-webkit-scrollbar{width:30px}'
+        document.head.append(style)
+        document.body.style.cssText = 'width:300px;height:700px;box-sizing:border-box;overflow-y:scroll'
+        Object.assign(document.getElementById('rootclip').style, { left: '230px', width: '65px' })
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })()`)
+      assert.equal(await js(`document.elementFromPoint(262.5, 560)?.id`), 'rootclip')
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '0')
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'inset' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
       await load()
       const editor = { selector: '#editor' }
 

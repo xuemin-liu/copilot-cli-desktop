@@ -923,6 +923,27 @@ export class BrowserReader {
     return outcome.evidence
   }
 
+  private async readBodyScrollport(page: PageReader, sessionId: string | undefined, contextId: number, signal?: AbortSignal): Promise<Params | null> {
+    const objectGroup = `desktop-body-scrollport-${randomBytes(16).toString('hex')}`
+    try {
+      const body = await this.command(page, 'Runtime.evaluate', {
+        contextId, expression: 'document.body', objectGroup, userGesture: false,
+      }, sessionId, 10000, signal)
+      const objectId: unknown = body.result?.objectId
+      if (typeof objectId !== 'string') return null
+      const { model } = await this.command(page, 'DOM.getBoxModel', { objectId }, sessionId, 10000, signal)
+      const { border, content } = model ?? {}
+      if (![border, content].every(quad => Array.isArray(quad) && quad.length === 8 && quad.every(Number.isFinite))) return null
+      return { border: [border[0], border[1], border[2], border[5]],
+        contentWidth: content[2] - content[0], contentHeight: content[5] - content[1] }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return null
+    } finally {
+      await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
+    }
+  }
+
   private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal): Promise<any> {
     this.assertNoDialog(page)
     const sessionId = page.sessions.get(frameId)
@@ -930,10 +951,15 @@ export class BrowserReader {
     const inspect = testing && operation === 'inspectElement'
     // Canvas-region input points share the top-layer context of region resolution, so both stop their ancestor walks alike.
     const canvasBounds = testing && (operation === 'canvasBounds' || operation === 'canvasRegion' || operation === 'target' && !!args.canvasPoint)
-    const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
+    const expressionFor = (values: Params): string => `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...values, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
+    const expression = expressionFor(args)
     if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     if (canvasBounds) {
-      const result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target')
+      let result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target')
+      if (result.code === 'body-scrollport-needed') {
+        const bodyScrollport = await this.readBodyScrollport(page, sessionId, contextId, signal)
+        result = await this.evaluateCanvasBounds(page, sessionId, contextId, expressionFor({ ...args, bodyScrollport }), signal, operation === 'target')
+      }
       if (operation !== 'target' || !result.code || result.error) return result
       return result.code === 'canvas-moved'
         ? { code: 'stale-geometry', error: 'The top layer changed during the action. Inspect the canvas region again.' }
