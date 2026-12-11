@@ -462,6 +462,302 @@ if (!process.versions.electron) {
         await wc.executeJavaScript('document.querySelector("#top-layer-image").style.width="calc(100% + 20px)"')
         const clippedInTopLayer = await execute([topLayerCapture, layout('viewer')])
         assert.deepEqual(clippedInTopLayer.steps[0].data.canvas, { state: 'unavailable', code: 'clipped-canvas' })
+        // geometryOnly recheck (triggered by a higher-rank non-overlapping popover pseudo-element) must keep top-layer membership.
+        await wc.executeJavaScript(`(() => {
+          document.querySelector('#top-layer-image').style.width = '100%'
+          const badge = document.createElement('div')
+          badge.id = 'top-layer-nonoverlap-badge'
+          badge.popover = 'manual'
+          badge.style.cssText = 'position:fixed;inset:auto;top:4px;left:4px;width:12px;height:12px;margin:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none'
+          document.body.append(badge)
+          document.querySelector('#pseudo-cover-style').textContent +=
+            '#top-layer-nonoverlap-badge::backdrop{background:transparent}'
+            + '#top-layer-nonoverlap-badge::before{content:"";position:absolute;inset:0;background:green}'
+          badge.showPopover()
+        })()`)
+        {
+          let boxModelCalls = 0, topLayerCalls = 0
+          wc.debugger.sendCommand = function (method, ...args) {
+            if (method === 'DOM.getBoxModel') boxModelCalls++
+            if (method === 'DOM.getTopLayerElements') topLayerCalls++
+            return sendCommand.call(this, method, ...args)
+          }
+          try {
+            pass(await execute([topLayerCapture, layout('viewer')]))
+          } finally { wc.debugger.sendCommand = sendCommand }
+          assert.ok(boxModelCalls >= 2, `generated-box measurement ran on both before and after phases (got ${boxModelCalls})`)
+          assert.ok(topLayerCalls >= 8, `geometryOnly rechecks also ran with top-layer lookup (got ${topLayerCalls})`)
+        }
+        await wc.executeJavaScript('document.querySelector("#top-layer-nonoverlap-badge").remove()')
+        // Two open popovers in both opening orders + pointer-transparent viewer above pointer-active lower popover.
+        await wc.executeJavaScript(`(() => {
+          const viewer = document.querySelector('#viewer-test-popover')
+          const box = viewer.getBoundingClientRect()
+          const backdropPopover = document.createElement('div')
+          backdropPopover.id = 'lower-backdrop-popover'
+          backdropPopover.popover = 'manual'
+          backdropPopover.style.cssText = 'position:fixed;margin:0;padding:0;border:0;background:transparent;pointer-events:none;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+          document.body.append(backdropPopover)
+          document.querySelector('#pseudo-cover-style').textContent =
+            '#lower-backdrop-popover::backdrop{background:rgba(0,0,255,0.9);pointer-events:none}'
+          viewer.hidePopover()
+          backdropPopover.showPopover()
+          viewer.showPopover()
+        })()`)
+        await wc.executeJavaScript(`(() => {
+          const btn = document.createElement('button')
+          btn.id = 'repaint-top-layer'; btn.textContent = 'Repaint top-layer'
+          btn.style.cssText = 'position:fixed;left:4px;top:30px;z-index:2'
+          let toggle = 0
+          btn.onclick = () => {
+            const c = document.querySelector('#top-layer-image'), ctx = c.getContext('2d')
+            ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 150, 160)
+            ctx.fillStyle = ++toggle % 2 ? '#00ff88' : '#3399ff'; ctx.fillRect(150, 0, 150, 160)
+          }
+          document.body.append(btn)
+        })()`)
+        const compareTopLayer = { action: 'compareCanvas', selector: '#top-layer-image', baselineStep: 1 }
+        pass(await execute([topLayerCapture, compareTopLayer]))
+        const orderOneMismatch = await execute([topLayerCapture, click('#repaint-top-layer'), compareTopLayer])
+        fail(orderOneMismatch, /differs from the captured reference/)
+        assert.equal(orderOneMismatch.steps.at(-1).data.canvas.state, 'mismatch', 'lower backdrop does not obscure real canvas pixels')
+        // Pointer-transparent viewer above a painted pointer-active lower popover must still capture cleanly.
+        await wc.executeJavaScript(`(() => {
+          const lower = document.querySelector('#lower-backdrop-popover')
+          const viewer = document.querySelector('#viewer-test-popover')
+          const canvas = document.querySelector('#top-layer-image')
+          lower.style.background = '#0088cc'
+          lower.style.pointerEvents = 'auto'
+          viewer.style.pointerEvents = 'none'
+          canvas.style.pointerEvents = 'none'
+        })()`)
+        pass(await execute([topLayerCapture, layout('viewer')]))
+        // Reopening the backdrop popover above the viewer must reject capture.
+        await wc.executeJavaScript(`(() => {
+          const lower = document.querySelector('#lower-backdrop-popover')
+          const viewer = document.querySelector('#viewer-test-popover')
+          const canvas = document.querySelector('#top-layer-image')
+          lower.style.background = 'transparent'
+          lower.style.pointerEvents = 'none'
+          viewer.style.pointerEvents = 'none'
+          canvas.style.pointerEvents = 'auto'
+          lower.hidePopover()
+          lower.showPopover()
+        })()`)
+        const backdropAboveViewer = await execute([topLayerCapture, layout('viewer')])
+        assert.deepEqual(backdropAboveViewer.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#lower-backdrop-popover").remove()')
+        // Exiting popover with discrete display/overlay transition: still in top layer after :popover-open becomes false.
+        await wc.executeJavaScript(`(() => {
+          const viewer = document.querySelector('#viewer-test-popover')
+          const box = viewer.getBoundingClientRect()
+          const exiting = document.createElement('div')
+          exiting.id = 'exiting-cover-popover'
+          exiting.popover = 'manual'
+          exiting.style.cssText = 'position:fixed;margin:0;padding:0;border:0;background:transparent;pointer-events:none;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+          document.body.append(exiting)
+          document.querySelector('#pseudo-cover-style').textContent =
+            '#exiting-cover-popover{transition:display 10s allow-discrete,overlay 10s allow-discrete}'
+            + '#exiting-cover-popover::before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,#119911 50%,#1133cc 50%)}'
+          exiting.showPopover()
+          exiting.getBoundingClientRect()
+          exiting.hidePopover()
+        })()`)
+        const exitingState = await wc.executeJavaScript(`(() => {
+          const el = document.querySelector('#exiting-cover-popover')
+          const style = getComputedStyle(el)
+          return { popoverOpen: el.matches(':popover-open'), display: style.display, overlay: style.overlay }
+        })()`)
+        assert.equal(exitingState.popoverOpen, false, 'exiting popover no longer matches :popover-open')
+        assert.notEqual(exitingState.display, 'none', 'exiting popover is still painting during discrete transition')
+        assert.equal(exitingState.overlay, 'auto', 'exiting popover remains in the top layer during transition')
+        const coveredWhileExiting = await execute([topLayerCapture, layout('viewer')])
+        assert.deepEqual(coveredWhileExiting.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript(`(() => {
+          const el = document.querySelector('#exiting-cover-popover')
+          for (const anim of el.getAnimations()) anim.finish()
+          el.style.transition = 'none'
+          el.getBoundingClientRect()
+        })()`)
+        assert.equal(await wc.executeJavaScript('getComputedStyle(document.querySelector("#exiting-cover-popover")).display'), 'none')
+        pass(await execute([topLayerCapture, compareTopLayer]))
+        const afterExitMismatch = await execute([topLayerCapture, click('#repaint-top-layer'), compareTopLayer])
+        fail(afterExitMismatch, /differs from the captured reference/)
+        assert.equal(afterExitMismatch.steps.at(-1).data.canvas.state, 'mismatch', 'repaint after exit transition is detected')
+        await wc.executeJavaScript('document.querySelector("#exiting-cover-popover").remove()')
+        // Reverse-nested higher top-layer DOM ancestor (both pointer-events:auto and pointer-events:none).
+        await wc.executeJavaScript(`(() => {
+          const box = document.querySelector('#viewer-test-popover').getBoundingClientRect()
+          const outer = document.createElement('div')
+          outer.id = 'outer-ancestor-popover'; outer.popover = 'manual'
+          outer.style.cssText = 'position:fixed;margin:0;padding:0;border:0;background:#224466;pointer-events:auto;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+          const inner = document.createElement('div')
+          inner.id = 'inner-canvas-popover'; inner.popover = 'manual'
+          inner.style.cssText = 'position:fixed;margin:0;padding:0;border:0;background:transparent;pointer-events:auto;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+          const canvas = document.createElement('canvas')
+          canvas.id = 'nested-top-canvas'; canvas.width = 300; canvas.height = 160
+          canvas.style.cssText = 'display:block;width:100%;height:100%'
+          const ctx = canvas.getContext('2d')
+          ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 150, 160); ctx.fillStyle = '#f80'; ctx.fillRect(150, 0, 150, 160)
+          inner.append(canvas); outer.append(inner); document.body.append(outer)
+          document.querySelector('#pseudo-cover-style').textContent = '#outer-ancestor-popover::backdrop{background:transparent}'
+          inner.showPopover()
+          outer.showPopover()
+        })()`)
+        const nestedCapture = { ...capture, selector: '#nested-top-canvas' }
+        const reverseAuto = await execute([nestedCapture, layout('viewer')])
+        assert.deepEqual(reverseAuto.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#outer-ancestor-popover").style.pointerEvents = "none"')
+        const reverseNone = await execute([nestedCapture, layout('viewer')])
+        assert.deepEqual(reverseNone.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#outer-ancestor-popover").remove()')
+        // Closed shadow root containing an opaque pointer-events:auto top-layer popover cover (transparent backdrop).
+        await wc.executeJavaScript(`(() => {
+          const box = document.querySelector('#viewer-test-popover').getBoundingClientRect()
+          const host = document.createElement('div')
+          host.id = 'closed-shadow-cover-host'
+          host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;background:transparent'
+          const shadow = host.attachShadow({ mode: 'closed' })
+          shadow.innerHTML = '<style>div::backdrop{background:transparent}</style>'
+            + '<div popover="manual" style="position:fixed;margin:0;padding:0;border:0;background:#442266;pointer-events:auto;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px"></div>'
+          document.body.append(host)
+          shadow.querySelector('div').showPopover()
+        })()`)
+        const closedShadowCover = await execute([topLayerCapture, layout('viewer')])
+        assert.deepEqual(closedShadowCover.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#closed-shadow-cover-host").remove()')
+        // Light-DOM canvas slotted through an open or closed shadow root with an opaque pointer-active top-layer popover in that root.
+        await wc.executeJavaScript('document.querySelector("#viewer-test-popover").hidePopover()')
+        for (const mode of ['open', 'closed']) {
+          await wc.executeJavaScript(`(() => {
+            const host = document.createElement('div')
+            host.id = 'slotted-shadow-host'
+            host.style.cssText = 'position:fixed;left:180px;top:240px;width:300px;height:160px;z-index:10;background:transparent'
+            const slotted = document.createElement('canvas')
+            slotted.id = 'slotted-top-canvas'; slotted.width = 300; slotted.height = 160
+            slotted.style.cssText = 'display:block;width:100%;height:100%'
+            const ctx = slotted.getContext('2d')
+            ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 150, 160); ctx.fillStyle = '#e44'; ctx.fillRect(150, 0, 150, 160)
+            host.append(slotted)
+            const shadow = host.attachShadow({ mode: ${JSON.stringify(mode)} })
+            shadow.innerHTML = '<style>'
+              + '.slot-wrap{position:relative;width:300px;height:160px}'
+              + '.behind-slot{position:absolute;inset:0;background:#113355;z-index:0}'
+              + '.slot-front{position:relative;z-index:1;width:300px;height:160px}'
+              + '.shadow-cover::backdrop{background:transparent}'
+              + '</style>'
+              + '<div class="slot-wrap"><div class="behind-slot"></div><div class="slot-front"><slot></slot></div>'
+              + '<div class="shadow-cover" popover="manual" style="position:fixed;margin:0;padding:0;border:0;left:180px;top:240px;width:300px;height:160px;pointer-events:auto;background:linear-gradient(90deg,#090 50%,#009 50%)"></div></div>'
+            document.body.append(host)
+            const cover = shadow.querySelector('.shadow-cover')
+            cover.showPopover()
+            window.__hideSlottedCover = () => { cover.hidePopover(); cover.getBoundingClientRect() }
+          })()`)
+          const slottedCapture = { ...capture, selector: '#slotted-top-canvas' }
+          const slottedCovered = await execute([slottedCapture, layout('viewer')])
+          assert.deepEqual(slottedCovered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' }, `${mode} shadow root cover blocks capture`)
+          // Once the cover popover hides, the opaque shadow sibling painted behind <slot> must not falsely block capture.
+          await wc.executeJavaScript('window.__hideSlottedCover()')
+          pass(await execute([slottedCapture, layout('viewer')]))
+          await wc.executeJavaScript('delete window.__hideSlottedCover; document.querySelector("#slotted-shadow-host").remove()')
+        }
+        // Light-DOM canvas slotted into a lower popover beneath a higher pointer-active popover in the same closed shadow root.
+        await wc.executeJavaScript(`(() => {
+          const host = document.createElement('div')
+          host.id = 'slotted-popovers-host'
+          host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;background:transparent'
+          const slotted = document.createElement('canvas')
+          slotted.id = 'slotted-popovers-canvas'; slotted.width = 300; slotted.height = 160
+          slotted.style.cssText = 'display:block;width:100%;height:100%'
+          const ctx = slotted.getContext('2d')
+          ctx.fillStyle = '#000'; ctx.fillRect(0, 0, 150, 160); ctx.fillStyle = '#2a8'; ctx.fillRect(150, 0, 150, 160)
+          host.append(slotted)
+          const shadow = host.attachShadow({ mode: 'closed' })
+          shadow.innerHTML = '<style>div::backdrop{background:transparent}</style>'
+            + '<div class="lower" popover="manual" style="position:fixed;margin:0;padding:0;border:0;left:180px;top:240px;width:300px;height:160px;background:transparent"><slot></slot></div>'
+            + '<div class="upper" popover="manual" style="position:fixed;margin:0;padding:0;border:0;left:180px;top:240px;width:300px;height:160px;pointer-events:auto;background:linear-gradient(90deg,#808 50%,#880 50%)"></div>'
+          document.body.append(host)
+          shadow.querySelector('.lower').showPopover()
+          shadow.querySelector('.upper').showPopover()
+        })()`)
+        const slottedPopoversCovered = await execute([{ ...capture, selector: '#slotted-popovers-canvas' }, layout('viewer')])
+        assert.deepEqual(slottedPopoversCovered.steps[0].data.canvas, { state: 'unavailable', code: 'covered-canvas' })
+        await wc.executeJavaScript('document.querySelector("#slotted-popovers-host").remove()')
+        // Unpainted open-shadow overlay component overlapping a separate canvas must not recurse or block capture.
+        await wc.executeJavaScript(`(() => {
+          const box = document.querySelector('#presented-image').getBoundingClientRect()
+          const overlay = document.createElement('div')
+          overlay.id = 'transparent-open-shadow-overlay'
+          overlay.style.cssText = 'position:fixed;z-index:10;background:transparent;'
+            + 'left:' + box.left + 'px;top:' + box.top + 'px;width:' + box.width + 'px;height:' + box.height + 'px'
+          overlay.attachShadow({ mode: 'open' }).innerHTML = '<div style="width:100%;height:100%;background:transparent"></div>'
+          document.body.append(overlay)
+        })()`)
+        pass(await execute([capture, layout('viewer')]))
+        await wc.executeJavaScript('document.querySelector("#transparent-open-shadow-overlay").remove(); document.querySelector("#viewer-test-popover").showPopover()')
+        // Unrelated same-origin iframe top-layer activity must not spuriously trigger canvas-moved.
+        await wc.executeJavaScript(`(() => {
+          const iframe = document.createElement('iframe')
+          iframe.id = 'unrelated-top-layer-frame'
+          iframe.style.cssText = 'position:fixed;right:4px;bottom:4px;width:40px;height:40px;border:0'
+          iframe.srcdoc = '<!doctype html><div id="frame-pop" popover="manual">frame</div>'
+          document.body.append(iframe)
+          return new Promise(resolve => iframe.addEventListener('load', resolve, { once: true }))
+        })()`)
+        {
+          let topLayerCalls = 0
+          wc.debugger.sendCommand = async function (method, ...args) {
+            if (method === 'DOM.getTopLayerElements' && ++topLayerCalls === 2) {
+              await wc.executeJavaScript('document.querySelector("#unrelated-top-layer-frame").contentDocument.querySelector("#frame-pop").showPopover()')
+            }
+            return sendCommand.call(this, method, ...args)
+          }
+          try {
+            pass(await execute([topLayerCapture, layout('viewer')]))
+          } finally { wc.debugger.sendCommand = sendCommand }
+        }
+        await wc.executeJavaScript('document.querySelector("#unrelated-top-layer-frame").remove()')
+        // Same-document top-layer change mid-probe fails closed with canvas-moved (non-continuable).
+        await wc.executeJavaScript(`(() => {
+          const extra = document.createElement('div')
+          extra.id = 'mid-probe-popover'; extra.popover = 'manual'
+          extra.style.cssText = 'position:fixed;right:2px;bottom:2px;width:10px;height:10px'
+          document.body.append(extra)
+        })()`)
+        {
+          let topLayerCalls = 0
+          wc.debugger.sendCommand = async function (method, ...args) {
+            if (method === 'DOM.getTopLayerElements' && ++topLayerCalls === 2) {
+              await wc.executeJavaScript('document.querySelector("#mid-probe-popover").showPopover()')
+            }
+            return sendCommand.call(this, method, ...args)
+          }
+          try {
+            const movedTopLayer = await execute([{ ...topLayerCapture, onUnavailable: 'continue' }, layout('viewer')])
+            assert.equal(movedTopLayer.steps[0].data.canvas.code, 'canvas-moved')
+            assert.equal(movedTopLayer.steps[0].continued, undefined)
+            assert.equal(movedTopLayer.steps[1].status, 'skipped')
+          } finally { wc.debugger.sendCommand = sendCommand }
+        }
+        await wc.executeJavaScript('document.querySelector("#mid-probe-popover").remove()')
+        // CDP DOM.getTopLayerElements failure fails closed with top-layer-unavailable (non-continuable).
+        {
+          wc.debugger.sendCommand = function (method, ...args) {
+            return method === 'DOM.getTopLayerElements' ? Promise.reject(new Error('Synthetic top-layer failure')) : sendCommand.call(this, method, ...args)
+          }
+          try {
+            const failedTopLayer = await execute([{ ...topLayerCapture, onUnavailable: 'continue' }, layout('viewer')])
+            assert.equal(failedTopLayer.steps[0].data.canvas.code, 'top-layer-unavailable')
+            assert.equal(failedTopLayer.steps[0].continued, undefined)
+            assert.equal(failedTopLayer.steps[1].status, 'skipped')
+          } finally { wc.debugger.sendCommand = sendCommand }
+        }
+        await wc.executeJavaScript('document.querySelector("#repaint-top-layer").remove()')
         await wc.executeJavaScript('document.querySelector("#popover-clip").remove()')
         await wc.executeJavaScript('document.querySelector("#pseudo-cover-style").remove()')
         await wc.executeJavaScript('document.querySelector("#canvas-overlay").removeAttribute("style")')

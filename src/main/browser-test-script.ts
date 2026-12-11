@@ -1,7 +1,7 @@
 import type { browserPrivateElements } from './browser-read-script.js'
 
 /** Serialized fixed browser operations. Selectors and values are data, never source code. */
-export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>, modal: Element | null = null): Record<string, any> | Promise<Record<string, any>> {
+export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>, modal: Element | null = null, topLayer: Element[] = []): Record<string, any> | Promise<Record<string, any>> {
   if (Date.now() > args.deadline) return { error: 'Test operation expired.' }
   if (args.allowedOrigin && location.origin !== args.allowedOrigin) return { error: 'Test input frame is outside the enabled origin.' }
   const parent = (element: Element): Element | null => element.parentElement
@@ -399,13 +399,43 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const exhaustsBox = objectFit === 'fill' || objectFit === 'cover'
         || (objectFit === 'contain' && Math.abs(content.width * canvas.height - content.height * canvas.width) / Math.max(canvas.width, canvas.height) <= 0.01)
       if (!exhaustsBox || !insidePosition) return unavailable('unsupported-canvas-fit')
-      const topLayer = ':modal,:popover-open,:fullscreen'
+      const topLayerRank = new Map<Element, number>()
+      for (let index = 0; index < topLayer.length; index++) topLayerRank.set(topLayer[index]!, index)
+      const isTopLayer = (node: Element): boolean => topLayerRank.has(node)
+      const closedSlots = new WeakMap<Element, HTMLSlotElement>()
+      const closedShadows = new WeakMap<Element, ShadowRoot>()
+      for (const element of topLayer) {
+        for (let root = element.getRootNode(); root && 'host' in root;) {
+          const shadow = root as ShadowRoot
+          if (shadow.mode === 'closed') {
+            closedShadows.set(shadow.host, shadow)
+            for (const slot of shadow.querySelectorAll('slot')) {
+              for (const assigned of slot.assignedElements()) closedSlots.set(assigned, slot)
+            }
+          }
+          root = shadow.host.getRootNode()
+        }
+      }
+      const flatParent = (node: Element): Element | null => node.assignedSlot ?? closedSlots.get(node) ?? parent(node)
+      const flatContains = (ancestor: Element, element: Element | null): boolean => {
+        for (let node = element; node; node = flatParent(node)) if (node === ancestor) return true
+        return false
+      }
+      const topLayerAncestor = (element: Element): Element | null => {
+        for (let node: Element | null = element; node; node = flatParent(node)) if (isTopLayer(node)) return node
+        return null
+      }
+      const layerRankOf = (element: Element): number => {
+        const root = topLayerAncestor(element)
+        return root ? topLayerRank.get(root)! : -1
+      }
       let canvasTopLayer: Element | null = null
-      for (let node: Element | null = canvas; node; node = parent(node)) {
+      let canvasTopLayerRank = -1
+      for (let node: Element | null = canvas; node; node = flatParent(node)) {
         const style = styleOf(node)
         if (Number(style.opacity) === 0 || style.transform !== 'none' || style.scale !== 'none' || style.rotate !== 'none'
           || style.clipPath !== 'none' || style.maskImage !== 'none') return unavailable('unsupported-canvas')
-        if (node !== canvas && node !== document.documentElement && node !== document.body) {
+        if (node !== canvas && node !== document.documentElement && node !== document.body && style.display !== 'contents') {
           const bounds = node.getBoundingClientRect()
           const zoom = node.currentCSSZoom ?? 1
           // Allow rounding in client metrics without extending past the fractional inner border edge.
@@ -416,7 +446,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           if ((style.overflowX !== 'visible' && (content.left < clipLeft || content.right > clipRight))
             || (style.overflowY !== 'visible' && (content.top < clipTop || content.bottom > clipBottom))) return unavailable('clipped-canvas')
         }
-        if (node.matches(topLayer)) { canvasTopLayer = node; break }
+        if (isTopLayer(node)) { canvasTopLayer = node; canvasTopLayerRank = topLayerRank.get(node)!; break }
       }
       const region = args.relativeRegion as { x: number; y: number; width: number; height: number } | undefined
       const r = region ? new DOMRect(content.x + content.width * region.x, content.y + content.height * region.y,
@@ -441,9 +471,15 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         || !/^(?:transparent|rgba\([^,]+,[^,]+,[^,]+,\s*0(?:\.0+)?\))$/i.test(style.backgroundColor)
       const paintedCover = (element: Element, style: CSSStyleDeclaration): boolean => Number(style.opacity) > 0
         && (paintedSurface(style) || element.matches('canvas, img, video, iframe, object, embed'))
+      const layoutContainer = (node: Element): Element | null => {
+        for (let current = flatParent(node); current; current = flatParent(current)) {
+          if (styleOf(current).display !== 'contents') return current
+        }
+        return null
+      }
       const stackingLevel = (node: Element): number | null => {
         const style = styleOf(node)
-        const container = parent(node)
+        const container = layoutContainer(node)
         if (style.zIndex !== 'auto' && (style.position !== 'static' || container && /\b(?:flex|grid)\b/.test(styleOf(container).display))) return Number(style.zIndex)
         if (style.position === 'fixed' || style.position === 'sticky' || Number(style.opacity) < 1 || style.isolation === 'isolate'
           || style.mixBlendMode !== 'normal' || /\b(?:layout|paint|strict|content)\b/.test(style.contain)
@@ -452,23 +488,23 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || /\b(?:opacity|transform|rotate|scale|translate|filter|backdrop-filter|perspective|clip-path|mask|mask-image|mix-blend-mode|contain|z-index)\b/.test(style.willChange)) return 0
         return null
       }
-      const paintOrder = (element: Element): { node: Element; level: number }[] | null => {
+      const paintOrder = (element: Element, stopAt: Element | null): { node: Element; level: number }[] => {
         const order: { node: Element; level: number }[] = []
-        for (let node: Element | null = element; node; node = parent(node)) {
-          if (node.matches(topLayer)) return null
+        for (let node: Element | null = element; node && node !== stopAt; node = flatParent(node)) {
           const level = stackingLevel(node)
           if (level !== null) order.push({ node, level })
         }
         return order.reverse()
       }
-      const canvasOrder = paintOrder(canvas)
+      const canvasOrder = paintOrder(canvas, canvasTopLayer)
       const behind = (cover: Element, pseudo?: CSSStyleDeclaration): boolean => {
-        const coverOrder = paintOrder(cover)
-        if (canvasTopLayer && coverOrder) return true
-        if (!canvasOrder || !coverOrder) return false
+        const coverTopLayer = topLayerAncestor(cover)
+        const coverRank = coverTopLayer ? topLayerRank.get(coverTopLayer)! : -1
+        if (coverRank !== canvasTopLayerRank) return coverRank < canvasTopLayerRank
+        const coverOrder = paintOrder(cover, coverTopLayer)
         const divergence = coverOrder.findIndex(({ node }, index) => canvasOrder[index]?.node !== node)
         if (divergence >= 0) return canvasOrder[divergence] !== undefined && coverOrder[divergence]!.level < canvasOrder[divergence]!.level
-        if (!pseudo || !contains(cover, canvas)) return false
+        if (!pseudo || !flatContains(cover, canvas)) return false
         const explicitLevel = pseudo.position !== 'static' || /\b(?:flex|grid)\b/.test(styleOf(cover).display)
         return explicitLevel && Number(pseudo.zIndex) < (canvasOrder[coverOrder.length]?.level ?? 0)
       }
@@ -481,7 +517,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           && (styleOf(host).position === 'static' || styleOf(host).display === 'contents')) return false
         const blocksOverflow = (value: string): boolean => /^(?:hidden|scroll|auto)$/.test(value)
         const clipDisplays = ['block', 'flow-root', 'flex', 'grid', 'inline-block', 'inline-flex', 'inline-grid']
-        for (let node: Element | null = host; node; node = parent(node)) {
+        for (let node: Element | null = host; node; node = flatParent(node)) {
           const style = styleOf(node)
           if (node !== document.body && node !== document.documentElement && clipDisplays.includes(style.display)
             && blocksOverflow(style.overflowX) && blocksOverflow(style.overflowY)) {
@@ -489,32 +525,44 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
             if (box.right <= r.left || box.left >= r.right || box.bottom <= r.top || box.top >= r.bottom) return true
           }
           // This node can clip its own subtree and still escape clipping further out.
-          if (style.position === 'absolute' || style.position === 'fixed' || node.matches(topLayer)) break
+          if (style.position === 'absolute' || style.position === 'fixed' || isTopLayer(node)) break
         }
         return false
       }
       const paintVisible = (element: Element): boolean => {
-        for (let node: Element | null = element; node; node = parent(node)) {
+        for (let node: Element | null = element; node; node = flatParent(node)) {
           const style = styleOf(node)
           if (style.display === 'none' || Number(style.opacity) === 0 || node !== element && style.contentVisibility === 'hidden') return false
-          if (node.matches(topLayer)) break
+          if (isTopLayer(node)) break
         }
         return true
       }
-      // Hit tests retarget at a shadow host. Check the painted stack on both sides of each boundary.
+      // Hit tests retarget at a shadow host. Check the painted stack across every root along the flat tree.
       const layers: { root: Document | ShadowRoot; target: Element }[] = []
-      for (let target: Element | null = canvas; target;) {
-        const root = target.getRootNode() as Document | ShadowRoot
-        layers.push({ root, target })
-        target = root instanceof ShadowRoot ? root.host : null
+      const layerRoots = new Set<Document | ShadowRoot>()
+      for (let node: Element | null = canvas; node; node = flatParent(node)) {
+        const root = node.getRootNode() as Document | ShadowRoot
+        if (!layerRoots.has(root)) {
+          layerRoots.add(root)
+          layers.push({ root, target: canvas })
+        }
       }
-      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element): Element | null => {
+      const paintedAt = (root: Document | ShadowRoot, x: number, y: number, target?: Element, visited = new Set<Document | ShadowRoot>()): Element | null => {
+        visited.add(root)
         for (const element of root.elementsFromPoint(x, y)) {
-          if (element.getRootNode() !== root) continue
-          if (target && contains(element, target)) break
-          if (paintedCover(element, styleOf(element))) return element
-          const shadow = element.shadowRoot && paintedAt(element.shadowRoot, x, y)
-          if (shadow) return shadow
+          const elementRank = layerRankOf(element)
+          const containsTarget = Boolean(target && flatContains(element, target))
+          const inRoot = element.getRootNode() === root
+          const shadowRoot = inRoot ? element.shadowRoot ?? closedShadows.get(element) : null
+          if (shadowRoot && !layerRoots.has(shadowRoot) && !visited.has(shadowRoot)) {
+            const shadow = paintedAt(shadowRoot, x, y, target, visited)
+            if (shadow) return shadow
+          }
+          // Check the target boundary before filtering out other roots: shadowRoot.elementsFromPoint returns
+          // a slotted light-DOM canvas ahead of shadow siblings painted behind its <slot>.
+          if (containsTarget && elementRank <= canvasTopLayerRank) break
+          if (!inRoot) continue
+          if (elementRank >= canvasTopLayerRank && paintedCover(element, styleOf(element))) return element
         }
         return null
       }
@@ -528,17 +576,25 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           if (cover) return covered(cover, 'hit-stack', { x, y })
         }
       }
-      // Pointer-transparent curtains are absent from the hit stack. Include shadow trees of neighboring components.
+      // Pointer-transparent curtains are absent from the hit stack. Include shadow trees of neighboring components
+      // and any closed shadow roots that hold top-layer elements.
+      const seenRoots = new Set<Document | ShadowRoot>([document])
       const roots: (Document | ShadowRoot)[] = [document]
+      const addRoot = (root: Node): void => {
+        if ((root instanceof Document || root instanceof ShadowRoot) && !seenRoots.has(root)) {
+          seenRoots.add(root); roots.push(root)
+        }
+      }
+      for (const element of topLayer) addRoot(element.getRootNode())
       const generated: { kinds: string[]; protected: boolean }[] = []
       let inspected = 0
       for (const root of roots) for (const node of root.querySelectorAll('*')) {
         if (++inspected > 30000) return unavailable('inspection-limit')
-        if (node.shadowRoot) roots.push(node.shadowRoot)
+        if (node.shadowRoot) addRoot(node.shadowRoot)
         if (node === canvas) continue
         const style = styleOf(node)
-        const ancestor = contains(node, canvas)
-        const kinds = node.matches(topLayer) && node !== canvasTopLayer ? ['before', 'after', 'backdrop'] : ['before', 'after']
+        const nodeRank = topLayerRank.get(node)
+        const kinds = nodeRank !== undefined && nodeRank > canvasTopLayerRank ? ['before', 'after', 'backdrop'] : ['before', 'after']
         const pseudos = kinds.filter(kind => {
           const pseudo = getComputedStyle(node, `::${kind}`)
           if (pseudo.display === 'none' || pseudo.visibility !== 'visible' || Number(pseudo.opacity) === 0
@@ -553,11 +609,15 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           hosts.push(node)
           generated.push({ kinds: pseudos, protected: protectedCover(node) })
         }
-        if (ancestor || style.pointerEvents !== 'none' || style.visibility !== 'visible' || !paintedCover(node, style)
+        const nodeLayerRank = layerRankOf(node)
+        if (nodeLayerRank < canvasTopLayerRank) continue
+        const ancestor = flatContains(node, canvas)
+        if ((ancestor && nodeLayerRank <= canvasTopLayerRank) || style.pointerEvents !== 'none' || style.visibility !== 'visible' || !paintedCover(node, style)
           || !overlaps(node.getBoundingClientRect()) || !paintVisible(node)) continue
+        if (nodeLayerRank > canvasTopLayerRank) return covered(node, 'pointer-transparent')
         let layer: Element | null = node
-        while (layer && styleOf(layer).position === 'static' && stackingLevel(layer) === null && !contains(layer, canvas)) layer = parent(layer)
-        if (!layer || contains(layer, canvas)) continue
+        while (layer && !isTopLayer(layer) && styleOf(layer).position === 'static' && stackingLevel(layer) === null && !flatContains(layer, canvas)) layer = flatParent(layer)
+        if (!layer || flatContains(layer, canvas)) continue
         if (!behind(node)) return covered(node, 'pointer-transparent')
       }
       return { ...geometry, generated }
