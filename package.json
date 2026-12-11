@@ -176,7 +176,8 @@
     "asarUnpack": [
       "**/node-pty/**/*",
       "**/node_modules/koffi/**/*",
-      "**/node_modules/@koromix/**/*"
+      "**/node_modules/@koromix/**/*",
+      "build/icon.png"
     ],
     "win": {
       "icon": "build/icon.png",

@@ -33,6 +33,9 @@ for (const file of [...prTools, ...skills.map(name => `skills/${name}/SKILL.md`)
 
 if (!existsSync(asarPath)) throw new Error(`Packaged application archive is missing: ${asarPath}`)
 if (!existsSync(unpackedAsarRoot)) throw new Error(`Native-module unpack directory is missing: ${unpackedAsarRoot}`)
+if (!existsSync(join(unpackedAsarRoot, 'build', 'icon.png'))) {
+  throw new Error('Packaged application is missing unpacked build/icon.png for native About dialogs')
+}
 
 function findFiles(root: string, predicate: (path: string) => boolean): string[] {
   const found: string[] = []
