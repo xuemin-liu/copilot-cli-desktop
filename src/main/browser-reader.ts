@@ -1076,15 +1076,32 @@ export class BrowserReader {
 
   /** Resolves the step's canvas region in the top frame. `reference` pins the canvas: a replaced canvas reports canvas-replaced. */
   private async resolveCanvasRegion(page: PageReader, frameId: string, step: BrowserTestStep, reference: string | undefined, requireReference: boolean,
-    signal: AbortSignal, extra: Params = {}, preserveTimeout = false): Promise<Params> {
-    const result = await this.evaluate(page, frameId, 'canvasRegion', { ...step, reference, requireReference, allowedOrigin: this.testOrigin, ...extra }, true, signal, preserveTimeout) as Params
+    signal: AbortSignal, { list = false, preserveTimeout = false, discardFailure = false } = {}): Promise<Params> {
+    const token = randomBytes(16).toString('hex')
+    const result = await this.evaluate(page, frameId, 'canvasRegion', {
+      ...step, reference, requireReference, allowedOrigin: this.testOrigin, list, regionToken: token,
+    }, true, signal, preserveTimeout) as Params
     if (result?.error) throw new Error(String(result.error))
     // The top layer changed while it was read: whatever the region was then, it is not current.
     if (result?.code === 'canvas-moved') return { code: 'stale-geometry' }
-    if (result?.code) return result
-    // Ancestry the page cannot see (a slot in a closed shadow root) can still rotate or mirror the canvas: verify how it renders.
-    const unverified = await this.canvasRenderingUnverified(page, frameId, signal, preserveTimeout)
-    return unverified ? { code: 'unsupported-canvas', reason: unverified } : result
+    const { regionToken, ...observation } = result ?? {}
+    if (observation.code && discardFailure) return { code: observation.code }
+    if (regionToken === undefined) {
+      switch (observation.code) {
+        case 'page-not-painting':
+        case 'ambiguous-canvas':
+        case 'hidden-canvas':
+        case 'canvas-replaced':
+        case 'top-layer-unavailable':
+          return { code: observation.code }
+        case 'unsupported-canvas':
+          return { code: observation.code, ...(observation.protected === true ? { protected: true } : {}) }
+      }
+    }
+    const unverified = regionToken === token
+      ? await this.canvasRenderingUnverified(page, frameId, token, signal, preserveTimeout)
+      : 'The canvas could not be verified.'
+    return unverified ? { code: 'unsupported-canvas', reason: unverified } : observation
   }
 
   /**
@@ -1092,15 +1109,20 @@ export class BrowserReader {
    * reports slot assignment (including slots in closed shadow roots, whose wrappers the page cannot inspect) and the rendered
    * quad, which must be one upright, axis-aligned rectangle.
    */
-  private async canvasRenderingUnverified(page: PageReader, frameId: string, signal: AbortSignal, preserveTimeout: boolean): Promise<string | null> {
+  private async canvasRenderingUnverified(page: PageReader, frameId: string, token: string, signal: AbortSignal, preserveTimeout: boolean): Promise<string | null> {
     const sessionId = page.sessions.get(frameId)
-    const contextId = await this.isolatedContext(page, frameId, signal)
-    const handle = await this.command(page, 'Runtime.evaluate', { contextId, returnByValue: false,
-      expression: '(() => { const canvas = globalThis.__desktopRegionCanvas ?? null; delete globalThis.__desktopRegionCanvas; return canvas })()' }, sessionId, 10000, signal)
-    const objectId: unknown = handle.result?.objectId
-    if (typeof objectId !== 'string' || !objectId) return 'The canvas could not be verified.'
-    const objectGroup = `desktop-canvas-ancestry-${randomBytes(16).toString('hex')}`
+    const objectGroup = `desktop-canvas-ancestry-${token}`
     try {
+      const contextId = await this.isolatedContext(page, frameId, signal)
+      const handle = await this.command(page, 'Runtime.evaluate', { contextId, objectGroup, returnByValue: false,
+        expression: `(() => {
+          const entry = globalThis.__desktopRegionCanvas;
+          if (entry?.token !== ${JSON.stringify(token)}) return null;
+          delete globalThis.__desktopRegionCanvas;
+          return entry.canvas;
+        })()` }, sessionId, 10000, signal)
+      const objectId: unknown = handle.result?.objectId
+      if (typeof objectId !== 'string' || !objectId || handle.exceptionDetails) return 'The canvas could not be verified.'
       // Every ancestor the page walked to through its DOM parent (it saw no assigned slot) must be unslotted for Chromium too.
       const chain = await this.command(page, 'Runtime.callFunctionOn', { objectId, objectGroup, returnByValue: false,
         functionDeclaration: `function () {
@@ -1132,7 +1154,6 @@ export class BrowserReader {
       if (signal.aborted || preserveTimeout && inspectionStatus(error, false) === 'timed-out') throw error
       return 'The canvas rendering could not be verified.'
     } finally {
-      void this.command(page, 'Runtime.releaseObject', { objectId }, sessionId, 1000).catch(() => {})
       void this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
     }
   }
@@ -2049,7 +2070,7 @@ export class BrowserReader {
       this.testDiagnostics.canvasRegion = { ...this.testDiagnostics.canvasRegion, after: null }
       if (!this.stepNavigated) {
         try {
-          const live = await this.resolveCanvasRegion(page, frame.id, step, regionRun.reference, true, signal, {}, reportTimeout)
+          const live = await this.resolveCanvasRegion(page, frame.id, step, regionRun.reference, true, signal, { preserveTimeout: reportTimeout, discardFailure: true })
           if (!live.code) this.testDiagnostics.canvasRegion.after = live.bounds
         } catch (error) {
           if (reportTimeout && inspectionStatus(error, false) === 'timed-out') {

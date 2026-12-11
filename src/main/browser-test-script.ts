@@ -2,6 +2,8 @@ import type { browserPrivateElements } from './browser-read-script.js'
 
 /** Serialized fixed browser operations. Selectors and values are data, never source code. */
 export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>, modal: Element | null = null, topLayer: Element[] = []): Record<string, any> | Promise<Record<string, any>> {
+  const canvasScope = globalThis as typeof globalThis & { __desktopRegionCanvas?: { token: string; canvas: HTMLCanvasElement } }
+  if (operation === 'canvasRegion') delete canvasScope.__desktopRegionCanvas
   if (Date.now() > args.deadline) return { error: 'Test operation expired.' }
   if (args.allowedOrigin && location.origin !== args.allowedOrigin) return { error: 'Test input frame is outside the enabled origin.' }
   const parent = (element: Element): Element | null => element.parentElement
@@ -102,7 +104,14 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     if (operation === 'verifyDiscovery') return scope.__desktopTestDiscovery?.generation === String(args.generation)
       ? { passed: true } : { error: 'Target document changed during follow-up discovery. Read the frame again.' }
     const scalarScope = globalThis as typeof globalThis & { __desktopTestScalars?: { run: string; values: Map<string, { value: string; element: Element; attribute: string; step: number }>; filled: WeakSet<Element> } }
-    if (operation === 'clearCaptures') { delete scalarScope.__desktopTestScalars; delete scope.__desktopTestCanvas; delete scope.__desktopTestImageTarget; delete scope.__desktopTestSettle; return { passed: true } }
+    if (operation === 'clearCaptures') {
+      delete scalarScope.__desktopTestScalars
+      delete scope.__desktopTestCanvas
+      delete scope.__desktopTestImageTarget
+      delete scope.__desktopTestSettle
+      delete canvasScope.__desktopRegionCanvas
+      return { passed: true }
+    }
     const scalarState = (): NonNullable<typeof scalarScope.__desktopTestScalars> => {
       if (!scalarScope.__desktopTestScalars || scalarScope.__desktopTestScalars.run !== args.runScope) scalarScope.__desktopTestScalars = { run: args.runScope, values: new Map(), filled: new WeakSet() }
       return scalarScope.__desktopTestScalars
@@ -596,24 +605,27 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         if (args.requireReference ? !previous || previous.element !== canvas || previous.input !== canvas : previous && previous.element !== canvas) return unavailable('canvas-replaced')
         if (!previous) { if (records.size >= 4) records.delete(records.keys().next().value!); records.set(String(args.reference), { element: canvas, input: canvas }) }
       }
+      // Bind the reader's Chromium verification to the same canvas even when resolution returns a failure.
+      const regionToken = String(args.regionToken)
+      canvasScope.__desktopRegionCanvas = { token: regionToken, canvas }
+      const failure = (code: string, details: Record<string, any> = {}): Record<string, any> =>
+        unavailable(code, { ...details, regionToken })
       const unsupported = canvasMapping(canvas)
-      if (unsupported) return unavailable(unsupported)
+      if (unsupported) return failure(unsupported)
       const content = canvasContent(canvas)
       const parsed = parseRegions(canvas)
-      if (typeof parsed === 'string') return parsed === 'no-regions' ? unavailable('no-regions') : unavailable('invalid-regions', { reason: parsed })
+      if (typeof parsed === 'string') return parsed === 'no-regions' ? failure('no-regions') : failure('invalid-regions', { reason: parsed })
       const regions = parsed
-      const geometry = { content: plainRect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
+      const geometry = { regionToken, content: plainRect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
       const place = (region: { x: number; y: number; width: number; height: number }): DOMRect => new DOMRect(content.x + content.width * region.x,
         content.y + content.height * region.y, content.width * region.width, content.height * region.height)
-      // The reader verifies the canvas's rendered orientation (DOM.getContentQuads) through this handle.
-      Object.assign(globalThis, { __desktopRegionCanvas: canvas })
       if (args.list) return { ...geometry, regions: regions.map(region => ({ name: region.name, bounds: plainRect(place(region)) })) }
       const region = regions.find(candidate => candidate.name === args.canvasRegion)
-      if (!region) return unavailable('missing-region', { names: regions.map(candidate => candidate.name) })
+      if (!region) return failure('missing-region', { names: regions.map(candidate => candidate.name) })
       const r = place(region)
       const bounds = plainRect(r)
-      if (r.width < 1 || r.height < 1) return unavailable('region-too-small', { bounds, ...geometry })
-      if (regionClipped(canvas, r)) return unavailable('clipped-region', { bounds, ...geometry })
+      if (r.width < 1 || r.height < 1) return failure('region-too-small', { bounds, ...geometry })
+      if (regionClipped(canvas, r)) return failure('clipped-region', { bounds, ...geometry })
       const center = hitAt(r.left + r.width / 2, r.top + r.height / 2)
       const hit = center === canvas ? 'self' : 'covered'
       return { name: region.name, bounds, ...geometry, hit, ...(hit === 'covered' ? { coveredBy: center && protectedElement(center) ? { protected: true } : metadata(center) } : {}) }
