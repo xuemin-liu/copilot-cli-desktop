@@ -270,6 +270,7 @@ class AgyStub {
     // Start real local mock Gitea HTTP API server for PR #12!
     let giteaHead = ''
     let giteaBase = ''
+    let moveBaseOnReviewComments = ''
     let nextIssueCommentId = 900
     const giteaReviews = []
     const giteaIssueComments = []
@@ -338,6 +339,10 @@ class AgyStub {
       }
       const reviewComments = /^\/api\/v1\/repos\/daq\/daq-service\/pulls\/12\/reviews\/(\d+)\/comments$/.exec(url.pathname)
       if (reviewComments) {
+        if (moveBaseOnReviewComments) {
+          giteaBase = moveBaseOnReviewComments
+          moveBaseOnReviewComments = ''
+        }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify([]))
         return
@@ -430,6 +435,7 @@ class AgyStub {
       activeProfileId: project.id,
       reviewerAllowAll: true,
       reviewerStartPrompt: true,
+      prReviewMaxRounds: 3,
       closeBehavior: 'quit',
       trayEnabled: false,
       notifications: false,
@@ -563,6 +569,8 @@ class AgyStub {
     const startPayload = JSON.parse(startRes.json.result.content[0].text)
     const groupId = startPayload.group.id
     assert.equal(startPayload.group.prNumber, 12)
+    assert.equal(startPayload.roundLimit.maxRounds, 3)
+    assert.equal(startPayload.roundLimit.atLimit, false)
     assert.equal(startPayload.group.base, baseSha, 'divergent origin/main resolves to target branch tip SHA, not merge-base')
     assert.equal(startPayload.requireExactReviewerTags, true)
     assert.equal(startPayload.expectedReviewerTags.length, 2)
@@ -772,6 +780,7 @@ class AgyStub {
     const finishPayload = JSON.parse(finishRes.json.result.content[0].text)
     assert.equal(finishPayload.done, true)
     assert.equal(finishPayload.group.outcome, 'approved')
+    assert.equal(finishPayload.roundLimit.atLimit, true, 'approval is still available in the final allowed round')
 
     const finalState = await getState()
     assert.equal(
@@ -841,6 +850,61 @@ class AgyStub {
     const other = config.profiles.find((profile) => profile.id === otherWorkspace.id)
     assert.equal(other.reviewerOverride, true)
     assert.deepEqual(other.reviewerEntries, otherWorkspace.reviewerEntries, 'another workspace is unaffected')
+
+    // 3f. The cap is visible before a push. A handoff needs a matching PR note even if the base moved.
+    await saveWorkspaceReviewers(undefined, false)
+    await overrideSettings.webContents.executeJavaScript('window.copilotDesktopSettings.updatePreferences({ prReviewMaxRounds: 1, reviewerAllowAll: true })')
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'findings', giteaOrigin }))
+    const cappedStart = await startOverrideCase()
+    assert.equal(cappedStart.isError, undefined, cappedStart.content[0].text)
+    const capped = JSON.parse(cappedStart.content[0].text)
+    assert.equal(capped.roundLimit.atLimit, true)
+    let settled
+    for (let i = 0; i < 10; i++) {
+      const waited = await callReviewerTool('pr_reviewers_wait', { wait_seconds: 3 })
+      settled = JSON.parse(waited.content[0].text)
+      if (settled.allSeatsSettledForRound) break
+    }
+    assert.equal(settled?.allSeatsSettledForRound, true, JSON.stringify(settled?.group))
+    assert.equal(settled?.group.seats[0].verdict, 'findings')
+    const finding = giteaIssueComments.at(-1)
+    const rejectedRound = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'New round', force: true })
+    assert.equal(rejectedRound.isError, true)
+    assert.match(rejectedRound.content[0].text, /1-round PR review limit/)
+    const id = ++nextIssueCommentId
+    const finishAtLimit = () => callReviewerTool('pr_reviewers_finish', { outcome: 'round-limit', record_id: String(id) })
+    const missing = await finishAtLimit()
+    assert.equal(missing.isError, true)
+    assert.match(missing.content[0].text, /did not confirm that note/)
+
+    const note = {
+      id,
+      user: { id: 7, login: 'e2e-user' },
+      body: `${capped.roundLimit.recordHeading}\nLive head: ${head3Sha}\nLive base: ${baseSha}\nRemaining finding: ${finding.body}\n${finding.html_url}\n`,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    }
+    giteaIssueComments.push(note)
+    giteaBase = head1Sha
+    assert.equal((await finishAtLimit()).isError, true, 'the note must match the observed live base')
+    note.body = note.body.replace(`Live base: ${baseSha}`, `Live base: ${giteaBase}`)
+    note.user = { id: 8, login: 'other-user' }
+    assert.equal((await finishAtLimit()).isError, true, 'the note must come from the authenticated actor')
+    note.user = { id: 7, login: 'e2e-user' }
+    moveBaseOnReviewComments = baseSha
+    const raced = await finishAtLimit()
+    assert.equal(raced.isError, true)
+    assert.match(raced.content[0].text, /live PR state or revision changed/)
+    assert.equal(giteaBase, baseSha)
+    note.body = note.body.replace(`Live base: ${head1Sha}`, `Live base: ${giteaBase}`)
+    const handedOff = await finishAtLimit()
+    assert.equal(handedOff.isError, undefined, handedOff.content[0].text)
+    const handoff = JSON.parse(handedOff.content[0].text)
+    assert.equal(handoff.outcome, 'round-limit')
+    assert.equal(handoff.roundLimit.recordId, String(id))
+    assert.equal(handoff.allApprovedCurrentHead, false)
+    assert.equal(JSON.parse((await finishAtLimit()).content[0].text).roundLimit.recordId, String(id), 'retry returns the same handoff')
+    assert.equal((await getState()).tabs.some((t) => t.tempReviewer), false)
     overrideSettings.close()
 
     for (const tab of (await getState()).tabs) {
