@@ -539,9 +539,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
+          // Non-atomic inline boxes can position a canvas without clipping its overflow.
+          const clipsOverflow = style.display !== 'inline' && style.display !== 'inline list-item'
           // Paint containment clips the box independently of any overflow propagated to the viewport.
-          const paint = contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain)
-          const overflow = node !== root && (node !== body || bodyOverflowClips)
+          const paint = clipsOverflow && (contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain))
+          const overflow = clipsOverflow && node !== root && (node !== body || bodyOverflowClips)
           const clipX = paint || overflow && style.overflowX !== 'visible', clipY = paint || overflow && style.overflowY !== 'visible'
           if (clipX || clipY) {
             const bounds = node.getBoundingClientRect()
