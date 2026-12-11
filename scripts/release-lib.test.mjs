@@ -1,0 +1,395 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { test } from 'node:test'
+import {
+  checkReleaseCommitShape,
+  checkReleaseOrder,
+  classifyAsset,
+  compareVersionTags,
+  draftOnlyTags,
+  expectedInventory,
+  formatSha256Sums,
+  highestVersionTag,
+  latestFlag,
+  nextVersionTag,
+  parseLsRemoteTags,
+  parseSha256Sums,
+  parseUpdateMetadata,
+  pickRun,
+  platformState,
+  releaseForTag,
+  setPackageVersion,
+  shouldBeLatest,
+  verifyReleaseAssets,
+} from './release-lib.mjs'
+
+const build = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).build
+
+// The assets of the real v0.1.197 release.
+const V = '0.1.197'
+const realAssets = [
+  ['Copilot-CLI-Desktop-0.1.197-amd64.deb', 108271540, '247e900156bacf4fd3442188c1de3820c25a60889cae4db334f53ed4377542dc'],
+  ['Copilot-CLI-Desktop-0.1.197-arm64.dmg', 130671863, 'a1dd11bec9ce12f9c891e7b91f58e2fb3ade3efb461d720b7f8de9740af03122'],
+  ['Copilot-CLI-Desktop-0.1.197-arm64.dmg.blockmap', 136588, 'da48bdcf506176223196ab25a4933d0d0fd3489118a5a05e4e6ae62464544eb3'],
+  ['Copilot-CLI-Desktop-0.1.197-arm64.zip', 126905918, '2b50cf77132da287e6b4ef95cb5544f45966570abf9f8e5e15288a2afa40d2ac'],
+  ['Copilot-CLI-Desktop-0.1.197-arm64.zip.blockmap', 133946, '46bb6cc127633fe201dc676473a0a656d20dce3c38d9cecafc817cf826df558a'],
+  ['Copilot-CLI-Desktop-0.1.197-x64.dmg', 134734848, 'bbf0627aa709e0e1215e5d16d3c5a17266a0ca22f37e3fe72d2e5b2b4cb52c7b'],
+  ['Copilot-CLI-Desktop-0.1.197-x64.dmg.blockmap', 142144, 'f4b6a6386ef21eebdcfaa29c00f9dc8ac1cf4b23aade3dbd65188cdb3976e740'],
+  ['Copilot-CLI-Desktop-0.1.197-x64.zip', 130956612, 'be9599437947677670e3a0ea0b36c7a4e9700525c3d7aba20795ccb6f3affda3'],
+  ['Copilot-CLI-Desktop-0.1.197-x64.zip.blockmap', 137699, '8fc602e1ca922e84a9ff926bbd0b7a7eb479e88e323baebda02f751ef367be6d'],
+  ['Copilot-CLI-Desktop-0.1.197-x86_64.AppImage', 136169056, '99320d09c11d75c7fa5571ffcf6a184c8e75e8f2d9db080d612e0a5e35b79eb4'],
+  ['Copilot-CLI-Desktop-Setup-0.1.197.exe', 131067170, 'e42e53e624587eed363d6b5f47cd7cebb88c1a58940003f1c51023d07b4bd41e'],
+  ['Copilot-CLI-Desktop-Setup-0.1.197.exe.blockmap', 136347, 'fb57aae89e0f2502c84f09100b162b008587423d889df5ab044b86c838907008'],
+  ['latest-linux.yml', 578, '017021f20e6c0c3d485a481bf8a1952c14802bd4bb9ef32d509c9074b9b9bb37'],
+  ['latest-mac.yml', 871, 'eb616513ad5dcc7255625158cb7a85e3fb29ea8a26d7797f8c031ea633d8e47f'],
+  ['latest.yml', 373, '6282900a130ecbb74ff63db33e2edf25d2a1971c6e02544149efb5476137bc21'],
+]
+
+const yml = {
+  'latest.yml': `version: 0.1.197
+files:
+  - url: Copilot-CLI-Desktop-Setup-0.1.197.exe
+    sha512: q/5xml+wNEgGYNAjP2BfXAXTszwo1EGkjmWu8w3F1yU+SgHF80no8swsei03MC0DeoxZdeh2RIu1R6Ar5i4CAw==
+    size: 131067170
+path: Copilot-CLI-Desktop-Setup-0.1.197.exe
+sha512: q/5xml+wNEgGYNAjP2BfXAXTszwo1EGkjmWu8w3F1yU+SgHF80no8swsei03MC0DeoxZdeh2RIu1R6Ar5i4CAw==
+releaseDate: '2026-12-11T16:08:59.449Z'
+`,
+  'latest-mac.yml': `version: 0.1.197
+files:
+  - url: Copilot-CLI-Desktop-0.1.197-x64.zip
+    sha512: BQNxGgxb5h0DuWslqLXjal9Yl/XQ5GAqHR4KWuYaS4oRbQX1XKUFcv8n/yQEmVHNspu33wgutFG33hl3Is/s9A==
+    size: 130956612
+  - url: Copilot-CLI-Desktop-0.1.197-arm64.zip
+    sha512: q1SgaHkIzfNWiYgZmID+rkjNUYU9lvirL9Ygm/GiMr1O7PA8hoyTMRS71YIiNgf1oo25/1R0zxrF0Ze7WPZP5A==
+    size: 126905918
+  - url: Copilot-CLI-Desktop-0.1.197-x64.dmg
+    sha512: P2hWGnhjHY0u+aYRiqhOcISiP466wVQFbmAzXhCyM9YM7B7ufsT5rY2bnVoqvD1Fh1Bh3UD/YoxBg3RZD7F4XA==
+    size: 134734848
+  - url: Copilot-CLI-Desktop-0.1.197-arm64.dmg
+    sha512: +iyHVX51mcV046VFJNRncXhOO5gAq7JtIX7VQ1keeAvdvMwzuXV/nfi/LRMHCPHhqeqzWC/FUAyiJPWHfTitQw==
+    size: 130671863
+path: Copilot-CLI-Desktop-0.1.197-x64.zip
+sha512: BQNxGgxb5h0DuWslqLXjal9Yl/XQ5GAqHR4KWuYaS4oRbQX1XKUFcv8n/yQEmVHNspu33wgutFG33hl3Is/s9A==
+releaseDate: '2026-12-11T16:24:57.097Z'
+`,
+  'latest-linux.yml': `version: 0.1.197
+files:
+  - url: Copilot-CLI-Desktop-0.1.197-x86_64.AppImage
+    sha512: 1PNBfFwB+LrEVFgkjBncW1my2RYz7bZkWfXQeNjNkqiENMvR49eAFsNGMiazGER7+SPYmbJVEk8w2mJ/QBVqDg==
+    size: 136169056
+    blockMapSize: 145012
+  - url: Copilot-CLI-Desktop-0.1.197-amd64.deb
+    sha512: Hg4fW6YMZf/KS2T9u/8Z/Kz1JHUFdAe9alJC7GOUeXLcK+noBQKcepQ148Z2NwiEAVNlf1XCoiw4/YGVv4letw==
+    size: 108271540
+path: Copilot-CLI-Desktop-0.1.197-x86_64.AppImage
+sha512: 1PNBfFwB+LrEVFgkjBncW1my2RYz7bZkWfXQeNjNkqiENMvR49eAFsNGMiazGER7+SPYmbJVEk8w2mJ/QBVqDg==
+releaseDate: '2026-12-11T16:22:33.524Z'
+`,
+}
+
+/** A complete release in the new layout: the real v0.1.197 files plus a checksum file per platform. */
+function completeRelease({ drop = [], tamper = {} } = {}) {
+  const files = realAssets.filter(([name]) => !drop.includes(name))
+  const assets = files.map(([name, size, hex]) => ({ name, size, digest: `sha256:${tamper[name] ?? hex}` }))
+  const texts = { ...yml }
+  for (const platform of ['win', 'mac', 'linux']) {
+    const sums = `SHA256SUMS-${platform}.txt`
+    const text = formatSha256Sums(files.filter(([name]) => classifyAsset(name) === platform).map(([name, , hex]) => [name, hex]))
+    texts[sums] = text
+    assets.push({ name: sums, size: text.length, digest: `sha256:${'0'.repeat(64)}` })
+  }
+  return { assets, texts }
+}
+
+test('release tags sort by semver, not by text', () => {
+  assert.ok(compareVersionTags('v0.1.99', 'v0.1.100') < 0)
+  assert.equal(highestVersionTag(['v0.1.99', 'v0.1.100', 'v0.1.98', 'v0.2.0-rc.1', 'nightly']), 'v0.1.100')
+  assert.equal(nextVersionTag(['v0.1.197', 'v0.1.198', 'v0.1.99']), 'v0.1.199')
+  assert.equal(nextVersionTag(['v0.1.198'], '0.2.0'), 'v0.2.0')
+  assert.throws(() => nextVersionTag(['v0.1.198'], '0.1.198'), /not higher/)
+  assert.throws(() => nextVersionTag(['v0.1.198'], 'v0.1'), /must look like/)
+})
+
+test('ls-remote tags peel annotated tags to their commit', () => {
+  const tags = parseLsRemoteTags(
+    [
+      `${'a'.repeat(40)}\trefs/tags/v0.1.164`,
+      `${'b'.repeat(40)}\trefs/tags/v0.1.164^{}`,
+      `${'c'.repeat(40)}\trefs/tags/v0.1.198`,
+    ].join('\n'),
+  )
+  assert.equal(tags.get('v0.1.164'), 'b'.repeat(40))
+  assert.equal(tags.get('v0.1.198'), 'c'.repeat(40))
+})
+
+// History for the order rule: main is m1 <- m2 <- m3; "side" is a commit that never reached main.
+const parentsOf = { m1: [], m2: ['m1'], m3: ['m2'], side: ['m1'] }
+const isAncestorOrEqual = async (a, b) => {
+  const seen = [b]
+  while (seen.length) {
+    const c = seen.pop()
+    if (c === a) return true
+    seen.push(...(parentsOf[c] ?? []))
+  }
+  return false
+}
+const order = (tag, tagBase, bases, drafts = []) =>
+  checkReleaseOrder({
+    tag,
+    tagBase,
+    mainSha: 'm3',
+    releaseTags: Object.keys(bases),
+    baseOf: async (name) => bases[name],
+    isAncestorOrEqual,
+    isDraft: (name) => drafts.includes(name),
+  })
+
+test('the order rule accepts a newer base and an equal base', async () => {
+  assert.deepEqual(await order('v0.1.199', 'm3', { 'v0.1.198': 'm2' }), [])
+  assert.deepEqual(await order('v0.1.199', 'm2', { 'v0.1.198': 'm2' }), [])
+  assert.deepEqual(await order('v0.1.1', 'm1', {}), [])
+})
+
+test('the order rule refuses a base older than the newest release (a release would lose changes)', async () => {
+  const problems = await order('v0.1.199', 'm1', { 'v0.1.198': 'm2', 'v0.1.197': 'm1' })
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /does not contain the base of the published release v0\.1\.198/)
+})
+
+test('the order rule refuses a tag lower than an existing release, but ignores its own release (reruns)', async () => {
+  assert.match((await order('v0.1.198', 'm3', { 'v0.1.199': 'm2' })).join(), /higher release already exists \(v0\.1\.199\)/)
+  assert.deepEqual(await order('v0.1.199', 'm3', { 'v0.1.199': 'm3', 'v0.1.198': 'm2' }), [])
+})
+
+test('a draft without a tag reserves its number but is skipped for the base check', async () => {
+  // v0.1.199 is a hand-made draft whose tag does not exist yet; v0.1.200 is checked against v0.1.198.
+  assert.deepEqual(await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199']), [])
+  assert.match((await order('v0.1.200', 'm1', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199'])).join(), /published release v0\.1\.198/)
+  // A published release whose tag is gone fails closed.
+  const missing = (await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' })).join()
+  assert.match(missing, /published release v0\.1\.199 has no tag/)
+  assert.match(missing, /Restore tag v0\.1\.199 at its original release commit/)
+})
+
+test('a tagged draft from an old commit cannot hide the newest published release', async () => {
+  // v0.1.198 (published) is from m3; v0.1.199 is a draft from m1; v0.1.200 from m2 must not pass.
+  const problems = await order('v0.1.200', 'm2', { 'v0.1.199': 'm1', 'v0.1.198': 'm3', 'v0.1.197': 'm1' }, ['v0.1.199'])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /published release v0\.1\.198 \(m3\)/)
+  // A tagged draft newer than its base is checked too, and the walk stops at the published release.
+  assert.match((await order('v0.1.200', 'm2', { 'v0.1.199': 'm3', 'v0.1.198': 'm1' }, ['v0.1.199'])).join(), /the draft release v0\.1\.199/)
+  assert.deepEqual(await order('v0.1.200', 'm3', { 'v0.1.199': 'm2', 'v0.1.198': 'm1', 'v0.1.197': 'side' }, ['v0.1.199']), [])
+})
+
+test('a draft built off main is named as the thing to resolve', async () => {
+  // v0.1.200 (draft, m2) and v0.1.198 (published, m1) are fine; v0.1.199 is a draft from a side branch.
+  const problems = await order('v0.1.201', 'm3', { 'v0.1.200': 'm2', 'v0.1.199': 'side', 'v0.1.198': 'm1' }, ['v0.1.200', 'v0.1.199'])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /draft release v0\.1\.199 was built from side, which is not on main.*Delete that draft/)
+})
+
+test('a name a published release also uses is not draft-only, so the published release is still checked', async () => {
+  const releases = [
+    { tag_name: 'v0.1.199', draft: false },
+    { tag_name: 'v0.1.199', draft: true },
+    { tag_name: 'v0.1.200', draft: true },
+    { tag_name: 'v0.1.198', draft: false },
+  ]
+  assert.deepEqual([...draftOnlyTags(releases)], ['v0.1.200'])
+  // With v0.1.199 published (its tag lost) and also drafted, v0.1.201 fails closed rather than skipping it.
+  const problems = await order('v0.1.201', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' }, [...draftOnlyTags(releases)])
+  assert.match(problems.join(), /published release v0\.1\.199 has no tag/)
+})
+
+test('the order rule refuses a base that is not on main', async () => {
+  assert.match((await order('v0.1.199', 'side', { 'v0.1.198': 'm1' })).join(), /is not on main/)
+})
+
+test('the order rule only counts release tags, so a stray tag or a tag without a release cannot block', async () => {
+  // v0.1.200 is a tag nobody released; it is not passed as a release, so v0.1.199 is judged against v0.1.198 only.
+  assert.deepEqual(await order('v0.1.199', 'm3', { 'v0.1.198': 'm2', 'nightly': 'side' }), [])
+})
+
+const versionPatch = (from, to) => `--- a/package.json\n+++ b/package.json\n@@ -1,4 +1,4 @@\n-  "version": "${from}",\n+  "version": "${to}",\n`
+
+test('a release commit changes only the package version, to the tag', () => {
+  const file = { filename: 'package.json', additions: 1, deletions: 1, patch: versionPatch('0.1.174', '0.1.199') }
+  assert.deepEqual(checkReleaseCommitShape({ tag: 'v0.1.199', parents: ['p'], files: [file] }), [])
+  assert.match(checkReleaseCommitShape({ tag: 'v0.1.200', parents: ['p'], files: [file] }).join(), /to "0\.1\.200"/)
+  assert.match(checkReleaseCommitShape({ tag: 'v0.1.199', parents: ['p', 'q'], files: [file] }).join(), /exactly one parent/)
+  assert.match(
+    checkReleaseCommitShape({ tag: 'v0.1.199', parents: ['p'], files: [file, { filename: 'src/x.ts', additions: 1, deletions: 0 }] }).join(),
+    /only package\.json, not package\.json, src\/x\.ts/,
+  )
+  const other = { filename: 'package.json', additions: 1, deletions: 1, patch: '-  "name": "a",\n+  "name": "b",\n' }
+  assert.match(checkReleaseCommitShape({ tag: 'v0.1.199', parents: ['p'], files: [other] }).join(), /only the "version" field/)
+  // GitHub omits the patch of some diffs: that fails closed.
+  const noPatch = { filename: 'package.json', additions: 1, deletions: 1, patch: null }
+  assert.match(checkReleaseCommitShape({ tag: 'v0.1.199', parents: ['p'], files: [noPatch] }).join(), /could not be read/)
+})
+
+test('a tag named by more than one release is refused; one or none is returned', () => {
+  const releases = [{ tag_name: 'v0.1.198' }, { tag_name: 'v0.1.199' }, { tag_name: 'v0.1.199' }]
+  assert.throws(() => releaseForTag(releases, 'v0.1.199'), /2 releases use tag v0\.1\.199/)
+  assert.equal(releaseForTag(releases, 'v0.1.198').tag_name, 'v0.1.198')
+  assert.equal(releaseForTag(releases, 'v0.1.200'), null)
+})
+
+test('the next version skips a number a release already uses without a tag', () => {
+  assert.equal(nextVersionTag(['v0.1.198', 'v0.1.199']), 'v0.1.200')
+})
+
+test('setPackageVersion changes only the version line and keeps CRLF line endings', () => {
+  const text = '{\r\n  "name": "x",\r\n  "version": "0.1.174",\r\n  "dependencies": { "a": "1.0.0" }\r\n}\r\n'
+  const next = setPackageVersion(text, '0.1.199')
+  assert.equal(next, text.replace('0.1.174', '0.1.199'))
+  assert.throws(() => setPackageVersion(text, '0.1.174'), /already has/)
+  assert.throws(() => setPackageVersion('{ "name": "x" }', '1.0.0'), /no "version"/)
+})
+
+test('assets are classified by exact suffix, so the Windows blockmap is not a macOS file', () => {
+  assert.equal(classifyAsset('Copilot-CLI-Desktop-Setup-0.1.197.exe.blockmap'), 'win')
+  assert.equal(classifyAsset('Copilot-CLI-Desktop-0.1.197-arm64.zip.blockmap'), 'mac')
+  assert.equal(classifyAsset('Copilot-CLI-Desktop-0.1.197-amd64.deb'), 'linux')
+  assert.equal(classifyAsset('SHA256SUMS-mac.txt'), 'mac')
+  assert.equal(classifyAsset('notes.txt'), null)
+  for (const [name] of realAssets) assert.notEqual(classifyAsset(name), null, name)
+})
+
+const uploaded = (names) => names.map((name) => ({ name, state: 'uploaded' }))
+const inventory197 = expectedInventory(V, build)
+const state = (names, platform) => platformState(uploaded(names), platform, inventory197[platform])
+
+test('platform state: a Windows-only draft is empty for macOS and Linux', () => {
+  const windowsOnly = ['Copilot-CLI-Desktop-Setup-0.1.197.exe', 'Copilot-CLI-Desktop-Setup-0.1.197.exe.blockmap', 'latest.yml', 'SHA256SUMS-win.txt']
+  assert.equal(state(windowsOnly, 'mac'), 'empty')
+  assert.equal(state(windowsOnly, 'linux'), 'empty')
+  assert.equal(state(windowsOnly, 'win'), 'complete')
+})
+
+test('platform state: only the full expected set, fully uploaded, is complete', () => {
+  assert.equal(state(inventory197.mac, 'mac'), 'complete')
+  assert.equal(state(['SHA256SUMS-mac.txt'], 'mac'), 'partial')
+  assert.equal(state(['latest-linux.yml', 'Copilot-CLI-Desktop-0.1.197-amd64.deb'], 'linux'), 'partial')
+  assert.equal(state(['Copilot-CLI-Desktop-0.1.197-x64.dmg'], 'mac'), 'partial')
+  // The two markers alone are not enough: an installer is missing.
+  assert.equal(state(['latest-mac.yml', 'SHA256SUMS-mac.txt'], 'mac'), 'partial')
+  assert.equal(state(inventory197.mac.filter((name) => !name.includes('-arm64.dmg')), 'mac'), 'partial')
+  // An extra file of the platform is not a clean set either.
+  assert.equal(state([...inventory197.linux, 'Copilot-CLI-Desktop-0.1.197-arm64.deb'], 'linux'), 'partial')
+  // An upload GitHub never finished stays in its starter state.
+  const assets = uploaded(inventory197.linux)
+  assets[0].state = 'starter'
+  assert.equal(platformState(assets, 'linux', inventory197.linux), 'partial')
+})
+
+test('update metadata parses like electron-builder writes it', () => {
+  const meta = parseUpdateMetadata(yml['latest-linux.yml'])
+  assert.equal(meta.version, '0.1.197')
+  assert.equal(meta.path, 'Copilot-CLI-Desktop-0.1.197-x86_64.AppImage')
+  assert.deepEqual(
+    meta.files.map((file) => [file.url, file.size]),
+    [
+      ['Copilot-CLI-Desktop-0.1.197-x86_64.AppImage', 136169056],
+      ['Copilot-CLI-Desktop-0.1.197-amd64.deb', 108271540],
+    ],
+  )
+  assert.equal(parseUpdateMetadata(yml['latest-mac.yml']).files.length, 4)
+})
+
+test('checksum files round-trip and reject malformed lines and duplicates', () => {
+  const text = formatSha256Sums([['b', 'B'.repeat(64)], ['a', 'a'.repeat(64)]])
+  assert.equal(text, `${'a'.repeat(64)}  a\n${'B'.repeat(64)}  b\n`)
+  assert.equal(parseSha256Sums(text).get('b'), 'b'.repeat(64))
+  assert.throws(() => parseSha256Sums('nope  a\n'), /Not a checksum line/)
+  assert.throws(() => parseSha256Sums(`${'a'.repeat(64)}  a\n${'a'.repeat(64)}  a\n`), /listed twice/)
+})
+
+test('the expected inventory comes from package.json and matches the real v0.1.197 files', () => {
+  const inventory = expectedInventory(V, build)
+  const all = [...inventory.win, ...inventory.mac, ...inventory.linux].filter((name) => !name.startsWith('SHA256SUMS-'))
+  assert.deepEqual(all.sort(), realAssets.map(([name]) => name).sort())
+})
+
+test('a complete release with matching digests passes', () => {
+  assert.deepEqual(verifyReleaseAssets({ version: V, build, ...completeRelease() }), [])
+})
+
+test('a file whose digest differs from its checksum fails, even at the same size', () => {
+  const { assets, texts } = completeRelease({ tamper: { 'Copilot-CLI-Desktop-0.1.197-x86_64.AppImage': 'f'.repeat(64) } })
+  assert.match(verifyReleaseAssets({ version: V, build, assets, texts }).join('\n'), /x86_64\.AppImage in the release is not the file SHA256SUMS-linux\.txt was made from/)
+})
+
+test('a missing or empty digest fails closed', () => {
+  const { assets, texts } = completeRelease()
+  assets.find((asset) => asset.name === 'latest.yml').digest = null
+  assert.match(verifyReleaseAssets({ version: V, build, assets, texts }).join('\n'), /no sha256 digest for latest\.yml/)
+})
+
+test('missing blockmaps fail', () => {
+  const problems = verifyReleaseAssets({
+    version: V,
+    build,
+    ...completeRelease({ drop: ['Copilot-CLI-Desktop-Setup-0.1.197.exe.blockmap', 'Copilot-CLI-Desktop-0.1.197-arm64.zip.blockmap'] }),
+  }).join('\n')
+  assert.match(problems, /Setup-0\.1\.197\.exe\.blockmap is missing/)
+  assert.match(problems, /arm64\.zip\.blockmap is missing/)
+})
+
+test('metadata for another version fails', () => {
+  const { assets, texts } = completeRelease()
+  texts['latest-mac.yml'] = texts['latest-mac.yml'].replace('version: 0.1.197', 'version: 0.1.196')
+  assert.match(verifyReleaseAssets({ version: V, build, assets, texts }).join('\n'), /latest-mac\.yml is for version 0\.1\.196/)
+})
+
+test('a self-consistent build missing an architecture fails against package.json', () => {
+  const arm64 = realAssets.map(([name]) => name).filter((name) => name.includes('-arm64.'))
+  const { assets, texts } = completeRelease({ drop: arm64 })
+  texts['latest-mac.yml'] = texts['latest-mac.yml']
+    .split(/(?=  - url: )/)
+    .filter((part) => !part.includes('-arm64.'))
+    .join('')
+    .replace(/releaseDate.*\n?$/, "releaseDate: 'x'\n")
+  const problems = verifyReleaseAssets({ version: V, build, assets, texts }).join('\n')
+  assert.match(problems, /mac: Copilot-CLI-Desktop-0\.1\.197-arm64\.dmg is missing/)
+  assert.match(problems, /mac: Copilot-CLI-Desktop-0\.1\.197-arm64\.zip is missing/)
+})
+
+test('a release without checksum files (made by the old workflows) fails', () => {
+  const assets = realAssets.map(([name, size, hex]) => ({ name, size, digest: `sha256:${hex}` }))
+  const problems = verifyReleaseAssets({ version: V, build, assets, texts: { ...yml } }).join('\n')
+  assert.match(problems, /SHA256SUMS-win\.txt is missing/)
+  assert.match(problems, /latest\.yml is not in SHA256SUMS-win\.txt/)
+})
+
+test('a metadata entry without a url is reported, not thrown', () => {
+  const { assets, texts } = completeRelease()
+  texts['latest.yml'] = texts['latest.yml'].replace('  - url: Copilot-CLI-Desktop-Setup-0.1.197.exe\n', '  - name: x\n')
+  assert.match(verifyReleaseAssets({ version: V, build, assets, texts }).join('\n'), /latest\.yml has a file entry without a url/)
+})
+
+test('an asset of no platform fails', () => {
+  const { assets, texts } = completeRelease()
+  assets.push({ name: 'stray.txt', size: 1, digest: `sha256:${'1'.repeat(64)}` })
+  assert.match(verifyReleaseAssets({ version: V, build, assets, texts }).join('\n'), /stray\.txt belongs to no platform/)
+})
+
+test('Latest is set only for the highest published release, and always explicitly', () => {
+  assert.equal(shouldBeLatest('v0.1.199', ['v0.1.197', 'v0.1.198']), true)
+  assert.equal(shouldBeLatest('v0.1.198', ['v0.1.197', 'v0.1.199']), false)
+  assert.equal(shouldBeLatest('v0.1.199', ['v0.1.199', 'v0.1.100']), true)
+  assert.equal(latestFlag(true), '--latest')
+  assert.equal(latestFlag(false), '--latest=false')
+})
+
+test('the run for a tag matches event and commit, newest first', () => {
+  const runs = [
+    { databaseId: 1, event: 'workflow_dispatch', headSha: 'abc', createdAt: '2026-12-10T10:00:00Z', status: 'completed' },
+    { databaseId: 2, event: 'workflow_dispatch', headSha: 'abc', createdAt: '2026-12-10T11:00:00Z', status: 'completed' },
+    { databaseId: 3, event: 'release', headSha: 'abc', createdAt: '2026-12-10T12:00:00Z', status: 'completed' },
+    { databaseId: 4, event: 'workflow_dispatch', headSha: 'other', createdAt: '2026-12-10T13:00:00Z', status: 'completed' },
+  ]
+  assert.equal(pickRun(runs, { event: 'workflow_dispatch', headSha: 'abc' }).databaseId, 2)
+  assert.equal(pickRun(runs, { event: 'push', headSha: 'abc' }), null)
+})

@@ -812,15 +812,54 @@ Both run the same package audit as Windows. CI builds both, unsigned, on every p
 
 ## Releases
 
-Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which builds the NSIS
-installer and puts it plus `latest.yml` (required by the in-app updater) in a draft GitHub
-release that a person publishes. Without the `WINDOWS_CSC_LINK` certificate the installer is unsigned and
-the draft's name ends in "(unsigned)". Then it dispatches
-`.github/workflows/release-unix.yml` (which also runs when a person publishes a release), which builds the macOS and Linux
-packages from the tag and adds them,
-with `latest-mac.yml` and `latest-linux.yml`, to the same release. macOS builds are signed and
-notarized when the `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`
-and `APPLE_TEAM_ID` secrets are set, and unsigned otherwise. The detailed DeepSeek Harness
+Cut a release with the release script, whether you are a person or an agent:
+
+```bash
+pnpm release tag                 # tags the next version from current origin/main and pushes only that tag
+pnpm release publish v0.1.199    # waits for its builds, checks the draft, publishes it
+```
+
+`pnpm release tag` reads the highest version tag on origin and adds one (`--version x.y.z` picks a higher one). It works
+in a throwaway worktree, never in your checkout, commits only the version change to `package.json` on top of main, and
+pushes the tag without force. It refuses to tag the same main commit as the newest tag or release
+(`--allow-same-base` overrides that), and `--dry-run` stops before committing. If another release takes the number
+first, the push is refused; run it again for the next number.
+
+Pushing the tag runs `.github/workflows/release.yml`, which builds the NSIS installer and puts it plus `latest.yml`
+(required by the in-app updater) in a draft GitHub release. Without the `WINDOWS_CSC_LINK` certificate the installer is
+unsigned and the draft's name ends in "(unsigned)". Then it dispatches `.github/workflows/release-unix.yml` (which also
+runs when a release is published), which builds the macOS and Linux packages from the tag and adds them, with
+`latest-mac.yml` and `latest-linux.yml`, to the same release. macOS builds are signed and notarized when the
+`MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD` and `APPLE_TEAM_ID` secrets are set,
+and unsigned otherwise. Each platform also uploads `SHA256SUMS-<platform>.txt`, made after checking its update metadata
+against the built files.
+
+`pnpm release publish vX` waits for that tag's own runs of both workflows (matched by event and commit; the wait allows
+for macOS runners queueing). It then checks that the draft holds one complete build per platform: every installer and
+blockmap `package.json` configures, update metadata for this version naming files of the right size, and every file's
+GitHub SHA-256 digest equal to its checksum file. Only then does it publish, making the release Latest only when it is
+the highest published release, and correct Latest afterwards if another publish got in between. It refuses while a build
+for the tag is still running, and it is safe to run again: it resumes waiting, or does nothing for a complete, published
+release.
+
+Several releases at about the same time are kept apart like this:
+
+- Runs from this clone and its worktrees take turns through a lock in the git directory. The lock is best effort: a run
+  that loses it stops before writing. Other clones are not locked out; for them GitHub creates a tag name only once, and
+  the release workflow refuses a tag that is out of order.
+- A tag gets a draft only when it is higher than every release, its base (the commit the release commit sits on) is on
+  main and contains the newest release's base, and its release commit changes only the version. Only releases count, so a
+  refused tag cannot block later ones. A draft newer than the newest published release does not hide it: both are
+  checked. Do not delete or move tags: cut a new release from current main, which always passes, unless a published
+  release's tag was deleted (restore that tag at its original commit first) or a draft was built from a commit that is
+  not on main (delete that draft first; the refusal names it). The same applies to a broken or incomplete draft once a
+  newer release exists.
+- Files of a release are never replaced. A rerun of either workflow adds a platform's files only when the release has
+  none of them, does nothing when it has the complete set, and fails otherwise for a person to repair.
+- These checks apply to tags whose commit contains them. A release already in flight from an older commit, or published
+  before the checksum files existed, finishes the old way; `pnpm release publish` cannot verify it.
+
+The detailed DeepSeek Harness
 comparison and every applicability decision are recorded in
 [`docs/FEATURE_PARITY.md`](docs/FEATURE_PARITY.md).
 
