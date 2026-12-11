@@ -3,8 +3,9 @@
 // imported: the workflows run this from a sparse checkout with no dependencies installed.
 //
 //   release-guard.mjs --self-check
-//   release-guard.mjs order --repo owner/name --tag vX.Y.Z [--refuse-windows-assets]
+//   release-guard.mjs order --repo owner/name --tag vX.Y.Z
 //   release-guard.mjs platform-state --repo owner/name --tag vX.Y.Z --platform mac|linux|win [--github-output]
+//                     [--allow-missing]   (a tag with no release yet counts as empty)
 //   release-guard.mjs local --platform mac|linux|win --dir release
 //
 // Every GitHub API call is retried three times and any failure fails the check: nothing proceeds on a guess.
@@ -67,7 +68,7 @@ export async function listReleases(repo) {
     '--paginate',
     `repos/${repo}/releases?per_page=100`,
     '--jq',
-    '.[] | {tag_name, draft, prerelease, id, assets: [.assets[] | {id, name, size, digest}]}',
+    '.[] | {tag_name, draft, prerelease, id, assets: [.assets[] | {id, name, size, digest, state}]}',
   ])
   return out
     .split('\n')
@@ -106,22 +107,12 @@ async function mainSha(repo) {
   return (await gh(['api', `repos/${repo}/git/ref/heads/main`, '--jq', '.object.sha'])).trim()
 }
 
-async function orderCommand({ repo, tag, refuseWindowsAssets }) {
+async function orderCommand({ repo, tag }) {
   if (!isVersionTag(tag)) throw new Error(`${tag} is not a vMAJOR.MINOR.PATCH tag`)
   const commit = await tagCommit(repo, tag)
   const info = await commitInfo(repo, commit)
   const problems = checkReleaseCommitShape({ tag, parents: info.parents, files: info.files })
   const releases = await listReleases(repo)
-  if (refuseWindowsAssets) {
-    const own = releases.find((release) => release.tag_name === tag)
-    const windows = (own?.assets ?? []).map((asset) => asset.name).filter((name) => classifyAsset(name) === 'win')
-    if (windows.length > 0) {
-      problems.push(
-        `the ${own.draft ? 'draft' : 'published'} release ${tag} already has Windows files (${windows.join(', ')}); ` +
-          'release files are never replaced. Release a new version instead, or delete the files from the draft by hand.',
-      )
-    }
-  }
   if (info.parents.length === 1) {
     const bases = new Map()
     const baseOf = async (name) => {
@@ -148,12 +139,15 @@ async function orderCommand({ repo, tag, refuseWindowsAssets }) {
   console.log(`${tag} (${commit}) is in order with every existing release.`)
 }
 
-async function platformStateCommand({ repo, tag, platform, githubOutput }) {
+async function platformStateCommand({ repo, tag, platform, githubOutput, allowMissing }) {
   platformFiles(platform)
+  const pkg = JSON.parse(await readFile('package.json', 'utf8'))
+  if (`v${pkg.version}` !== tag) throw new Error(`package.json here is version ${pkg.version}, not ${tag}`)
+  const expected = expectedInventory(pkg.version, pkg.build)[platform]
   const release = (await listReleases(repo)).find((entry) => entry.tag_name === tag)
-  if (!release) throw new Error(`No release for ${tag} is visible to this token`)
-  const state = platformState(release.assets.map((asset) => asset.name), platform)
-  const label = release.draft ? 'draft' : 'published'
+  if (!release && !allowMissing) throw new Error(`No release for ${tag} is visible to this token`)
+  const state = release ? platformState(release.assets, platform, expected) : 'empty'
+  const label = !release ? 'missing' : release.draft ? 'draft' : 'published'
   if (state === 'partial') {
     const mine = release.assets.map((asset) => asset.name).filter((name) => classifyAsset(name) === platform)
     console.error(
@@ -164,6 +158,7 @@ async function platformStateCommand({ repo, tag, platform, githubOutput }) {
     return
   }
   if (state === 'complete') console.log(`::notice::The ${label} release ${tag} already has the ${platform} build; nothing to upload.`)
+  else if (!release) console.log(`There is no release for ${tag} yet; the ${platform} files will be uploaded.`)
   else console.log(`The ${label} release ${tag} has no ${platform} files yet; they will be uploaded.`)
   if (githubOutput) {
     if (!process.env.GITHUB_OUTPUT) throw new Error('GITHUB_OUTPUT is not set')
@@ -219,7 +214,7 @@ function parseArgs(argv) {
   const options = { command }
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i]
-    if (arg === '--refuse-windows-assets') options.refuseWindowsAssets = true
+    if (arg === '--allow-missing') options.allowMissing = true
     else if (arg === '--github-output') options.githubOutput = true
     else if (['--repo', '--tag', '--platform', '--dir'].includes(arg)) {
       if (rest[i + 1] === undefined) throw new Error(`${arg} needs a value`)

@@ -200,18 +200,31 @@ test('assets are classified by exact suffix, so the Windows blockmap is not a ma
   for (const [name] of realAssets) assert.notEqual(classifyAsset(name), null, name)
 })
 
+const uploaded = (names) => names.map((name) => ({ name, state: 'uploaded' }))
+const inventory197 = expectedInventory(V, build)
+const state = (names, platform) => platformState(uploaded(names), platform, inventory197[platform])
+
 test('platform state: a Windows-only draft is empty for macOS and Linux', () => {
   const windowsOnly = ['Copilot-CLI-Desktop-Setup-0.1.197.exe', 'Copilot-CLI-Desktop-Setup-0.1.197.exe.blockmap', 'latest.yml', 'SHA256SUMS-win.txt']
-  assert.equal(platformState(windowsOnly, 'mac'), 'empty')
-  assert.equal(platformState(windowsOnly, 'linux'), 'empty')
-  assert.equal(platformState(windowsOnly, 'win'), 'complete')
+  assert.equal(state(windowsOnly, 'mac'), 'empty')
+  assert.equal(state(windowsOnly, 'linux'), 'empty')
+  assert.equal(state(windowsOnly, 'win'), 'complete')
 })
 
-test('platform state: a lone checksum file or a yml without its checksum file is partial', () => {
-  assert.equal(platformState(['SHA256SUMS-mac.txt'], 'mac'), 'partial')
-  assert.equal(platformState(['latest-linux.yml', 'Copilot-CLI-Desktop-0.1.197-amd64.deb'], 'linux'), 'partial')
-  assert.equal(platformState(['Copilot-CLI-Desktop-0.1.197-x64.dmg'], 'mac'), 'partial')
-  assert.equal(platformState(['latest-mac.yml', 'SHA256SUMS-mac.txt'], 'mac'), 'complete')
+test('platform state: only the full expected set, fully uploaded, is complete', () => {
+  assert.equal(state(inventory197.mac, 'mac'), 'complete')
+  assert.equal(state(['SHA256SUMS-mac.txt'], 'mac'), 'partial')
+  assert.equal(state(['latest-linux.yml', 'Copilot-CLI-Desktop-0.1.197-amd64.deb'], 'linux'), 'partial')
+  assert.equal(state(['Copilot-CLI-Desktop-0.1.197-x64.dmg'], 'mac'), 'partial')
+  // The two markers alone are not enough: an installer is missing.
+  assert.equal(state(['latest-mac.yml', 'SHA256SUMS-mac.txt'], 'mac'), 'partial')
+  assert.equal(state(inventory197.mac.filter((name) => !name.includes('-arm64.dmg')), 'mac'), 'partial')
+  // An extra file of the platform is not a clean set either.
+  assert.equal(state([...inventory197.linux, 'Copilot-CLI-Desktop-0.1.197-arm64.deb'], 'linux'), 'partial')
+  // An upload GitHub never finished stays in its starter state.
+  const assets = uploaded(inventory197.linux)
+  assets[0].state = 'starter'
+  assert.equal(platformState(assets, 'linux', inventory197.linux), 'partial')
 })
 
 test('update metadata parses like electron-builder writes it', () => {

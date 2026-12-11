@@ -187,16 +187,21 @@ export function classifyAsset(name) {
 }
 
 /**
- * Where a platform stands in a release: 'empty' (none of its files: upload), 'complete' (its update metadata and its
- * checksum file are both there, which are uploaded last: skip) or 'partial' (anything else: a person repairs it, as the
- * workflows never replace a release's files).
+ * Where a platform stands in a release: 'empty' (none of its files: upload), 'complete' (exactly its expected files, all
+ * fully uploaded: skip) or 'partial' (anything else, such as a missing installer or an upload GitHub left in its
+ * `starter` state: a person repairs it, as the workflows never replace a release's files). `assets` are
+ * [{ name, state }] as the API lists them; `expected` is the platform's list from expectedInventory.
  */
-export function platformState(assetNames, platform) {
-  const { metadata, sums } = platformFiles(platform)
-  const mine = assetNames.filter((name) => classifyAsset(name) === platform)
+export function platformState(assets, platform, expected) {
+  platformFiles(platform)
+  const mine = assets.filter((asset) => classifyAsset(asset.name) === platform)
   if (mine.length === 0) return 'empty'
-  if (mine.includes(metadata) && mine.includes(sums)) return 'complete'
-  return 'partial'
+  const names = mine.map((asset) => asset.name)
+  const complete =
+    mine.length === expected.length &&
+    expected.every((name) => names.includes(name)) &&
+    mine.every((asset) => asset.state === 'uploaded')
+  return complete ? 'complete' : 'partial'
 }
 
 /** Parses the electron-builder update metadata (latest*.yml): { version, path, sha512, files: [{ url, sha512, size }] }. */

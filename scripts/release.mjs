@@ -242,7 +242,11 @@ async function waitForRun(workflow, tag, { event, headSha, appearMs, finishMs })
     }
     if (run && !isActiveRun(run)) {
       if (run.conclusion !== 'success') {
-        throw new Error(`${workflow} for ${tag} ended ${run.conclusion} (${run.url}). Fix it and release a new version; nothing was published.`)
+        throw new Error(
+          `${workflow} for ${tag} ended ${run.conclusion} (${run.url}); nothing was published. If a re-run can succeed ` +
+            `(a cancelled or flaky run), use "Re-run failed jobs" on it and then run "pnpm release publish ${tag}" again; ` +
+            'otherwise fix the cause and release a new version.',
+        )
       }
       return run
     }
@@ -273,18 +277,25 @@ function publishedStable(releases) {
   return releases.filter((release) => !release.draft && !release.prerelease && isVersionTag(release.tag_name)).map((release) => release.tag_name)
 }
 
-/** Makes releases/latest the highest published stable release, as another clone may have published meanwhile. */
+/**
+ * Makes releases/latest the highest published stable release, as another clone may have published meanwhile. Reads Latest
+ * before listing the releases, and checks again after every change, so a stale list cannot leave Latest pointing back:
+ * whichever run changes Latest last also verifies it last.
+ */
 async function ensureLatest(repo, lock) {
-  const highest = highestVersionTag(publishedStable(await listReleases(repo)))
-  if (!highest) return
-  const current = (await gh(['api', `repos/${repo}/releases/latest`, '--jq', '.tag_name'])).trim()
-  if (current === highest) {
-    say(`Latest is ${highest}`)
-    return
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    const current = (await gh(['api', `repos/${repo}/releases/latest`, '--jq', '.tag_name'])).trim()
+    const highest = highestVersionTag(publishedStable(await listReleases(repo)))
+    if (!highest || current === highest) {
+      say(`Latest is ${current}`)
+      return
+    }
+    lock.check()
+    say(`Latest is ${current}, but the highest published release is ${highest}; making ${highest} Latest`)
+    await gh(['release', 'edit', highest, '--repo', repo, '--latest'])
+    await sleep(attempt * 2000)
   }
-  lock.check()
-  say(`Latest is ${current}, but the highest published release is ${highest}; making ${highest} Latest`)
-  await gh(['release', 'edit', highest, '--repo', repo, '--latest'])
+  throw new Error('Latest kept changing while it was being checked; run "pnpm release publish <tag>" again to check it')
 }
 
 async function publishCommand(tag, options) {
@@ -349,20 +360,33 @@ const USAGE = `Usage:
   pnpm release tag [--dry-run] [--version x.y.z] [--allow-same-base]
   pnpm release publish vX.Y.Z [--notes-file file]`
 
+// The options each command takes; anything else is refused, so `publish --dry-run` cannot publish.
+const COMMAND_OPTIONS = {
+  tag: { '--dry-run': 'flag', '--allow-same-base': 'flag', '--version': 'value' },
+  publish: { '--notes-file': 'value' },
+}
+
 function parseArgs(argv) {
   const [command, ...rest] = argv
   const options = { command, positional: [] }
+  const allowed = COMMAND_OPTIONS[command] ?? {}
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i]
-    if (arg === '--dry-run') options.dryRun = true
-    else if (arg === '--allow-same-base') options.allowSameBase = true
-    else if (arg === '--version' || arg === '--notes-file') {
-      const value = rest[(i += 1)]
-      if (value === undefined) throw new Error(`${arg} needs a value`)
-      if (arg === '--version') options.version = value
-      else options.notesFile = path.resolve(value)
-    } else if (arg.startsWith('-')) throw new Error(`Unknown option ${arg}\n${USAGE}`)
-    else options.positional.push(arg)
+    if (!arg.startsWith('-')) {
+      options.positional.push(arg)
+      continue
+    }
+    const kind = allowed[arg]
+    if (!kind) throw new Error(`${command ?? 'release'} does not take ${arg}\n${USAGE}`)
+    if (kind === 'flag') {
+      if (arg === '--dry-run') options.dryRun = true
+      else options.allowSameBase = true
+      continue
+    }
+    const value = rest[(i += 1)]
+    if (value === undefined || value.startsWith('-')) throw new Error(`${arg} needs a value`)
+    if (arg === '--version') options.version = value
+    else options.notesFile = path.resolve(value)
   }
   return options
 }
@@ -382,4 +406,3 @@ main(process.argv.slice(2)).catch((error) => {
   console.error(`release: ${error.message}`)
   process.exitCode = 1
 })
-

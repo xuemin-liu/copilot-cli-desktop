@@ -178,18 +178,27 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
-      # The same order check as the `order` job, now against drafts as well, and a refusal when the tag's release already
-      # has Windows files: files of a release are never replaced, so a rerun cannot swap the bytes under a draft.
+      # The same order check as the `order` job, now against drafts as well.
       - name: Check the tag is in order with every release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: node scripts/release-guard.mjs order --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --refuse-windows-assets
+        run: node scripts/release-guard.mjs order --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+      # Files of a release are never replaced. A draft that already has the complete Windows set (a rerun after the
+      # dispatch below failed) skips straight to the dispatch; a partial set fails for a person to repair.
+      - name: Check the draft's Windows files
+        id: windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node scripts/release-guard.mjs platform-state --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --platform win --allow-missing --github-output
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: steps.windows.outputs.skip != 'true'
         with:
           name: windows-release
           path: release
       - name: Attest build provenance
+        if: steps.windows.outputs.skip != 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: |
@@ -198,6 +207,7 @@ jobs:
             release/latest.yml
             release/SHA256SUMS-win.txt
       - name: Create draft release
+        if: steps.windows.outputs.skip != 'true'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           draft: true
