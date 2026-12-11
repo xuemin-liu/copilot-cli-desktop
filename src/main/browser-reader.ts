@@ -2380,11 +2380,13 @@ export class BrowserReader {
     const pressless = step.action === 'hover' || step.action === 'wheel'
     const settling = pressless ? 'pointer settling' : 'pre-press settling'
     const first = point; let samples = 0
+    let lastMoved = point
     const settlingGeometry = step.viewportPoint || step.relativePoint ? geometry : ['x', 'y']
     const stableUntil = Date.now() + 2000
     while (true) {
       check()
       await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: point.x, y: point.y }, undefined, 10000, signal)
+      lastMoved = point
       if (!(await evaluate('settle')).painted) notPainting()
       const fresh = await targetPoint(false, step.point, false); samples++
       if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
@@ -2396,10 +2398,14 @@ export class BrowserReader {
     }
     await regionCheck(settling)
     if (regionRun && step.action !== 'wheel') {
-      // The final lookup checks the region and that the point about to be pressed (or hovered) lies inside it.
-      const final = await targetPoint(false, step.point, false, undefined, undefined, point as { x: number; y: number })
+      // A hover has already moved the pointer. A press will use the new sample.
+      const dispatched = step.action === 'hover' ? lastMoved : point
+      const final = await targetPoint(false, step.point, false, undefined, undefined, dispatched as { x: number; y: number })
       const moved = changed(point, final, ['x', 'y'])
-      if (moved.length) { geometryFailure(settling, point, final, moved); throw new Error(`Target moved during ${settling}. Changed: ${moved.join(', ')}. No button press was sent.`) }
+      if (moved.length) {
+        geometryFailure(settling, point, final, moved)
+        throw new Error(`Target moved during ${settling}. Changed: ${moved.join(', ')}.${pressless ? '' : ' No button press was sent.'}`)
+      }
     }
     if (step.action === 'hover') { await this.markDelivered(); check(); return { passed: true } }
     if (step.action === 'wheel') {

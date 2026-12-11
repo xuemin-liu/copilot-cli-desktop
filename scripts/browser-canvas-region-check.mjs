@@ -43,6 +43,8 @@ if (!process.versions.electron) {
       #cv-box{position:absolute;left:340px;top:600px;width:80px;height:60px;content-visibility:auto}
       #cv{left:0;top:0;width:120px;height:60px}
       #drift{left:760px;top:600px;width:100px;height:40px}
+      #hoveredge,#hoverinset{top:550px;width:80px;height:40px}
+      #hoveredge{left:60px}#hoverinset{left:160px}
       #popwrap{position:absolute;left:0;top:0;transform:translateX(0px)}
       #pop{padding:0;border:0}
       #popcanvas{position:static;display:block;width:60px;height:60px}
@@ -85,6 +87,8 @@ if (!process.versions.electron) {
     <canvas id="nearfit" width="197" height="50" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <div id="cv-box"><canvas id="cv" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <canvas id="drift" width="100" height="40" data-presses="0" data-test-regions='[{"name":"button","x":0.2,"y":0,"width":0.4,"height":1}]'></canvas>
+    <canvas id="hoveredge" width="80" height="40" data-entered="0" data-test-regions='[{"name":"middle","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas>
+    <canvas id="hoverinset" width="80" height="40" data-entered="0" data-test-regions='[{"name":"middle","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas>
     <div id="popwrap"><div id="pop" popover="manual"><canvas id="popcanvas" width="60" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div></div>
     <canvas id="nudge" width="80" height="40" data-presses="0" data-test-regions='[{"name":"mid","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas>
     <div id="clipwrap"><canvas id="clipping" width="80" height="40" data-presses="0" data-test-regions='[{"name":"mid","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas></div>
@@ -161,6 +165,13 @@ if (!process.versions.electron) {
       const drift = document.getElementById('drift')
       drift.addEventListener('pointerenter', () => { drift.setAttribute('data-test-regions', JSON.stringify([{ name: 'button', x: 0.204, y: 0, width: 0.4, height: 1 }])) })
       drift.addEventListener('pointerdown', () => { drift.dataset.presses = String(Number(drift.dataset.presses) + 1) })
+      for (const id of ['hoveredge', 'hoverinset']) {
+        const canvas = document.getElementById(id)
+        canvas.addEventListener('pointerenter', () => {
+          canvas.style.left = (canvas.offsetLeft + 0.390625) + 'px'
+          canvas.dataset.entered = '1'
+        }, { once: true })
+      }
       const popcanvas = document.getElementById('popcanvas')
       popcanvas.addEventListener('click', () => { popcanvas.dataset.clicks = String(Number(popcanvas.dataset.clicks) + 1) })
       // The first wheel event moves the canvas box 0.4 CSS px while its region fractions stay fixed.
@@ -350,6 +361,14 @@ if (!process.versions.electron) {
       // A sub-tolerance nudge on pointerenter: the left-edge point is no longer in the live region, so nothing is pressed.
       const drifted = code(await execute([{ action: 'click', selector: '#drift', canvasRegion: 'button', relativePoint: { x: 0, y: 0.5 } }]), 'stale-geometry')
       assert.equal(await js(`document.getElementById('drift').dataset.presses`), '0', JSON.stringify(drifted))
+      // An acknowledged hover point can stay on the moved canvas while falling outside the named region.
+      const hoverEdge = await execute([{ action: 'hover', selector: '#hoveredge', canvasRegion: 'middle', relativePoint: { x: 0, y: 0.5 } }])
+      assert.equal(await js(`document.getElementById('hoveredge').dataset.entered`), '1')
+      const missedRegion = code(hoverEdge, 'stale-geometry')
+      assert.equal(missedRegion.delivery, 'partial')
+      assert.match(missedRegion.reason, /point to be dispatched is no longer inside the named region/)
+      pass(await execute([{ action: 'hover', selector: '#hoverinset', canvasRegion: 'middle' },
+        { action: 'assert', selector: '#hoverinset', condition: 'attribute', attribute: 'data-entered', expected: '1' }]))
       // A canvas in an open popover escapes its transformed ancestor for both inspection and input.
       await js(`document.getElementById('pop').showPopover()`)
       const popped = await execute([{ action: 'inspect', selector: '#popcanvas', canvasRegion: 'all' }, { action: 'click', selector: '#popcanvas', canvasRegion: 'all' },
