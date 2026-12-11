@@ -139,15 +139,16 @@ async function tagCommand(options) {
 
     const baseOfTag = async (name) => {
       const sha = tags.get(name)
-      if (!sha) throw new Error(`Release ${name} has no tag on origin`)
-      return baseOfCommit(sha, root)
+      return sha ? baseOfCommit(sha, root) : null
     }
+    const drafts = new Set(releases.filter((release) => release.draft).map((release) => release.tag_name))
     const problems = await checkReleaseOrder({
       tag,
       tagBase: base,
       mainSha: base,
       releaseTags,
       baseOf: baseOfTag,
+      isDraft: (name) => drafts.has(name),
       isAncestorOrEqual: (a, b) => (a === b ? true : gitOk(['merge-base', '--is-ancestor', a, b], { cwd: root })),
     })
     if (problems.length > 0) throw new Error(`${problems.join('; ')}. ${ORDER_RECOVERY}`)
@@ -285,17 +286,20 @@ function publishedStable(releases) {
  * whichever run changes Latest last also verifies it last.
  */
 async function ensureLatest(repo, lock) {
-  for (let attempt = 1; attempt <= 6; attempt += 1) {
+  const MAX_EDITS = 5
+  for (let edits = 0; ; edits += 1) {
     const current = (await gh(['api', `repos/${repo}/releases/latest`, '--jq', '.tag_name'])).trim()
     const highest = highestVersionTag(publishedStable(await listReleases(repo)))
     if (!highest || current === highest) {
       say(`Latest is ${current}`)
       return
     }
+    // Checked after every edit, the last one included, before giving up.
+    if (edits === MAX_EDITS) break
     lock.check()
     say(`Latest is ${current}, but the highest published release is ${highest}; making ${highest} Latest`)
     await gh(['release', 'edit', highest, '--repo', repo, '--latest'])
-    await sleep(attempt * 2000)
+    await sleep((edits + 1) * 2000)
   }
   throw new Error('Latest kept changing while it was being checked; run "pnpm release publish <tag>" again to check it')
 }

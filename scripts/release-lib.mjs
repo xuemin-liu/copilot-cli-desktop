@@ -78,10 +78,12 @@ export function parseLsRemoteTags(text) {
  * Only releases count: a tag that never got a release cannot block later ones. Because every release passing (b) has its
  * base on main, a new tag cut from current main always passes, which is the recovery for any refusal here.
  *
- * `isAncestorOrEqual(a, b)` answers whether commit a is an ancestor of, or equal to, commit b.
+ * `isAncestorOrEqual(a, b)` answers whether commit a is an ancestor of, or equal to, commit b. `baseOf(name)` returns
+ * null when the release's tag does not exist: a draft made by hand before its tag only reserves its number, so (c) then
+ * uses the next lower release; a published release without a tag fails closed. `isDraft(name)` tells them apart.
  * Returns a list of problems; empty means the order is fine.
  */
-export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, baseOf, isAncestorOrEqual }) {
+export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, baseOf, isAncestorOrEqual, isDraft = () => false }) {
   if (!isVersionTag(tag)) return [`${tag} is not a vMAJOR.MINOR.PATCH tag`]
   const problems = []
   const others = [...new Set(releaseTags)].filter((name) => isVersionTag(name) && name !== tag)
@@ -93,14 +95,21 @@ export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, ba
   if (!(await isAncestorOrEqual(tagBase, mainSha))) {
     problems.push(`the base of ${tag} (${tagBase}) is not on main`)
   }
-  const highestOther = highestVersionTag(others)
-  if (highestOther && higher.length === 0) {
-    const otherBase = await baseOf(highestOther)
-    if (!(await isAncestorOrEqual(otherBase, tagBase))) {
-      problems.push(
-        `the base of ${tag} (${tagBase}) does not contain the base of the newest release ${highestOther} (${otherBase}), ` +
-          `so ${tag} would ship without changes ${highestOther} already has`,
-      )
+  if (higher.length === 0) {
+    for (const other of [...others].sort(compareVersionTags).reverse()) {
+      const otherBase = await baseOf(other)
+      if (otherBase === null) {
+        if (isDraft(other)) continue
+        problems.push(`the published release ${other} has no tag, so ${tag} cannot be checked against it`)
+        break
+      }
+      if (!(await isAncestorOrEqual(otherBase, tagBase))) {
+        problems.push(
+          `the base of ${tag} (${tagBase}) does not contain the base of the newest release ${other} (${otherBase}), ` +
+            `so ${tag} would ship without changes ${other} already has`,
+        )
+      }
+      break
     }
   }
   return problems

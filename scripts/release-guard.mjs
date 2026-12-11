@@ -44,7 +44,9 @@ function run(command, args, { input } = {}) {
   })
 }
 
-/** `gh` with three attempts. */
+export const isNotFound = (error) => /HTTP 404/.test(error?.message ?? '')
+
+/** `gh` with three attempts; a 404 is an answer, not a failure, so it is not retried. */
 export async function gh(args, { attempts = 3, delayMs = 5000 } = {}) {
   let lastError
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -52,6 +54,7 @@ export async function gh(args, { attempts = 3, delayMs = 5000 } = {}) {
       return await run('gh', args)
     } catch (error) {
       lastError = error
+      if (isNotFound(error)) break
       if (attempt < attempts) await sleep(delayMs)
     }
   }
@@ -117,9 +120,20 @@ async function orderCommand({ repo, tag }) {
   if (info.parents.length === 1) {
     const bases = new Map()
     const baseOf = async (name) => {
-      if (!bases.has(name)) bases.set(name, (await commitInfo(repo, await tagCommit(repo, name))).parents[0])
+      if (!bases.has(name)) {
+        let commit
+        try {
+          commit = await tagCommit(repo, name)
+        } catch (error) {
+          if (!isNotFound(error)) throw error
+          bases.set(name, null)
+          return null
+        }
+        bases.set(name, (await commitInfo(repo, commit)).parents[0])
+      }
       return bases.get(name)
     }
+    const drafts = new Set(releases.filter((release) => release.draft).map((release) => release.tag_name))
     problems.push(
       ...(await checkReleaseOrder({
         tag,
@@ -127,6 +141,7 @@ async function orderCommand({ repo, tag }) {
         mainSha: await mainSha(repo),
         releaseTags: releases.map((release) => release.tag_name),
         baseOf,
+        isDraft: (name) => drafts.has(name),
         isAncestorOrEqual: (a, b) => isAncestorOrEqualRemote(repo, a, b),
       })),
     )

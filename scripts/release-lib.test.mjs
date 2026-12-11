@@ -133,7 +133,7 @@ const isAncestorOrEqual = async (a, b) => {
   }
   return false
 }
-const order = (tag, tagBase, bases) =>
+const order = (tag, tagBase, bases, drafts = []) =>
   checkReleaseOrder({
     tag,
     tagBase,
@@ -141,6 +141,7 @@ const order = (tag, tagBase, bases) =>
     releaseTags: Object.keys(bases),
     baseOf: async (name) => bases[name],
     isAncestorOrEqual,
+    isDraft: (name) => drafts.includes(name),
   })
 
 test('the order rule accepts a newer base and an equal base', async () => {
@@ -158,6 +159,14 @@ test('the order rule refuses a base older than the newest release (a release wou
 test('the order rule refuses a tag lower than an existing release, but ignores its own release (reruns)', async () => {
   assert.match((await order('v0.1.198', 'm3', { 'v0.1.199': 'm2' })).join(), /higher release already exists \(v0\.1\.199\)/)
   assert.deepEqual(await order('v0.1.199', 'm3', { 'v0.1.199': 'm3', 'v0.1.198': 'm2' }), [])
+})
+
+test('a draft without a tag reserves its number but is skipped for the base check', async () => {
+  // v0.1.199 is a hand-made draft whose tag does not exist yet; v0.1.200 is checked against v0.1.198.
+  assert.deepEqual(await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199']), [])
+  assert.match((await order('v0.1.200', 'm1', { 'v0.1.199': null, 'v0.1.198': 'm2' }, ['v0.1.199'])).join(), /newest release v0\.1\.198/)
+  // A published release whose tag is gone fails closed.
+  assert.match((await order('v0.1.200', 'm3', { 'v0.1.199': null, 'v0.1.198': 'm2' })).join(), /published release v0\.1\.199 has no tag/)
 })
 
 test('the order rule refuses a base that is not on main', async () => {
