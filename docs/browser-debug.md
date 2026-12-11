@@ -1756,10 +1756,9 @@ outside both edges of a matching band must be visible to verify thickness.
 Each guide needs at least 8 CSS pixels of support, with optional `maxThickness`
 (default 4 CSS pixels). Weak, wide, or ambiguous matches fail. Spacing also fails
 when the fit cannot resolve two distinct parallel bands. With disjoint samples,
-the check accounts for how far each fit must extend beyond the observed stroke.
-Successful fits provide
-`measuredAngle` or `measuredSpacing` and per-guide numeric results in
-`data.image.checks`.
+the full extrapolated `spacingRange` must fit within the requested spacing tolerance.
+Successful fits provide `measuredAngle` or `measuredSpacing`
+and per-guide numeric results in `data.image.checks`.
 
 Plans are limited to 128 KiB, not counting reference images, and 50 steps. Screenshots
 and comparisons are limited to five together, and each image to 2 MiB. `assertImage`

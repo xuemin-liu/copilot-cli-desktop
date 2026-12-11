@@ -140,10 +140,13 @@ test('45 and 135 degree guides may leave a search rectangle through any edge', (
     }
   }
   const pair = measureImageGeometry({ ...input, bitmap, checks: [{
-    kind: 'lineSpacing', color, spacing: 24 / Math.SQRT2, spacingTolerance: 0.5, parallelTolerance: 1,
+    kind: 'lineSpacing', color, spacing: 24 / Math.SQRT2, spacingTolerance: 15, parallelTolerance: 1,
     regions: [{ x: 65, y: 57, width: 20, height: 17 }, { x: 110, y: 123, width: 20, height: 23 }],
   }] })
   assert.equal(pair.passed, true, JSON.stringify(pair))
+  const [disjoint] = pair.image.checks
+  assert.equal(disjoint?.kind, 'lineSpacing')
+  assert.ok(Math.abs(disjoint.measuredSpacing! - 24 / Math.SQRT2) < 0.5)
 })
 
 test('an exposed stroke center cannot verify thickness when adjacent pixels are masked', () => {
@@ -208,6 +211,63 @@ test('distant samples of the same shallow diagonal are ambiguous for spacing', (
   })
   assert.equal(result.passed, false)
   assert.match(result.reason ?? '', /disjoint support is consistent with a single line band/)
+})
+
+test('distant guide spacing must meet its tolerance after extrapolation uncertainty', () => {
+  const width = 800, height = 260, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    for (const intercept of [40, 140]) {
+      const lineY = 0.1 * (x + 0.5) + intercept
+      for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+        if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+      }
+    }
+  }
+  const first = { x: 20, y: 36, width: 40, height: 14 }
+  const distant = { ...first, x: 400, y: 174 }
+  const check: ImageCheck = { kind: 'lineSpacing', color, regions: [first, distant], spacing: 98.9, spacingTolerance: 0.5, parallelTolerance: 1 }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [check, { ...check, spacingTolerance: 30 },
+      { ...check, regions: [first, { ...first, y: 136 }], spacing: 100 / Math.hypot(1, 0.1) }],
+  })
+  const [tight, loose, aligned] = result.image.checks
+  assert.equal(tight?.kind, 'lineSpacing')
+  assert.equal(tight.passed, false)
+  assert.match(tight.reason ?? '', /spacing extrapolation range/)
+  assert.ok(tight.spacingRange![0] < check.spacing - check.spacingTolerance)
+  assert.ok(tight.spacingRange![1] > check.spacing + check.spacingTolerance)
+  assert.equal(loose?.passed, true)
+  assert.equal(aligned?.passed, true)
+})
+
+test('short, distant guide samples cannot establish precise spacing', () => {
+  const width = 400, height = 220, color: [number, number, number] = [22, 180, 82]
+  const bitmap = makeBitmap(width, height, 0)
+  for (let x = 0; x < width; x++) {
+    for (const intercept of [50, 145]) {
+      const lineY = 0.1 * (x + 0.5) + intercept
+      for (let y = Math.floor(lineY) - 1; y <= Math.ceil(lineY); y++) {
+        if (Math.abs(y + 0.5 - lineY) <= 0.8) setPixel(bitmap, width, x, y, 0, color)
+      }
+    }
+  }
+  const result = measureImageGeometry({
+    bitmap, size: { width, height }, redIndex: 0, cssArea: { x: 0, y: 0, width, height },
+    cropOffset: { x: 0, y: 0 }, scale: { x: 1, y: 1 }, masks: [],
+    checks: [{
+      kind: 'lineSpacing', color, spacing: 91.8893, spacingTolerance: 0.05, parallelTolerance: 1,
+      regions: [{ x: 20, y: 49, width: 12, height: 12 }, { x: 320, y: 174, width: 12, height: 12 }],
+    }],
+  })
+  const [check] = result.image.checks
+  assert.equal(check?.kind, 'lineSpacing')
+  assert.equal(check.passed, false)
+  assert.match(check.reason ?? '', /spacing extrapolation range/)
+  assert.ok(Math.abs(check.measuredSpacing! - 91.8893) < 0.05)
+  assert.ok(check.spacingRange![1] >= 95 / Math.hypot(1, 0.1))
 })
 
 test('guide search excludes color in outward-rounded crop padding', () => {

@@ -15,7 +15,7 @@ export type AngledLineCheck =
 
 export type AngledLineResult = { passed: boolean; label?: string; reason?: string; guides?: GuideMeasurement[] } & (
   | { kind: 'lineAngle'; expectedAngle: number; angleTolerance: number; measuredAngle?: number; angleDelta?: number }
-  | { kind: 'lineSpacing'; expectedSpacing: number; spacingTolerance: number; parallelTolerance: number; measuredSpacing?: number; angleDelta?: number }
+  | { kind: 'lineSpacing'; expectedSpacing: number; spacingTolerance: number; parallelTolerance: number; measuredSpacing?: number; angleDelta?: number; spacingRange?: [number, number] }
 )
 
 interface GuideMeasurement { angle: number; coverage: number; thickness: number; supportLength: number }
@@ -280,8 +280,9 @@ export function measureAngledLine(
     && (separation(sharedStart) * separation(sharedEnd) <= 0
       || Math.min(Math.abs(separation(sharedStart)), Math.abs(separation(sharedEnd))) <= halfWidths)
   if (spacing <= halfWidths || overlaps) return { ...base, passed: false, reason: 'guides do not form two distinct line bands' }
+  let spacingRange: [number, number] | undefined
   if (sharedStart > sharedEnd) {
-    const possibleOffsets = (guide: FittedGuide, start: number, end: number): [number, number] => {
+    const possibleOffsets = (guide: FittedGuide, start: number, end: number) => {
       const projection = dot(guide.direction, axis)
       const edge1 = guide.band[0] / projection, edge2 = guide.band[1] / projection
       const low = Math.min(edge1, edge2), high = Math.max(edge1, edge2)
@@ -290,17 +291,29 @@ export function measureAngledLine(
       const outside = Math.max(start - midpoint, midpoint - end, 0)
       const uncertainty = (high - low) * outside / (end - start)
       const offset = offsetAt(guide, midpoint)
-      return [offset + low - uncertainty, offset + high + uncertainty]
+      return { low: offset + low - uncertainty, high: offset + high + uncertainty }
     }
-    const [low1, high1] = possibleOffsets(first, start1, end1)
-    const [low2, high2] = possibleOffsets(second, start2, end2)
-    if (low1 <= high2 && low2 <= high1) {
+    const band1 = possibleOffsets(first, start1, end1)
+    const band2 = possibleOffsets(second, start2, end2)
+    if (band1.low <= band2.high && band2.low <= band1.high) {
       return { ...base, passed: false, reason: 'disjoint support is consistent with a single line band' }
     }
+    spacingRange = [
+      Math.max(band2.low - band1.high, band1.low - band2.high),
+      Math.max(band2.high - band1.low, band1.high - band2.low),
+    ]
   }
-  const passed = Math.abs(spacing - check.spacing) <= check.spacingTolerance
+  const difference = Math.abs(spacing - check.spacing)
+  const [minSpacing, maxSpacing] = spacingRange ?? [spacing, spacing]
+  const withinTolerance = !spacingRange
+    || (minSpacing >= check.spacing - check.spacingTolerance && maxSpacing <= check.spacing + check.spacingTolerance)
+  const passed = difference <= check.spacingTolerance && withinTolerance
+  const reason = !withinTolerance && spacingRange
+    ? `spacing extrapolation range [${round(minSpacing)}, ${round(maxSpacing)}] falls outside ${check.spacing} ± ${check.spacingTolerance} CSS px`
+    : `guide spacing ${round(spacing)} differed from ${check.spacing} by more than ${check.spacingTolerance} CSS px`
   return {
     ...base, passed, measuredSpacing: round(spacing),
-    ...(passed ? {} : { reason: `guide spacing ${round(spacing)} differed from ${check.spacing} by more than ${check.spacingTolerance} CSS px` }),
+    ...(spacingRange ? { spacingRange: [round(minSpacing), round(maxSpacing)] as [number, number] } : {}),
+    ...(passed ? {} : { reason }),
   }
 }
