@@ -620,6 +620,29 @@ if (!process.versions.electron) {
         assert.equal(slowChildCommit.steps[0].data?.inspection?.status, 'stale')
         assert.equal(slowChildCommit.steps[0].data?.inspection?.refsInvalidated, true)
       } finally { discoverPage.debugger.sendCommand = origSendChildC }
+
+      // Unrelated child iframe commit after top-frame settle must NOT discard the top frame's discovery.
+      discoverPage = await loadDiscoverAfter()
+      const origSendUnrelated = discoverPage.debugger.sendCommand
+      let triggeredUnrelated = false
+      discoverPage.debugger.sendCommand = async function (method, params, ...rest) {
+        const res = await origSendUnrelated.call(this, method, params, ...rest)
+        if (!triggeredUnrelated && method === 'Runtime.evaluate' && typeof params?.expression === 'string' && params.expression.includes('"settleToken":')) {
+          triggeredUnrelated = true
+          await discoverPage.executeJavaScript("new Promise(r => { const f = document.querySelector('#child-nav-frame'); f.addEventListener('load', r, { once: true }); f.contentWindow.location.href = '/discover-child-next'; })")
+        }
+        return res
+      }
+      try {
+        const unrelatedChildCommit = await execute([
+          { action: 'click', selector: '#reveal-raf', discoverAfter: true },
+          { action: 'assert', selector: '#raf-created', condition: 'visible' },
+        ])
+        assert.equal(triggeredUnrelated, true)
+        assert.equal(unrelatedChildCommit.status, 'passed', JSON.stringify(unrelatedChildCommit))
+        assert.equal(unrelatedChildCommit.steps[0].data?.inspection, undefined)
+        assert.ok(unrelatedChildCommit.steps[0].data?.discovery?.targets?.some(t => t.selector === '#raf-created'), 'top-frame discovery survives unrelated child commit')
+      } finally { discoverPage.debugger.sendCommand = origSendUnrelated }
       results.discoverAfter = true
 
       await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))

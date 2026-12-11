@@ -140,6 +140,23 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
     checks: [{ kind: 'line', orientation: 'horizontal', color: [255, 0, 255], position: 0.4, positionTolerance: 0, minThickness: 0.8, maxThickness: 0.8 }],
   })
   assert.equal(exactFrac.passed, true, JSON.stringify(exactFrac))
+
+  // Integer-boundary snapping for color checks: at 1.25x with cssArea.x = 0.1, x = 0.7 has
+  // (0.1 + 0.7) * 1.25 = 0.9999999999999999 and must land in column 1 (red), while x = 0.69 stays in column 0 (black).
+  const boundaryBitmap = makeBitmap(10, 10, 0, [0, 0, 0])
+  fillRect(boundaryBitmap, 10, 1, 0, 1, 10, 0, [255, 0, 0])
+  const boundaryCheck = measureImageGeometry({
+    bitmap: boundaryBitmap, size: { width: 10, height: 10 }, redIndex: 0,
+    cssArea: { x: 0.1, y: 0, width: 8, height: 8 },
+    cropOffset: { x: 0, y: 0 },
+    scale: { x: 1.25, y: 1.25 },
+    masks: [],
+    checks: [
+      { kind: 'color', label: 'on-boundary', x: 0.7, y: 1, color: [255, 0, 0] },
+      { kind: 'color', label: 'before-boundary', x: 0.69, y: 1, color: [0, 0, 0] },
+    ],
+  })
+  assert.equal(boundaryCheck.passed, true, JSON.stringify(boundaryCheck))
 })
 
 test('line checks keep masked pixels in denominator and expand thick stripes past narrow searchRadius', () => {

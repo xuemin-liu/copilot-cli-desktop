@@ -117,6 +117,10 @@ export interface ImageMeasureOutput {
 }
 
 const round = (value: number, places: number): number => Math.round(value * 10 ** places) / 10 ** places
+const snapBoundary = (value: number, dimension: number): number => {
+  const integer = Math.round(value)
+  return Math.abs(value - integer) <= 16 * Number.EPSILON * Math.max(1, dimension, Math.abs(value)) ? integer : value
+}
 
 class VisitBudgetExceeded extends Error {
   constructor() { super('Image measurement pixel budget exceeded.') }
@@ -176,8 +180,8 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
           results.push({ ...base, passed: false, reason: 'point is out of bounds' })
           continue
         }
-        const px = Math.floor((cssArea.x + check.x) * scale.x) - cropOffset.x
-        const py = Math.floor((cssArea.y + check.y) * scale.y) - cropOffset.y
+        const px = Math.floor(snapBoundary((cssArea.x + check.x) * scale.x, width + cropOffset.x)) - cropOffset.x
+        const py = Math.floor(snapBoundary((cssArea.y + check.y) * scale.y, height + cropOffset.y)) - cropOffset.y
         if (px < 0 || px >= width || py < 0 || py >= height) {
           results.push({ ...base, passed: false, reason: 'point is out of bounds' })
           continue
@@ -242,15 +246,15 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
           results.push({ ...base, passed: false, found: false, reason: 'position is out of bounds' })
           continue
         }
-        const spanStartPx = Math.max(0, Math.floor((cssOriginPar + spanStartFrac * cssLenPar) * scalePar) - cropOffsetPar)
-        const spanEndPx = Math.min(cropLenPar, Math.ceil((cssOriginPar + spanEndFrac * cssLenPar) * scalePar) - cropOffsetPar)
+        const spanStartPx = Math.max(0, Math.floor(snapBoundary((cssOriginPar + spanStartFrac * cssLenPar) * scalePar, cropLenPar + cropOffsetPar)) - cropOffsetPar)
+        const spanEndPx = Math.min(cropLenPar, Math.ceil(snapBoundary((cssOriginPar + spanEndFrac * cssLenPar) * scalePar, cropLenPar + cropOffsetPar)) - cropOffsetPar)
         const spanCount = spanEndPx - spanStartPx
         if (spanCount <= 0) {
           results.push({ ...base, passed: false, found: false, reason: 'span is empty' })
           continue
         }
-        const bandStart = Math.max(0, Math.floor((cssOriginPerp + check.position - searchRadius) * scalePerp) - cropOffsetPerp)
-        const bandEnd = Math.min(cropLenPerp - 1, Math.floor((cssOriginPerp + check.position + searchRadius) * scalePerp) - cropOffsetPerp)
+        const bandStart = Math.max(0, Math.floor(snapBoundary((cssOriginPerp + check.position - searchRadius) * scalePerp, cropLenPerp + cropOffsetPerp)) - cropOffsetPerp)
+        const bandEnd = Math.min(cropLenPerp - 1, Math.floor(snapBoundary((cssOriginPerp + check.position + searchRadius) * scalePerp, cropLenPerp + cropOffsetPerp)) - cropOffsetPerp)
         if (bandEnd < bandStart) {
           results.push({ ...base, passed: false, found: false, reason: 'search band is empty' })
           continue

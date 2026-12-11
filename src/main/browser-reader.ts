@@ -75,6 +75,7 @@ interface PageReader {
   /** Set while a test drag intercepts HTML5 drag-and-drop, so no OS drag follows the real cursor. */
   dragIntercepted: ((data: Params) => void) | null
   contents: WebContents; sessions: Map<string, string>; contexts: Map<string, number>; ready: Promise<void> | null
+  frameCommits: Map<string, number>; sessionCommits: Map<string, number>; mainCommits: number
   capture: 'starting' | 'ready' | 'unavailable'
   requests: Map<string, { requestId: string; sessionId?: string; resourceType: string; response: ResponseRecord }>
   /** How many recorders use Runtime on each debugger session ('' is the page's own). The reader owns enabling it, so a
@@ -296,7 +297,10 @@ export class BrowserReader {
   private testCaptures = new Map<number, TestCapture>()
   private readonly canvasCaptures = new Map<number, CanvasCapture>()
   private captureEpoch = 0
-  private frameCommitEpoch = 0
+  private frameEpochKey(page: PageReader, frameId: string): string {
+    const session = page.sessions.get(frameId)
+    return `${page.frameCommits.get(frameId) ?? 0}:${session ? page.sessionCommits.get(session) ?? 0 : page.mainCommits}`
+  }
   private testViewport: BrowserTestViewport | null = null
   private frameMarks = new Map<number, number>()
   /** The frame-event mark when the test page's top document was last replaced: frameCommitted reads nothing older. */
@@ -428,7 +432,7 @@ export class BrowserReader {
       this.testPopups.add(contents.id, popupOpener)
       contents.on('did-navigate', (_event, url) => this.testPopups.committed(contents.id, url))
     }
-    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
+    const page: PageReader = { testNetwork: null, dialog: null, dialogRule: null, dragIntercepted: null, contents, sessions: new Map(), contexts: new Map(), frameCommits: new Map(), sessionCommits: new Map(), mainCommits: 0, requests: new Map(), ready: null, capture: 'starting', runtimeUsers: new RuntimeHolds((method, sessionId) => this.command(page, method, {}, sessionId)) }
     this.readers.set(contents.id, page)
     contents.debugger.on('detach', (_event: unknown, reason: string) => {
       // The page is closing: a run on it stops as closed, even before Electron reports the page destroyed.
@@ -446,6 +450,7 @@ export class BrowserReader {
       if (!details.isSameDocument && this.testPageId === contents.id) this.captureEpoch++
       if (details.isMainFrame && !details.isSameDocument) {
         page.contexts.clear()
+        page.mainCommits++
         if (this.testPageId === contents.id) this.canvasCaptures.clear()
       }
     })
@@ -460,14 +465,12 @@ export class BrowserReader {
     contents.on('did-navigate', (_event, url) => {
       // The top document is replaced here, not when its navigation starts: until then the outgoing document can still log
       // events, and they must not count for the new one. A frame's own navigation leaves the top document's evidence alone.
-      if (this.testPageId === contents.id) { this.frameDocumentMark = this.testConsole?.frames.mark() ?? 0; this.frameCommitEpoch++ }
+      page.mainCommits++
+      if (this.testPageId === contents.id) this.frameDocumentMark = this.testConsole?.frames.mark() ?? 0
       if (this.testPageId !== contents.id) return
       const target = this.httpOrigin(url)
       if (target !== this.testOrigin) this.stopTest(target ? { reason: 'left-origin', origin: target } : { reason: 'left-origin', nonHttp: true })
       else this.stepNavigated = true
-    })
-    contents.on('did-frame-navigate', () => {
-      if (this.testPageId === contents.id) this.frameCommitEpoch++
     })
     contents.on('did-finish-load', () => { void this.attach(page).catch(() => {}) })
     contents.once('destroyed', () => {
@@ -575,9 +578,14 @@ export class BrowserReader {
       return
     }
     if (method === 'Target.detachedFromTarget') {
-      for (const [frameId, session] of page.sessions) if (session === params.sessionId) { page.sessions.delete(frameId); page.contexts.delete(frameId) }
-      page.runtimeUsers.forget(String(params.sessionId))
-      this.recorder?.sessionDetached(page.contents.id, String(params.sessionId))
+      const detached = String(params.sessionId)
+      for (const [frameId, session] of page.sessions) if (session === detached) {
+        page.sessions.delete(frameId); page.contexts.delete(frameId)
+        page.frameCommits.set(frameId, (page.frameCommits.get(frameId) ?? 0) + 1)
+      }
+      page.sessionCommits.delete(detached)
+      page.runtimeUsers.forget(detached)
+      this.recorder?.sessionDetached(page.contents.id, detached)
       return
     }
     if (method === 'Overlay.inspectNodeRequested' && !sessionId && this.picker?.pageId === page.contents.id) {
@@ -588,9 +596,24 @@ export class BrowserReader {
     if (method === 'Input.dragIntercepted') { if (params.data) page.dragIntercepted?.(params.data as Params); return }
     if (method === 'Page.javascriptDialogOpening') { await this.dialogOpened(page, params, sessionId); return }
     if (method === 'Page.javascriptDialogClosed') { if (page.dialog?.sessionId === sessionId) page.dialog = null; return }
-    if (method === 'Runtime.executionContextsCleared' || method === 'Page.frameNavigated') {
-      page.contexts.clear()
-      if (this.testPageId === page.contents.id) this.frameCommitEpoch++
+    if (method === 'Page.frameNavigated') {
+      const frameId = typeof params.frame?.id === 'string' ? params.frame.id : null
+      if (frameId) {
+        page.contexts.delete(frameId)
+        page.frameCommits.set(frameId, (page.frameCommits.get(frameId) ?? 0) + 1)
+      } else {
+        page.contexts.clear()
+        page.mainCommits++
+      }
+    }
+    if (method === 'Runtime.executionContextsCleared') {
+      if (sessionId) {
+        for (const [frameId, session] of page.sessions) if (session === sessionId) page.contexts.delete(frameId)
+        page.sessionCommits.set(sessionId, (page.sessionCommits.get(sessionId) ?? 0) + 1)
+      } else {
+        for (const frameId of [...page.contexts.keys()]) if (!page.sessions.has(frameId)) page.contexts.delete(frameId)
+        page.mainCommits++
+      }
     }
     const key = `${sessionId ?? ''}:${String(params.requestId)}`
     if (method === 'Network.responseReceived' && this.options.recording()) {
@@ -888,7 +911,7 @@ export class BrowserReader {
     return result.result?.value
   }
 
-  private async runDiscoverAfter(page: PageReader, step: BrowserTestStep, result: TestObservation, signal: AbortSignal, stepCaptureEpoch: number, stepCommitEpoch: number, initialContexts: Map<string, number>): Promise<TestObservation> {
+  private async runDiscoverAfter(page: PageReader, step: BrowserTestStep, result: TestObservation, signal: AbortSignal, stepCaptureEpoch: number, initialFrameEpochs: Map<string, string>, initialContexts: Map<string, number>): Promise<TestObservation> {
     if (result.data?.inspection && typeof result.data.inspection === 'object') {
       return {
         ...result,
@@ -905,6 +928,7 @@ export class BrowserReader {
       this.checkTestOrigin(page.contents.getURL())
     }
     let targetFrameId: string | undefined = step.frame
+    let isTopFrame = step.frame === undefined
     let frameVanished = false
     let discoverInvoked = false
     try {
@@ -917,15 +941,16 @@ export class BrowserReader {
         throw new Error('Frame is unavailable in the selected page.')
       }
       targetFrameId = frame.id
-      const settleEpoch = this.captureEpoch
-      const settleCommitEpoch = this.frameCommitEpoch
+      isTopFrame = frame.id === frames[0]?.id
+      const settleFrameEpoch = this.frameEpochKey(page, frame.id)
       const settleToken = randomBytes(16).toString('hex')
       const settled = await this.evaluate(page, frame.id, 'settle', { settleToken }, true, signal) as Params
       checkRunState()
       const settledContextId = page.contexts.get(frame.id)
       if (!settled?.painted) {
         const contextChanged = initialContexts.has(frame.id) && settledContextId !== initialContexts.get(frame.id)
-        const refsInvalidated = this.stepNavigated || this.captureEpoch !== stepCaptureEpoch || this.frameCommitEpoch !== stepCommitEpoch || contextChanged
+        const targetCommitChanged = initialFrameEpochs.has(frame.id) && this.frameEpochKey(page, frame.id) !== initialFrameEpochs.get(frame.id)
+        const refsInvalidated = this.stepNavigated || targetCommitChanged || contextChanged || (!isTopFrame && this.captureEpoch !== stepCaptureEpoch)
         return {
           ...result,
           passed: true,
@@ -941,7 +966,7 @@ export class BrowserReader {
           },
         }
       }
-      const documentChanged = (): boolean => this.captureEpoch !== settleEpoch || this.frameCommitEpoch !== settleCommitEpoch
+      const documentChanged = (): boolean => this.frameEpochKey(page, frame.id) !== settleFrameEpoch
         || settledContextId === undefined || page.contexts.get(frame.id) !== settledContextId
       if (documentChanged()) throw new Error('Target document changed during follow-up discovery. Read the frame again.')
       discoverInvoked = true
@@ -949,7 +974,8 @@ export class BrowserReader {
       checkRunState()
       if (documentChanged()) throw new Error('Target document changed during follow-up discovery. Read the frame again.')
       // Recheck live document/generation identity in the settled world so a slow navigation that started
-      // before settle and committed while discovery was in flight cannot return the outgoing document's refs.
+      // before settle and committed while discovery was in flight cannot return the outgoing document's refs,
+      // while unrelated child-frame navigations leave the target frame's world intact.
       const verified = await this.evaluate(page, frame.id, 'verifyDiscovery', { generation: discovery.generation }, true, signal) as Params
       checkRunState()
       if (verified?.error || documentChanged()) throw new Error(String(verified?.error ?? 'Target document changed during follow-up discovery. Read the frame again.'))
@@ -963,7 +989,8 @@ export class BrowserReader {
         checkRunState()
       }
       const contextChanged = targetFrameId !== undefined && initialContexts.has(targetFrameId) && page.contexts.get(targetFrameId) !== initialContexts.get(targetFrameId)
-      const refsInvalidated = discoverInvoked || this.stepNavigated || this.captureEpoch !== stepCaptureEpoch || this.frameCommitEpoch !== stepCommitEpoch || frameVanished || contextChanged
+      const targetCommitChanged = targetFrameId !== undefined && initialFrameEpochs.has(targetFrameId) && this.frameEpochKey(page, targetFrameId) !== initialFrameEpochs.get(targetFrameId)
+      const refsInvalidated = discoverInvoked || this.stepNavigated || targetCommitChanged || frameVanished || contextChanged || (!isTopFrame && this.captureEpoch !== stepCaptureEpoch)
       const reason = error instanceof Error ? error.message : 'Follow-up discovery failed.'
       const suffix = status === 'timed-out' ? 'Follow-up discovery timed out.'
         : status === 'page-navigated' ? 'The page then navigated within its origin, so follow-up discovery was not completed.'
@@ -981,8 +1008,11 @@ export class BrowserReader {
   private async testStep(page: PageReader, step: BrowserTestStep, signal: AbortSignal): Promise<TestObservation> {
     this.testDelivery = 'not-attempted'; this.testInputUncertain = false; this.testDiagnostics = {}; this.testDelivered = false; this.testPendingCheck = null; this.stepNavigated = false
     const stepCaptureEpoch = this.captureEpoch
-    const stepCommitEpoch = this.frameCommitEpoch
     const initialContexts = new Map(page.contexts)
+    const initialFrameEpochs = new Map<string, string>()
+    for (const frameId of new Set([...page.contexts.keys(), ...page.frameCommits.keys(), ...(step.frame ? [step.frame] : [])])) {
+      initialFrameEpochs.set(frameId, this.frameEpochKey(page, frameId))
+    }
     const rule: DialogRule = { ...(step.dialog ? { spec: step.dialog } : {}), handled: null }
     page.dialogRule = rule
     const held: { key: string; code: number; bit: number }[] = []
@@ -1027,7 +1057,7 @@ export class BrowserReader {
       if (step.dialog && !rule.handled) throw new Error('The step was expected to open a page dialog, but none opened within 1.5 seconds.')
       page.dialogRule = null
       if (step.discoverAfter && !result.skipped) {
-        result = await this.runDiscoverAfter(page, step, result, signal, stepCaptureEpoch, stepCommitEpoch, initialContexts)
+        result = await this.runDiscoverAfter(page, step, result, signal, stepCaptureEpoch, initialFrameEpochs, initialContexts)
       }
       const observation = result.skipped || ['assert', 'waitFor', 'discover', 'inspect', 'capture', 'captureCanvas', 'compareCanvas', 'screenshot', 'compareScreenshot', 'assertImage', 'measure', 'metrics', 'frameSequence', 'networkSummary', 'sampleMetrics', 'assertMeasurement'].includes(step.action)
       const navigation = this.stepNavigated && !['navigate', 'reload'].includes(step.action) && !observation ? { navigation: { occurred: true, sameOrigin: true } } : {}
