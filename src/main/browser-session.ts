@@ -597,7 +597,7 @@ with coveredBy, tag, role and a masked name. scope is page, or frame in a child 
 there inViewport and hit are the frame's own, and embedding is not-tested (the
 embedding page may still cover the frame). It is an observation, not an assertion.
 capture stores up to 256 characters from one public attribute, with at most 20 unique names per run. Navigation invalidates captures; removed/replaced/private sources cannot be reused.
-attribute accepts a number with tolerance, or exact string equality. attribute/numericValue expected may be {captured:"name",op:"equal"|"changed"|"greater"|"within",numeric:true} or {selector:"#other",attribute:"data-value",numeric:true}; selector can be targetRef. Numeric mode rejects blank/nonfinite values; greater is strict and takes no tolerance. Live references stay in the same document. Existing numeric assertions do not export raw values; capture reports filter credentials and supplied inputs.
+attribute accepts a number with tolerance, or exact string equality. attribute/numericValue expected may be {captured:"name",op:"equal"|"changed"|"greater"|"less"|"within",numeric:true} or {selector:"#other",attribute:"data-value",numeric:true}; selector can be targetRef. Numeric mode rejects blank/nonfinite values; greater and less are strict and take no tolerance. Live references stay in the same document. Existing numeric assertions do not export raw values; capture reports filter credentials and supplied inputs.
 wheel optionally takes intervalMs:0..1000, skipping per-event paint waits while retaining hit tests; repeat stays 1..20. Actual dispatch intervals are reported, not guaranteed. A final rendered-frame check needs the viewer's load/decode/commit idle barrier and intended request identity; network completion and visual stability alone are insufficient.
 frameSequence(sequence:{viewport,epoch,since,optional minFrames,order,wrapAt,maxRepeats,maxSkipped,maxStallMs,maxLatencyMs}) validates instrumented commits since an earlier step. The viewer logs one string: "desktop-test-frame "+JSON.stringify({version:1,type:"request"|"commit",viewport:"alias",epoch:"alias",revision:integer,frame:zeroBasedIndex,timeMs:performance.now()}). Accepted requests have strictly increasing revisions; final-quality commits match request/frame identity. Use a final consoleMessage barrier before analysis. Stale/duplicate/unmatched/wrong-epoch commits, invalid events or a 5000-event overflow fail. Timing is application-reported, not physical display or acquisition temporal resolution.
 To wait until a viewport shows a requested frame, use {action:"waitFor",condition:"frameCommitted",commit:{viewport,epoch,frame,optional since}} (no target; also valid in assert and in all). It reads the same desktop-test-frame events and holds only while the last event of that viewport is the commit of its latest request, in that epoch and for that frame: a newer request, a stale commit of a superseded request or another epoch makes it false. since names an earlier step, such as the wheel step, so evidence from before it does not count; without since, the events of this run's current top document count (replacing it by navigation or reload drops them; an embedded frame's own navigation does not, so use since after one). Invalid events or overflow fail. It observes the moment it is evaluated and does not bind a later screenshot to that revision: use it on a fixture that stops issuing requests, then compareScreenshot, then assert it again. A changed label, requestComplete or visualStable does not establish the frame. Several viewports in one all are judged on the same event state. It is not a measure end. data.frameCommitted reports the revision and request-to-commit time.
@@ -737,6 +737,34 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:COPILOT_DESKTOP_BR
 Use window PAGE return after finishing. The foreground session must exclusively own the selected page.
 If the reply says ready:false after return, wait for status to show testing.enabled before starting the next
 segment. A move is refused during conflicting browser activity.
+
+Canvas regions: a canvas app can opt in by setting data-test-regions on its <canvas> to a JSON array
+(at most 8 KiB, 1–32 entries) of {name,x,y,width,height}: unique names of 1–64 letters, digits, _ or -,
+and fractions of the canvas CSS content box (with the default object-fit:fill they equal bitmapX/canvas.width).
+Any malformed entry makes the whole attribute invalid-regions. inspect(selector,canvasRegion:"rotate-handle")
+reports data.canvasRegion {name,bounds,content,viewportWidth,viewportHeight,devicePixelRatio,hit,coveredBy}
+in top-viewport CSS pixels, or a code; inspect of a canvas without canvasRegion lists data.canvasRegions.
+click, doubleClick, hover, wheel and drag accept canvasRegion with selector or targetRef naming the canvas
+(not point, viewportPoint, inputSelector, inputRef, text, frame or onlyIf). relativePoint is a fraction of the
+region (default its center). drag path points are CSS pixels from the region's top-left: the first inside the
+region, later ones may be negative but must stay inside the canvas content box. Optional
+regionBounds:{x,y,width,height,tolerance 0–50, default 0.5} from an earlier inspect fails the step before
+any input when the live region differs; any scroll or resize after the inspect invalidates it, so inspect
+again. Before any input (modifier keys included) the step requires a shown, painting page, resolves the
+region on exactly one public canvas in the top frame of the enabled origin, and hit-tests the first point.
+Region steps never scroll. The region must not change while the pointer hovers before the press, nor
+between double-click presses or wheel events; once pressed, a drag follows the canvas (the app may move the
+handle with the gesture) and data.canvasRegion.after reports where the region ended up. Every input point
+must hit the canvas itself: an element that intercepts the pointer (toolbar, scrollbar) fails; a
+pointer-events:none overlay does not. To wheel-zoom a canvas whose regions rescale, wheel the canvas without
+canvasRegion. Codes in data.canvasRegion.code: page-not-painting, no-regions, invalid-regions, missing-region,
+region-too-small, clipped-region, covered-region, region-path-outside, unsupported-canvas (transformed,
+masked or private), unsupported-canvas-fit (cropping or letterboxing object-fit), canvas-replaced,
+stale-geometry. None is retried. A delivered drag is not proof: have the app publish public state such as
+data-angle and assert it, e.g. capture(name:"angle0",selector:"#editor",attribute:"data-angle"), then
+drag(selector:"#editor",canvasRegion:"rotate-handle",path:[{x:4,y:4},{x:-60,y:40}]), then
+assert(selector:"#editor",condition:"attribute",attribute:"data-angle",expected:{captured:"angle0",op:"less"}).
+Use op:"changed" with numeric:true for either direction. No page script runs and no canvas pixels are read.
 
 For a DICOM presentation check after MPR, use one test segment on the viewer. Capture the known rendered
 pane with {action:"captureCanvas",selector:"#viewport-canvas"}, verify MPR entry and exit with public

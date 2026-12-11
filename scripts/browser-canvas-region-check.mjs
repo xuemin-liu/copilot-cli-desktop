@@ -1,0 +1,413 @@
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { resolve, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+// Acceptance for semantic canvas regions (data-test-regions): real pointer input on named regions, with covers,
+// staleness, clipping and replacement failing before or without redirecting input.
+const scale = process.argv.find(arg => arg.startsWith('--force-device-scale-factor=')) ?? '--force-device-scale-factor=1'
+assert.match(scale, /^--force-device-scale-factor=(1|1.25|2)$/)
+const artifacts = resolve('test-results/browser-canvas-region', scale.split('=')[1])
+await mkdir(artifacts, { recursive: true })
+if (!process.versions.electron) {
+  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
+  const child = spawn((await import('electron')).default, [scale, fileURLToPath(import.meta.url), scale], { env, windowsHide: true, stdio: 'inherit' })
+  const timer = setTimeout(() => child.kill(), 120000)
+  try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
+  finally { clearTimeout(timer) }
+} else {
+  void run()
+  async function run() {
+    const { app, BrowserWindow } = await import('electron')
+    app.commandLine.appendSwitch('disable-backgrounding-occluded-windows')
+    app.setPath('userData', join(artifacts, `profile-${Date.now()}`))
+    const html = `<!doctype html><style>
+      body{margin:0;height:2400px;font:12px sans-serif}
+      canvas{position:absolute}
+      #editor{left:40px;top:60px;width:400px;height:200px;border:3px solid #333;padding:5px}
+      #tall{left:520px;top:60px;width:200px;height:1600px}
+      #swap{left:40px;top:320px;width:120px;height:60px}
+      #bad{left:200px;top:320px;width:60px;height:60px}
+      #rotated{left:300px;top:420px;width:60px;height:60px;transform:rotate(10deg)}
+      #rerender{left:500px;top:320px;width:60px;height:60px}
+      #shifted{left:400px;top:420px;width:60px;height:60px;object-position:10px 0px}
+      #escaped{left:740px;top:420px;width:60px;height:60px}
+      #paint-box{position:absolute;left:820px;top:420px;width:40px;height:60px;contain:paint}
+      #painted{left:0;top:0;width:80px;height:60px}
+      #flipper{left:740px;top:520px;width:80px;height:60px}
+      #motion{left:40px;top:600px;width:60px;height:60px;offset-path:path('M 0 0 L 1 0');offset-rotate:180deg}
+      #nearfit{left:120px;top:600px;width:200px;height:50px;object-fit:contain}
+      #cv-box{position:absolute;left:340px;top:600px;width:80px;height:60px;content-visibility:auto}
+      #cv{left:0;top:0;width:120px;height:60px}
+      #drift{left:760px;top:600px;width:100px;height:40px}
+      #popwrap{position:absolute;left:0;top:0;transform:translateX(0px)}
+      #pop{padding:0;border:0}
+      #popcanvas{position:static;display:block;width:60px;height:60px}
+      #nudge{left:40px;top:700px;width:80px;height:40px}
+      #clipwrap{position:absolute;left:140px;top:700px;width:80px;height:40px;overflow:hidden}
+      #clipping{left:0;top:0;width:80px;height:40px}
+      #slothost{position:absolute;left:240px;top:700px}
+      #slotted{position:static;display:block;width:60px;height:40px}
+      #objpos{left:320px;top:700px;width:100.04px;height:60px;object-fit:contain;object-position:100000% 50%}
+      #legacyclip{left:440px;top:700px;width:60px;height:60px;clip:rect(0px,45px,60px,0px)}
+      #selfpopwrap{position:absolute;left:760px;top:700px;width:25px;height:25px;overflow:hidden}
+      #selfpop{width:100px;height:60px;border:0;padding:0}
+      #relcanvas{left:880px;top:600px;width:80px;height:40px}
+      #reloverlay{position:absolute;left:880px;top:600px;width:40.2px;height:40px;z-index:10;display:none;background:rgba(0,0,255,.3)}
+      #closedhost{position:absolute;left:880px;top:660px}
+      #privhost{position:absolute;left:880px;top:720px}
+      #closedslot,#privslot{position:static;display:block;width:60px;height:40px}
+      #roundwrap{position:absolute;left:800px;top:740px;width:60px;height:50px;overflow:hidden;border-radius:20px}
+      #rounded{left:0;top:0;width:60px;height:50px}
+      #zeroer{left:40px;top:750px;width:80px;height:40px}
+      #closedhost2{position:absolute;left:140px;top:750px}
+      #closedupright{position:static;display:block;width:60px;height:40px}
+      #private-box{position:absolute;left:300px;top:320px}
+      #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
+      #toolbar{position:absolute;display:none;background:#08f}
+      iframe{position:absolute;left:40px;top:420px;width:200px;height:120px;border:0}
+    </style>
+    <canvas id="editor" width="400" height="200" data-angle="-90" data-toggled="0"></canvas>
+    <canvas id="tall" width="200" height="1600" data-clicks="0" data-test-regions='[{"name":"top","x":0.1,"y":0.02,"width":0.5,"height":0.03},{"name":"below-fold","x":0.1,"y":0.9,"width":0.5,"height":0.03}]'></canvas>
+    <canvas id="swap" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="bad" width="60" height="60" data-test-regions='[{"name":"a","x":0,"y":0,"width":2,"height":1}]'></canvas>
+    <canvas id="rerender" width="60" height="60" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="rotated" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="shifted" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div style="overflow:hidden;width:10px;height:10px"><canvas id="escaped" width="60" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="paint-box"><canvas id="painted" width="80" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="flipper" width="80" height="60" data-moves="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="motion" width="60" height="60" data-test-regions='[{"name":"left","x":0,"y":0,"width":0.3,"height":1}]'></canvas>
+    <canvas id="nearfit" width="197" height="50" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div id="cv-box"><canvas id="cv" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="drift" width="100" height="40" data-presses="0" data-test-regions='[{"name":"button","x":0.2,"y":0,"width":0.4,"height":1}]'></canvas>
+    <div id="popwrap"><div id="pop" popover="manual"><canvas id="popcanvas" width="60" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div></div>
+    <canvas id="nudge" width="80" height="40" data-presses="0" data-test-regions='[{"name":"mid","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas>
+    <div id="clipwrap"><canvas id="clipping" width="80" height="40" data-presses="0" data-test-regions='[{"name":"mid","x":0.25,"y":0,"width":0.5,"height":1}]'></canvas></div>
+    <div id="slothost"><canvas id="slotted" slot="c" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="objpos" width="100" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="legacyclip" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div id="selfpopwrap"><canvas id="selfpop" popover="manual" width="100" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="relcanvas" width="80" height="40" data-downs="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas><div id="reloverlay" data-ups="0"></div>
+    <div id="closedhost"><canvas id="closedslot" slot="c" width="60" height="40" data-wheels="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="privhost"><canvas id="privslot" slot="p" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="roundwrap"><canvas id="rounded" width="60" height="50" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="zeroer" width="80" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div id="closedhost2"><canvas id="closedupright" slot="d" width="60" height="40" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="hud"></div><div id="toolbar"></div>
+    <iframe src="/frame"></iframe>
+    <script>
+      const editor = document.getElementById('editor'), hud = document.getElementById('hud'), toolbar = document.getElementById('toolbar')
+      const W = 400, H = 200, C = { x: 200, y: 100 }, R = 80
+      const state = window.fixture = { angle: -90, handle: 16, grip: 20, toggle: { x: 20, y: 150 }, dragging: false, wheelGrow: 0, moves: 0 }
+      const handleAt = () => ({ x: C.x + R * Math.cos(state.angle * Math.PI / 180), y: C.y + R * Math.sin(state.angle * Math.PI / 180) })
+      const publish = () => {
+        const h = handleAt(), s = state.handle + state.wheelGrow
+        const regions = [
+          { name: 'rotate-handle', x: (h.x - s / 2) / W, y: (h.y - s / 2) / H, width: s / W, height: s / H },
+          { name: 'grip', x: 340 / W, y: 20 / H, width: state.grip / W, height: state.grip / H },
+          { name: 'toggle', x: state.toggle.x / W, y: state.toggle.y / H, width: 30 / W, height: 30 / H },
+        ]
+        editor.setAttribute('data-test-regions', JSON.stringify(regions))
+        editor.dataset.angle = String(Math.round(state.angle))
+        const box = editor.getBoundingClientRect(), left = box.left + 3 + 5 + scrollX, top = box.top + 3 + 5 + scrollY
+        hud.style.cssText += ';left:' + (left + state.toggle.x) + 'px;top:' + (top + state.toggle.y) + 'px;width:30px;height:30px'
+        toolbar.style.left = (left + state.toggle.x - 5) + 'px'; toolbar.style.top = (top + state.toggle.y - 5) + 'px'
+        toolbar.style.width = '40px'; toolbar.style.height = '40px'
+        const c = editor.getContext('2d'); c.fillStyle = '#eee'; c.fillRect(0, 0, W, H); c.fillStyle = '#c00'; c.fillRect(h.x - s / 2, h.y - s / 2, s, s)
+      }
+      const local = e => { const r = editor.getBoundingClientRect(); return { x: (e.clientX - r.left - 8) * W / (r.width - 16), y: (e.clientY - r.top - 8) * H / (r.height - 16) } }
+      const inside = (p, x, y, w, h) => p.x >= x && p.y >= y && p.x < x + w && p.y < y + h
+      editor.addEventListener('pointerdown', e => {
+        const p = local(e), h = handleAt(), s = state.handle
+        if (inside(p, h.x - s / 2, h.y - s / 2, s, s)) { state.dragging = true; editor.setPointerCapture(e.pointerId) }
+        if (inside(p, state.toggle.x, state.toggle.y, 30, 30)) editor.dataset.toggled = String(Number(editor.dataset.toggled) + 1)
+      })
+      editor.addEventListener('pointermove', e => {
+        const p = local(e)
+        if (state.dragging) { state.moves++; state.angle = Math.atan2(p.y - C.y, p.x - C.x) * 180 / Math.PI; publish(); return }
+        // The grip grows while the pointer hovers it, and republishes its larger rectangle.
+        const grow = inside(p, 340, 20, 20, 20) ? 30 : 20
+        if (grow !== state.grip) { state.grip = grow; publish() }
+      })
+      editor.addEventListener('pointerup', () => { state.dragging = false })
+      editor.addEventListener('wheel', e => { e.preventDefault(); state.wheelGrow += 6; publish() }, { passive: false })
+      const tall = document.getElementById('tall')
+      tall.addEventListener('pointerdown', () => { tall.dataset.clicks = String(Number(tall.dataset.clicks) + 1) })
+      const swapCanvas = document.getElementById('swap')
+      swapCanvas.getContext('2d').fillRect(0, 0, 120, 60)
+      addEventListener('keydown', e => {
+        if (e.key !== 'Shift' || !window.swapOnShift) return
+        const current = document.getElementById('swap'), next = current.cloneNode(true)
+        next.getContext('2d').fillRect(0, 0, 120, 60); current.replaceWith(next); window.swapped = true
+      })
+      // A framework-style re-render: pressing the canvas replaces it with a new one.
+      const rerender = () => { const current = document.getElementById('rerender'), next = current.cloneNode(true)
+        next.dataset.presses = String(Number(current.dataset.presses) + 1); next.addEventListener('pointerdown', rerender); current.replaceWith(next) }
+      document.getElementById('rerender').addEventListener('pointerdown', rerender)
+      const escaped = document.getElementById('escaped')
+      escaped.addEventListener('click', () => { escaped.dataset.clicks = String(Number(escaped.dataset.clicks) + 1) })
+      // Pressing turns the canvas upside down: the region fractions no longer map onto its bitmap.
+      const flipper = document.getElementById('flipper')
+      flipper.addEventListener('pointerdown', () => { flipper.style.transform = 'rotate(180deg)' })
+      flipper.addEventListener('pointermove', () => { flipper.dataset.moves = String(Number(flipper.dataset.moves) + 1) })
+      // Entering the canvas nudges the region 0.4 CSS px: within tolerance, but a left-edge point falls outside it.
+      const drift = document.getElementById('drift')
+      drift.addEventListener('pointerenter', () => { drift.setAttribute('data-test-regions', JSON.stringify([{ name: 'button', x: 0.204, y: 0, width: 0.4, height: 1 }])) })
+      drift.addEventListener('pointerdown', () => { drift.dataset.presses = String(Number(drift.dataset.presses) + 1) })
+      const popcanvas = document.getElementById('popcanvas')
+      popcanvas.addEventListener('click', () => { popcanvas.dataset.clicks = String(Number(popcanvas.dataset.clicks) + 1) })
+      // The first wheel event moves the canvas box 0.4 CSS px while its region fractions stay fixed.
+      const nudge = document.getElementById('nudge')
+      nudge.addEventListener('wheel', event => { event.preventDefault(); nudge.dataset.presses = String(Number(nudge.dataset.presses) + 1); nudge.style.left = '40.4px' }, { passive: false })
+      // Entering narrows the clipping wrapper: the point stays visible, but the region's right part is cut off.
+      const clipping = document.getElementById('clipping')
+      clipping.addEventListener('pointerenter', () => { document.getElementById('clipwrap').style.width = '45px' })
+      clipping.addEventListener('pointerdown', () => { clipping.dataset.presses = String(Number(clipping.dataset.presses) + 1) })
+      // A slotted canvas rendered under a rotated wrapper inside an open shadow root.
+      document.getElementById('slothost').attachShadow({ mode: 'open' }).innerHTML = '<div style="rotate:180deg"><slot name="c"></slot></div>'
+      const selfpop = document.getElementById('selfpop')
+      selfpop.addEventListener('click', () => { selfpop.dataset.clicks = String(Number(selfpop.dataset.clicks) + 1) })
+      // Pressing moves the canvas 0.40625 CSS px (under tolerance) and shows an overlay over the frozen release point only.
+      const relcanvas = document.getElementById('relcanvas'), reloverlay = document.getElementById('reloverlay')
+      relcanvas.addEventListener('pointerdown', () => { relcanvas.dataset.downs = String(Number(relcanvas.dataset.downs) + 1); relcanvas.style.left = '880.40625px'; reloverlay.style.display = 'block' })
+      reloverlay.addEventListener('pointerup', () => { reloverlay.dataset.ups = String(Number(reloverlay.dataset.ups) + 1) })
+      // A slot in a closed shadow root under a rotated wrapper: the page cannot see this ancestry.
+      document.getElementById('closedhost').attachShadow({ mode: 'closed' }).innerHTML = '<div style="rotate:180deg"><slot name="c"></slot></div>'
+      const closedslot = document.getElementById('closedslot')
+      closedslot.addEventListener('wheel', event => { event.preventDefault(); closedslot.dataset.wheels = String(Number(closedslot.dataset.wheels) + 1) }, { passive: false })
+      // An upright but private wrapper in a closed shadow root: unverifiable ancestry, so refused.
+      document.getElementById('closedhost2').attachShadow({ mode: 'closed' }).innerHTML = '<div data-private><slot name="d"></slot></div>'
+      const closedupright = document.getElementById('closedupright')
+      closedupright.addEventListener('click', () => { closedupright.dataset.clicks = String(Number(closedupright.dataset.clicks) + 1) })
+      // A slot inside a private wrapper in an open shadow root.
+      document.getElementById('privhost').attachShadow({ mode: 'open' }).innerHTML = '<div data-private><slot name="p"></slot></div>'
+      // Pressing clears the bitmap while the CSS box stays.
+      const zeroer = document.getElementById('zeroer')
+      zeroer.addEventListener('pointerdown', () => { zeroer.width = 0 })
+      window.publish = publish; publish()
+    </script>`
+    const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
+    const server = createServer((req, res) => { res.setHeader('Cache-Control', 'no-store'); res.end(req.url === '/frame' ? frameHtml : html) })
+    let window, reader
+    const reports = []
+    try {
+      await app.whenReady(); await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+      const origin = `http://127.0.0.1:${server.address().port}`
+      window = new BrowserWindow({ width: 1000, height: 800, useContentSize: true, show: true })
+      const wc = window.webContents
+      const { BrowserReader } = await import('../dist/src/main/browser-reader.js')
+      const { ConsoleBuffer } = await import('../dist/src/main/browser-console-buffer.js')
+      const buffer = new ConsoleBuffer()
+      // While hidden is set, the window is hidden but reported as shown, so the page stops painting during an active run.
+      let hidden = false
+      const shown = { isDestroyed: () => false, isMinimized: () => false, isVisible: () => true }
+      reader = new BrowserReader({ pages: () => [wc], active: () => wc.id, select: () => {}, owner: () => hidden ? shown : window, recording: () => false, visible: () => true,
+        console: { mark: () => buffer.mark(), slice: (id, after, through, max) => buffer.slice(id, after, through, max), watch: () => () => {} } })
+      reader.add(wc)
+      const load = async () => { await wc.loadURL(origin); window.restore(); window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 200)) }
+      await load(); await reader.capturing(wc)
+      const execute = async steps => {
+        // Every plan asserts something; a trailing visibility check keeps the step indices below unchanged.
+        const report = await reader.test({ description: 'Canvas region acceptance', expected: 'Named canvas regions take safe pointer input',
+          steps: [...steps, { action: 'assert', selector: 'body', condition: 'visible' }] }, new AbortController().signal)
+        reports.push(report); await writeFile(join(artifacts, `report-${reports.length}.json`), JSON.stringify(report, null, 2)); return report
+      }
+      const pass = report => assert.equal(report.status, 'passed', JSON.stringify(report.steps, null, 1))
+      const failed = report => { assert.equal(report.status, 'failed', JSON.stringify(report.steps, null, 1)); return report.steps.find(step => step.status === 'failed') }
+      const code = (report, expected) => { const step = failed(report); assert.equal(step.data?.canvasRegion?.code, expected, JSON.stringify(step)); return step }
+      const js = expression => wc.executeJavaScript(expression)
+      const editor = { selector: '#editor' }
+
+      // Inspect: one region's bounds, and the list for the canvas.
+      const inspected = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }, { action: 'inspect', ...editor }])
+      pass(inspected)
+      const region = inspected.steps[0].data.canvasRegion
+      assert.equal(region.hit, 'self'); assert.equal(region.name, 'rotate-handle')
+      // Borders snap to device pixels (3px is 2.4 CSS px at 1.25), so the expected inset comes from computed style.
+      const box = await js(`(() => { const e = document.getElementById('editor'), r = e.getBoundingClientRect(), s = getComputedStyle(e)
+        return { x: r.x + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft), y: r.y + parseFloat(s.borderTopWidth) + parseFloat(s.paddingTop) } })()`)
+      assert.ok(Math.abs(region.content.x - box.x) < 0.01 && Math.abs(region.content.y - box.y) < 0.01, 'content box excludes border and padding')
+      assert.ok(Math.abs(region.bounds.x - (region.content.x + 192)) < 0.01 && Math.abs(region.bounds.y - (region.content.y + 12)) < 0.01, JSON.stringify(region))
+      assert.deepEqual(inspected.steps[1].data.canvasRegions.regions.map(entry => entry.name), ['rotate-handle', 'grip', 'toggle'])
+
+      // Drag right/down, then left/up: the handle republishes its rectangle on every pointermove, and the drag follows the canvas.
+      const capture = name => ({ action: 'capture', name, ...editor, attribute: 'data-angle' })
+      const angle = (name, op) => ({ action: 'assert', ...editor, condition: 'attribute', attribute: 'data-angle', expected: { captured: name, op } })
+      const rotated = await execute([capture('a0'), { action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 8, y: 8 }, { x: 88, y: 88 }] }, angle('a0', 'greater'),
+        capture('a1'), { action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 8, y: 8 }, { x: -72, y: -72 }] }, angle('a1', 'less')])
+      pass(rotated)
+      assert.ok(await js('window.fixture.moves') > 4, 'the handle moved with the gesture')
+      assert.notDeepEqual(rotated.steps[1].data.canvasRegion.after, rotated.steps[1].data.canvasRegion.bounds, 'the region after the drag is reported')
+      assert.match(rotated.steps[1].data.pointer.coordinateSystem, /Canvas region/)
+
+      // A pointer-events:none overlay is not a cover; an intercepting toolbar is.
+      const toggled = await execute([{ action: 'click', ...editor, canvasRegion: 'toggle' },
+        { action: 'assert', ...editor, condition: 'attribute', attribute: 'data-toggled', expected: '1' }])
+      pass(toggled)
+      await js(`document.getElementById('toolbar').style.display = 'block'`)
+      code(await execute([{ action: 'click', ...editor, canvasRegion: 'toggle' }]), 'covered-region')
+      assert.equal(await js(`document.getElementById('editor').dataset.toggled`), '1', 'no input reached a covered region')
+      await js(`document.getElementById('toolbar').style.display = 'none'`)
+
+      // regionBounds from an earlier inspect: a region that moved since fails before any input.
+      const seen = (await execute([{ action: 'inspect', ...editor, canvasRegion: 'toggle' }])).steps[0].data.canvasRegion.bounds
+      await js('window.fixture.toggle = { x: 60, y: 150 }; window.publish(); 0')
+      const stale = code(await execute([{ action: 'click', ...editor, canvasRegion: 'toggle', modifiers: ['Shift'], regionBounds: seen }]), 'stale-geometry')
+      assert.equal(stale.delivery, 'not-attempted')
+      assert.equal(await js(`document.getElementById('editor').dataset.toggled`), '1')
+
+      // A region that grows while the pointer hovers it is stale before the press.
+      const grown = code(await execute([{ action: 'click', ...editor, canvasRegion: 'grip' }]), 'stale-geometry')
+      assert.match(grown.data.canvasRegion.phase, /settling/)
+
+      // Wheel events after the first need the region unchanged: this one grows the handle on every event.
+      const wheeled = code(await execute([{ action: 'wheel', ...editor, canvasRegion: 'rotate-handle', deltaY: 60, repeat: 2 }]), 'stale-geometry')
+      assert.equal(wheeled.data.canvasRegion.eventsSent, 1)
+      assert.equal(wheeled.data.canvasRegion.phase, 'between wheel events')
+      // The canvas without canvasRegion keeps wheeling at one fixed point.
+      pass(await execute([{ action: 'wheel', ...editor, deltaY: 60, repeat: 2 }]))
+
+      // A canvas taller than the viewport: a visible region works, one below the fold is clipped (never scrolled to).
+      pass(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'top' }, { action: 'assert', selector: '#tall', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]))
+      code(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'below-fold' }]), 'clipped-region')
+      assert.equal(await js('scrollY'), 0)
+
+      // Contract and plan errors.
+      const bad = await execute([{ action: 'inspect', selector: '#bad', canvasRegion: 'a' }, { action: 'inspect', selector: '#bad' }]); pass(bad)
+      assert.equal(bad.steps[0].data.canvasRegion.code, 'invalid-regions'); assert.equal(bad.steps[1].data.canvasRegions.code, 'invalid-regions')
+      code(await execute([{ action: 'click', selector: '#bad', canvasRegion: 'a' }]), 'invalid-regions')
+      code(await execute([{ action: 'click', ...editor, canvasRegion: 'nope' }]), 'missing-region')
+      code(await execute([{ action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 40, y: 40 }, { x: 50, y: 50 }] }]), 'region-path-outside')
+      code(await execute([{ action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 4, y: 4 }, { x: 4, y: 900 }] }]), 'region-path-outside')
+      const secret = await execute([{ action: 'inspect', selector: '#secret', canvasRegion: 'all' }, { action: 'inspect', selector: '#secret' }]); pass(secret)
+      assert.equal(secret.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(secret.steps[0].data.canvasRegion.protected, true)
+      assert.equal(secret.steps[1].data.canvasRegions, undefined)
+      code(await execute([{ action: 'click', selector: '#secret', canvasRegion: 'all' }]), 'unsupported-canvas')
+      // A transformed canvas is refused before listing or clipping; a length object-position shifts the bitmap.
+      const transformed = await execute([{ action: 'inspect', selector: '#rotated', canvasRegion: 'all' }, { action: 'inspect', selector: '#rotated' },
+        { action: 'inspect', selector: '#shifted', canvasRegion: 'all' }]); pass(transformed)
+      assert.equal(transformed.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(transformed.steps[1].data.canvasRegions, undefined)
+      assert.equal(transformed.steps[2].data.canvasRegion.code, 'unsupported-canvas-fit')
+
+      // Clipping follows the containing block: an absolute canvas escapes a static overflow wrapper, but paint containment clips it.
+      const escapedClick = await execute([{ action: 'click', selector: '#escaped', canvasRegion: 'all' },
+        { action: 'assert', selector: '#escaped', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(escapedClick)
+      code(await execute([{ action: 'click', selector: '#painted', canvasRegion: 'all' }]), 'clipped-region')
+      // Motion paths rotate without a transform; a near-fit contain leaves a letterbox; content-visibility clips like paint containment.
+      const refused = await execute([{ action: 'inspect', selector: '#motion', canvasRegion: 'left' }, { action: 'inspect', selector: '#nearfit', canvasRegion: 'all' }]); pass(refused)
+      assert.equal(refused.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(refused.steps[1].data.canvasRegion.code, 'unsupported-canvas-fit')
+      code(await execute([{ action: 'click', selector: '#cv', canvasRegion: 'all' }]), 'clipped-region')
+      // A sub-tolerance nudge on pointerenter: the left-edge point is no longer in the live region, so nothing is pressed.
+      const drifted = code(await execute([{ action: 'click', selector: '#drift', canvasRegion: 'button', relativePoint: { x: 0, y: 0.5 } }]), 'stale-geometry')
+      assert.equal(await js(`document.getElementById('drift').dataset.presses`), '0', JSON.stringify(drifted))
+      // A canvas in an open popover escapes its transformed ancestor for both inspection and input.
+      await js(`document.getElementById('pop').showPopover()`)
+      const popped = await execute([{ action: 'inspect', selector: '#popcanvas', canvasRegion: 'all' }, { action: 'click', selector: '#popcanvas', canvasRegion: 'all' },
+        { action: 'assert', selector: '#popcanvas', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(popped)
+      assert.equal(popped.steps[0].data.canvasRegion.hit, 'self')
+      await js(`document.getElementById('pop').hidePopover()`)
+      // The exact frozen dispatch point must stay in the live region: after a sub-tolerance move of the canvas box, no second wheel.
+      const nudged = code(await execute([{ action: 'wheel', selector: '#nudge', canvasRegion: 'mid', relativePoint: { x: 0, y: 0.5 }, deltaY: 10, repeat: 2 }]), 'stale-geometry')
+      assert.equal(await js(`document.getElementById('nudge').dataset.presses`), '1', JSON.stringify(nudged))
+      // A clip that starts after resolution, leaving the point itself visible, still fails before the press.
+      code(await execute([{ action: 'click', selector: '#clipping', canvasRegion: 'mid', relativePoint: { x: 0.1, y: 0.5 } }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('clipping').dataset.presses`), '0')
+      // Slotted under a rotated wrapper, a percentage object-position acting on a tiny fit gap, and a legacy clip are refused.
+      const unmapped = await execute([{ action: 'inspect', selector: '#slotted', canvasRegion: 'all' }, { action: 'inspect', selector: '#objpos', canvasRegion: 'all' },
+        { action: 'inspect', selector: '#legacyclip', canvasRegion: 'all' }]); pass(unmapped)
+      assert.deepEqual(unmapped.steps.slice(0, 3).map(step => step.data.canvasRegion.code), ['unsupported-canvas', 'unsupported-canvas-fit', 'unsupported-canvas'])
+      // A canvas that is itself an open popover escapes its small overflow-hidden parent.
+      await js(`document.getElementById('selfpop').showPopover()`)
+      const selfPopped = await execute([{ action: 'click', selector: '#selfpop', canvasRegion: 'all' },
+        { action: 'assert', selector: '#selfpop', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(selfPopped)
+      await js(`document.getElementById('selfpop').hidePopover()`)
+      // The click's release goes to the frozen point: once an overlay covers it, the release is sent away from the target.
+      const released = code(await execute([{ action: 'click', selector: '#relcanvas', canvasRegion: 'all' }]), 'covered-region')
+      assert.equal(await js(`document.getElementById('relcanvas').dataset.downs`), '1'); assert.equal(await js(`document.getElementById('reloverlay').dataset.ups`), '0', JSON.stringify(released))
+      // Closed-root slot ancestry is verified from the rendered quad; private rendered wrappers protect slotted canvases.
+      code(await execute([{ action: 'wheel', selector: '#closedslot', canvasRegion: 'all', deltaY: 10 }]), 'unsupported-canvas')
+      assert.equal(await js(`document.getElementById('closedslot').dataset.wheels`), '0')
+      const closedUpright = await execute([{ action: 'inspect', selector: '#closedupright', canvasRegion: 'all' }, { action: 'inspect', selector: '#closedupright' }]); pass(closedUpright)
+      assert.equal(closedUpright.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(closedUpright.steps[0].data.canvasRegion.bounds, undefined)
+      assert.equal(closedUpright.steps[1].data.canvasRegions, undefined)
+      code(await execute([{ action: 'click', selector: '#closedupright', canvasRegion: 'all' }]), 'unsupported-canvas')
+      assert.equal(await js(`document.getElementById('closedupright').dataset.clicks`), '0')
+      const privateSlot = await execute([{ action: 'inspect', selector: '#privslot', canvasRegion: 'all' }]); pass(privateSlot)
+      assert.equal(privateSlot.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(privateSlot.steps[0].data.canvasRegion.bounds, undefined)
+      // Rounded clips cut corners; body clips its own box when html's overflow is not visible.
+      code(await execute([{ action: 'click', selector: '#rounded', canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.documentElement.style.overflow = 'hidden'; Object.assign(document.body.style, { position: 'relative', width: '70px', overflow: 'hidden' }); 0`)
+      const bodyClipped = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }]); pass(bodyClipped)
+      assert.equal(bodyClipped.steps[0].data.canvasRegion.code, 'clipped-region', JSON.stringify(bodyClipped.steps[0].data))
+      await js(`document.documentElement.style.overflow = ''; Object.assign(document.body.style, { position: '', width: '', overflow: '' }); 0`)
+      // A percentage radius resolves against the wrapper: a region away from the corners is not clipped.
+      await js(`Object.assign(document.getElementById('roundwrap').style, { borderRadius: '10%' }); 0`)
+      code(await execute([{ action: 'click', selector: '#rounded', canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.getElementById('rounded').setAttribute('data-test-regions', JSON.stringify([{ name: 'middle', x: 0.3, y: 0.3, width: 0.4, height: 0.4 }])); 0`)
+      const roundMiddle = await execute([{ action: 'inspect', selector: '#rounded', canvasRegion: 'middle' }]); pass(roundMiddle)
+      assert.equal(roundMiddle.steps[0].data.canvasRegion.code, undefined, JSON.stringify(roundMiddle.steps[0].data)); assert.equal(roundMiddle.steps[0].data.canvasRegion.hit, 'self')
+      // Paint containment on body clips its box even while html's overflow is visible.
+      await js(`Object.assign(document.body.style, { width: '70px', contain: 'paint' }); 0`)
+      const bodyPainted = await execute([{ action: 'inspect', ...editor, canvasRegion: 'rotate-handle' }]); pass(bodyPainted)
+      assert.equal(bodyPainted.steps[0].data.canvasRegion.code, 'clipped-region', JSON.stringify(bodyPainted.steps[0].data))
+      await js(`Object.assign(document.body.style, { width: '', contain: '' }); 0`)
+      // A bitmap cleared on press stops the drag.
+      const zeroed = code(await execute([{ action: 'drag', selector: '#zeroer', canvasRegion: 'all', path: [{ x: 10, y: 20 }, { x: 40, y: 0 }] }]), 'unsupported-canvas')
+      assert.equal(zeroed.delivery, 'partial')
+      // A canvas that transforms once pressed: the remaining drag samples stop, and the press is reported as delivered.
+      const flipped = code(await execute([{ action: 'drag', selector: '#flipper', canvasRegion: 'all', path: [{ x: 10, y: 30 }, { x: 60, y: 0 }] }]), 'unsupported-canvas')
+      assert.equal(flipped.delivery, 'partial')
+      assert.ok(Number(await js(`document.getElementById('flipper').dataset.moves`)) <= 2, 'no drag samples after the canvas transformed')
+      await js(`document.getElementById('flipper').style.transform = ''`)
+
+      // A Shift handler that swaps in an identical canvas: the pinned canvas is gone, after the modifier was delivered.
+      await js('window.swapOnShift = true')
+      const swapped = code(await execute([{ action: 'click', selector: '#swap', canvasRegion: 'all', modifiers: ['Shift'] }]), 'canvas-replaced')
+      assert.equal(await js('window.swapped'), true)
+      assert.equal(swapped.delivery, 'partial')
+      // A press that re-renders the canvas: the press was delivered, and the report says so rather than only "inspect again".
+      const pressed = code(await execute([{ action: 'click', selector: '#rerender', canvasRegion: 'all' }]), 'canvas-replaced')
+      assert.match(pressed.reason, /Press 1 of the click was delivered/); assert.equal(pressed.data.inspection.status, 'stale')
+      assert.equal(await js(`document.getElementById('rerender').dataset.presses`), '1')
+      // The same through a discovered targetRef: the stale reference reports canvas-replaced, not a generic stale-target error.
+      const discovered = await execute([{ action: 'discover' }]); pass(discovered)
+      const ref = discovered.steps[0].data.discovery.targets.find(target => target.selector === '#swap')?.ref
+      assert.ok(ref, 'discovered the swap canvas')
+      await js('window.swapped = false')
+      code(await execute([{ action: 'click', targetRef: ref, canvasRegion: 'all', modifiers: ['Shift'] }]), 'canvas-replaced')
+      assert.equal(await js('window.swapped'), true)
+      await js('window.swapOnShift = false')
+
+      // Child frames: plain inspect is unchanged and lists no regions.
+      const frames = await reader.read('frames', [])
+      const child = frames.frames.find(frame => frame.parentId)
+      assert.ok(child, 'fixture frame')
+      const framed = await execute([{ action: 'inspect', selector: '#inner', frame: child.id }]); pass(framed)
+      assert.equal(framed.steps[0].data.element.unique, true); assert.equal(framed.steps[0].data.canvasRegions, undefined)
+
+      // A page that stops painting during an active run fails before any input, modifiers included.
+      let painting = 'not exercised'
+      hidden = true; window.hide(); await new Promise(resolve => setTimeout(resolve, 500))
+      if (await js('document.visibilityState') === 'hidden') {
+        const notPainting = code(await execute([{ action: 'click', ...editor, canvasRegion: 'toggle', modifiers: ['Shift'] }]), 'page-not-painting')
+        assert.equal(notPainting.delivery, 'not-attempted'); painting = 'exercised'
+      }
+      hidden = false; window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 300))
+
+      // Last, since it reloads the fixture: a press that navigates is reported as delivered, never as a top-layer retry.
+      await js(`(() => { const c = document.getElementById('drift'); c.dataset.presses = '0'; c.addEventListener('pointerdown', () => { location.href = '/?navigated' }) })()`)
+      const navigated = failed(await execute([{ action: 'click', selector: '#drift', canvasRegion: 'button' }]))
+      assert.doesNotMatch(navigated.reason, /top layer/); assert.match(navigated.reason, /Press 1 of the click was delivered/)
+      assert.equal(navigated.data.inspection.status, 'page-navigated', JSON.stringify(navigated))
+
+      await writeFile(join(artifacts, 'result.json'), JSON.stringify({ passed: true, runs: reports.length, scale, pageNotPainting: painting }))
+      console.log(`Canvas region acceptance passed (${reports.length} runs, ${scale}, page-not-painting ${painting}).`)
+      reader.dispose(); window.destroy(); server.close(); app.exit(0)
+    } catch (error) { console.error(error); reader?.dispose(); window?.destroy(); server.close(); app.exit(1) }
+  }
+}
