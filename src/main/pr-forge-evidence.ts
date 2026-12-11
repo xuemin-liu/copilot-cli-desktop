@@ -755,8 +755,9 @@ export async function fetchForgePullEvidence(options: {
   projectCwd: string
   runner: GitRunner | null
   metadataOnly?: boolean
+  liveBranchTips?: boolean
 }): Promise<ForgePullEvidenceSnapshot> {
-  const { endpoint, userDataDir, projectCwd, runner, metadataOnly } = options
+  const { endpoint, userDataDir, projectCwd, runner, metadataOnly, liveBranchTips } = options
 
   // Optional deterministic test override hook for local offline Electron E2E runs (`COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE`).
   const testEvidenceFile = process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE
@@ -987,21 +988,30 @@ export async function fetchForgePullEvidence(options: {
     metadataOnly ? [] : safeForgePaginateArray(endpoint.httpOrigin, `${mrApi}/notes`, authHeaders, 'gitlab'),
   ])
   const diffRefs = (mrRaw.diff_refs ?? {}) as { head_sha?: string; base_sha?: string }
-  const targetBranch = typeof mrRaw.target_branch === 'string' ? mrRaw.target_branch.trim() : ''
   const targetProjSpec = Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id !== mrRaw.source_project_id
     ? String(mrRaw.target_project_id)
     : encodedProject
-  let targetBranchTipSha = ''
-  if (targetBranch) {
+  const readBranchTip = async (project: string, branch: unknown): Promise<string> => {
+    if (typeof branch !== 'string' || !branch.trim()) return ''
     const branchRaw = await safeForgeGetJson(
       endpoint.httpOrigin,
-      `/api/v4/projects/${targetProjSpec}/repository/branches/${encodeURIComponent(targetBranch)}`,
+      `/api/v4/projects/${project}/repository/branches/${encodeURIComponent(branch.trim())}`,
       authHeaders,
     ) as Record<string, unknown> | null
     const commitId = ((branchRaw?.commit ?? {}) as { id?: unknown }).id
-    if (typeof commitId === 'string' && SHA_RE.test(commitId.trim())) {
-      targetBranchTipSha = commitId.trim().toLowerCase()
-    }
+    return typeof commitId === 'string' && SHA_RE.test(commitId.trim()) ? commitId.trim().toLowerCase() : ''
+  }
+  const mrState = String(mrRaw.state ?? '').toLowerCase()
+  const verifyTips = liveBranchTips && mrState === 'opened'
+  const sourceProject = mrRaw.source_project_id
+  const [targetBranchTipSha, sourceBranchTipSha] = await Promise.all([
+    readBranchTip(targetProjSpec, mrRaw.target_branch),
+    verifyTips && Number.isSafeInteger(sourceProject) && Number(sourceProject) > 0
+      ? readBranchTip(String(sourceProject), mrRaw.source_branch)
+      : '',
+  ])
+  if (verifyTips && (!sourceBranchTipSha || !targetBranchTipSha)) {
+    throw new Error('GitLab did not return both live branch tips. Check the merge request and retry.')
   }
   const items: ForgeEvidenceItem[] = []
   for (const n of notesRaw) {
@@ -1019,12 +1029,11 @@ export async function fetchForgePullEvidence(options: {
       createdAtMs: parseTimestampMs(rec.updated_at ?? rec.created_at),
     })
   }
-  const mrState = String(mrRaw.state ?? '').toLowerCase()
   return {
     forge: 'gitlab',
     open: mrState === 'opened',
     merged: mrState === 'merged',
-    head: String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
+    head: sourceBranchTipSha || String(diffRefs.head_sha ?? mrRaw.sha ?? '').toLowerCase(),
     base: targetBranchTipSha || String(diffRefs.base_sha ?? '').toLowerCase(),
     sameRepo: Number.isSafeInteger(mrRaw.target_project_id) && mrRaw.target_project_id === mrRaw.source_project_id,
     actorId: meRaw?.id ?? null,

@@ -13,6 +13,7 @@ import {
   ghConfigMayKnowHost,
   ghEnterpriseChildEnv,
   gitCredentialHeaders,
+  hasPrReviewLimitRecord,
   hashSeatReceiptToken,
   isVerifiedGitea,
   isItemExplicitApproval,
@@ -709,6 +710,7 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
   let nextNoteId = 700
   let redirectMode = false
   let targetBranchTipSha = BASE_1
+  let sourceBranchTipSha = HEAD_1
 
   const gitlabServer = createServer(async (req, res) => {
     if (redirectMode) {
@@ -729,6 +731,11 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
     if (url.pathname === '/api/v4/projects/team%2Fsub%2Fapp/repository/branches/main') {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ name: 'main', commit: { id: targetBranchTipSha } }))
+      return
+    }
+    if (url.pathname === '/api/v4/projects/55/repository/branches/feat%2Fgl') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ name: 'feat/gl', commit: { id: sourceBranchTipSha } }))
       return
     }
     if (url.pathname === '/api/v4/projects/team%2Fsub%2Fapp/merge_requests/7') {
@@ -854,6 +861,33 @@ test('pr-poll.mjs + pr-approve.mjs + Desktop evidence work end-to-end on GitLab 
         claimedEvidenceKeys: new Set(),
       })
       assert.equal(staleVerify, null, 'Desktop GitLab verification rejects approval bound to BASE_1 after target branch tip moves to BASE_2')
+
+      const handoffOptions = {
+        endpoint: glEp! as Parameters<typeof fetchForgePullEvidence>[0]['endpoint'],
+        userDataDir: dir, projectCwd: dir, runner: null, liveBranchTips: true,
+      }
+      const heading = '🤖 Review round limit reached'
+      const noteId = ++nextNoteId
+      notes.push({
+        id: noteId,
+        author: { id: 21, username: 'bob' },
+        body: `${heading}\nLive head: ${HEAD_1}\nLive base: ${BASE_2}\nOne finding remains.\n`,
+      })
+      const beforePush = await fetchForgePullEvidence(handoffOptions)
+      assert.equal(hasPrReviewLimitRecord(beforePush, String(noteId), heading), true)
+
+      const advancedSourceSha = '2'.repeat(40)
+      sourceBranchTipSha = advancedSourceSha
+      const rechecked = await fetchForgePullEvidence({ ...handoffOptions, metadataOnly: true })
+      assert.equal(rechecked.head, advancedSourceSha, 'handoff uses the source branch tip while GitLab still reports the old diff')
+      assert.equal(rechecked.base, BASE_2)
+      assert.equal(rechecked.items.length, 0)
+      const refreshed = await fetchForgePullEvidence(handoffOptions)
+      assert.equal(hasPrReviewLimitRecord(refreshed, String(noteId), heading), false, 'the note for the previous tip is stale')
+      sourceBranchTipSha = ''
+      await assert.rejects(fetchForgePullEvidence(handoffOptions), /did not return both live branch tips/)
+      notes.pop()
+      sourceBranchTipSha = HEAD_1
     } finally {
       if (prevGlTok === undefined) delete process.env.GITLAB_TOKEN
       else process.env.GITLAB_TOKEN = prevGlTok
