@@ -379,7 +379,7 @@ if (!process.versions.electron) {
       pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'middle' },
         { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
       // Resolve both axes of mixed CSS math and keep the middle usable.
-      await js(`document.getElementById('selfrounded').style.borderRadius = 'calc(10% + 4px) / min(25%, 12px)'`)
+      await js(`document.getElementById('selfrounded').style.borderRadius = 'calc(10% + 4px) / round(up, 23%, 4px)'`)
       code(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'percent-corner' }]), 'clipped-region')
       pass(await execute([{ action: 'click', selector: '#selfrounded', canvasRegion: 'middle' },
         { action: 'assert', selector: '#selfrounded', condition: 'attribute', attribute: 'data-presses', expected: '3' }]))

@@ -473,7 +473,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         if (!ownCanvas) return NaN
         // The browser can evaluate the computed math once its percentages have a border-box basis in unzoomed CSS pixels.
         const lengths = value.replace(/[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?%/gi, percent => `${parseFloat(percent) / 100 * size / zoom}px`)
-        try { return CSSNumericValue.parse(lengths).to('px').value * zoom }
+        // Typed OM accepts functions such as round() inside calc(), even when it rejects them at the top level.
+        try { return CSSNumericValue.parse(`calc(${lengths})`).to('px').value * zoom }
         catch { return NaN }
       }
       const radius = (value: string, corner: string): [number, number] => {
