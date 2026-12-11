@@ -841,11 +841,13 @@ export class BrowserReader {
       before = await read(!options.evidenceLast)
       after = await read(!!options.evidenceLast)
     } finally {
-      const cleanup = async (): Promise<void> => {
-        await this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {})
-        await this.command(page, 'DOM.disable', {}, sessionId, 1000).catch(() => {})
-      }
-      if (options.evidenceLast) void cleanup(); else await cleanup()
+      // Both cleanup commands are sent now, back to back (command() sends synchronously), so CDP's per-session FIFO
+      // order puts this DOM.disable ahead of any later DOM.enable even when the caller does not wait for it.
+      const cleanup = Promise.all([
+        this.command(page, 'Runtime.releaseObjectGroup', { objectGroup }, sessionId, 1000).catch(() => {}),
+        this.command(page, 'DOM.disable', {}, sessionId, 1000).catch(() => {}),
+      ])
+      if (!options.evidenceLast) await cleanup
     }
     const changed = before.ids.length !== after.ids.length || before.ids.some((id, index) => id !== after.ids[index])
     return { changed, evidence: options.evidenceLast ? after.evidence : before.evidence }
