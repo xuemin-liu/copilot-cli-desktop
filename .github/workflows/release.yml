@@ -1,8 +1,13 @@
 name: Windows release
 
-# A version tag builds the Windows installer here and creates a draft release with it; a person publishes the draft.
-# Without WINDOWS_CSC_LINK the installer is unsigned. A pull request that changes this workflow, or a manual run, builds
-# and checks the installer without creating a release.
+# A version tag builds the Windows installer here and creates a draft release with it; `pnpm release publish` (or a
+# person) publishes the draft. Without WINDOWS_CSC_LINK the installer is unsigned. A pull request that changes this
+# workflow, or a manual run, builds and checks the installer without creating a release.
+#
+# Tags are cut with `pnpm release tag` (scripts/release.mjs). Whoever cuts one, a tag gets a draft only when it is in order
+# with every existing release (scripts/release-guard.mjs): higher than all of them, built from main, containing the newest
+# release's base, and changing nothing but the version. A refused tag stays as it is; release a new version from main.
+# These checks apply to tags whose commit contains this file.
 on:
   push:
     tags:
@@ -16,7 +21,30 @@ permissions:
   contents: read
 
 jobs:
+  # Fails an out-of-order tag in seconds, before the long build. Its token cannot see drafts, so it checks published
+  # releases only; `publish` checks again against drafts too. It runs for every event (only its checks are tag-only) so
+  # that `build`, which needs it, still runs on pull requests and manual runs.
+  order:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      - name: Load the release checks
+        run: node scripts/release-guard.mjs --self-check
+      - name: Check the tag is in order with published releases
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node scripts/release-guard.mjs order --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+
   build:
+    needs: order
     runs-on: windows-latest
     timeout-minutes: 35
     outputs:
@@ -91,6 +119,10 @@ jobs:
           }
           $sha256 = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash.ToLower()
           "### Windows installer`n`n- $($installer.Name): $($installer.Length) bytes, signature $status`n- SHA256 ``$sha256``" >> $env:GITHUB_STEP_SUMMARY
+      # Checks latest.yml against the built bytes and lists every Windows file's SHA-256; `pnpm release publish` matches
+      # the list against the digests GitHub reports for the uploaded files.
+      - name: Write the Windows checksum file
+        run: node scripts/release-guard.mjs local --platform win --dir release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-release
@@ -98,6 +130,7 @@ jobs:
             release/*.exe
             release/*.blockmap
             release/latest.yml
+            release/SHA256SUMS-win.txt
           if-no-files-found: error
           retention-days: 1
 
@@ -107,6 +140,12 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One tag at a time from the order check to the draft, so two tags cannot both pass and then both get drafts. A run
+    # waits here rather than being cancelled, except that GitHub keeps one pending run per group: a third tag arriving
+    # cancels the pending one, which "Re-run failed jobs" restarts.
+    concurrency:
+      group: release-draft
+      cancel-in-progress: false
     permissions:
       contents: write
       actions: write
@@ -133,6 +172,19 @@ jobs:
             echo "::error::Release $RELEASE_TAG is already published; its files are not replaced. Release a new version instead."
             exit 1
           fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+      # The same order check as the `order` job, now against drafts as well, and a refusal when the tag's release already
+      # has Windows files: files of a release are never replaced, so a rerun cannot swap the bytes under a draft.
+      - name: Check the tag is in order with every release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node scripts/release-guard.mjs order --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --refuse-windows-assets
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-release
@@ -144,16 +196,20 @@ jobs:
             release/*.exe
             release/*.blockmap
             release/latest.yml
+            release/SHA256SUMS-win.txt
       - name: Create draft release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           draft: true
           name: Copilot CLI Desktop ${{ github.ref_name }}${{ needs.build.outputs.signed != 'true' && ' (unsigned)' || '' }}
           generate_release_notes: true
+          # Never replace a file of an existing release (the action replaces by default).
+          overwrite_files: false
           files: |
             release/*.exe
             release/*.blockmap
             release/latest.yml
+            release/SHA256SUMS-win.txt
       # A release created with GITHUB_TOKEN starts no `release` workflows, but a dispatch does. The macOS and Linux builds
       # land in the draft, so the person publishing it sees every platform first.
       - name: Add the macOS and Linux builds
