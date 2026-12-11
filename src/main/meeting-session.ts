@@ -417,6 +417,7 @@ For an explicit request to start or stop repository-wide discovery, use the meet
 When the person asks for a review meeting with reviewers started for them (including /review-meeting, "review this plan in a meeting", or "start a meeting with the reviewers"), invoke the review-meeting skill and follow it: you host the meeting and the desktop starts the hidden reviewer sessions. If the skill is unavailable, read it with the same --guide command and review-meeting as its name.
 When the person invokes /host-meeting or $host-meeting, use the bundled host-meeting skill to start a meeting for attendees who join by ID. If needed, read the packaged guide with the same command and --guide host-meeting. A plain "start a meeting" stays as described above.
 When the person asks to start a co-work meeting or invokes /co-work or $co-work, use the bundled co-work skill. If needed, read the packaged guide with the same command and --guide co-work.
+When the person invokes /report-desktop-issue or $report-desktop-issue or asks to report a Copilot CLI Desktop bug or feature request, use the bundled report-desktop-issue skill. If the skill is unavailable or CLI discovery selects a personal copy, read the packaged guide with the same command and --guide report-desktop-issue.
 `
 
 const PR_REPLY_INSTRUCTIONS = `
