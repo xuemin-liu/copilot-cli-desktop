@@ -32,6 +32,7 @@ if (!process.versions.electron) {
       #swap{left:40px;top:320px;width:120px;height:60px}
       #bad{left:200px;top:320px;width:60px;height:60px}
       #rotated{left:300px;top:420px;width:60px;height:60px;transform:rotate(10deg)}
+      #rerender{left:500px;top:320px;width:60px;height:60px}
       #shifted{left:400px;top:420px;width:60px;height:60px;object-position:10px 0px}
       #private-box{position:absolute;left:300px;top:320px}
       #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
@@ -42,6 +43,7 @@ if (!process.versions.electron) {
     <canvas id="tall" width="200" height="1600" data-clicks="0" data-test-regions='[{"name":"top","x":0.1,"y":0.02,"width":0.5,"height":0.03},{"name":"below-fold","x":0.1,"y":0.9,"width":0.5,"height":0.03}]'></canvas>
     <canvas id="swap" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="bad" width="60" height="60" data-test-regions='[{"name":"a","x":0,"y":0,"width":2,"height":1}]'></canvas>
+    <canvas id="rerender" width="60" height="60" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="rotated" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="shifted" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
@@ -92,6 +94,10 @@ if (!process.versions.electron) {
         const current = document.getElementById('swap'), next = current.cloneNode(true)
         next.getContext('2d').fillRect(0, 0, 120, 60); current.replaceWith(next); window.swapped = true
       })
+      // A framework-style re-render: pressing the canvas replaces it with a new one.
+      const rerender = () => { const current = document.getElementById('rerender'), next = current.cloneNode(true)
+        next.dataset.presses = String(Number(current.dataset.presses) + 1); next.addEventListener('pointerdown', rerender); current.replaceWith(next) }
+      document.getElementById('rerender').addEventListener('pointerdown', rerender)
       window.publish = publish; publish()
     </script>`
     const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
@@ -202,6 +208,10 @@ if (!process.versions.electron) {
       const swapped = code(await execute([{ action: 'click', selector: '#swap', canvasRegion: 'all', modifiers: ['Shift'] }]), 'canvas-replaced')
       assert.equal(await js('window.swapped'), true)
       assert.equal(swapped.delivery, 'partial')
+      // A press that re-renders the canvas: the press was delivered, and the report says so rather than only "inspect again".
+      const pressed = code(await execute([{ action: 'click', selector: '#rerender', canvasRegion: 'all' }]), 'canvas-replaced')
+      assert.match(pressed.reason, /Press 1 of the click was delivered/); assert.equal(pressed.data.inspection.status, 'stale')
+      assert.equal(await js(`document.getElementById('rerender').dataset.presses`), '1')
       // The same through a discovered targetRef: the stale reference reports canvas-replaced, not a generic stale-target error.
       const discovered = await execute([{ action: 'discover' }]); pass(discovered)
       const ref = discovered.steps[0].data.discovery.targets.find(target => target.selector === '#swap')?.ref

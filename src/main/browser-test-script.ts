@@ -273,7 +273,10 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const pinned = (globalThis as typeof globalThis & { __desktopTestTargets?: Map<string, { element: Element; input: Element }> })
         .__desktopTestTargets?.get(String(args.reference))?.element
       if (!pinned || !pinned.isConnected || pinned.ownerDocument !== document) {
-        return { code: 'canvas-replaced', ...(operation === 'canvasRegion' ? {} : { error: 'The pinned canvas was replaced or removed during the action. Inspect the canvas region again.' }) }
+        // The wording matches the target errors the runner classifies, so a press already sent is still reported as delivered.
+        return { code: 'canvas-replaced', ...(operation === 'canvasRegion' ? {} : { error: pinned
+          ? 'Target was replaced during the action: the pinned canvas was removed or replaced. Inspect the canvas region again.'
+          : 'Target document changed during the action. Inspect the canvas region again.' }) }
       }
     }
     const found = args.targetRef ? [fromRef(String(args.targetRef))] : find(String(args.selector))

@@ -1043,11 +1043,14 @@ export class BrowserReader {
     return result?.code === 'canvas-moved' ? { code: 'stale-geometry' } : result
   }
 
-  /** Fails the step with a canvas-region code; data.canvasRegion carries the code and what was observed. */
+  /**
+   * Fails the step with a canvas-region code; data.canvasRegion carries the code and what was observed. A failure the page
+   * script described (an input point's) keeps that message, so the runner still recognizes a press that was already sent.
+   */
   private regionFailure(step: BrowserTestStep, result: Params, extra: Params = {}): never {
-    const { code, reason, error: _error, ...observed } = result
+    const { code, reason, error, ...observed } = result
     this.testDiagnostics.canvasRegion = { ...this.testDiagnostics.canvasRegion, name: step.canvasRegion, ...observed, ...extra, code }
-    throw new Error(canvasRegionMessage(String(code), step.canvasRegion, typeof reason === 'string' ? reason : undefined))
+    throw new Error(typeof error === 'string' && error ? error : canvasRegionMessage(String(code), step.canvasRegion, typeof reason === 'string' ? reason : undefined))
   }
 
   /**
