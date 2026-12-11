@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import type { BrowserRecordingState } from '../../main/browser-debug-types.js'
-import { formatDuration } from '../../main/browser-recording.js'
+import { formatDuration, recordingMeta } from '../../main/browser-recording.js'
 import { errorMessage } from '../errors.js'
 import { insertIntoPrompt } from '../prompt-insert.js'
+import { RecordingReviewView } from './BrowserRecordingReview.js'
 
 export interface RecordingOptions { labels: boolean; includeText: boolean }
 
@@ -47,13 +48,22 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
   const [labels, setLabels] = useState(true)
   const [review, setReview] = useState<{ id: string; lines: string[] } | null>(null)
   const [name, setName] = useState('')
+  // A name the person typed and has not renamed to yet: kept while the name changes elsewhere (a page window's review).
+  const [nameDirty, setNameDirty] = useState(false)
+  const nameNow = useRef(name)
+  nameNow.current = name
   const reviewId = recording?.active ? null : recording?.review?.id ?? null
   const reviewName = recording?.review?.name ?? ''
   const lastReview = useRef<string | null>(null)
   useEffect(() => {
     if (!reviewId) { setReview(null); lastReview.current = null; return }
-    if (lastReview.current !== reviewId) { setLabels(recording?.review?.labels ?? true); setName(reviewName); lastReview.current = reviewId }
+    if (lastReview.current !== reviewId) { setLabels(recording?.review?.labels ?? true); setName(reviewName); setNameDirty(false); lastReview.current = reviewId }
   }, [reviewId]) // eslint-disable-line react-hooks/exhaustive-deps
+  // An untouched name follows the recording's, so a rename made in a page window shows here and is not written back.
+  useEffect(() => {
+    if (!nameDirty) setName(reviewName)
+    else if (name === reviewName) setNameDirty(false)
+  }, [reviewName]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!reviewId) return
     let current = true
@@ -85,9 +95,11 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
   const summary = recording.review
   const id = reviewId
   const rename = (): void => {
-    if (!name.trim() || name === summary.name) return
-    renaming.current = renaming.current.then(() => window.copilotDesktop.browserRecordRename(tabId, id, name))
-      .then(onChanged, error => onError(errorMessage(error)))
+    if (!nameDirty || !name.trim() || name === summary.name) return
+    const typed = name
+    renaming.current = renaming.current.then(() => window.copilotDesktop.browserRecordRename(tabId, id, typed))
+      // Renamed: the field follows the recording's (normalized) name again, unless the person typed on meanwhile.
+      .then(() => { if (nameNow.current === typed) setNameDirty(false); onChanged() }, error => onError(errorMessage(error)))
   }
   const addToPrompt = (): void => act(async () => {
     const target = promptTarget()
@@ -100,24 +112,15 @@ export function BrowserRecordingPanel({ tabId, recording, promptTarget, onError,
     catch (error) { throw new Error(`The recording was added to the prompt box, but its session cannot read it: ${errorMessage(error)} Delete the pasted block.`) }
     onNotice('Recording added to the prompt box. Review it and press Enter to send.')
   })
-  return <section className="browser-recording-review" aria-label="Review recording">
-    <div className="browser-recording-head">
-      <input type="text" aria-label="Recording name" maxLength={120} value={name} onChange={event => setName(event.target.value)}
-        onBlur={rename} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); rename() } }} />
-      <span>{summary.actionCount} action{summary.actionCount === 1 ? '' : 's'} · {formatDuration(summary.elapsedMs)} · {summary.pageCount} page{summary.pageCount === 1 ? '' : 's'}</span>
-    </div>
-    <label title="Unchecking removes every element label from the timeline, the prompt and the saved or shared JSON.">
-      <input type="checkbox" checked={labels} disabled={!summary.labels} onChange={event => setLabels(event.target.checked)} /> Include element labels
-    </label>
-    <ol className="browser-recording-timeline">
-      {(review?.id === id ? review.lines : []).map((line, index) => <li key={index} className={line.includes(' · ⚠') ? 'browser-recording-warning' : undefined}>{line}</li>)}
-    </ol>
-    <div className="browser-recording-actions">
-      <button type="button" disabled={busy || !recording.canShare} title={recording.canShare ? 'Paste the timeline into this session\'s prompt box (not sent) and let its CLI read the full recording' : 'The recording owner needs an active browser helper. You can save the recording as JSON.'}
-        onClick={addToPrompt}>Add to prompt</button>
-      <button type="button" disabled={busy} onClick={() => act(async () => { if (await window.copilotDesktop.browserRecordSave(tabId, id, labels)) onNotice('Recording saved.') })}>Save JSON…</button>
-      <button type="button" disabled={busy} title="Close the review; a recording added to the prompt stays readable by its session" onClick={() => act(() => window.copilotDesktop.browserRecordClose(tabId, id, false))}>Close</button>
-      <button type="button" disabled={busy} onClick={() => act(() => window.copilotDesktop.browserRecordClose(tabId, id, true))}>Discard</button>
-    </div>
-  </section>
+  return <RecordingReviewView canShare={recording.canShare} meta={recordingMeta(summary)}
+    nameInput={{ value: name, onChange: event => { setName(event.target.value); setNameDirty(true) }, onBlur: rename,
+      onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); rename() } } }}
+    labelsInput={{ checked: labels, disabled: !summary.labels, onChange: event => setLabels(event.target.checked) }}
+    lines={review?.id === id ? review.lines : []}
+    buttons={{
+      prompt: { disabled: busy || !recording.canShare, onClick: addToPrompt },
+      save: { disabled: busy, onClick: () => act(async () => { if (await window.copilotDesktop.browserRecordSave(tabId, id, labels)) onNotice('Recording saved.') }) },
+      close: { disabled: busy, onClick: () => act(() => window.copilotDesktop.browserRecordClose(tabId, id, false)) },
+      discard: { disabled: busy, onClick: () => act(() => window.copilotDesktop.browserRecordClose(tabId, id, true)) },
+    }} />
 }

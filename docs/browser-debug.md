@@ -271,8 +271,14 @@ workflow instead of describing it. A red **REC** bar shows the elapsed time and 
 
 A page in its own window has **Record** and **Stop** in its toolbar too, so you can record without returning it to the
 panel. They act for the same session as the page's panel, with the default options (element labels on, typed text off),
-and show **REC** or **Paused** while it runs; pausing stays in the panel. A recording stopped there waits in that
-session's Browser panel for review: use **Return to panel** when no Browser tab of the session is docked.
+and show **REC** or **Paused** while it runs; pausing stays in the panel. **Stop** in a page window opens the review
+right below that window's toolbar, with the same name, labels choice, timeline and actions (**Add to prompt**,
+**Save JSON…**, **Close**, **Discard**) as the panel's review. It is the same review: renaming, closing or adding it in
+either place shows in the other, and the review also waits in the session's Browser panel. The window's review closes
+when the review ends anywhere, when the window acts for another session, or when that session starts a new recording.
+**Add to prompt** from a window pastes into the session that owns the recording (the one in front when it has several)
+after you confirm in that window. A Stop clicked while the panel's own Stop is still finishing leaves the review to the
+panel, and the window says so.
 
 What is recorded, in order across pages, popups and frames (including cross-site frames):
 

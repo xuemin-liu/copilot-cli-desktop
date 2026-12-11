@@ -36,7 +36,7 @@ import { CertificateExceptions, certificateCanProceed, certificateHost, type Cer
 import { BrowserZoom, nextZoomFactor, zoomSite } from './browser-zoom.js'
 import { contextMenuItems, type ContextMenuId, type ContextMenuInput } from './browser-context-menu.js'
 import { BrowserHistory } from './browser-history.js'
-import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, toolbarHeight, type BrowserPopoutToolbar, type ToolbarCommand, type ToolbarRecording } from './browser-popout-toolbar.js'
+import { BROWSER_POPOUT_TOOLBAR_HEIGHT, createBrowserPopoutToolbar, toolbarHeight, type BrowserPopoutToolbar, type ToolbarCommand, type ToolbarRecording, type ToolbarReview } from './browser-popout-toolbar.js'
 import { OVERRIDES_SCRIPT, POPUP_OVERRIDES_LOADED_SCRIPT, POPUP_OVERRIDES_READY_SCRIPT, overridesFromDevtools, overridesFromPreferences, popupOverrideResponseScript, type OverridesSetting } from './browser-overrides.js'
 import { ConsoleBuffer } from './browser-console-buffer.js'
 import { BrowserRecorder } from './browser-recorder.js'
@@ -113,10 +113,15 @@ interface WindowChrome {
   addressError: string | null
   /** A Record or Stop from this window still under way: further ones are ignored until it settles. */
   pending: 'starting' | 'stopping' | null
-  /** What the last Record or Stop came to, until the next one, a navigation from the toolbar, or a change of the
-   * recording state, owner or pending review it was about (`noticeContext`). */
+  /** What the last Record, Stop or review action came to, until the next one, a navigation from the toolbar, or a change
+   * of the recording state or owner it was about (`noticeContext`). */
   notice: string | null
   noticeContext: string | null
+  /** The review of the recording this window's own Stop ended, while it waits for its owner; once it no longer applies
+   * (closed, shared or discarded anywhere, the page acting for another owner, a new run of the owner) it is gone. */
+  review: WindowReviewState | null
+  /** A Save JSON or Add to prompt from this window's review still under way. */
+  reviewBusy: boolean
   fit(): void
   /** Remove what the window added to its page, once. */
   dispose(): void
@@ -128,12 +133,36 @@ interface WindowChrome {
  */
 export interface WindowRecordControl {
   state(pageId: number): ToolbarRecording
-  /** Whom the window records for and the review waiting for them: a notice about one no longer applies to another. */
+  /** Whom the window records for: a notice about one no longer applies to another. */
   context(pageId: number): string
   start(pageId: number): Promise<void>
-  /** Resolves with the `context` the window has while the review this stop created is the one it points at. */
-  stop(pageId: number): Promise<string>
+  /** Stops the run the page records for: whose it was (its `context` then), the review it waits in, and whether this call
+   * made the stop or joined one another surface made. */
+  stop(pageId: number): Promise<{ owner: string; reviewId: string; initiated: boolean }>
+  /** That review while the page still records for `owner`, the review waits and no run of `owner` is under way. */
+  review(pageId: number, owner: string, reviewId: string): WindowReview | null
+  rename(pageId: number, owner: string, reviewId: string, name: string): void
+  /** Close, Discard, Save JSON or Add to prompt; resolves with what the window says after it. `still` says whether the
+   * window still shows that review. */
+  act(pageId: number, owner: string, reviewId: string, action: WindowReviewAction, labels: boolean, window: BaseWindow, still: () => boolean): Promise<string | null>
 }
+export type WindowReviewAction = 'review-prompt' | 'review-save' | 'review-close' | 'review-discard'
+export interface WindowReview {
+  id: string
+  name: string
+  meta: string
+  labelsAvailable: boolean
+  canShare: boolean
+  lines(labels: boolean): readonly string[]
+}
+interface WindowReviewState {
+  readonly owner: string
+  readonly id: string
+  labels: boolean
+  /** The timeline for one labels choice, kept while it is shown. */
+  lines: { labels: boolean; value: readonly string[] } | null
+}
+const STOPPED_ELSEWHERE = 'Recording stopped from another surface; review it in the Browser panel.'
 
 /** DevTools takes this share of a page window below its toolbar, as Chrome docks it at the bottom. */
 const WINDOW_DEVTOOLS_SHARE = 0.45
@@ -398,6 +427,7 @@ export class BrowserDebug {
 
   get windowMoveBusy(): boolean {
     return this.recording !== null || this.pendingClose.size > 0 || this.reader.windowMoveBusy
+      || [...this.pages.values()].some(page => page.chrome?.reviewBusy)
   }
 
   popOutPage(id: number): void {
@@ -718,7 +748,7 @@ export class BrowserDebug {
     const titled = (_event: Electron.Event, title: string): void => { if (!window.isDestroyed()) window.setTitle(title) }
     let disposed = false
     const chrome: WindowChrome = { window, toolbar, controlsOpen: false, height: BROWSER_POPOUT_TOOLBAR_HEIGHT,
-      addressError: null, pending: null, notice: null, noticeContext: null, fit, dispose: () => {
+      addressError: null, pending: null, notice: null, noticeContext: null, review: null, reviewBusy: false, fit, dispose: () => {
       if (disposed) return
       disposed = true
       // The page outlives a window it returns from, so it keeps none of this window's listeners.
@@ -783,7 +813,56 @@ export class BrowserDebug {
       case 'zoom-reset': this.zoomPage(page, 'reset'); this.setWindowControls(page, false); return
       case 'navigate': if (page.chrome) page.chrome.notice = null; this.navigateWindow(page, command.address); return
       case 'record': case 'stop-recording': this.windowRecording(page, command.type === 'record'); return
+      default: this.windowReview(page, command); return
     }
+  }
+
+  /** A command from a page window's review: only about the review that window shows, and only while it waits. */
+  private windowReview(page: BrowserPage, command: Extract<ToolbarCommand, { id: string }>): void {
+    const chrome = page.chrome
+    const control = this.recordControl
+    const review = chrome?.review
+    if (!chrome || !control || !review || review.id !== command.id) return
+    const pageId = page.contents.id
+    const shown = (): WindowReview | null => {
+      try { return control.review(pageId, review.owner, review.id) } catch { return null }
+    }
+    let current = shown()
+    if (!current) { this.syncWindow(page); return }
+    const fail = (error: unknown): void => {
+      chrome.notice = sanitizedText(error instanceof Error ? error.message : String(error))
+      chrome.noticeContext = this.windowNoticeContext(pageId)
+    }
+    const rename = (name: string): void => {
+      if (!name.trim() || name === current!.name) return
+      try { control.rename(pageId, review.owner, review.id, name) } catch (error) { fail(error) }
+    }
+    if (command.type === 'review-labels') {
+      review.labels = command.labels && current.labelsAvailable
+      this.syncWindow(page)
+      return
+    }
+    if (command.type === 'review-rename') { chrome.notice = null; rename(command.name); this.syncWindow(page); return }
+    if (chrome.reviewBusy) return
+    chrome.notice = null
+    review.labels = command.labels && current.labelsAvailable
+    // The name as the person left it: an action can overtake the rename its own click made.
+    if (command.renamed) rename(command.name)
+    current = shown()
+    if (!current) { this.syncWindow(page); return }
+    const slow = command.type === 'review-prompt' || command.type === 'review-save'
+    chrome.reviewBusy = slow
+    this.syncWindow(page)
+    const still = (): boolean => page.chrome === chrome && !chrome.window.isDestroyed() && chrome.review === review
+    const settle = (notice: string | null, error?: unknown): void => {
+      if (page.chrome !== chrome) return
+      chrome.reviewBusy = false
+      if (error !== undefined) fail(error)
+      else { chrome.notice = notice; chrome.noticeContext = this.windowNoticeContext(pageId) }
+      this.syncWindow(page)
+    }
+    void Promise.resolve().then(() => control.act(pageId, review.owner, review.id, command.type, review.labels, chrome.window, still))
+      .then(notice => settle(notice), error => settle(null, error))
   }
 
   /** Record or Stop from a page window: one at a time per window, with what it came to shown in that window. */
@@ -795,6 +874,7 @@ export class BrowserDebug {
     chrome.controlsOpen = false
     chrome.pending = start ? 'starting' : 'stopping'
     chrome.notice = null
+    if (start) chrome.review = null
     this.syncWindow(page)
     const settle = (notice: string | null): void => {
       chrome.pending = null
@@ -803,13 +883,17 @@ export class BrowserDebug {
       this.syncWindow(page)
     }
     void (start ? control.start(pageId).then(() => null) : control.stop(pageId)).then(stopped => {
-      // The window may act for another session by the time the stop settles: say where to review only if it still
-      // points at the review this stop created.
-      let current: string | null = null
-      try { current = control.context(pageId) } catch {}
-      settle(stopped !== null && stopped === current ? 'Recording stopped. Review it in a Browser tab of this session (Return to panel).' : null)
-      if (start && page.chrome === chrome && !page.contents.isDestroyed()) page.contents.focus()
-    }, error => settle(sanitizedText(error instanceof Error ? error.message : String(error))))
+      if (page.chrome !== chrome) return
+      // The review this window's Stop created shows here, unless the window acts for another owner by now. A Stop that
+      // joined one made elsewhere leaves the review to where it was made.
+      if (stopped && stopped.initiated) {
+        let review: WindowReview | null = null
+        try { review = control.review(pageId, stopped.owner, stopped.reviewId) } catch {}
+        if (review) chrome.review = { owner: stopped.owner, id: stopped.reviewId, labels: review.labelsAvailable, lines: null }
+      }
+      settle(stopped && !stopped.initiated ? STOPPED_ELSEWHERE : null)
+      if (start && !page.contents.isDestroyed()) page.contents.focus()
+    }, error => { if (page.chrome === chrome) settle(sanitizedText(error instanceof Error ? error.message : String(error))) })
   }
 
   /** Show every page window's state again: what its recording control offers can change with no browser event. */
@@ -873,16 +957,35 @@ export class BrowserDebug {
     const history = page.contents.navigationHistory
     const warning = page.certificateWarning
     const recording = chrome.pending ?? this.windowRecordingState(page.contents.id)
-    const height = toolbarHeight(chrome.controlsOpen, recording)
-    if (height !== chrome.height) { chrome.height = height; chrome.fit() }
-    const url = shownUrl(page)
     // A notice is about the state it settled in: once the run starts, ends or changes hands elsewhere, it no longer applies.
-    if (chrome.notice && !chrome.pending && this.windowNoticeContext(page.contents.id) !== chrome.noticeContext) chrome.notice = null
+    if (chrome.notice && !chrome.pending && !chrome.reviewBusy && this.windowNoticeContext(page.contents.id) !== chrome.noticeContext) chrome.notice = null
+    const review = this.windowReviewShown(page, chrome)
+    const height = toolbarHeight(chrome.controlsOpen, recording, review !== null, chrome.notice !== null)
+    if (height !== chrome.height) { chrome.height = height; chrome.fit() }
+    chrome.toolbar.review(review)
+    const url = shownUrl(page)
     chrome.toolbar.update({ url, canGoBack: history.canGoBack(), canGoForward: history.canGoForward(),
       loading: page.loading, devtools: page.toolsHost === 'window', addressError: chrome.addressError,
       controlsOpen: chrome.controlsOpen, certificateBypass: !warning && certificateExceptions(page.contents.session).coversHost(url),
       zoomFactor: page.contents.getZoomFactor(), recording, notice: chrome.notice,
       error: page.error ?? (warning ? `The certificate of ${warning.host} was refused (${warning.error}).` : null) }, force)
+  }
+
+  /** The review a page window shows now, or null: a review that no longer applies is dropped for good. */
+  private windowReviewShown(page: BrowserPage, chrome: WindowChrome): ToolbarReview | null {
+    const state = chrome.review
+    if (!state || !this.recordControl) return null
+    let review: WindowReview | null = null
+    try { review = this.recordControl.review(page.contents.id, state.owner, state.id) } catch {}
+    if (!review) { chrome.review = null; return null }
+    const labels = state.labels && review.labelsAvailable
+    if (state.lines?.labels !== labels) {
+      let value: readonly string[] = []
+      try { value = review.lines(labels) } catch {}
+      state.lines = { labels, value }
+    }
+    return { id: review.id, name: review.name, meta: review.meta, labelsAvailable: review.labelsAvailable, labels,
+      canShare: review.canShare, busy: chrome.reviewBusy, lines: state.lines.value }
   }
 
   private windowRecordingState(pageId: number): ToolbarRecording {
@@ -1419,7 +1522,11 @@ export class BrowserDebug {
     }
     if (this.recording !== record) { await recorder.discard(); throw new Error('The browser closed while the recording started.') }
     // What an earlier Record or Stop in any page window came to no longer applies once a run starts, wherever it started.
-    for (const page of this.pages.values()) if (page.chrome) page.chrome.notice = null
+    // A window's review of this owner's earlier run gives way to the new run.
+    for (const page of this.pages.values()) if (page.chrome) {
+      page.chrome.notice = null
+      if (page.chrome.review?.owner === options.owner) page.chrome.review = null
+    }
     this.changed()
     return recorder.log
   }

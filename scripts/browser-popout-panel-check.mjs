@@ -264,7 +264,8 @@ if (!process.versions.electron) {
         assert.equal(await toolbar.executeJavaScript('typeof window.copilotDesktop'), 'undefined', 'remote browser controls receive no desktop bridge')
         let stoppedReview = null
         if (cycle === 0) {
-          // Record and Stop from the page's own window, with no Browser tab docked: the review waits for Return to panel.
+          // Record and Stop from the page's own window, with no Browser tab docked: the review shows in that window, and
+          // also waits in the panel after Return to panel.
           const resource = `tool:${tab.id}`
           const shown = id => toolbar.executeJavaScript(`!document.getElementById(${JSON.stringify(id)}).hidden`)
           const press = id => clickToolbar(popup, toolbar, `#${id}`)
@@ -295,15 +296,24 @@ if (!process.versions.electron) {
           await page.executeJavaScript(`document.querySelector('#note').focus()`)
           await press('stop')
           await waitFor(() => shown('record-form'), 'Stop in the page window ends the recording')
-          await waitFor(async () => /Recording stopped/.test(await toolbar.executeJavaScript('document.getElementById("notice").textContent')), 'the page window says where to review')
+          await waitFor(() => shown('review'), 'the page window shows the review of its Stop')
           stoppedReview = (await recordingOf())?.review
           assert.ok(stoppedReview && !(await recordingOf()).active, 'the stopped recording waits for review')
+          assert.equal(await toolbar.executeJavaScript('document.getElementById("review-name").value'), stoppedReview.name)
+          assert.equal(await shown('notice'), false, 'no notice points elsewhere')
+          const reviewBox = await toolbar.executeJavaScript(`(() => {
+            const box = id => { const r = document.getElementById(id).getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height } }
+            return { review: box('review'), actions: box('review-discard'), timeline: box('review-timeline'), height: innerHeight }
+          })()`)
+          assert.ok(reviewBox.actions.bottom <= reviewBox.height && reviewBox.timeline.height > 0, `the review fits its region: ${JSON.stringify(reviewBox)}`)
         }
         popup.setContentSize(760, 530)
         await delay(100)
         const bounds = popup.contentView.children.find(view => view.webContents?.id === page.id).getBounds()
         const [popupWidth, popupHeight] = popup.getContentSize()
-        assert.deepEqual(bounds, { x: 0, y: 40, width: popupWidth, height: popupHeight - 40 }, 'toolbar reserves space without covering the page')
+        // The window's review takes a fixed region below the toolbar while it waits.
+        const top = stoppedReview ? 40 + 240 : 40
+        assert.deepEqual(bounds, { x: 0, y: top, width: popupWidth, height: popupHeight - top }, 'toolbar reserves space without covering the page')
         if (cycle === 0) {
           await writeFile(join(directory, 'detached-panel.png'), (await win.webContents.capturePage()).toPNG())
           await writeFile(join(directory, 'popup-toolbar.png'), (await toolbar.capturePage()).toPNG())

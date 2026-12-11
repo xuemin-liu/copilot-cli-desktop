@@ -46,6 +46,13 @@ export class RecordingRegistry {
     return [...list].reverse().find(entry => entry.pending)?.log ?? null
   }
 
+  /** That recording when it still waits for review, without counting this as a use: page windows look it up on every
+   * browser change, which must not decide what is evicted. */
+  pendingById(profileId: string, owner: string, id: string): RecordingLog | null {
+    const entry = this.entries.get(this.key(profileId, owner))?.find(item => item.log.id === id)
+    return entry?.pending ? entry.log : null
+  }
+
   /** The review is over (added to the prompt, saved and closed): the recording stays available to its session. */
   reviewed(profileId: string, owner: string, id: string): void {
     const entry = this.entries.get(this.key(profileId, owner))?.find(item => item.log.id === id)
@@ -55,6 +62,8 @@ export class RecordingRegistry {
   share(profileId: string, owner: string, id: string, labels: boolean): void {
     const entry = this.entries.get(this.key(profileId, owner))?.find(item => item.log.id === id)
     if (!entry) throw new Error('This recording is no longer available.')
+    // Only from its review: a review closed or shared meanwhile is not opened to the CLI again, nor its label choice changed.
+    if (!entry.pending) throw new Error('This recording review was closed, so it was not shared.')
     entry.log.shared = true
     entry.sharedLabels = labels
     entry.pending = false

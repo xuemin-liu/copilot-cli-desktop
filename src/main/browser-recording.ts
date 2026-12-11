@@ -474,6 +474,10 @@ export function formatDuration(ms: number): string {
   return `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`
 }
 
+/** What a review says about its recording beside the name, in the Browser panel and in a page window. */
+export const recordingMeta = (summary: { actionCount: number; elapsedMs: number; pageCount: number }): string =>
+  `${summary.actionCount} action${summary.actionCount === 1 ? '' : 's'} · ${formatDuration(summary.elapsedMs)} · ${summary.pageCount} page${summary.pageCount === 1 ? '' : 's'}`
+
 const percent = (value: number | undefined): string => value === undefined ? '?' : `${Math.round(value * 100)}%`
 
 /** "menuitem "Open in MPR" [data-testid=menu-mpr]", "checkbox in row 3 of 120", "canvas". */

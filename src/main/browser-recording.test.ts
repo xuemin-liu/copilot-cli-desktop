@@ -251,3 +251,28 @@ test('the registry keeps recordings per owner, serves only shared ones, and evic
   registry.dropProject('p')
   assert.equal(registry.pending('p', 'alice'), null)
 })
+
+test('a review is looked up by id without a use, and only a pending one can be shared', () => {
+  const registry = new RecordingRegistry()
+  const make = (id: string): RecordingLog => { const recording = new RecordingLog(id, { includeText: false, labels: true }, T0); recording.stop(T0 + 1); return recording }
+  for (const id of ['r300001', 'r300002', 'r300003']) registry.add('p', 'alice', make(id))
+  // Two reviews wait at once: each is found by its own id, and closing one leaves the other.
+  assert.equal(registry.pendingById('p', 'alice', 'r300001')?.id, 'r300001')
+  assert.equal(registry.pendingById('p', 'alice', 'r300002')?.id, 'r300002')
+  assert.equal(registry.pendingById('p', 'bob', 'r300001'), null, 'another owner does not see it')
+  registry.reviewed('p', 'alice', 'r300002')
+  assert.equal(registry.pendingById('p', 'alice', 'r300002'), null)
+  assert.equal(registry.pendingById('p', 'alice', 'r300001')?.id, 'r300001')
+  assert.throws(() => registry.share('p', 'alice', 'r300002', true), /review was closed/, 'a closed review is not shared')
+  registry.remove('p', 'alice', 'r300003')
+  assert.throws(() => registry.share('p', 'alice', 'r300003', true), /no longer available/, 'a discarded review is not shared')
+  registry.share('p', 'alice', 'r300001', false)
+  assert.throws(() => registry.share('p', 'alice', 'r300001', true), /review was closed/, 'a shared review keeps its label choice')
+  assert.equal(registry.sharedExport('p', 'alice', 'r300001', T0).privacy.labels, false)
+  // Looking a review up does not count as a use: the oldest is still evicted first.
+  const fresh = new RecordingRegistry()
+  for (let index = 0; index < MAX_RECORDINGS_PER_OWNER; index++) fresh.add('p', 'alice', make(`r40000${index}`))
+  for (let lookups = 0; lookups < 3; lookups++) assert.ok(fresh.pendingById('p', 'alice', 'r400000'))
+  fresh.add('p', 'alice', make('r400099'))
+  assert.equal(fresh.pendingById('p', 'alice', 'r400000'), null)
+})
