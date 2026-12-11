@@ -18,7 +18,7 @@ interface Executable {
 interface Result { code: number | null; out: string; err: string }
 const MAX_OUTPUT = 1_000_000
 
-function runCli(executable: Executable, args: string[], cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, input: string): Promise<Result> {
+export function runProviderCli(executable: Executable, args: string[], cwd: string, env: NodeJS.ProcessEnv, signal: AbortSignal, input: string): Promise<Result> {
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
     const child = spawn(executable.command, [...executable.prefixArgs, ...args], {
@@ -49,7 +49,7 @@ function runCli(executable: Executable, args: string[], cwd: string, env: NodeJS
         watchdog?.release()
         if (signal.aborted) reject(signal.reason)
         else if (failed) reject(new ReviewSeatError('unavailable', 'Could not launch the selected provider'))
-        else if (excess) reject(new ReviewSeatError('invalid', 'Provider output exceeds the review size limit'))
+        else if (excess) reject(new ReviewSeatError('invalid', 'Provider output exceeds the size limit'))
         else resolve({ code, out: Buffer.concat(output).toString('utf8'), err: Buffer.concat(errors).toString('utf8') })
       })
     })
@@ -137,12 +137,12 @@ export function tieredProvider(options: {
       if (/^(?:GH_|GITHUB_|COPILOT_|MCP_|NODE_OPTIONS$)/i.test(key)) delete env[key]
     }
     try {
-      const help = await runCli(executable, cli === 'codex' ? ['exec', '--help'] : ['--help'], cwd, env, signal, '')
+      const help = await runProviderCli(executable, cli === 'codex' ? ['exec', '--help'] : ['--help'], cwd, env, signal, '')
       if (help.code !== 0 || FLAGS[cli].some(flag => !help.out.includes(flag))) {
         throw new ReviewSeatError('unavailable', 'This CLI version does not support the required read-only structured mode')
       }
       const input = `${instruction}\n\nMaterial:\n${JSON.stringify(packet)}`
-      const result = await runCli(executable, launchOptions(cli, entry), cwd, env, signal, input)
+      const result = await runProviderCli(executable, launchOptions(cli, entry), cwd, env, signal, input)
       if (result.code !== 0) {
         const unavailable = /(?:not supported|unknown (?:option|feature|model)|unrecognized (?:argument|option)|not (?:logged|signed) in|model.*(?:not found|unavailable|does not exist))/i.test(result.out + result.err)
         throw new ReviewSeatError(unavailable ? 'unavailable' : 'failed',

@@ -26,6 +26,7 @@ import { isSideChatOtherCli, otherCliSideChatWarning } from '../main/side-chat.j
 import { isShortcutModifier } from './platform.js'
 import { tabShortcutOwner } from './tab-shortcuts.js'
 import { buildSessionClosePromptContext, type SessionCloseOptions, type SessionCloseSource } from './session-close-confirm.js'
+import type { CloseSummaryPreview } from '../main/session-close-summary.js'
 
 interface CloseConfirmDialogState {
   requestId: number
@@ -33,6 +34,12 @@ interface CloseConfirmDialogState {
   source: SessionCloseSource
   pending: boolean
   error: string | null
+  summaryRequestId: string | null
+  summary?: CloseSummaryPreview | null
+}
+
+function cancelCloseSummary(requestId: string | null): void {
+  if (requestId) void window.copilotDesktop.cancelCloseSummary(requestId).catch(() => {})
 }
 
 function restoreCloseDialogFocus(target: { tabId: string; source: SessionCloseSource }): void {
@@ -354,21 +361,35 @@ export function App(): JSX.Element {
       return
     }
     if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
-    if (!tabsRef.current.some((tab) => tab.id === tabId)) return
+    const tab = tabsRef.current.find((tab) => tab.id === tabId)
+    if (!tab) return
+    const summaryRequestId = !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer ? crypto.randomUUID() : null
     const next: CloseConfirmDialogState = {
       requestId: nextCloseRequestId.current++,
       tabId,
       source: options?.source ?? 'header',
       pending: false,
       error: null,
+      summaryRequestId,
     }
     closeConfirmRef.current = next
     setCloseConfirm(next)
+    if (summaryRequestId) {
+      const showSummary = (summary: CloseSummaryPreview | null): void => {
+        const current = closeConfirmRef.current
+        if (current?.summaryRequestId !== summaryRequestId || current.pending) return
+        const updated = { ...current, summary }
+        closeConfirmRef.current = updated
+        setCloseConfirm(updated)
+      }
+      void window.copilotDesktop.prepareCloseSummary(tabId, summaryRequestId).then(showSummary, () => showSummary(null))
+    }
   }, [])
   const cancelCloseConfirm = useCallback((): void => {
     const current = closeConfirmRef.current
     if (!current || current.pending) return
     const target = { tabId: current.tabId, source: current.source }
+    cancelCloseSummary(current.summaryRequestId)
     closeConfirmRef.current = null
     setCloseConfirm(null)
     restoreCloseDialogFocus(target)
@@ -381,7 +402,7 @@ export function App(): JSX.Element {
     closeConfirmRef.current = pendingState
     setCloseConfirm(pendingState)
     setOperationError(null)
-    void window.copilotDesktop.closeTab(tabId).then(
+    void window.copilotDesktop.closeTab(tabId, current.summary?.token).then(
       () => {
         if (closeConfirmRef.current?.requestId !== requestId) return
         closeConfirmRef.current = null
@@ -389,8 +410,11 @@ export function App(): JSX.Element {
         restoreCloseDialogFocus({ tabId, source })
       },
       (error: unknown) => {
-        if (closeConfirmRef.current?.requestId !== requestId) return
-        const failedState: CloseConfirmDialogState = { ...closeConfirmRef.current, pending: false, error: errorMessage(error) }
+        if (closeConfirmRef.current?.requestId !== requestId || !tabsRef.current.some(tab => tab.id === tabId)) {
+          setOperationError(errorMessage(error))
+          return
+        }
+        const failedState: CloseConfirmDialogState = { ...closeConfirmRef.current, pending: false, error: errorMessage(error), summary: null }
         closeConfirmRef.current = failedState
         setCloseConfirm(failedState)
       },
@@ -560,6 +584,7 @@ export function App(): JSX.Element {
     if (!closeConfirm) return
     if (state.tabs.some((tab) => tab.id === closeConfirm.tabId)) return
     const target = { tabId: closeConfirm.tabId, source: closeConfirm.source }
+    cancelCloseSummary(closeConfirm.summaryRequestId)
     closeConfirmRef.current = null
     setCloseConfirm(null)
     restoreCloseDialogFocus(target)
@@ -838,6 +863,8 @@ export function App(): JSX.Element {
             context={buildSessionClosePromptContext(closeConfirmTab, state)}
             pending={closeConfirm.pending}
             error={closeConfirm.error}
+            showSummary={closeConfirm.summaryRequestId !== null}
+            summary={closeConfirm.summary?.text ?? (closeConfirm.summary === null ? null : undefined)}
             onCancel={cancelCloseConfirm}
             onConfirm={confirmCloseTab}
           />

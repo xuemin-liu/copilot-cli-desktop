@@ -161,7 +161,9 @@ export interface CopilotDesktopBridge {
   /** From a session's browser window: paste into that session's prompt box in the window that shows its terminal. */
   /** Answer whether a terminal pane in this window took the insert. */
   renameTab(tabId: string, title: string): Promise<DesktopState>
-  closeTab(tabId: string): Promise<DesktopState>
+  closeTab(tabId: string, summaryToken?: string): Promise<DesktopState>
+  prepareCloseSummary(tabId: string, requestId: string): Promise<import('../main/session-close-summary.js').CloseSummaryPreview | null>
+  cancelCloseSummary(requestId: string): Promise<void>
   restartTab(tabId: string): Promise<DesktopState>
   useCliSettings(tabId: string, keys: string[]): Promise<DesktopState>
   /** For a tab whose folder is missing: pick a replacement folder, confirm what it changes, and start the tab there. */

@@ -18,6 +18,7 @@ import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,par
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
+import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
@@ -3392,6 +3393,7 @@ async function startSessionTab(
       args,
       cwd: plan.cwd,
       env: plan.env,
+      closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
       toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
       spawnPty: spawnNodePty,
       worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
@@ -3962,6 +3964,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     })],
     cwd,
     env,
+    closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env },
     ...(toolEnv ? { toolEnv } : {}),
     spawnPty: spawnNodePty,
     sessionId: knownId,
@@ -9363,7 +9366,8 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
   })
 }
 
-async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true } = {}): Promise<DesktopState> {
+async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string } = {}): Promise<DesktopState> {
+  const preview = takeCloseSummary(tabId, options.summaryToken)
   cancelHeldInput(tabId)
   // The running turn is only ended once the close goes ahead (below): a page can still refuse it (`beforeunload`).
   // Share the queue with restartSessionTab: closing a tab while its restart
@@ -9397,6 +9401,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       cancelHeldInput(tabId)
       await projectToolService?.stopBridge(tabId)
       const managed = managedTabs.get(tabId)
+      const previewMatches = preview && managed?.session === preview.session && await matchesCloseSummarySession(preview).catch(() => false)
       if (managed) {
         await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before closing: ${String(error)}`))
         await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
@@ -9442,12 +9447,20 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       try { await removeBrowserLaunch(app.getPath('userData'), launchId, tabId) }
       catch (error) { reportBrowserError(`Failed to remove browser helper for ${tabId}: ${String(error)}`) }
       tabsState = closeTab(tabsState, tabId)
+      let summarySaveFailed = false
       if (catalogClose) {
         try {
-          const archive = editDesktopSessionArchive()
-          recordDesktopSessionClose(archive, catalogClose)
-          desktopConfig.sessionArchive = archive
-        } catch (error) { void writeAppLog(`Could not record the closed session: ${String(error)}`).catch(() => {}) }
+          if (previewMatches && catalogClose.id === preview.catalogId && catalogNativeKey(catalogClose.tab) === preview.nativeKey) {
+            await saveClosedSessionPreview(catalogClose, preview)
+          } else {
+            const archive = editDesktopSessionArchive()
+            recordDesktopSessionClose(archive, catalogClose)
+            desktopConfig.sessionArchive = archive
+          }
+        } catch (error) {
+          summarySaveFailed = Boolean(previewMatches)
+          void writeAppLog(`Could not record the closed session: ${String(error)}`).catch(() => {})
+        }
       }
       if (focusedPeekTabId === tabId) focusedPeekTabId = null
       if (closing?.tempReviewer) {
@@ -9490,6 +9503,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       refreshMenus()
       if (closing?.reviewer) void sweepReviewerAreas().catch(() => {})
       if (closing && !options.failedCatalogResume) cleanUpSessionWorktree(closing)
+      if (summarySaveFailed) throw new Error('The session closed, but its summary could not be saved.')
       return snapshot()
     } finally { finishTools() }
   })
@@ -9949,6 +9963,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
         args: finalized.args,
         cwd: plan.cwd,
         env: plan.env,
+        closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
         toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
         spawnPty: spawnNodePty,
         worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
@@ -10358,6 +10373,98 @@ function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
   return tab.catalogId ??= randomUUID()
 }
 
+interface CloseSummaryRequest {
+  tabId: string
+  requestId: string
+  catalogId: string
+  nativeKey: string
+  sessionId: string
+  session: PtySession
+  noteRevision: number | undefined
+  catalogNoteRevision: number | undefined
+  controller: AbortController
+  expiresAt: number
+  preview?: CloseSummaryPreview
+}
+
+let closeSummaryRequest: CloseSummaryRequest | undefined
+const summaryNoteRevisions = new Map<string, number>()
+
+function cancelCloseSummary(request = closeSummaryRequest): void {
+  if (!request || closeSummaryRequest !== request) return
+  closeSummaryRequest = undefined
+  request.controller.abort()
+}
+
+function takeCloseSummary(tabId: string, token: string | undefined): (CloseSummaryRequest & { preview: CloseSummaryPreview }) | undefined {
+  const request = closeSummaryRequest
+  if (request?.tabId !== tabId) return undefined
+  cancelCloseSummary(request)
+  if (!request.preview || request.preview.token !== token || request.expiresAt < Date.now()) return undefined
+  return { ...request, preview: request.preview }
+}
+
+async function matchesCloseSummarySession(request: CloseSummaryRequest): Promise<boolean> {
+  const { session, sessionId } = request
+  const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
+  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId) return false
+  if (!tab.cli && session.acceptsInput) {
+    await session.refreshSessionRecords()
+    if (!session.sessionBindingReady || session.sessionBindingPending) return false
+  }
+  return session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
+    && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
+}
+
+async function prepareCloseSummary(tabId: string, requestId: string): Promise<CloseSummaryPreview | null> {
+  cancelCloseSummary()
+  const tab = tabsState.tabs.find(tab => tab.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  const launch = session?.closeSummaryLaunch
+  const sessionId = session?.lastSessionId
+  if (!tab || !session || !launch || !isForkSessionId(sessionId) || !isCatalogTab(tab, knownReviewerSessionIds)
+    || tab.cli === 'antigravity' || shuttingDown() || configWritesBlocked) return null
+  const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
+  if (!nativeKey) return null
+  const catalogId = desktopCatalogId(tab)
+  const request: CloseSummaryRequest = {
+    tabId, requestId, catalogId, nativeKey, sessionId, session,
+    noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
+    controller: new AbortController(), expiresAt: Date.now() + 5 * 60_000,
+  }
+  closeSummaryRequest = request
+  const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)])
+  try {
+    desktopSessionArchive()
+    if (!await matchesCloseSummarySession(request)) return null
+    const summary = await generateCloseSummary(tab.cli ?? 'copilot', sessionId, launch, signal)
+    if (!summary || closeSummaryRequest !== request || signal.aborted || !await matchesCloseSummarySession(request)) return null
+    if (closeSummaryRequest !== request || signal.aborted) return null
+    return request.preview = { token: randomUUID(), text: summary }
+  } catch {
+    return null
+  } finally {
+    if (!request.preview) cancelCloseSummary(request)
+  }
+}
+
+async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryRequest & { preview: CloseSummaryPreview }): Promise<void> {
+  let previous: unknown
+  let updated: ReturnType<typeof editDesktopSessionArchive> | undefined
+  await persistConfig(() => {
+    if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
+    previous = desktopConfig.sessionArchive
+    const archive = editDesktopSessionArchive()
+    recordDesktopSessionClose(archive, row)
+    if (summaryNoteRevisions.get(request.nativeKey) === request.noteRevision
+      && summaryNoteRevisions.get(row.id) === request.catalogNoteRevision) archive.summaries[row.id] = request.preview.text
+    desktopConfig.sessionArchive = updated = archive
+    writeProfileTabsIntoConfig()
+  }, () => {
+    if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
+  })
+}
+
 let cachedSessionArchive: { source: unknown; archive: DesktopSessionArchive } | null = null
 
 function desktopSessionArchive(): DesktopSessionArchive {
@@ -10459,6 +10566,7 @@ function listDesktopSessions(filter: unknown): DesktopSessionsPage {
   const closedByNative = new Map(archive.closed.map(row => [catalogNativeKey(row.tab), row.id]))
   const rows: DesktopSessionRow[] = allOpen.map(({ id, profile, tab, kind }) => {
     const native = catalogNativeKey(tab)
+    summaryNoteRevisions.set(id, (summaryNoteRevisions.get(id) ?? 0) + 1)
     const archivedId = native ? closedByNative.get(native) : undefined
     return { id, title: tab.title, workspaceId: profile.id, workspaceName: profile.name, cli: tab.cli ?? 'copilot',
       status: kind === 'live' ? tab.status : 'dormant', lastActivityAt: tab.lastActivityAt ?? null, closedAt: null,
@@ -10485,9 +10593,12 @@ async function saveDesktopSessionSummary(id: string, input: unknown): Promise<vo
   await persistConfig(() => {
     if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
     const archive = editDesktopSessionArchive()
-    if (!openCatalogSessions().some(row => row.id === id) && !archive.closed.some(row => row.id === id)) {
+    const tab = openCatalogSessions().find(row => row.id === id)?.tab ?? archive.closed.find(row => row.id === id)?.tab
+    if (!tab) {
       throw new Error('That session is no longer in the list.')
     }
+    const native = catalogNativeKey(tab)
+    if (native) summaryNoteRevisions.set(native, (summaryNoteRevisions.get(native) ?? 0) + 1)
     previous = desktopConfig.sessionArchive
     // An empty value also overrides a summary from a previous Desktop tab of the same native conversation.
     archive.summaries[id] = summary
@@ -11632,6 +11743,7 @@ function createWindow(
   recoverMainWindowPage(window)
   window.on('closed', () => {
     finishClosePrompt(window, closePromptAbort)
+    cancelCloseSummary()
     mainWindow = null
     // Auxiliary windows must not keep the app alive after closing the main
     // window with Quit selected. before-quit owns all session cleanup.
@@ -12393,10 +12505,22 @@ ipcMain.handle('desktop:rename-tab', (event, tabId: unknown, title: unknown) => 
   if (typeof tabId !== 'string' || typeof title !== 'string') throw new Error('Invalid session title')
   return renameSessionTab(tabId, title)
 })
-ipcMain.handle('desktop:close-tab', (event, tabId: unknown) => {
+ipcMain.handle('desktop:close-tab', (event, tabId: unknown, summaryToken: unknown) => {
   assertTrustedIpcSender(event)
   if (typeof tabId !== 'string') throw new Error('Invalid session tab')
-  return closeSessionTab(tabId)
+  if (summaryToken === undefined) return closeSessionTab(tabId)
+  if (event.sender !== mainWindow?.webContents || !isForkSessionId(summaryToken)) throw new Error('Invalid session summary preview')
+  return closeSessionTab(tabId, { summaryToken })
+})
+ipcMain.handle('desktop:prepare-close-summary', (event, tabId: unknown, requestId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents || typeof tabId !== 'string' || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
+  return prepareCloseSummary(tabId, requestId)
+})
+ipcMain.handle('desktop:cancel-close-summary', (event, requestId: unknown) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents || !isForkSessionId(requestId)) throw new Error('Invalid session summary request')
+  if (closeSummaryRequest?.requestId === requestId) cancelCloseSummary(closeSummaryRequest)
 })
 ipcMain.handle('desktop:list-session-history', (event) => {
   assertTrustedIpcSender(event)
@@ -14496,6 +14620,7 @@ if (!app.requestSingleInstanceLock()) {
 
 app.on('before-quit', (event) => {
   explicitQuitRequested = true
+  cancelCloseSummary()
   followUpConfirmations.clearAll()
   // npm may be replacing the package. Let it finish or reach its own deadline before releasing the process watchdog.
   if (codexUpdateState.status === 'updating' && codexStartupUpdate) {

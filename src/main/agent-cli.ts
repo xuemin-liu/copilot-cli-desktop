@@ -357,6 +357,12 @@ async function readHead(path: string, bytes: number): Promise<string | undefined
  * folder could not be read.
  */
 export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
+  const path = await findCodexSessionRollout(sessionId, env)
+  if (!path) return undefined
+  return (await rolloutMeta(path))?.cwd ?? null
+}
+
+export async function findCodexSessionRollout(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
   if (!UUID.test(sessionId)) return undefined
   const id = sessionId.toLowerCase()
   const root = codexSessionsRoot(env)
@@ -372,8 +378,7 @@ export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv 
         const folder = join(root, year, month, day)
         const name = (await children(folder)).find((file) => ROLLOUT.exec(file)?.[1]?.toLowerCase() === id)
         if (!name) continue
-        const meta = await rolloutMeta(join(folder, name))
-        return meta ? meta.cwd : null
+        return join(folder, name)
       }
     }
   }

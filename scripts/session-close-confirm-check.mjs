@@ -40,14 +40,22 @@ if (!process.versions.electron) {
   let realGetStateHandler = null
   const closeCalls = []
   const settingsCalls = []
+  let finishSummary
+  const summaryToken = '11111111-1111-4111-8111-111111111111'
+  const summaryText = 'Updated the fixtures and verified the build.'
 
   const origHandle = ipcMain.handle.bind(ipcMain)
   ipcMain.handle = (name, handler) => {
     if (name === 'desktop:get-state') realGetStateHandler = handler
     if (name === 'desktop:open-settings') return origHandle(name, async () => { settingsCalls.push(Date.now()) })
+    if (name === 'desktop:prepare-close-summary') {
+      return origHandle(name, async () => closeMode === 'preview'
+        ? await new Promise(resolve => { finishSummary = () => resolve({ token: summaryToken, text: summaryText }) })
+        : null)
+    }
     if (name === 'desktop:close-tab') {
       return origHandle(name, async (event, tabId, ...rest) => {
-        closeCalls.push({ tabId, mode: closeMode })
+        closeCalls.push({ tabId, mode: closeMode, summaryToken: rest[0] })
         if (closeMode === 'deferred-stay') {
           await new Promise((resolvePending) => { deferredResolver = resolvePending })
           deferredResolver = null
@@ -159,10 +167,19 @@ if (!process.versions.electron) {
     // 1. Header × normal click -> dialog opens, Cancel focused, focus trapped, shortcuts blocked, Cancel/Escape restore focus.
     const alpha = byTitle('Alpha')
     const headerCloseSel = `.session-pane-visible button[data-close-session-id="${alpha.id}"]`
+    closeMode = 'preview'
     await clickEl(headerCloseSel)
     await until('document.querySelector(".close-session-dialog")', 'header × opens close confirmation')
     assert.equal(await ui('document.activeElement?.textContent'), 'Cancel', 'Cancel button has default focus')
     assert.equal(closeCalls.length, 0, 'normal click did not close session yet')
+    await until('document.querySelector(".close-session-summary")?.textContent.includes("Generating")', 'summary shows loading')
+    assert.equal(await ui('document.querySelector(".close-session-dialog .danger-button").disabled'), false)
+    for (let index = 0; index < 50 && !finishSummary; index++) await delay(30)
+    assert.ok(finishSummary, 'preview request reached IPC')
+    finishSummary()
+    closeMode = 'real'
+    await until(`document.querySelector('.close-session-summary p')?.textContent === ${JSON.stringify(summaryText)}`, 'summary is shown')
+    assert.equal(await ui('document.activeElement?.textContent'), 'Cancel', 'summary does not steal focus')
 
     // Tab and Shift+Tab stay inside the dialog.
     pressKey('Tab')
@@ -231,8 +248,14 @@ if (!process.versions.electron) {
     assert.equal(settingsCalls.length, 2, 'with no dialog open, the Settings menu accelerator opens Settings')
 
     // 2. Deferred IPC reply -> pending state traps focus; resolved reply where tab survives (beforeunload Stay) clears dialog.
+    finishSummary = undefined
+    closeMode = 'preview'
     await clickEl(headerCloseSel)
     await until('document.querySelector(".close-session-dialog")', 'reopen for deferred check')
+    for (let index = 0; index < 50 && !finishSummary; index++) await delay(30)
+    assert.ok(finishSummary, 'second preview request reached IPC')
+    finishSummary()
+    await until(`document.querySelector('.close-session-summary p')?.textContent === ${JSON.stringify(summaryText)}`, 'second summary is shown')
     closeMode = 'deferred-stay'
     await clickEl('.close-session-dialog button.danger-button')
     await until('document.querySelector(".close-session-dialog button.danger-button")?.textContent === "Closing…"', 'dialog enters pending state')
@@ -241,6 +264,7 @@ if (!process.versions.electron) {
     await delay(120)
     assert.equal(await ui('Boolean(document.querySelector(".close-session-dialog"))'), true, 'Escape does not dismiss while pending')
     assert.ok(deferredResolver, 'deferred closeTab IPC is in flight')
+    assert.equal(closeCalls.at(-1)?.summaryToken, summaryToken, 'confirmation sends the shown preview token')
     deferredResolver()
     await until('!document.querySelector(".close-session-dialog")', 'resolved closeTab clears dialog even when tab survives')
     assert.equal((await getTabs()).length, 6, 'surviving tab remains open after Stay')
