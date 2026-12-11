@@ -5910,6 +5910,7 @@ function explicitHttpOriginFromGitOrigin(rawOrigin: string): string | null {
 
 async function loadForgeEvidenceForGroup(
   group: Pick<TempReviewerGroup, 'origin' | 'prNumber' | 'prUrl' | 'repository' | 'projectPath'>,
+  options: { metadataOnly?: boolean } = {},
 ): Promise<{ supported: true; snapshot: ForgePullEvidenceSnapshot } | { supported: false }> {
   const allowHttpOrigin = explicitHttpOriginFromGitOrigin(group.origin)
   let endpoint: ParsedForgeEndpoint | null = resolveTrustedForgeEndpoint({
@@ -5936,6 +5937,7 @@ async function loadForgeEvidenceForGroup(
     : await resolveVerifiedForgeKind({ endpoint, projectCwd: group.projectPath, runner })
   if (!verifiedEndpoint) return { supported: false }
   const snapshot = await fetchForgePullEvidence({
+    ...options,
     endpoint: verifiedEndpoint,
     userDataDir: app.getPath('userData'),
     projectCwd: group.projectPath,
@@ -8481,6 +8483,13 @@ async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, opti
     if (!hasPrReviewLimitRecord(snapshot, recordId, prReviewRoundLimitHeading(group))) {
       throw new Error('The PR host did not confirm that note for this review and live PR revision. Check the note and retry.')
     }
+    // Comment pagination can outlast the first metadata read. Recheck before accepting the note.
+    const live = await loadForgeEvidenceForGroup(group, { metadataOnly: true })
+    if (!live.supported || !live.snapshot.open || live.snapshot.merged
+      || live.snapshot.head !== snapshot.head || live.snapshot.base !== snapshot.base) {
+      throw new Error('The live PR state or revision changed while reading the round-limit note. Check the PR and retry.')
+    }
+    requireDeliveryEvidence(group, live, snapshot.head, snapshot.base)
   } else {
     requireDeliveryEvidence(group, loaded, group.head, group.base)
     if (!confirmedRemoteRecord) {

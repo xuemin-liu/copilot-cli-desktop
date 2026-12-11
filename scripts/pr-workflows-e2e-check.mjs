@@ -270,6 +270,7 @@ class AgyStub {
     // Start real local mock Gitea HTTP API server for PR #12!
     let giteaHead = ''
     let giteaBase = ''
+    let moveBaseOnReviewComments = ''
     let nextIssueCommentId = 900
     const giteaReviews = []
     const giteaIssueComments = []
@@ -338,6 +339,10 @@ class AgyStub {
       }
       const reviewComments = /^\/api\/v1\/repos\/daq\/daq-service\/pulls\/12\/reviews\/(\d+)\/comments$/.exec(url.pathname)
       if (reviewComments) {
+        if (moveBaseOnReviewComments) {
+          giteaBase = moveBaseOnReviewComments
+          moveBaseOnReviewComments = ''
+        }
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify([]))
         return
@@ -886,6 +891,12 @@ class AgyStub {
     note.user = { id: 8, login: 'other-user' }
     assert.equal((await finishAtLimit()).isError, true, 'the note must come from the authenticated actor')
     note.user = { id: 7, login: 'e2e-user' }
+    moveBaseOnReviewComments = baseSha
+    const raced = await finishAtLimit()
+    assert.equal(raced.isError, true)
+    assert.match(raced.content[0].text, /live PR state or revision changed/)
+    assert.equal(giteaBase, baseSha)
+    note.body = note.body.replace(`Live base: ${head1Sha}`, `Live base: ${giteaBase}`)
     const handedOff = await finishAtLimit()
     assert.equal(handedOff.isError, undefined, handedOff.content[0].text)
     const handoff = JSON.parse(handedOff.content[0].text)

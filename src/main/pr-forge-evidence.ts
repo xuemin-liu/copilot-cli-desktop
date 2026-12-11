@@ -754,8 +754,9 @@ export async function fetchForgePullEvidence(options: {
   userDataDir: string
   projectCwd: string
   runner: GitRunner | null
+  metadataOnly?: boolean
 }): Promise<ForgePullEvidenceSnapshot> {
-  const { endpoint, userDataDir, projectCwd, runner } = options
+  const { endpoint, userDataDir, projectCwd, runner, metadataOnly } = options
 
   // Optional deterministic test override hook for local offline Electron E2E runs (`COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE`).
   const testEvidenceFile = process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE
@@ -777,17 +778,17 @@ export async function fetchForgePullEvidence(options: {
       ;[pullRaw, meRaw, reviewsRaw, inlineRaw, issueRaw] = await Promise.all([
         api(root) as Promise<Record<string, unknown>>,
         api('user').catch(() => null) as Promise<{ id?: number; login?: string } | null>,
-        api(`${root}/reviews?per_page=100`, true).then(ghPagedItems),
-        api(`${root}/comments?per_page=100`, true).then(ghPagedItems),
-        api(`repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true).then(ghPagedItems),
+        metadataOnly ? [] : api(`${root}/reviews?per_page=100`, true).then(ghPagedItems),
+        metadataOnly ? [] : api(`${root}/comments?per_page=100`, true).then(ghPagedItems),
+        metadataOnly ? [] : api(`repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true).then(ghPagedItems),
       ])
     } else {
       ;[pullRaw, meRaw, reviewsRaw, inlineRaw, issueRaw] = await Promise.all([
         runGhEnterpriseJson(endpoint.hostname, root) as Promise<Record<string, unknown>>,
         runGhEnterpriseJson(endpoint.hostname, 'user').catch(() => null) as Promise<{ id?: number; login?: string } | null>,
-        runGhEnterpriseJson(endpoint.hostname, `${root}/reviews?per_page=100`, true) as Promise<unknown[]>,
-        runGhEnterpriseJson(endpoint.hostname, `${root}/comments?per_page=100`, true) as Promise<unknown[]>,
-        runGhEnterpriseJson(endpoint.hostname, `repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true) as Promise<unknown[]>,
+        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `${root}/reviews?per_page=100`, true) as Promise<unknown[]>,
+        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `${root}/comments?per_page=100`, true) as Promise<unknown[]>,
+        metadataOnly ? [] : runGhEnterpriseJson(endpoint.hostname, `repos/${endpoint.repoPath}/issues/${endpoint.prNumber}/comments?per_page=100`, true) as Promise<unknown[]>,
       ])
     }
     const headObj = (pullRaw.head ?? {}) as PullRef
@@ -855,7 +856,7 @@ export async function fetchForgePullEvidence(options: {
     const [pullRaw, meRaw, comments] = await Promise.all([
       safeForgeGetJson(endpoint.httpOrigin, pullApi, authHeaders) as Promise<Record<string, unknown>>,
       safeForgeGetJson(endpoint.httpOrigin, '/api/v5/user', authHeaders).catch(() => null) as Promise<{ id?: number; login?: string } | null>,
-      safeForgePaginateArray(endpoint.httpOrigin, `${pullApi}/comments`, authHeaders, 'gitee'),
+      metadataOnly ? [] : safeForgePaginateArray(endpoint.httpOrigin, `${pullApi}/comments`, authHeaders, 'gitee'),
     ])
     const head = (pullRaw.head ?? {}) as PullRef
     const base = (pullRaw.base ?? {}) as PullRef
@@ -893,8 +894,8 @@ export async function fetchForgePullEvidence(options: {
     const [pullRaw, meRaw, reviewsRaw, issueRaw] = await Promise.all([
       safeForgeGetJson(endpoint.httpOrigin, `${repoApi}/pulls/${endpoint.prNumber}`, authHeaders) as Promise<Record<string, unknown>>,
       safeForgeGetJson(endpoint.httpOrigin, '/api/v1/user', authHeaders).catch(() => null) as Promise<{ id?: number; login?: string } | null>,
-      safeForgePaginateArray(endpoint.httpOrigin, `${repoApi}/pulls/${endpoint.prNumber}/reviews`, authHeaders, 'gitea'),
-      safeForgePaginateArray(endpoint.httpOrigin, `${repoApi}/issues/${endpoint.prNumber}/comments`, authHeaders, 'gitea'),
+      metadataOnly ? [] : safeForgePaginateArray(endpoint.httpOrigin, `${repoApi}/pulls/${endpoint.prNumber}/reviews`, authHeaders, 'gitea'),
+      metadataOnly ? [] : safeForgePaginateArray(endpoint.httpOrigin, `${repoApi}/issues/${endpoint.prNumber}/comments`, authHeaders, 'gitea'),
     ])
     const headObj = (pullRaw.head ?? {}) as PullRef
     const baseObj = (pullRaw.base ?? {}) as PullRef
@@ -983,7 +984,7 @@ export async function fetchForgePullEvidence(options: {
   const [mrRaw, meRaw, notesRaw] = await Promise.all([
     safeForgeGetJson(endpoint.httpOrigin, mrApi, authHeaders) as Promise<Record<string, unknown>>,
     safeForgeGetJson(endpoint.httpOrigin, '/api/v4/user', authHeaders).catch(() => null) as Promise<{ id?: number; username?: string } | null>,
-    safeForgePaginateArray(endpoint.httpOrigin, `${mrApi}/notes`, authHeaders, 'gitlab'),
+    metadataOnly ? [] : safeForgePaginateArray(endpoint.httpOrigin, `${mrApi}/notes`, authHeaders, 'gitlab'),
   ])
   const diffRefs = (mrRaw.diff_refs ?? {}) as { head_sha?: string; base_sha?: string }
   const targetBranch = typeof mrRaw.target_branch === 'string' ? mrRaw.target_branch.trim() : ''
