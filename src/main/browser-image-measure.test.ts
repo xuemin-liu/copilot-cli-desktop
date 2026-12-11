@@ -189,6 +189,34 @@ test('fractional cssArea origin at 1.25 scale agrees between color and line chec
   assert.equal(preSnapResult.image.checks[0]?.passed, true, JSON.stringify(preSnapResult))
   assert.equal(preSnapResult.image.checks[1]?.passed, false)
   assert.equal(preSnapResult.image.checks[1]?.reason, 'point is out of bounds')
+
+  // Line search starting inside the CSS crop whose addition/snapping lands on the exclusive outer device edge
+  // (e.g. origin 10, length 2 at 1.25x, position 1.9999999999999998, searchRadius 0) must still scan the last scanline on both axes.
+  const lineEdgeFull = makeBitmap(20, 20, 0, [0, 0, 0])
+  fillRect(lineEdgeFull, 20, 0, 14, 20, 1, 0, [255, 0, 0])
+  fillRect(lineEdgeFull, 20, 14, 0, 1, 20, 0, [0, 255, 0])
+  setPixel(lineEdgeFull, 20, 14, 14, 0, [255, 0, 0])
+  const lineHRegion = { x: 0, y: 10, width: 8, height: 2 }
+  const lineHCrop = cropAndMask(lineEdgeFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, lineHRegion, 'outward')
+  assert.ok(lineHCrop)
+  const lineHEdge = measureImageGeometry({
+    bitmap: lineHCrop.bitmap, size: lineHCrop.size, redIndex: 0,
+    cssArea: lineHRegion, cropOffset: { x: lineHCrop.pixels.x, y: lineHCrop.pixels.y },
+    scale: { x: 1.25, y: 1.25 }, masks: lineHCrop.masks,
+    checks: [{ kind: 'line', orientation: 'horizontal', color: [255, 0, 0], position: 1.9999999999999998, searchRadius: 0, positionTolerance: 0.5, minCoverage: 0.9 }],
+  })
+  assert.equal(lineHEdge.passed, true, JSON.stringify(lineHEdge))
+
+  const lineVRegion = { x: 10, y: 0, width: 2, height: 8 }
+  const lineVCrop = cropAndMask(lineEdgeFull, { width: 20, height: 20 }, { viewport: { width: 16, height: 16 }, rectangles: [] }, lineVRegion, 'outward')
+  assert.ok(lineVCrop)
+  const lineVEdge = measureImageGeometry({
+    bitmap: lineVCrop.bitmap, size: lineVCrop.size, redIndex: 0,
+    cssArea: lineVRegion, cropOffset: { x: lineVCrop.pixels.x, y: lineVCrop.pixels.y },
+    scale: { x: 1.25, y: 1.25 }, masks: lineVCrop.masks,
+    checks: [{ kind: 'line', orientation: 'vertical', color: [0, 255, 0], position: 1.9999999999999998, searchRadius: 0, positionTolerance: 0.5, minCoverage: 0.9 }],
+  })
+  assert.equal(lineVEdge.passed, true, JSON.stringify(lineVEdge))
 })
 
 test('line checks keep masked pixels in denominator and expand thick stripes past narrow searchRadius', () => {

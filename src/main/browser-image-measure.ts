@@ -259,7 +259,8 @@ export function measureImageGeometry(input: ImageMeasureInput): ImageMeasureOutp
           results.push({ ...base, passed: false, found: false, reason: 'span is empty' })
           continue
         }
-        const bandStart = Math.max(0, Math.floor(snapBoundary((cssOriginPerp + check.position - searchRadius) * scalePerp, cropLenPerp + cropOffsetPerp)) - cropOffsetPerp)
+        const rawBandStart = Math.floor(snapBoundary((cssOriginPerp + check.position - searchRadius) * scalePerp, cropLenPerp + cropOffsetPerp)) - cropOffsetPerp
+        const bandStart = Math.max(0, rawBandStart === cropLenPerp && check.position - searchRadius <= cssLenPerp ? cropLenPerp - 1 : rawBandStart)
         const bandEnd = Math.min(cropLenPerp - 1, Math.floor(snapBoundary((cssOriginPerp + check.position + searchRadius) * scalePerp, cropLenPerp + cropOffsetPerp)) - cropOffsetPerp)
         if (bandEnd < bandStart) {
           results.push({ ...base, passed: false, found: false, reason: 'search band is empty' })
