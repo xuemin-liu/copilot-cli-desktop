@@ -51,4 +51,3 @@ export function RecordingReviewView({ id, nameInput, meta, metaId, labelsInput, 
 
 export const recordingOmittedLine = (omitted: number): string =>
   `… ${omitted} more action${omitted === 1 ? '' : 's'} — Save JSON for all of them`
-
