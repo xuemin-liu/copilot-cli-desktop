@@ -426,14 +426,19 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
     const canvasMapping = (canvas: HTMLCanvasElement): 'unsupported-canvas' | 'unsupported-canvas-fit' | null => {
       const content = canvasContent(canvas)
       if (content.width < 1 || content.height < 1) return 'unsupported-canvas'
-      const style = styleOf(canvas), aspect = canvas.width / canvas.height
-      if (style.objectFit !== 'fill' && !((style.objectFit === 'contain' || style.objectFit === 'cover') && Math.abs(content.width / content.height - aspect) / aspect <= 0.01)) return 'unsupported-canvas-fit'
+      const style = styleOf(canvas)
+      if (style.objectFit !== 'fill') {
+        // contain and cover map like fill only when the fitted bitmap is the content box: no letterbox, no crop.
+        if (style.objectFit !== 'contain' && style.objectFit !== 'cover') return 'unsupported-canvas-fit'
+        const scale = (style.objectFit === 'contain' ? Math.min : Math.max)(content.width / canvas.width, content.height / canvas.height)
+        if (Math.abs(canvas.width * scale - content.width) > 0.05 || Math.abs(canvas.height * scale - content.height) > 0.05) return 'unsupported-canvas-fit'
+      }
       // A length object-position shifts even a filling bitmap; percentages of a zero leftover move nothing.
       if (!style.objectPosition.split(' ').every(value => value === '0px' || /^-?\d+(?:\.\d+)?%$/.test(value))) return 'unsupported-canvas-fit'
       for (let node: Element | null = canvas; node; node = parent(node)) {
         const ancestor = styleOf(node)
         if (Number(ancestor.opacity) === 0 || ancestor.transform !== 'none' || ancestor.scale !== 'none' || ancestor.rotate !== 'none'
-          || ancestor.clipPath !== 'none' || ancestor.maskImage !== 'none') return 'unsupported-canvas'
+          || ancestor.clipPath !== 'none' || ancestor.maskImage !== 'none' || (ancestor.offsetPath ?? 'none') !== 'none') return 'unsupported-canvas'
         if (topLayer.includes(node)) break
       }
       return null
@@ -448,12 +453,14 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       let position = flow(styleOf(canvas).position)
       for (let node = parent(canvas); node; node = parent(node)) {
         const style = styleOf(node)
+        // content-visibility other than visible applies layout and paint containment without changing computed contain.
+        const contentVisibility = (style.contentVisibility ?? 'visible') !== 'visible'
         const containsAll = [style.transform, style.scale, style.rotate, style.translate, style.perspective, style.filter, style.backdropFilter].some(value => value !== 'none')
-          || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
+          || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
           if (node !== document.documentElement && node !== document.body) {
-            const paint = /\b(?:paint|strict|content)\b/.test(style.contain)
+            const paint = contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain)
             const clipX = paint || style.overflowX !== 'visible', clipY = paint || style.overflowY !== 'visible'
             if (clipX || clipY) {
               const bounds = node.getBoundingClientRect()
@@ -472,6 +479,29 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         if (topLayer.includes(node)) break
       }
       return false
+    }
+    /** The canvas's declared regions, 'no-regions' when it declares none, or why the declaration is invalid. */
+    const parseRegions = (canvas: Element): { name: string; x: number; y: number; width: number; height: number }[] | string => {
+      const raw = canvas.getAttribute('data-test-regions')
+      if (raw === null) return 'no-regions'
+      if (new TextEncoder().encode(raw).length > 8192) return 'data-test-regions exceeds 8 KiB.'
+      let declared: unknown
+      try { declared = JSON.parse(raw) } catch { return 'data-test-regions is not JSON.' }
+      if (!Array.isArray(declared) || declared.length < 1 || declared.length > 32) return 'data-test-regions must be an array of 1–32 regions.'
+      const regions: { name: string; x: number; y: number; width: number; height: number }[] = []
+      for (const entry of declared as unknown[]) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 'Each region must be an object.'
+        const keys = Object.keys(entry)
+        if (keys.length !== 5 || !['name', 'x', 'y', 'width', 'height'].every(key => keys.includes(key))) return 'Each region has exactly name, x, y, width and height.'
+        const { name: regionName, x, y, width, height } = entry as Record<string, unknown>
+        if (typeof regionName !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(regionName)) return 'Region names are 1–64 letters, digits, underscores or hyphens.'
+        if (regions.some(other => other.name === regionName)) return 'Region names must be unique.'
+        if (![x, y, width, height].every(value => typeof value === 'number' && Number.isFinite(value))) return 'Region coordinates must be finite numbers.'
+        const [rx, ry, rw, rh] = [x, y, width, height] as number[]
+        if (rx! < 0 || ry! < 0 || rw! <= 0 || rh! <= 0 || rx! + rw! > 1 || ry! + rh! > 1) return 'Regions must be positive rectangles within the content-box fractions 0–1.'
+        regions.push({ name: regionName, x: rx!, y: ry!, width: rw!, height: rh! })
+      }
+      return regions
     }
     const plainRect = ({ x, y, width, height }: DOMRect): { x: number; y: number; width: number; height: number } => ({ x, y, width, height })
     if (operation === 'canvasRegion') {
@@ -494,26 +524,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const unsupported = canvasMapping(canvas)
       if (unsupported) return unavailable(unsupported)
       const content = canvasContent(canvas)
-      const raw = canvas.getAttribute('data-test-regions')
-      if (raw === null) return unavailable('no-regions')
-      const invalid = (reason: string): Record<string, any> => unavailable('invalid-regions', { reason })
-      if (new TextEncoder().encode(raw).length > 8192) return invalid('data-test-regions exceeds 8 KiB.')
-      let declared: unknown
-      try { declared = JSON.parse(raw) } catch { return invalid('data-test-regions is not JSON.') }
-      if (!Array.isArray(declared) || declared.length < 1 || declared.length > 32) return invalid('data-test-regions must be an array of 1–32 regions.')
-      const regions: { name: string; x: number; y: number; width: number; height: number }[] = []
-      for (const entry of declared as unknown[]) {
-        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return invalid('Each region must be an object.')
-        const keys = Object.keys(entry)
-        if (keys.length !== 5 || !['name', 'x', 'y', 'width', 'height'].every(key => keys.includes(key))) return invalid('Each region has exactly name, x, y, width and height.')
-        const { name: regionName, x, y, width, height } = entry as Record<string, unknown>
-        if (typeof regionName !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(regionName)) return invalid('Region names are 1–64 letters, digits, underscores or hyphens.')
-        if (regions.some(other => other.name === regionName)) return invalid('Region names must be unique.')
-        if (![x, y, width, height].every(value => typeof value === 'number' && Number.isFinite(value))) return invalid('Region coordinates must be finite numbers.')
-        const [rx, ry, rw, rh] = [x, y, width, height] as number[]
-        if (rx! < 0 || ry! < 0 || rw! <= 0 || rh! <= 0 || rx! + rw! > 1 || ry! + rh! > 1) return invalid('Regions must be positive rectangles within the content-box fractions 0–1.')
-        regions.push({ name: regionName, x: rx!, y: ry!, width: rw!, height: rh! })
-      }
+      const parsed = parseRegions(canvas)
+      if (typeof parsed === 'string') return parsed === 'no-regions' ? unavailable('no-regions') : unavailable('invalid-regions', { reason: parsed })
+      const regions = parsed
       const geometry = { content: plainRect(content), viewportWidth: innerWidth, viewportHeight: innerHeight, devicePixelRatio }
       const place = (region: { x: number; y: number; width: number; height: number }): DOMRect => new DOMRect(content.x + content.width * region.x,
         content.y + content.height * region.y, content.width * region.width, content.height * region.height)
@@ -928,6 +941,22 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         error: `${dragging ? 'Drag' : 'Pointer'} ${args.dragPoint ?? 'point'} at viewport (${px}, ${py}): ${message}` })
       if (!(canvasPoint.x >= 0 && canvasPoint.y >= 0 && canvasPoint.x < content.width && canvasPoint.y < content.height)) return at('region-path-outside', 'The point is outside the canvas content box.')
       if (px < 0 || py < 0 || px >= innerWidth || py >= innerHeight) return at('clipped-region', 'The point is outside the viewport. Scroll first, then inspect the canvas region again.')
+      // Before a press (or another press or wheel event) the named region is checked in this same lookup: it must not have
+      // moved, and the point that will be dispatched must lie inside the live region.
+      const expected = args.region as { name: string; bounds: { x: number; y: number; width: number; height: number } } | undefined
+      if (expected) {
+        const parsed = parseRegions(target)
+        if (typeof parsed === 'string') return at(parsed === 'no-regions' ? 'no-regions' : 'invalid-regions', `The canvas no longer declares valid regions${parsed === 'no-regions' ? '' : `: ${parsed}`}`)
+        const live = parsed.find(candidate => candidate.name === expected.name)
+        if (!live) return at('missing-region', `The canvas no longer declares the region "${expected.name}".`)
+        const r = new DOMRect(content.x + content.width * live.x, content.y + content.height * live.y, content.width * live.width, content.height * live.height)
+        const before = expected.bounds, after = plainRect(r)
+        if (['x', 'y', 'width', 'height'].some(key => Math.abs(after[key as 'x'] - before[key as 'x']) > 0.5)) return at('stale-geometry', 'The named region moved before the input.', { before, after })
+        const epsilon = 1e-6
+        if (px < r.left - epsilon || px > r.right + epsilon || py < r.top - epsilon || py > r.bottom + epsilon) {
+          return at('stale-geometry', 'The point is no longer inside the named region.', { before, after })
+        }
+      }
       const pointHit = hitAt(px, py)
       if (pointHit !== target) {
         const coveredBy = pointHit && protectedElement(pointHit) ? { protected: true } : metadata(pointHit)

@@ -38,6 +38,14 @@ if (!process.versions.electron) {
       #paint-box{position:absolute;left:820px;top:420px;width:40px;height:60px;contain:paint}
       #painted{left:0;top:0;width:80px;height:60px}
       #flipper{left:740px;top:520px;width:80px;height:60px}
+      #motion{left:40px;top:600px;width:60px;height:60px;offset-path:path('M 0 0 L 1 0');offset-rotate:180deg}
+      #nearfit{left:120px;top:600px;width:200px;height:50px;object-fit:contain}
+      #cv-box{position:absolute;left:340px;top:600px;width:80px;height:60px;content-visibility:auto}
+      #cv{left:0;top:0;width:120px;height:60px}
+      #drift{left:760px;top:600px;width:100px;height:40px}
+      #popwrap{position:absolute;left:0;top:0;transform:translateX(0px)}
+      #pop{padding:0;border:0}
+      #popcanvas{position:static;display:block;width:60px;height:60px}
       #private-box{position:absolute;left:300px;top:320px}
       #hud{position:absolute;pointer-events:none;background:rgba(255,0,0,.3)}
       #toolbar{position:absolute;display:none;background:#08f}
@@ -53,6 +61,11 @@ if (!process.versions.electron) {
     <div style="overflow:hidden;width:10px;height:10px"><canvas id="escaped" width="60" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="paint-box"><canvas id="painted" width="80" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <canvas id="flipper" width="80" height="60" data-moves="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="motion" width="60" height="60" data-test-regions='[{"name":"left","x":0,"y":0,"width":0.3,"height":1}]'></canvas>
+    <canvas id="nearfit" width="197" height="50" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <div id="cv-box"><canvas id="cv" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <canvas id="drift" width="100" height="40" data-presses="0" data-test-regions='[{"name":"button","x":0.2,"y":0,"width":0.4,"height":1}]'></canvas>
+    <div id="popwrap"><div id="pop" popover="manual"><canvas id="popcanvas" width="60" height="60" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div></div>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="hud"></div><div id="toolbar"></div>
     <iframe src="/frame"></iframe>
@@ -111,6 +124,12 @@ if (!process.versions.electron) {
       const flipper = document.getElementById('flipper')
       flipper.addEventListener('pointerdown', () => { flipper.style.transform = 'rotate(180deg)' })
       flipper.addEventListener('pointermove', () => { flipper.dataset.moves = String(Number(flipper.dataset.moves) + 1) })
+      // Entering the canvas nudges the region 0.4 CSS px: within tolerance, but a left-edge point falls outside it.
+      const drift = document.getElementById('drift')
+      drift.addEventListener('pointerenter', () => { drift.setAttribute('data-test-regions', JSON.stringify([{ name: 'button', x: 0.204, y: 0, width: 0.4, height: 1 }])) })
+      drift.addEventListener('pointerdown', () => { drift.dataset.presses = String(Number(drift.dataset.presses) + 1) })
+      const popcanvas = document.getElementById('popcanvas')
+      popcanvas.addEventListener('click', () => { popcanvas.dataset.clicks = String(Number(popcanvas.dataset.clicks) + 1) })
       window.publish = publish; publish()
     </script>`
     const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
@@ -220,6 +239,19 @@ if (!process.versions.electron) {
       const escapedClick = await execute([{ action: 'click', selector: '#escaped', canvasRegion: 'all' },
         { action: 'assert', selector: '#escaped', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(escapedClick)
       code(await execute([{ action: 'click', selector: '#painted', canvasRegion: 'all' }]), 'clipped-region')
+      // Motion paths rotate without a transform; a near-fit contain leaves a letterbox; content-visibility clips like paint containment.
+      const refused = await execute([{ action: 'inspect', selector: '#motion', canvasRegion: 'left' }, { action: 'inspect', selector: '#nearfit', canvasRegion: 'all' }]); pass(refused)
+      assert.equal(refused.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(refused.steps[1].data.canvasRegion.code, 'unsupported-canvas-fit')
+      code(await execute([{ action: 'click', selector: '#cv', canvasRegion: 'all' }]), 'clipped-region')
+      // A sub-tolerance nudge on pointerenter: the left-edge point is no longer in the live region, so nothing is pressed.
+      const drifted = code(await execute([{ action: 'click', selector: '#drift', canvasRegion: 'button', relativePoint: { x: 0, y: 0.5 } }]), 'stale-geometry')
+      assert.equal(await js(`document.getElementById('drift').dataset.presses`), '0', JSON.stringify(drifted))
+      // A canvas in an open popover escapes its transformed ancestor for both inspection and input.
+      await js(`document.getElementById('pop').showPopover()`)
+      const popped = await execute([{ action: 'inspect', selector: '#popcanvas', canvasRegion: 'all' }, { action: 'click', selector: '#popcanvas', canvasRegion: 'all' },
+        { action: 'assert', selector: '#popcanvas', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]); pass(popped)
+      assert.equal(popped.steps[0].data.canvasRegion.hit, 'self')
+      await js(`document.getElementById('pop').hidePopover()`)
       // A canvas that transforms once pressed: the remaining drag samples stop, and the press is reported as delivered.
       const flipped = code(await execute([{ action: 'drag', selector: '#flipper', canvasRegion: 'all', path: [{ x: 10, y: 30 }, { x: 60, y: 0 }] }]), 'unsupported-canvas')
       assert.equal(flipped.delivery, 'partial')
