@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
 import { claudeConfigRoot, codexSessionsRoot, findCodexSessionRollout } from './agent-cli.js'
+import { readJsonLines } from './cli-model-catalog.js'
 import { CopilotRpc } from './copilot-rpc.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
@@ -84,7 +85,7 @@ export function extractCloseSummaryContext(cli: CloseSummaryCli, head: string, t
     const event = parse(line)
     if (cli === 'copilot') {
       const data = row(event.data)
-      if (data.parentToolCallId || event.parentToolCallId || data.parentAgentTaskId || event.agentId || event.parentAgentTaskId) continue
+      if (data.parentToolCallId || event.parentToolCallId || event.agentId) continue
       if (event.type === 'session.start' || event.type === 'session.resume') {
         if (typeof data.selectedModel === 'string') model = modelId(data.selectedModel)
       } else if (event.type === 'session.model_change' || event.type === 'session.model_changed') {
@@ -153,7 +154,7 @@ async function readContext(cli: CloseSummaryCli, sessionId: string, env: NodeJS.
 }
 
 const COPILOT_FLAGS = ['--model', '--output-format', '--available-tools', '--disable-builtin-mcps', '--no-custom-instructions', '--no-ask-user', '--sync-session', '--trust-folder']
-const CLAUDE_FLAGS = ['--print', '--restricted', '--tools', '--strict-mcp-config', '--settings', '--no-session-persistence', '--disable-slash-commands', '--output-format', '--model']
+const CLAUDE_FLAGS = ['--print', '--restricted', '--tools', '--strict-mcp-config', '--settings', '--no-session-persistence', '--disable-slash-commands', '--input-format', '--output-format', '--model']
 const CODEX_FLAGS = ['--ignore-user-config', '--ignore-rules', '--disable', '--sandbox', '--ephemeral', '--json', '--model']
 
 async function readSettings(path: string): Promise<string> {
@@ -228,7 +229,8 @@ async function configureCopilotSummaryWorker(launch: CloseSummaryLaunch, directo
   // The worker must never fall back to the GitHub CLI account if Copilot auth fails.
   env.GH_CONFIG_DIR = join(directory, 'gh')
   await mkdir(env.GH_CONFIG_DIR, { mode: 0o700 })
-  const explicit = env.COPILOT_GITHUB_TOKEN || env.GH_TOKEN || (!env.CODESPACES ? env.GITHUB_TOKEN : undefined)
+  const codespacesManagedToken = env.CODESPACES && /^(ghu_|ghs_)/.test(env.GITHUB_TOKEN ?? '')
+  const explicit = env.COPILOT_GITHUB_TOKEN || env.GH_TOKEN || (codespacesManagedToken ? undefined : env.GITHUB_TOKEN)
   delete env.GH_TOKEN
   delete env.GITHUB_TOKEN
   if (explicit) {
@@ -268,6 +270,28 @@ async function configureCopilotSummaryWorker(launch: CloseSummaryLaunch, directo
   }
 }
 
+async function summarizeWithClaude(launch: CloseSummaryLaunch, args: string[], directory: string, env: NodeJS.ProcessEnv, input: string, signal: AbortSignal): Promise<string | null> {
+  return readJsonLines(launch, args, directory, env, async (send, receive) => {
+    send({ type: 'control_request', request_id: 'desktop-summary-settings', request: { subtype: 'get_settings' } })
+    for (;;) {
+      const message = await receive()
+      const response = row(message.response)
+      if (message.type !== 'control_response' || response.request_id !== 'desktop-summary-settings') continue
+      const settings = row(response.response)
+      // Restricted mode still honors managed policy. Inspect it before sending any conversation to this process.
+      if (response.subtype !== 'success' || settings.served_settings_state !== 'ineligible' || !Array.isArray(settings.sources)
+        || !settings.sources.every(source => row(source).source === 'flagSettings') || row(settings.effective).disableAllHooks !== true) return null
+      break
+    }
+    signal.throwIfAborted()
+    send({ type: 'user', parent_tool_use_id: null, session_id: '', message: { role: 'user', content: [{ type: 'text', text: input }] } })
+    for (;;) {
+      const message = await receive()
+      if (message.type === 'result') return readTieredProviderResult('claude', JSON.stringify(message)).message
+    }
+  }, signal)
+}
+
 export async function generateCloseSummary(cli: CloseSummaryCli, sessionId: string, launch: CloseSummaryLaunch, signal: AbortSignal): Promise<string | null> {
   if (!launch.version || !await routeSupported(cli, launch)) return null
   signal.throwIfAborted()
@@ -292,7 +316,7 @@ export async function generateCloseSummary(cli: CloseSummaryCli, sessionId: stri
       const settings = join(directory, 'settings.json')
       await writeFile(settings, JSON.stringify({ disableAllHooks: true }), { mode: 0o600 })
       args = ['--print', '--tools', '', '--restricted', '--strict-mcp-config', '--settings', settings,
-        '--no-session-persistence', '--disable-slash-commands', '--output-format', 'json', '--model', context.model]
+        '--no-session-persistence', '--disable-slash-commands', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--model', context.model]
     } else {
       args = ['exec', '--ignore-user-config', '--ignore-rules', '--sandbox', 'read-only', '-c', 'approval_policy="never"',
         '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', ...codexBuiltInMcpOffArgs(), '--disable', 'shell_tool',
@@ -302,6 +326,7 @@ export async function generateCloseSummary(cli: CloseSummaryCli, sessionId: stri
     const help = await runProviderCli(launch, cli === 'codex' ? ['exec', '--help'] : ['--help'], directory, env, signal, '')
     const required = cli === 'copilot' ? COPILOT_FLAGS : cli === 'claude' ? CLAUDE_FLAGS : CODEX_FLAGS
     if (required.some(flag => !(help.out + help.err).includes(flag))) return null
+    if (cli === 'claude') return cleanCloseSummary(await summarizeWithClaude(launch, args, directory, env, input, signal) ?? '') || null
     const result = await runProviderCli(launch, args, directory, env, signal, input)
     if (result.code !== 0) return null
     let answer: string
@@ -311,7 +336,7 @@ export async function generateCloseSummary(cli: CloseSummaryCli, sessionId: stri
       if (typeof message !== 'string' || !events.some(event => event.type === 'result')) return null
       answer = message
     } else {
-      answer = readTieredProviderResult(cli, result.out).message
+      answer = readTieredProviderResult('codex', result.out).message
     }
     return cleanCloseSummary(answer) || null
   } finally {

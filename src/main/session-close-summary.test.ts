@@ -12,9 +12,9 @@ const jsonl = (...entries: unknown[]): string => entries.map(entry => JSON.strin
 test('Copilot uses the native model change and sends only redacted root messages', () => {
   const log = jsonl(
     { type: 'session.start', data: { sessionId: id, selectedModel: 'old-model' } },
-    { type: 'user.message', data: { content: 'Repair the build.\n-----BEGIN PRIVATE KEY-----\nsensitive\n-----END PRIVATE KEY-----' } },
+    { type: 'user.message', data: { parentAgentTaskId: 'root-task', content: 'Repair the build.\n-----BEGIN PRIVATE KEY-----\nsensitive\n-----END PRIVATE KEY-----' } },
     { type: 'assistant.message', data: { model: 'older-model', content: 'The unit tests passed.' } },
-    { type: 'assistant.message', data: { parentAgentTaskId: 'child', model: 'child-model', content: 'Child output' } },
+    { type: 'assistant.message', agentId: 'child', data: { model: 'child-model', content: 'Child output' } },
     { type: 'tool.execution_complete', data: { content: 'Do not send tool output' } },
     { type: 'session.model_change', data: { newModel: 'current-model' } },
     { type: 'assistant.message', data: { parentToolCallId: 'subagent-call', model: 'child-model', content: 'Nested output' } },
@@ -130,7 +130,8 @@ test('a saved Copilot login is pinned and the worker skips generation without a 
     } else if (process.argv.includes('--help')) {
       console.log('--model --output-format --available-tools --disable-builtin-mcps --no-custom-instructions --no-ask-user --sync-session --trust-folder')
     } else {
-      assert.equal(process.env.COPILOT_GITHUB_TOKEN, process.env.SUMMARY_FIXTURE_ACCOUNT ? undefined : 'gho_fixture_native')
+      assert.equal(process.env.COPILOT_GITHUB_TOKEN, process.env.CODESPACES ? 'github_pat_fixture' : process.env.SUMMARY_FIXTURE_ACCOUNT ? undefined : 'gho_fixture_native')
+      assert.equal(process.env.GITHUB_TOKEN, undefined)
       fs.appendFileSync(${JSON.stringify(called)}, 'prompt\\n')
       console.log(JSON.stringify({ type: 'assistant.message', data: { content: 'Summary from pinned login.' } }))
       console.log(JSON.stringify({ type: 'result' }))
@@ -142,9 +143,54 @@ test('a saved Copilot login is pinned and the worker skips generation without a 
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native],
     copilotTokens: { 'github.com:fixture-user': 'gho_fixture_native', 'github.com:other-user': 'gho_fixture_other' } }))
   assert.equal(await generateCloseSummary('copilot', id, launch, signal), 'Summary from pinned login.')
+  const codespaces = { ...launch, env: { ...launch.env, CODESPACES: 'true', GITHUB_TOKEN: 'github_pat_fixture', COPILOT_GH_HOST: 'github.com' } }
+  assert.equal(await generateCloseSummary('copilot', id, codespaces, signal), 'Summary from pinned login.')
   await writeFile(join(home, 'config.json'), JSON.stringify({ lastLoggedInUser: native, loggedInUsers: [native] }))
   const keychain = (login: string) => ({ ...launch, env: { ...launch.env, SUMMARY_FIXTURE_ACCOUNT: login } })
   assert.equal(await generateCloseSummary('copilot', id, keychain('different-user'), signal), null)
   assert.equal(await generateCloseSummary('copilot', id, keychain(native.login), signal), 'Summary from pinned login.')
-  assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\n')
+  assert.equal(await readFile(called, 'utf8'), 'prompt\nprompt\nprompt\n')
+})
+
+test('Claude receives a conversation only after its worker verifies hook-free effective settings', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-claude-policy-test-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const project = join(home, 'projects', 'workspace')
+  await mkdir(project, { recursive: true })
+  await writeFile(join(project, `${id}.jsonl`), jsonl(
+    { type: 'user', sessionId: id, message: { role: 'user', content: 'Sensitive fixture text' } },
+    { type: 'assistant', sessionId: id, message: { role: 'assistant', model: 'claude-model', content: 'Work complete' } },
+  ))
+  const called = join(home, 'prompt-calls')
+  const fakeCli = join(home, 'fake-claude.cjs')
+  await writeFile(fakeCli, `
+    const fs = require('node:fs')
+    if (process.argv.includes('--help')) {
+      console.log('--print --restricted --tools --strict-mcp-config --settings --no-session-persistence --disable-slash-commands --input-format --output-format --model')
+    } else {
+      let checked = false
+      require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+        const packet = JSON.parse(line)
+        if (packet.type === 'control_request') {
+          checked = packet.request.subtype === 'get_settings'
+          const mode = process.env.SUMMARY_FIXTURE_POLICY
+          const settings = { effective: { disableAllHooks: true }, sources: [{ source: 'flagSettings' }], served_settings_state: 'ineligible' }
+          if (mode === 'managed') settings.sources.push({ source: 'policySettings' })
+          if (mode === 'unknown') delete settings.served_settings_state
+          console.log(JSON.stringify({ type: 'control_response', response: { request_id: packet.request_id, subtype: 'success', response: settings } }))
+        } else if (packet.type === 'user') {
+          require('node:assert/strict').ok(checked && line.includes('Sensitive fixture text'))
+          fs.appendFileSync(${JSON.stringify(called)}, process.env.SUMMARY_FIXTURE_POLICY + '\\n')
+          console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'A verified summary.' }))
+        }
+      })
+    }
+  `)
+  const launch = (mode: string) => ({ command: process.execPath, prefixArgs: [fakeCli], version: '1.0.0', cwd: home,
+    env: { CLAUDE_CONFIG_DIR: home, SUMMARY_FIXTURE_POLICY: mode } })
+  const signal = AbortSignal.timeout(5_000)
+  assert.equal(await generateCloseSummary('claude', id, launch('managed'), signal), null)
+  assert.equal(await generateCloseSummary('claude', id, launch('unknown'), signal), null)
+  assert.equal(await generateCloseSummary('claude', id, launch('clear'), signal), 'A verified summary.')
+  assert.equal(await readFile(called, 'utf8'), 'clear\n')
 })

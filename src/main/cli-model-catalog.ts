@@ -80,18 +80,22 @@ export async function readCopilotModelCatalog(resolution: CopilotResolution, env
 
 /** Runs the CLI with these arguments and exchanges JSON lines with it, then ends it; its answer must come within 15 s. */
 export async function readJsonLines<T>(
-  resolution: AgentCliResolution,
+  resolution: { command: string; prefixArgs: readonly string[] },
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
   exchange: (send: (message: object) => void, receive: () => Promise<Record<string, unknown>>) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
+  signal?.throwIfAborted()
   const child = spawn(resolution.command, [...resolution.prefixArgs, ...args], {
     cwd, env, windowsHide: true, detached: detachedGroup(),
     stdio: ['pipe', 'pipe', 'ignore'],
   })
   const watchdog = child.pid ? startProcessWatchdog(child.pid) : null
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
+  const abort = (): void => { lines.close() }
+  signal?.addEventListener('abort', abort, { once: true })
   const iterator = lines[Symbol.asyncIterator]()
   const timer = setTimeout(() => lines.close(), TIMEOUT)
   let bytes = 0
@@ -112,6 +116,7 @@ export async function readJsonLines<T>(
       },
     )
   } finally {
+    signal?.removeEventListener('abort', abort)
     clearTimeout(timer)
     lines.close()
     child.stdin.destroy()

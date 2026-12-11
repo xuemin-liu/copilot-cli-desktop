@@ -162,6 +162,7 @@ interface Harness {
   flushMeetingWrites(meetingId:string):Promise<void>
   setCloseSummaryGenerator(generate: (signal: AbortSignal) => Promise<string | null>): void
   blockCloseSummaryConfigWrites(): void
+  waitForCloseSummaryWrite(): Promise<void>
   queueLegacyMeeting(tabId:string):void
   queueRejectedMeeting(tabId:string):void
   deferTaskEnter():void
@@ -506,6 +507,12 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         export const lifecycleTest = {
           setCloseSummaryGenerator,
           blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
+          waitForCloseSummaryWrite() {
+            return new Promise(resolve => {
+              const save = saveClosedSessionPreview;
+              saveClosedSessionPreview = (...args) => { saveClosedSessionPreview = save; resolve(); return save(...args); };
+            });
+          },
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
@@ -4118,6 +4125,31 @@ test('a close summary write failure keeps the session and its previous note in t
   await assert.rejects(harness.request('desktop:close-tab', tabId, preview.token), /summary could not be saved/)
   assert.equal((await list())[0]?.status, 'closed')
   assert.equal((await list())[0]?.summary, 'Existing note')
+}))
+
+test('a manual summary save queued ahead of close still finds the tab and wins', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  await harness.flushConfig()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const catalogId = (await list())[0]!.id
+  harness.setCloseSummaryGenerator(async () => 'Generated note')
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  let release!: () => void
+  harness.configureBlockedConfig(new Promise<void>(resolve => { release = resolve }))
+  const reached = harness.waitForCloseSummaryWrite()
+  const edit = harness.request('desktop:save-session-summary', catalogId, 'Queued manual note')
+  const close = harness.request('desktop:close-tab', tabId, preview.token)
+  try {
+    await reached
+  } finally { release() }
+  await Promise.all([edit, close])
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Queued manual note')
 }))
 
 test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {

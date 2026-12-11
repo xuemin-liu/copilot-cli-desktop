@@ -9446,7 +9446,6 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
       catch (error) { reportBrowserError(`Failed to turn off desktop control for ${tabId}: ${String(error)}`) }
       try { await removeBrowserLaunch(app.getPath('userData'), launchId, tabId) }
       catch (error) { reportBrowserError(`Failed to remove browser helper for ${tabId}: ${String(error)}`) }
-      tabsState = closeTab(tabsState, tabId)
       let summarySaveFailed = false
       if (catalogClose) {
         const confirmed = previewMatches && catalogClose.id === preview.catalogId && catalogNativeKey(catalogClose.tab) === preview.nativeKey
@@ -9468,6 +9467,7 @@ async function closeSessionTab(tabId: string, options: { failedCatalogResume?: t
           }
         }
       }
+      tabsState = closeTab(tabsState, tabId)
       if (focusedPeekTabId === tabId) focusedPeekTabId = null
       if (closing?.tempReviewer) {
         const seat = tempReviewers.group(closing.tempReviewer.groupId)?.requiredSeats.get(closing.tempReviewer.seatId)
@@ -10456,19 +10456,21 @@ async function prepareCloseSummary(tabId: string, requestId: string): Promise<Cl
 }
 
 async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryRequest & { preview: CloseSummaryPreview }): Promise<void> {
-  let previous: unknown
+  let fallback: DesktopSessionArchive | undefined
   let updated: ReturnType<typeof editDesktopSessionArchive> | undefined
   await persistConfig(() => {
     if (configWritesBlocked) throw new Error('Desktop settings are read-only until configuration recovery is complete.')
-    previous = desktopConfig.sessionArchive
     const archive = editDesktopSessionArchive()
     recordDesktopSessionClose(archive, row)
+    fallback = { ...archive, summaries: { ...archive.summaries } }
     if (summaryNoteRevisions.get(request.nativeKey) === request.noteRevision
       && summaryNoteRevisions.get(row.id) === request.catalogNoteRevision) archive.summaries[row.id] = request.preview.text
     desktopConfig.sessionArchive = updated = archive
+    // A manual save queued earlier still sees the open row until this archive update takes its turn.
+    tabsState = closeTab(tabsState, request.tabId)
     writeProfileTabsIntoConfig()
   }, () => {
-    if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
+    if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = fallback
   })
 }
 
