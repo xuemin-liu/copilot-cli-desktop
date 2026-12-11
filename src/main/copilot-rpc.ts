@@ -20,9 +20,8 @@ export class CopilotRpcError extends Error {
 }
 
 /** The same Content-Length framed JSON-RPC transport used by Copilot SDK.
- * Keep this adapter narrow: no session is resumed/attached in the helper,
- * and no model request or permission callback is accepted. This avoids
- * bundling another CLI binary and a native SDK runtime into the desktop app.
+ * The adapter sends explicit requests and rejects all runtime callbacks.
+ * This avoids bundling another CLI binary and SDK runtime into the desktop app.
  * Protocol reference: github/copilot-sdk nodejs/src/generated/rpc.ts.
  */
 export class CopilotRpc {

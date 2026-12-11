@@ -160,6 +160,9 @@ interface Harness {
   meetingWrite(meetingId:string,path:string,text:string):Promise<boolean>
   holdMeetingWrite(predicate:(path:string)=>boolean,work:()=>Promise<void>,started?:()=>void):void
   flushMeetingWrites(meetingId:string):Promise<void>
+  setCloseSummaryGenerator(generate: (signal: AbortSignal) => Promise<string | null>): void
+  blockCloseSummaryConfigWrites(): void
+  waitForCloseSummaryWrite(): Promise<void>
   queueLegacyMeeting(tabId:string):void
   queueRejectedMeeting(tabId:string):void
   deferTaskEnter():void
@@ -455,6 +458,11 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           return real.projectOrigin(runner, project, repository);
         }
       `,
+      './session-close-summary.js': `
+        let generate = async () => null;
+        export function setCloseSummaryGenerator(fn) { generate = fn; }
+        export function generateCloseSummary(_cli, _id, _launch, signal) { return generate(signal); }
+      `,
       './resolve-copilot.js': `
         export async function resolveCopilotBinary() {
           return { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] };
@@ -489,6 +497,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import { holdMeetingWrite } from './meeting-session.js';
         import { setTestGithubApi } from './workflow-github.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
+        import { setCloseSummaryGenerator } from './session-close-summary.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
         const diagnosticWrites = [];
@@ -496,6 +505,14 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         const originalWriteAppLog = writeAppLog;
         writeAppLog = (...args) => { const work = originalWriteAppLog(...args); diagnosticWrites.push(work); return work; };
         export const lifecycleTest = {
+          setCloseSummaryGenerator,
+          blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
+          waitForCloseSummaryWrite() {
+            return new Promise(resolve => {
+              const save = saveClosedSessionPreview;
+              saveClosedSessionPreview = (...args) => { saveClosedSessionPreview = save; resolve(); return save(...args); };
+            });
+          },
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
@@ -1157,7 +1174,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       // working when the lifecycle fixture bundles it into a temporary ESM entry.
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|workflow-github|pr-review-launch)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|workflow-github|pr-review-launch|session-close-summary)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -4028,6 +4045,111 @@ test('a stored session is listed in History by its prompts and reopens in its pr
   assert.ok(sameFolderText(otherProfile.path, elsewhere), otherProfile.path)
   assert.ok(sameFolderText(harness.spawns.at(-1)!.cwd, elsewhere), harness.spawns.at(-1)!.cwd)
   await assert.rejects(async () => harness.request('desktop:open-session-history', 'not-a-session'), /Invalid session id/)
+}))
+
+test('a confirmed close saves the preview and discards it after a browser veto', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  harness.setCloseSummaryGenerator(async () => 'Fixed refresh token recovery.')
+  const prepare = (key: string) => harness.request('desktop:prepare-close-summary', tabId, key) as Promise<import('./session-close-summary.js').CloseSummaryPreview>
+  const vetoed = await prepare(SOURCE)
+  assert.equal(vetoed.text, 'Fixed refresh token recovery.')
+  assert.equal((await list())[0]?.summary, '')
+  await harness.request('desktop:tools-action', profile.id, { type: 'add', kind: 'browser' })
+  harness.refuseNextBrowserClose()
+  await harness.request('desktop:close-tab', tabId, vetoed.token)
+  assert.equal((await list())[0]?.summary, '')
+  assert.equal((await list())[0]?.status, 'running')
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing manual note')
+  const confirmed = await prepare(FORK)
+  assert.notEqual(confirmed.token, vetoed.token)
+  assert.equal(confirmed.previous, 'Existing manual note')
+  assert.equal((await list())[0]?.summary, confirmed.previous, 'reading the Sessions list does not invalidate the preview')
+  await harness.request('desktop:close-tab', tabId, confirmed.token)
+  const [closed] = await list()
+  assert.equal(closed?.summary, confirmed.text)
+  assert.equal(closed?.status, 'closed')
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8'))
+  assert.equal(saved.sessionArchive.summaries[closed!.id], confirmed.text)
+  await harness.request('desktop:save-session-summary', closed!.id, 'Reviewed and edited')
+  assert.equal((await list())[0]?.summary, 'Reviewed and edited')
+}))
+
+test('canceling a close summary aborts generation and an edit after preview wins on close', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const catalogId = (await list())[0]!.id
+  let didStart!: (signal: AbortSignal) => void
+  const started = new Promise<AbortSignal>(resolve => { didStart = resolve })
+  harness.setCloseSummaryGenerator(signal => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve('A late preview'), { once: true })
+    didStart(signal)
+  }))
+  const canceled = harness.request('desktop:prepare-close-summary', tabId, SOURCE)
+  const signal = await started
+  await harness.request('desktop:cancel-close-summary', SOURCE)
+  assert.equal(await canceled, null)
+  assert.equal(signal.aborted, true)
+  assert.equal((await list())[0]?.status, 'running')
+  harness.setCloseSummaryGenerator(async () => 'Generated note')
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, FORK) as import('./session-close-summary.js').CloseSummaryPreview
+  // Even an explicit clear of an already blank note is a newer edit.
+  await harness.request('desktop:save-session-summary', catalogId, '')
+  await harness.request('desktop:close-tab', tabId, preview.token)
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, '')
+}))
+
+test('a close summary write failure keeps the session and its previous note in the catalog', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  await harness.request('desktop:save-session-summary', (await list())[0]!.id, 'Existing note')
+  harness.setCloseSummaryGenerator(async () => 'Generated note')
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  harness.blockCloseSummaryConfigWrites()
+  await assert.rejects(harness.request('desktop:close-tab', tabId, preview.token), /summary could not be saved/)
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Existing note')
+}))
+
+test('a manual summary save queued ahead of close still finds the tab and wins', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  await harness.flushConfig()
+  const tabId = (await harness.request('desktop:get-state') as DesktopState).tabs[0]!.id
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const list = async () => (await harness.request('desktop:list-desktop-sessions', query) as DesktopSessionsPage).rows
+  const catalogId = (await list())[0]!.id
+  harness.setCloseSummaryGenerator(async () => 'Generated note')
+  const preview = await harness.request('desktop:prepare-close-summary', tabId, SOURCE) as import('./session-close-summary.js').CloseSummaryPreview
+  let release!: () => void
+  harness.configureBlockedConfig(new Promise<void>(resolve => { release = resolve }))
+  const reached = harness.waitForCloseSummaryWrite()
+  const edit = harness.request('desktop:save-session-summary', catalogId, 'Queued manual note')
+  const close = harness.request('desktop:close-tab', tabId, preview.token)
+  try {
+    await reached
+  } finally { release() }
+  await Promise.all([edit, close])
+  assert.equal((await list())[0]?.status, 'closed')
+  assert.equal((await list())[0]?.summary, 'Queued manual note')
 }))
 
 test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {

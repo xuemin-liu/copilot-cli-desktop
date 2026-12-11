@@ -1214,6 +1214,18 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.close-session-summary {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid #333d4e;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.close-session-summary p {
+  margin: 6px 0;
+}
+
 .close-session-dialog .input-dialog-error {
   overflow-wrap: anywhere;
 }

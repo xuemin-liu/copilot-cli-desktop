@@ -33,6 +33,7 @@ export interface PtySessionOptions {
   args: string[]
   cwd: string
   env?: NodeJS.ProcessEnv
+  closeSummaryLaunch?: import('./session-close-summary.js').CloseSummaryLaunch
   /** Tool endpoints prepared for this process, supplied separately from the inherited shell environment. */
   toolEnv?: NodeJS.ProcessEnv
   cols?: number
@@ -150,6 +151,10 @@ export class PtySession extends EventEmitter {
 
   get lastSessionId(): string | null {
     return this.lastKnownSessionId
+  }
+
+  get closeSummaryLaunch(): import('./session-close-summary.js').CloseSummaryLaunch | undefined {
+    return this.options.closeSummaryLaunch
   }
 
   get acceptsInput(): boolean { return this.pty !== null && !this.stopping && !this.exitHandled }
