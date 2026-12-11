@@ -126,7 +126,7 @@ try {
     $meetingBody.confirmed_remote_tags = '1'
   }
   if ($Command -eq 'pr-reviewers' -and $meetingBody.action -eq 'round-limit') {
-    if ($RecordId -notmatch '^[0-9A-Za-z_-]{1,64}$') { throw 'Use pr-reviewers -Action round-limit -RecordId <note id>.' }
+    if ($RecordId -notmatch '\A[0-9A-Za-z_-]{1,64}\z') { throw 'Use pr-reviewers -Action round-limit -RecordId <note id>.' }
     $meetingBody.record_id = $RecordId
     if ($ConfirmedRemoteRecord) { $meetingBody.confirmed_remote_record = '1' }
   } elseif ($RecordId -or $ConfirmedRemoteRecord) { throw 'Use -RecordId and -ConfirmedRemoteRecord only with pr-reviewers -Action round-limit.' }
@@ -260,7 +260,8 @@ if [ "$confirmed_remote_tags" -eq 1 ] && { [ "$command" != pr-reviewers ] || [ "
   fail 'Use -ConfirmedRemoteTags only with pr-reviewers -Action finish.'
 fi
 if [ "$command" = pr-reviewers ] && [ "$action" = round-limit ]; then
-  printf '%s' "$record_id" | grep -Eq '^[0-9A-Za-z_-]{1,64}$' || fail 'Use pr-reviewers -Action round-limit -RecordId <note id>.'
+  case "$record_id" in ''|*[!0-9A-Za-z_-]*) fail 'Use pr-reviewers -Action round-limit -RecordId <note id>.' ;; esac
+  [ "$(printf '%s' "$record_id" | wc -c)" -le 64 ] || fail 'Use pr-reviewers -Action round-limit -RecordId <note id>.'
 elif [ -n "$record_id" ] || [ "$confirmed_remote_record" -eq 1 ]; then
   fail 'Use -RecordId and -ConfirmedRemoteRecord only with pr-reviewers -Action round-limit.'
 fi

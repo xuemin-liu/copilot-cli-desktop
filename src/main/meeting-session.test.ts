@@ -413,6 +413,9 @@ test('pr-reviewers and pr-wait pass actions, PR targets, wait timeouts, and JSON
       assert.equal(calls.at(-1)?.request.recordId, 'note-41')
       assert.equal(calls.at(-1)?.request.confirmedRemoteRecord, true)
       assert.notEqual((await run('pr-reviewers', '-Action', 'round-limit')).code, 0)
+      for (const invalid of ['note-41\nextra', 'note-41\n', 'n'.repeat(65)]) {
+        assert.notEqual((await run('pr-reviewers', '-Action', 'round-limit', '-RecordId', invalid)).code, 0)
+      }
       assert.notEqual((await run('pr-reviewers', '-Action', 'finish', '-RecordId', 'note-41')).code, 0)
       assert.notEqual((await run('pr-reviewers', '-Action', 'bogus')).code, 0)
       assert.notEqual((await run('pr-reviewers', '-Action', 'round', '-Head', 'c'.repeat(40))).code, 0, 'round requires -File')
