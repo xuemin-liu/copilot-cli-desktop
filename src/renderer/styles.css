@@ -1,3 +1,5 @@
+@import './browser-toolbar.css';
+
 :root {
   color-scheme: dark;
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
@@ -580,10 +582,6 @@ button:disabled {
 
 .browser-terminal-workspace { display: flex; min-height: 0; min-width: 0; }
 .browser-panel { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #10151e; }
-.browser-toolbar { flex: none; display: flex; align-items: center; gap: 4px; padding: 5px 6px; border-bottom: 1px solid #303846; background: #171b22; }
-.browser-toolbar input { flex: 1; width: 0; min-width: 64px; box-sizing: border-box; height: 26px; color: #e6edf3; background: #0f1319; border: 1px solid #465166; border-radius: 5px; padding: 0 6px; }
-.browser-toolbar button { flex: none; width: 28px; height: 28px; padding: 0; font-size: 15px; line-height: 1; white-space: nowrap; }
-.browser-toolbar button[data-active="true"], .browser-toolbar button[aria-expanded="true"],
 .browser-controls button[aria-pressed="true"] { border-color: #4f88ff; color: #a9c9ff; }
 .browser-controls { flex-shrink: 1; min-height: 0; max-height: 32vh; overflow: auto; padding: 6px 8px; border-bottom: 1px solid #303846; }
 .browser-tabs, .browser-context-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
@@ -611,14 +609,7 @@ button:disabled {
 .browser-record-options summary { cursor: pointer; padding: 2px 4px; }
 .browser-record-options[open] { display: flex; flex-wrap: wrap; gap: 2px 10px; }
 .browser-record-options label { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-.browser-record-dot { color: #f85149; }
-.browser-recording-bar { display: flex; align-items: center; gap: 8px; margin: 0 8px 6px; padding: 4px 10px; border: 1px solid #6e2b2b; border-radius: 6px; background: #2a1215; color: #e6edf3; font-size: 12px; }
-.browser-recording-bar strong { color: #ff7b72; letter-spacing: 0.04em; }
-.browser-recording-paused { border-color: #5a4a1c; background: #231d0c; }
-.browser-recording-paused strong, .browser-recording-paused .browser-record-dot { color: #e3b341; }
 .browser-recording-time { font-variant-numeric: tabular-nums; }
-.browser-recording-bar button:first-of-type { margin-left: auto; }
-.browser-recording-bar button { padding: 2px 10px; }
 .browser-recording-review { display: flex; flex-direction: column; gap: 6px; margin: 0 8px 6px; padding: 8px 10px; border: 1px solid #364153; border-radius: 6px; background: #121a28; color: #e6edf3; font-size: 12px; max-height: 40vh; min-height: 0; }
 .browser-recording-head { display: flex; align-items: center; gap: 8px; }
 .browser-recording-head input { flex: 1; min-width: 0; color: #e6edf3; background: #080b12; border: 1px solid #364153; border-radius: 5px; padding: 4px 8px; }
@@ -659,11 +650,6 @@ button:disabled {
 .browser-certificate-code { color: #8b98ab; font-family: monospace; font-size: 12px; }
 .browser-certificate-proceed { color: #ff8c95; }
 .browser-certificate-banner { height: auto; flex-shrink: 0; max-height: 40%; margin: 0 8px 6px; padding: 10px; border: 1px solid #ff8c95; border-radius: 6px; }
-.browser-not-secure { flex: none; color: #ff8c95; font-size: 13px; white-space: nowrap; }
-.browser-not-secure-text { display: none; }
-@container (min-width: 400px) {
-  .browser-not-secure-text { display: inline; }
-}
 .browser-activity { height: 100%; box-sizing: border-box; display: flex; flex-direction: column; min-height: 0; padding: 10px; color: #c8d3e3; background: #0b0e14; font-size: 12px; }
 .browser-activity-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; flex-shrink: 0; }
 .browser-activity-controls label { display: flex; align-items: center; gap: 4px; }

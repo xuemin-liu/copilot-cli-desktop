@@ -73,6 +73,27 @@ if (!process.versions.electron) {
       win.webContents.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
     }
     const state = () => ui('window.copilotDesktop.toolsState()')
+    const toolbarAppearance = (selector = '.browser-toolbar') => {
+      const row = document.querySelector(selector)
+      return [...row.querySelectorAll('input, button')].map(control => {
+        const label = control.getAttribute('aria-label')
+        const style = getComputedStyle(control)
+        return { label: ['Open in window', 'Return to panel'].includes(label) ? 'Move page' : label,
+          height: control.getBoundingClientRect().height, background: style.backgroundColor, border: style.borderRadius }
+      })
+    }
+    const appearance = (evaluate, selector) => evaluate(`(${toolbarAppearance.toString()})(${JSON.stringify(selector)})`)
+    const clickToolbar = async (host, toolbar, selector) => {
+      const point = await toolbar.executeJavaScript(`(()=>{const r=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`)
+      host.focus(); toolbar.focus()
+      toolbar.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
+      toolbar.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
+    }
+    const toolbarKey = (toolbar, keyCode) => {
+      toolbar.sendInputEvent({ type: 'keyDown', keyCode })
+      if (keyCode === 'Return') toolbar.sendInputEvent({ type: 'char', keyCode: '\r' })
+      toolbar.sendInputEvent({ type: 'keyUp', keyCode })
+    }
     await until('document.querySelector(".session-pane")', 'initial CLI tab')
     await ui('(async()=>{for(const tab of (await window.copilotDesktop.getState()).tabs) await window.copilotDesktop.unloadTab(tab.id)})()')
     const current = async () => (await state()).projects.find(project => project.profileId === p1.id)
@@ -100,6 +121,7 @@ if (!process.versions.electron) {
         assert.ok(layout.scrollWidth <= layout.width, 'toolbar fits without horizontal overflow')
       }
       await checkRow(420)
+      const panelAppearance = await appearance(ui, `${dockedPanel} .browser-toolbar`)
       await writeFile(join(directory, 'docked-toolbar.png'), (await win.webContents.capturePage()).toPNG())
       await ui('document.querySelector(\'[aria-label="Resize tools panel"]\').focus()')
       press('Home')
@@ -186,23 +208,21 @@ if (!process.versions.electron) {
         }
         const ready = Date.now() + 20_000
         while (toolbar.isLoading()) { assert.ok(Date.now() < ready); await delay(30) }
-        assert.equal(await toolbar.executeJavaScript('document.querySelector("#return").textContent'), 'Return to panel')
+        assert.equal(await toolbar.executeJavaScript('document.querySelector("#return").getAttribute("aria-label")'), 'Return to panel')
+        assert.deepEqual(await appearance(code => toolbar.executeJavaScript(code)), panelAppearance, 'the detached page has the panel toolbar')
         assert.equal(await toolbar.executeJavaScript('typeof window.copilotDesktop'), 'undefined', 'remote browser controls receive no desktop bridge')
         let stoppedReview = null
         if (cycle === 0) {
           // Record and Stop from the page's own window, with no Browser tab docked: the review waits for Return to panel.
           const resource = `tool:${tab.id}`
           const shown = id => toolbar.executeJavaScript(`!document.getElementById(${JSON.stringify(id)}).hidden`)
-          const press = async id => {
-            const point = await toolbar.executeJavaScript(`(()=>{const r=document.getElementById(${JSON.stringify(id)}).getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2)}})()`)
-            popup.focus(); toolbar.focus()
-            toolbar.sendInputEvent({ type: 'mouseDown', button: 'left', clickCount: 1, ...point })
-            toolbar.sendInputEvent({ type: 'mouseUp', button: 'left', clickCount: 1, ...point })
-          }
+          const press = id => clickToolbar(popup, toolbar, `#${id}`)
           const waitFor = async (test, label) => { const end = Date.now() + 15_000; while (!await test()) { assert.ok(Date.now() < end, label); await delay(30) } }
           const recordingOf = async () => (await ui(`window.copilotDesktop.browserState(${JSON.stringify(resource)})`)).recording
           await waitFor(() => shown('record-form'), 'the page window offers Record')
           assert.equal(await shown('stop-form'), false)
+          await press('more')
+          await waitFor(() => toolbar.executeJavaScript('document.getElementById("record").checkVisibility()'), 'More reveals Record')
           await press('record')
           await waitFor(() => shown('stop-form'), 'Record in the page window starts recording')
           assert.equal(await shown('record-form'), false)
@@ -212,8 +232,13 @@ if (!process.versions.electron) {
           const size = popup.getContentSize()
           popup.setContentSize(200, size[1])
           await delay(150)
-          const edge = await toolbar.executeJavaScript('(()=>({ret:document.getElementById("return").getBoundingClientRect().right,stop:document.getElementById("stop").getBoundingClientRect().right,width:innerWidth}))()')
-          assert.ok(edge.ret <= edge.width && edge.stop <= edge.width, `Return and Stop fit a 200px window: ${JSON.stringify(edge)}`)
+          const edge = await toolbar.executeJavaScript(`(() => {
+            const right = id => document.getElementById(id).getBoundingClientRect().right
+            return { return: right('return'), stop: right('stop'), more: right('more'), width: innerWidth,
+              address: document.getElementById('address').getBoundingClientRect().width }
+          })()`)
+          assert.ok(edge.return <= edge.width && edge.stop <= edge.width && edge.more <= edge.width && edge.address >= 32,
+            `Return, Stop, More and the address fit a 200px window: ${JSON.stringify(edge)}`)
           popup.setContentSize(size[0], size[1])
           await delay(100)
           await page.executeJavaScript(`document.querySelector('#note').focus()`)
@@ -289,7 +314,7 @@ if (!process.versions.electron) {
       // The window's reload button reloads its page; Shift+click bypasses the cache, as in the panel.
       const toolbarReady = Date.now() + 20_000
       while (closingToolbar.isLoading()) { assert.ok(Date.now() < toolbarReady); await delay(30) }
-      assert.equal(await closingToolbar.executeJavaScript('document.querySelector("#reload").getAttribute("aria-label")'), 'Reload page')
+      assert.equal(await closingToolbar.executeJavaScript('document.querySelector("#reload").getAttribute("aria-label")'), 'Reload browser')
       const reloadButton = await closingToolbar.executeJavaScript('(()=>{const r=document.querySelector("#reload").getBoundingClientRect(),b=document.querySelector("#return").getBoundingClientRect();return {x:Math.round(r.x+r.width/2),y:Math.round(r.y+r.height/2),width:r.width,sameRow:Math.abs(r.top-b.top)<8}})()')
       assert.ok(reloadButton.width <= 32 && reloadButton.sameRow, 'reload is a small button on the existing toolbar row')
       for (const hard of [false, true]) {
@@ -316,7 +341,7 @@ if (!process.versions.electron) {
       await pageAt('/popout')
       assert.equal(await bar('document.querySelector("#back").disabled'), true, 'a page loaded once has nothing to go back to')
       await bar(`document.querySelector('#address').focus(); document.querySelector('#address').value=${JSON.stringify(`127.0.0.1:${new URL(address).port}/second`)}`)
-      await submit('#address')
+      await clickToolbar(closing, closingToolbar, '#go')
       await pageAt('/second')
       assert.equal(await bar('document.activeElement === document.querySelector("#address")'), false, 'an accepted address ends editing')
       await settled(() => bar('!document.querySelector("#back").disabled && document.querySelector("#forward").disabled'), 'back enabled after a navigation')
@@ -324,6 +349,19 @@ if (!process.versions.electron) {
       await pageAt('/popout')
       await settled(() => bar('!document.querySelector("#forward").disabled'), 'forward enabled after going back')
       await submit('#forward')
+      await pageAt('/second')
+      for (const path of ['/keyboard-go', '/keyboard-address']) {
+        await bar(`document.getElementById('address').focus(); document.getElementById('address').value=${JSON.stringify(address + path)}`)
+        if (path === '/keyboard-go') {
+          toolbarKey(closingToolbar, 'Tab')
+          await settled(() => bar('document.activeElement?.id === "go"'), 'Tab reaches Go without clearing the address')
+        }
+        toolbarKey(closingToolbar, 'Return')
+        await pageAt(path)
+      }
+      await submit('#back')
+      await pageAt('/keyboard-go')
+      await submit('#back')
       await pageAt('/second')
       // A refused address keeps the typed text and says why, in the window.
       await bar(`document.querySelector('#address').focus(); document.querySelector('#address').value='file:///C:/secret'`)
@@ -377,6 +415,28 @@ if (!process.versions.electron) {
       assert.equal(taken(page), true, 'Ctrl+L in the page focuses the address field')
       assert.equal(taken(frontend), false, 'Ctrl+L in docked DevTools is left to DevTools')
       await settled(() => bar('document.querySelector("#devtools").getAttribute("aria-pressed")==="true"'), 'toolbar shows DevTools open')
+      const viewBounds = id => closing.contentView.children.find(view => view.webContents?.id === id).getBounds()
+      const baseline = [viewBounds(page.id), viewBounds(frontend.id)]
+      const isExpanded = async open => await bar(`document.getElementById('more').getAttribute('aria-expanded') === '${open}'`)
+        && viewBounds(page.id).y === (open ? 76 : 40)
+      for (const dismiss of [() => clickToolbar(closing, closingToolbar, '#more'), () => toolbarKey(closingToolbar, 'Escape'),
+        () => page.focus(), () => frontend.focus()]) {
+        await clickToolbar(closing, closingToolbar, '#more')
+        await settled(() => isExpanded(true), 'More expands above the page and DevTools')
+        const [pageBox, toolsBox] = [viewBounds(page.id), viewBounds(frontend.id)]
+        assert.ok(pageBox.height < baseline[0].height && toolsBox.height < baseline[1].height)
+        assert.equal(pageBox.y + pageBox.height, toolsBox.y, 'More leaves the page and DevTools adjacent')
+        await dismiss()
+        await settled(() => isExpanded(false), 'More collapses and restores the viewport')
+        assert.deepEqual([viewBounds(page.id), viewBounds(frontend.id)], baseline)
+      }
+      closingToolbar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: '=', control: true })
+      await clickToolbar(closing, closingToolbar, '#more')
+      await settled(async () => await isExpanded(true) && await bar('document.getElementById("zoom").textContent === "Zoom 110%"'),
+        'More shows the page zoom')
+      assert.ok(Math.abs(page.getZoomFactor() - 1.1) < 1e-6)
+      await clickToolbar(closing, closingToolbar, '#zoom')
+      await settled(async () => await isExpanded(false) && page.getZoomFactor() === 1, 'resetting zoom collapses More and restores 100%')
       await writeFile(join(directory, 'popup-toolbar-devtools.png'), (await closingToolbar.capturePage()).toPNG())
       // A window the detached page opens gets the same controls, and the size it asked for below them.
       const before = new Set(BaseWindow.getAllWindows().map(window => window.id))
@@ -392,10 +452,16 @@ if (!process.versions.electron) {
         && await childBar.executeJavaScript('document.querySelector("#address").value') === `${address}/child`, 'child window loads with its toolbar')
       const viewport = await childPage.executeJavaScript('[innerWidth, innerHeight]')
       assert.ok(Math.abs(viewport[0] - 420) <= 2 && Math.abs(viewport[1] - 360) <= 2, `child viewport sized as asked below the toolbar: ${viewport}`)
-      assert.deepEqual(await childBar.executeJavaScript('["back","forward","reload","address","devtools","return"].filter(id => !document.getElementById(id))'), [], 'child window has every control')
+      assert.deepEqual(await appearance(code => childBar.executeJavaScript(code)), panelAppearance, 'the child popup has the panel toolbar')
+      assert.equal(await childBar.executeJavaScript('typeof window.copilotDesktop'), 'undefined')
+      const [, childHeight] = child.getContentSize()
+      child.setContentSize(200, childHeight)
+      await settled(() => childBar.executeJavaScript('innerWidth <= 202'), 'the child toolbar reaches its minimum width')
       // In the narrow layout a refused address still says why, and a blank one says what is missing.
       for (const [typed, reason] of [['file:///C:/secret', 'HTTP'], ['   ', 'Enter a web address']]) {
-        await childBar.executeJavaScript(`document.querySelector('#address').value=${JSON.stringify(typed)}; document.querySelector('#address').form.requestSubmit()`)
+        child.focus(); childBar.focus()
+        await childBar.executeJavaScript(`(()=>{const field=document.getElementById('address'); field.focus(); field.value=${JSON.stringify(typed)}})()`)
+        toolbarKey(childBar, 'Return')
         await settled(() => childBar.executeJavaScript(`(()=>{const e=document.querySelector('#error');return !e.hidden && e.textContent.includes(${JSON.stringify(reason)}) && e.getBoundingClientRect().width>0 && getComputedStyle(e).display!=='none'})()`), `narrow window shows why ${JSON.stringify(typed)} was refused`)
         childBar.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
         await childBar.executeJavaScript(`document.querySelector('#address').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`)

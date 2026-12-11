@@ -6,6 +6,7 @@ import { certificateCanProceed, certificateProblem } from '../../main/browser-ce
 import { errorMessage } from '../errors.js'
 import { BrowserActivity } from './BrowserActivity.js'
 import { BrowserRecordingPanel, RecordButton, type RecordingOptions } from './BrowserRecording.js'
+import { BrowserToolbar } from './BrowserToolbar.js'
 import { ConsoleErrorsIcon, PickElementIcon, ScreenshotIcon } from './Icons.js'
 import { attachClipboardImage, insertIntoPrompt } from '../prompt-insert.js'
 import { formatBrowserContext } from '../../main/browser-context-format.js'
@@ -116,6 +117,7 @@ export function BrowserPanel({
   }, [promptTargetId])
   const viewport = useRef<HTMLDivElement>(null)
   const urlInput = useRef<HTMLInputElement>(null)
+  const goButton = useRef<HTMLButtonElement>(null)
   const lastUrl = useRef('')
   const lastPageId = useRef(0)
   // Only desktop:browser-state reports this session's recording; other replies keep the last one it reported.
@@ -130,7 +132,8 @@ export function BrowserPanel({
     if (switchedPage || lastUrl.current !== next.url) {
       const previous = lastUrl.current
       lastUrl.current = next.url
-      setUrl(value => switchedPage || document.activeElement !== urlInput.current || value === previous ? next.url : value)
+      const editing = document.activeElement === urlInput.current || document.activeElement === goButton.current
+      setUrl(value => switchedPage || !editing || value === previous ? next.url : value)
     }
   }
   const refreshRecording = (): void => { void window.copilotDesktop.browserState(tabId).then(next => accept(next, true), error => setError(errorMessage(error))) }
@@ -310,25 +313,23 @@ export function BrowserPanel({
       }
     }}>
     {hiddenNotice && <p className="browser-notice" role="status">{hiddenNotice} <button type="button" aria-label="Dismiss browser interruption notice" onClick={() => setHiddenNotice(null)}>Dismiss</button></p>}
-    <form className="browser-toolbar" onSubmit={event => { event.preventDefault(); closeControls(); run(window.copilotDesktop.browserNavigate(tabId, url.trim())) }}>
-      <button type="button" title="Back" aria-label="Browser back" disabled={!state.canGoBack} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'back'))}>←</button>
-      <button type="button" title="Forward" aria-label="Browser forward" disabled={!state.canGoForward} onClick={() => run(window.copilotDesktop.browserAction(tabId, 'forward'))}>→</button>
-      <button type="button" title="Reload (Shift+click or Ctrl+Shift+R: hard reload that bypasses the cache)" aria-label="Reload browser" aria-keyshortcuts="Control+Shift+R" disabled={!state.url}
-        onClick={event => run(window.copilotDesktop.browserAction(tabId, event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload'))}>↻</button>
-      {state.certificateBypass && <span className="browser-not-secure" role="img" aria-label="Not secure"
-        title="Not secure. You proceeded past a certificate warning for this site. The warning comes back when the app restarts.">
-        <span aria-hidden="true">⚠</span><span className="browser-not-secure-text" aria-hidden="true"> Not secure</span>
-      </span>}
-      <input ref={urlInput} aria-label="Web app URL" list={`browser-history-${tabId}`} type="text" inputMode="url" autoCapitalize="none" autoCorrect="off" spellCheck={false} required maxLength={8192} placeholder="localhost:3000 or example.com" value={url} onChange={event => setUrl(event.target.value)} />
-      <button type="submit" aria-label="Go" title="Go to address">↵</button>
-      <datalist id={`browser-history-${tabId}`}>{state.history.slice(0, 50).map(address => <option key={address} value={address} />)}</datalist>
-      <button type="button" className="browser-tools-toggle" aria-label={showingPage ? BROWSER_VIEWS.devtools : 'Return to Page'} data-active={!showingPage}
-        title={showingPage ? 'DevTools / Overrides (F12)' : `Return to Page from ${BROWSER_VIEWS[state.view]}`}
-        onClick={() => showView(showingPage ? 'devtools' : 'page')}>{showingPage ? '{ }' : '▣'}</button>
-      {dock && <button type="button" aria-label="Open in window" title="Open in window" onClick={dock.openInWindow}>↗</button>}
-      <button type="button" ref={controlsButton} aria-label="More browser controls" title="More browser controls"
-        aria-expanded={controlsOpen} aria-controls={controlsId} onClick={() => setControlsOpen(open => !open)}>⋯</button>
-    </form>
+    <BrowserToolbar onSubmit={event => {
+      event.preventDefault()
+      closeControls()
+      run(window.copilotDesktop.browserNavigate(tabId, urlInput.current?.value.trim() ?? ''))
+    }}
+      address={{ ref: urlInput, list: `browser-history-${tabId}`, value: url, onChange: event => setUrl(event.target.value) }} history={state.history}
+      canGoBack={state.canGoBack} canGoForward={state.canGoForward} canReload={Boolean(state.url)} loading={state.loading}
+      certificateBypass={state.certificateBypass} toolsOpen={!showingPage} returnToPageTitle={`Return to Page from ${BROWSER_VIEWS[state.view]}`}
+      placement={dock ? 'panel' : undefined} controlsId={controlsId} controlsOpen={controlsOpen} buttons={{
+        back: { onClick: () => run(window.copilotDesktop.browserAction(tabId, 'back')) },
+        forward: { onClick: () => run(window.copilotDesktop.browserAction(tabId, 'forward')) },
+        reload: { onClick: event => run(window.copilotDesktop.browserAction(tabId, event.shiftKey || event.ctrlKey || event.metaKey ? 'hard-reload' : 'reload')) },
+        go: { ref: goButton },
+        devtools: { onClick: () => showView(showingPage ? 'devtools' : 'page') },
+        ...(dock && { move: { onClick: dock.openInWindow } }),
+        more: { ref: controlsButton, onClick: () => setControlsOpen(open => !open) },
+      }} />
     <div id={controlsId} ref={controls} className="browser-controls" hidden={!controlsOpen}>
       <div className="browser-tabs" role="group" aria-label="Browser views">
         {BROWSER_VIEW_NAMES.map(name => <button type="button" key={name} aria-pressed={state.view === name} onClick={() => showView(name)}>

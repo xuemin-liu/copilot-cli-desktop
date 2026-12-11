@@ -169,7 +169,7 @@ if (!process.versions.electron) {
     assert.equal(browser.snapshot.error, null)
     assert.equal(browser.snapshot.certificateBypass, true)
     assert.deepEqual(requests.bad, ['/', '/api.json'])
-    await until(() => ui('document.querySelector(".browser-not-secure") !== null'), 'not secure indicator')
+    await until(() => ui('document.querySelector(".browser-not-secure")?.checkVisibility()'), 'not secure indicator')
     await shot('proceeded')
     await ui('document.getElementById("root").style.width = "320px"')
     const narrowLayout = await ui(`(() => {

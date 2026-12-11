@@ -175,7 +175,7 @@ if (!process.versions.electron) {
       assert.equal(await ui('document.querySelectorAll(".browser-workspace-toolbar").length'), 0, 'no window-wide browser toolbar')
       await ui('document.querySelector(".session-pane-visible .session-browser-toggle").click()')
       await until(() => ui('Boolean(document.querySelector(".browser-panel"))'), 'browser pane')
-      // Exercise the address bar's native validation and Go submission, not just IPC.
+      // Exercise the address field and Go through the form.
       await ui(`(() => {
         const input = document.querySelector('[aria-label="Web app URL"]');
         // Typing happens in a focused field. Unfocused, the 1-second state poll may reset the value to the page URL first.

@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
-import { MAX_TOOLBAR_ADDRESS, TOOLBAR_HTML, TOOLBAR_SCRIPT, parseToolbarCommand, toolbarUpdateScript, type ToolbarState } from './browser-popout-toolbar-page.js'
+import { MAX_TOOLBAR_ADDRESS, TOOLBAR_HTML, TOOLBAR_SCRIPT, parseToolbarCommand, toolbarHeight, toolbarUpdateScript, type ToolbarState } from './browser-popout-toolbar-page.js'
 
 const base = 'https://browser-popout.invalid'
+const defaultState: ToolbarState = { url: '', canGoBack: false, canGoForward: false, loading: false, devtools: false,
+  controlsOpen: false, certificateBypass: false, zoomFactor: 1, error: null, addressError: null, recording: 'unavailable', notice: null }
 
 test('toolbar commands are parsed from its own forms only', () => {
-  for (const name of ['return', 'back', 'forward', 'devtools', 'record', 'stop-recording'] as const) {
+  for (const name of ['return', 'back', 'forward', 'devtools', 'more', 'zoom-reset', 'record', 'stop-recording'] as const) {
     assert.deepEqual(parseToolbarCommand(`${base}/${name}`), { type: name })
     assert.deepEqual(parseToolbarCommand(`${base}/${name}?`), { type: name }, 'a GET form with no fields')
     assert.equal(parseToolbarCommand(`${base}/${name}?x=1`), null)
@@ -29,7 +31,7 @@ test('toolbar commands are parsed from its own forms only', () => {
 })
 
 test('toolbar update runs one fixed function with the state as JSON', () => {
-  const state: ToolbarState = { url: 'https://example.com/"</script><img src=x onerror=alert(1)>', canGoBack: true, canGoForward: false,
+  const state: ToolbarState = { ...defaultState, url: 'https://example.com/"</script><img src=x onerror=alert(1)>', canGoBack: true, canGoForward: false,
     loading: true, devtools: false, error: '<b>boom</b>', addressError: '<i>refused</i>', recording: 'unavailable', notice: null }
   const script = toolbarUpdateScript(state)
   assert.match(script, /^globalThis\.toolbarUpdate\(\{.*\}\)$/s)
@@ -50,6 +52,9 @@ function fakeToolbar() {
       id, value: '', disabled: false, hidden: false, title: '', textContent: '',
       setAttribute: (name: string, value: string) => { attributes.set(name, value) },
       getAttribute: (name: string) => attributes.get(name) ?? null,
+      contains: () => false,
+      classList: { toggle: () => {} },
+      querySelector: () => elements.warning,
       addEventListener: (type: string, listener: (event: unknown) => void) => { listeners.set(`${id}:${type}`, listener) },
       focus: () => { listeners.get(`${id}:focus`)?.({}) },
       blur: () => { listeners.get(`${id}:blur`)?.({}) },
@@ -59,15 +64,14 @@ function fakeToolbar() {
     Object.defineProperty(node, 'innerHTML', { set: () => { throw new Error(`markup written to #${id}`) } })
     return node
   }
-  const elements = Object.fromEntries(['back', 'forward', 'reload', 'hard', 'address', 'error', 'devtools', 'notice', 'record-form', 'record',
-    'stop-form', 'stop', 'rec'].map(id => [id, element(id)]))
-  const classes = new Set<string>()
-  const document = { getElementById: (id: string) => elements[id], body: { classList: { toggle: (name: string, on: boolean) => { if (on) classes.add(name); else classes.delete(name) } } } }
+  const elements: Record<string, ReturnType<typeof element>> = Object.fromEntries(['toolbar', 'back', 'forward', 'reload', 'hard', 'address', 'go', 'error', 'devtools', 'notice', 'record-form', 'record',
+    'stop-form', 'stop', 'rec', 'more', 'window-controls', 'warning', 'zoom'].map(id => [id, element(id)]))
+  const document = { getElementById: (id: string) => elements[id], hasFocus: () => false }
   const context: Record<string, unknown> = { document }
   context.globalThis = context
   runInNewContext(TOOLBAR_SCRIPT, context)
   const update = (state: ToolbarState): void => { runInNewContext(toolbarUpdateScript(state), context) }
-  return { elements, classes, update, fire: (key: string, event: unknown = {}) => listeners.get(key)?.(event), context }
+  return { elements, update, fire: (key: string, event: unknown = {}) => listeners.get(key)?.(event), context }
 }
 
 test('toolbar shows page state as text and keeps an address being edited', () => {
@@ -75,7 +79,7 @@ test('toolbar shows page state as text and keeps an address being edited', () =>
   const { address, error, back, forward, devtools } = toolbar.elements as Record<string, { value: string; textContent: string; hidden: boolean; disabled: boolean; getAttribute(name: string): string | null }>
   assert.equal(back!.disabled, true)
   const hostile = 'https://example.com/<img src=x onerror=alert(1)>'
-  toolbar.update({ url: hostile, canGoBack: true, canGoForward: false, loading: true, devtools: true, error: '<b>failed</b>', addressError: null, recording: 'unavailable', notice: null })
+  toolbar.update({ ...defaultState, url: hostile, canGoBack: true, loading: true, devtools: true, error: '<b>failed</b>' })
   assert.equal(address!.value, hostile)
   assert.equal(error!.textContent, '<b>failed</b>')
   assert.equal(error!.hidden, false)
@@ -83,18 +87,19 @@ test('toolbar shows page state as text and keeps an address being edited', () =>
   assert.equal(back!.disabled, false)
   assert.equal(forward!.disabled, true)
   assert.equal(devtools!.getAttribute('aria-pressed'), 'true')
-  assert.ok(toolbar.classes.has('loading'))
+  assert.equal(toolbar.elements.toolbar!.getAttribute('data-loading'), 'true')
   // Editing: updates leave the typed text alone until the person leaves the field or it is accepted.
   toolbar.fire('address:focus')
   address!.value = 'typed'
   toolbar.fire('address:input')
-  toolbar.update({ url: 'https://example.com/next', canGoBack: true, canGoForward: false, loading: false, devtools: false, error: null, addressError: null, recording: 'unavailable', notice: null })
+  toolbar.update({ ...defaultState, url: 'https://example.com/next', canGoBack: true })
   assert.equal(address!.value, 'typed')
   assert.equal(error!.hidden, true)
   toolbar.fire('address:keydown', { key: 'Escape' })
   assert.equal(address!.value, 'https://example.com/next', 'Escape restores the page address')
   // A submitted address is the person's even without input events; a refusal keeps it for correcting.
-  const refusedState: ToolbarState = { url: 'https://example.com/next', canGoBack: true, canGoForward: false, loading: false, devtools: false, error: 'Load failed', addressError: 'URL must use HTTP or HTTPS', recording: 'unavailable', notice: null }
+  const refusedState: ToolbarState = { ...defaultState, url: 'https://example.com/next', canGoBack: true,
+    error: 'Load failed', addressError: 'URL must use HTTP or HTTPS' }
   address!.value = 'file:///refused'
   toolbar.fire('address:form-submit')
   toolbar.update(refusedState)
@@ -116,23 +121,53 @@ test('toolbar shows page state as text and keeps an address being edited', () =>
   assert.equal(address!.value, 'https://example.com/next', 'an accepted address ends editing')
 })
 
+test('Go keeps an edited address until focus leaves the two address controls', () => {
+  const toolbar = fakeToolbar()
+  const { address, go } = toolbar.elements
+  const state = { ...defaultState, url: 'https://example.com/' }
+  toolbar.update(state)
+  toolbar.fire('address:focus')
+  address!.value = 'localhost:3000'
+  toolbar.fire('address:blur', { relatedTarget: go })
+  toolbar.update({ ...state, loading: true })
+  assert.equal(address!.value, 'localhost:3000')
+  toolbar.fire('go:blur', { relatedTarget: toolbar.elements.more })
+  assert.equal(address!.value, state.url)
+})
+
+test('window controls disclose the page zoom and reserve rows only when needed', () => {
+  const toolbar = fakeToolbar()
+  const { more, warning, zoom, reload } = toolbar.elements
+  assert.equal(reload!.disabled, true)
+  toolbar.update({ ...defaultState, url: 'https://example.com/', controlsOpen: true, certificateBypass: true, zoomFactor: 1.25 })
+  assert.equal(reload!.disabled, false)
+  assert.equal(more!.getAttribute('aria-expanded'), 'true')
+  assert.equal(toolbar.elements['window-controls']!.hidden, false)
+  assert.equal(warning!.hidden, false)
+  assert.equal(zoom!.textContent, 'Zoom 125%')
+  assert.equal(toolbarHeight(false, 'idle'), 40)
+  assert.equal(toolbarHeight(true, 'idle'), 76)
+  assert.equal(toolbarHeight(false, 'paused'), 76)
+  assert.equal(toolbarHeight(true, 'stopping'), 112)
+})
+
 test('toolbar document allows only its own script and command forms', () => {
   const hash = createHash('sha256').update(TOOLBAR_SCRIPT).digest('base64')
   assert.ok(TOOLBAR_HTML.includes(`script-src 'sha256-${hash}'`))
   const formAction = /form-action ([^;]+);/.exec(TOOLBAR_HTML)?.[1]?.split(' ')
-  for (const name of ['return', 'reload', 'back', 'forward', 'devtools', 'navigate', 'record', 'stop-recording']) {
+  for (const name of ['return', 'reload', 'back', 'forward', 'devtools', 'navigate', 'more', 'zoom-reset', 'record', 'stop-recording']) {
     assert.ok(formAction?.includes(`${base}/${name}`), `CSP allows the ${name} form`)
     assert.ok(TOOLBAR_HTML.includes(`action="${base}/${name}"`), `form for ${name}`)
   }
-  assert.ok(TOOLBAR_HTML.includes('id="return"') && TOOLBAR_HTML.includes('<span class="label">Return to panel</span></button>'))
-  assert.ok(TOOLBAR_HTML.includes('aria-label="Reload page"'))
+  assert.ok(TOOLBAR_HTML.includes('id="return"') && TOOLBAR_HTML.includes('aria-label="Return to panel"'))
+  assert.ok(TOOLBAR_HTML.includes('aria-label="Reload browser"'))
   // Author display rules on forms must not override hiding the Record or Stop control.
   assert.ok(TOOLBAR_HTML.includes('[hidden]{display:none!important}'))
   assert.ok(TOOLBAR_HTML.includes('id="record-form"') && TOOLBAR_HTML.includes('id="stop-form"') && TOOLBAR_HTML.includes('id="notice"'))
 })
 
 test('toolbar update clamps the recording state and notice', () => {
-  const state: ToolbarState = { url: 'https://example.com/', canGoBack: false, canGoForward: false, loading: false, devtools: false,
+  const state: ToolbarState = { ...defaultState, url: 'https://example.com/',
     error: null, addressError: null, recording: 'recording', notice: '<b>stopped</b>' }
   const read = (next: ToolbarState): ToolbarState => {
     const script = toolbarUpdateScript(next)
@@ -154,8 +189,7 @@ test('toolbar shows Record or Stop for the recording state, and its notice apart
   const { error, notice, record, stop, rec } = toolbar.elements as Record<string, Node>
   const recordForm = toolbar.elements['record-form'] as Node
   const stopForm = toolbar.elements['stop-form'] as Node
-  const base: ToolbarState = { url: 'https://example.com/', canGoBack: false, canGoForward: false, loading: false, devtools: false,
-    error: null, addressError: null, recording: 'unavailable', notice: null }
+  const base: ToolbarState = { ...defaultState, url: 'https://example.com/' }
   assert.equal(recordForm.hidden, true, 'no recording control before the first update')
   assert.equal(stopForm.hidden, true)
   toolbar.update(base)
