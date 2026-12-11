@@ -109,10 +109,17 @@ export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, ba
         break
       }
       if (!(await isAncestorOrEqual(otherBase, tagBase))) {
-        problems.push(
-          `the base of ${tag} (${tagBase}) does not contain the base of ${isDraft(other) ? 'the draft' : 'the published'} ` +
-            `release ${other} (${otherBase}), so ${tag} would ship without changes ${other} already has`,
-        )
+        if (isDraft(other) && !(await isAncestorOrEqual(otherBase, mainSha))) {
+          problems.push(
+            `the draft release ${other} was built from ${otherBase}, which is not on main, so no new tag can contain it. ` +
+              `Delete that draft (its tag can stay) or merge its base into main, then retry`,
+          )
+        } else {
+          problems.push(
+            `the base of ${tag} (${tagBase}) does not contain the base of ${isDraft(other) ? 'the draft' : 'the published'} ` +
+              `release ${other} (${otherBase}), so ${tag} would ship without changes ${other} already has`,
+          )
+        }
       }
       if (!isDraft(other)) break
     }

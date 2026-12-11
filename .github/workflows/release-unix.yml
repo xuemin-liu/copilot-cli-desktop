@@ -1,13 +1,13 @@
 name: macOS and Linux release
 
 # Adds macOS and Linux builds to a GitHub release. release.yml dispatches this into the draft it creates (a release it
-# creates with GITHUB_TOKEN starts no `release` workflows). A release published by a person starts it through the
-# `release` event, which builds only when the release does not already have both platforms' builds, so publishing a
-# draft that release.yml filled does not replace them.
+# creates with GITHUB_TOKEN starts no `release` workflows). Publishing a release starts it again through the `release`
+# event, which builds only a platform the release has none of the files of, so publishing a draft that release.yml
+# filled does not replace them.
 #
 # Files of a release are never replaced. Each platform checks the live release before building and again before
-# uploading: with none of its files it uploads them, with its complete set (update metadata and checksum file, which go
-# up last) it does nothing, and with anything else it fails for a person to repair (or release a new version).
+# uploading: with none of its files it uploads them, with exactly its expected files (from package.json), all fully
+# uploaded, it does nothing, and with anything else it fails for a person to repair (or release a new version).
 on:
   release:
     types:
@@ -30,11 +30,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs for every published release too: the live check below skips a platform whose complete set is there (without
+  # building) and fails on a partial one, which the update metadata names alone cannot tell apart.
   build:
-    if: >-
-      github.event_name != 'release' ||
-      !(contains(github.event.release.assets.*.name, 'latest-mac.yml') &&
-      contains(github.event.release.assets.*.name, 'latest-linux.yml'))
     strategy:
       fail-fast: false
       matrix:

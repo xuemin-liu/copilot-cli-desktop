@@ -182,6 +182,13 @@ test('a tagged draft from an old commit cannot hide the newest published release
   assert.deepEqual(await order('v0.1.200', 'm3', { 'v0.1.199': 'm2', 'v0.1.198': 'm1', 'v0.1.197': 'side' }, ['v0.1.199']), [])
 })
 
+test('a draft built off main is named as the thing to resolve', async () => {
+  // v0.1.200 (draft, m2) and v0.1.198 (published, m1) are fine; v0.1.199 is a draft from a side branch.
+  const problems = await order('v0.1.201', 'm3', { 'v0.1.200': 'm2', 'v0.1.199': 'side', 'v0.1.198': 'm1' }, ['v0.1.200', 'v0.1.199'])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /draft release v0\.1\.199 was built from side, which is not on main.*Delete that draft/)
+})
+
 test('a name a published release also uses is not draft-only, so the published release is still checked', async () => {
   const releases = [
     { tag_name: 'v0.1.199', draft: false },
