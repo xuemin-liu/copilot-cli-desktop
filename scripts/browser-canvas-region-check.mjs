@@ -74,7 +74,7 @@ if (!process.versions.electron) {
       iframe{position:absolute;left:40px;top:420px;width:200px;height:120px;border:0}
     </style>
     <canvas id="editor" width="400" height="200" data-angle="-90" data-toggled="0"></canvas>
-    <canvas id="tall" width="200" height="1600" data-clicks="0" data-test-regions='[{"name":"top","x":0.1,"y":0.02,"width":0.5,"height":0.03},{"name":"below-fold","x":0.1,"y":0.9,"width":0.5,"height":0.03}]'></canvas>
+    <canvas id="tall" width="200" height="1600" data-clicks="0" data-test-regions='[{"name":"top","x":0.1,"y":0.02,"width":0.5,"height":0.03},{"name":"below-fold","x":0.1,"y":0.9,"width":0.5,"height":0.03},{"name":"tiny","x":0.1,"y":0.02,"width":0.001,"height":0.03}]'></canvas>
     <canvas id="swap" width="120" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
     <canvas id="bad" width="60" height="60" data-test-regions='[{"name":"a","x":0,"y":0,"width":2,"height":1}]'></canvas>
     <canvas id="rerender" width="60" height="60" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
@@ -102,7 +102,7 @@ if (!process.versions.electron) {
     <div id="privhost"><canvas id="privslot" slot="p" width="60" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="roundwrap"><canvas id="rounded" width="60" height="50" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <canvas id="zeroer" width="80" height="40" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
-    <div id="closedhost2"><canvas id="closedupright" slot="d" width="60" height="40" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
+    <div id="closedhost2"><canvas id="closedupright" slot="d" width="60" height="40" data-clicks="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1},{"name":"tiny","x":0,"y":0,"width":0.01,"height":1}]'></canvas></div>
     <div id="private-box" data-private><canvas id="secret" width="60" height="60" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas></div>
     <div id="hud"></div><div id="toolbar"></div>
     <iframe src="/frame"></iframe>
@@ -330,14 +330,21 @@ if (!process.versions.electron) {
 
       // A canvas taller than the viewport: a visible region works, one below the fold is clipped (never scrolled to).
       pass(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'top' }, { action: 'assert', selector: '#tall', condition: 'attribute', attribute: 'data-clicks', expected: '1' }]))
-      code(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'below-fold' }]), 'clipped-region')
+      const clipped = code(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'below-fold' }]), 'clipped-region')
+      assert.ok(clipped.data.canvasRegion.bounds && clipped.data.canvasRegion.content)
+      const tiny = code(await execute([{ action: 'click', selector: '#tall', canvasRegion: 'tiny' }]), 'region-too-small')
+      assert.ok(tiny.data.canvasRegion.bounds.width < 1 && tiny.data.canvasRegion.content.width > 1)
       assert.equal(await js('scrollY'), 0)
 
       // Contract and plan errors.
       const bad = await execute([{ action: 'inspect', selector: '#bad', canvasRegion: 'a' }, { action: 'inspect', selector: '#bad' }]); pass(bad)
       assert.equal(bad.steps[0].data.canvasRegion.code, 'invalid-regions'); assert.equal(bad.steps[1].data.canvasRegions.code, 'invalid-regions')
       code(await execute([{ action: 'click', selector: '#bad', canvasRegion: 'a' }]), 'invalid-regions')
-      code(await execute([{ action: 'click', ...editor, canvasRegion: 'nope' }]), 'missing-region')
+      await js(`document.getElementById('bad').removeAttribute('data-test-regions')`)
+      const absent = await execute([{ action: 'inspect', selector: '#bad', canvasRegion: 'a' }]); pass(absent)
+      assert.equal(absent.steps[0].data.canvasRegion.code, 'no-regions')
+      const missing = code(await execute([{ action: 'click', ...editor, canvasRegion: 'nope' }]), 'missing-region')
+      assert.deepEqual(missing.data.canvasRegion.names, ['rotate-handle', 'grip', 'toggle'])
       code(await execute([{ action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 40, y: 40 }, { x: 50, y: 50 }] }]), 'region-path-outside')
       code(await execute([{ action: 'drag', ...editor, canvasRegion: 'rotate-handle', path: [{ x: 4, y: 4 }, { x: 4, y: 900 }] }]), 'region-path-outside')
       const secret = await execute([{ action: 'inspect', selector: '#secret', canvasRegion: 'all' }, { action: 'inspect', selector: '#secret' }]); pass(secret)
@@ -436,10 +443,34 @@ if (!process.versions.electron) {
       // Closed-root slot ancestry is verified from the rendered quad; private rendered wrappers protect slotted canvases.
       code(await execute([{ action: 'wheel', selector: '#closedslot', canvasRegion: 'all', deltaY: 10 }]), 'unsupported-canvas')
       assert.equal(await js(`document.getElementById('closedslot').dataset.wheels`), '0')
-      const closedUpright = await execute([{ action: 'inspect', selector: '#closedupright', canvasRegion: 'all' }, { action: 'inspect', selector: '#closedupright' }]); pass(closedUpright)
-      assert.equal(closedUpright.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(closedUpright.steps[0].data.canvasRegion.bounds, undefined)
-      assert.equal(closedUpright.steps[1].data.canvasRegions, undefined)
-      code(await execute([{ action: 'click', selector: '#closedupright', canvasRegion: 'all' }]), 'unsupported-canvas')
+      const closedCanvas = { selector: '#closedupright' }
+      const checkRedactedRegion = (step, name) => {
+        const { code: regionCode, name: reportedName, reason, phase, ...details } = step.data.canvasRegion
+        assert.equal(regionCode, 'unsupported-canvas')
+        assert.equal(reportedName, name)
+        assert.equal(phase, step.status === 'failed' ? 'before input' : undefined)
+        assert.deepEqual(details, {}, JSON.stringify(step))
+      }
+      const inspectClosedRegions = async names => {
+        const report = await execute([...names.map(canvasRegion => ({ action: 'inspect', ...closedCanvas, canvasRegion })),
+          { action: 'inspect', ...closedCanvas }]); pass(report)
+        names.forEach((name, index) => checkRedactedRegion(report.steps[index], name))
+        const plain = report.steps[names.length]
+        assert.equal(plain.action, 'inspect')
+        assert.equal(plain.data.element.unique, true)
+        assert.equal(plain.data.canvasRegions, undefined)
+      }
+      await inspectClosedRegions(['all', 'missing', 'tiny'])
+      for (const name of ['all', 'missing', 'tiny']) {
+        checkRedactedRegion(code(await execute([{ action: 'click', ...closedCanvas, canvasRegion: name }]), 'unsupported-canvas'), name)
+      }
+      await js(`document.getElementById('closedupright').style.borderRadius = '16px'`)
+      await inspectClosedRegions(['all'])
+      checkRedactedRegion(code(await execute([{ action: 'click', ...closedCanvas, canvasRegion: 'all' }]), 'unsupported-canvas'), 'all')
+      await js(`document.getElementById('closedupright').setAttribute('data-test-regions', 'invalid')`)
+      await inspectClosedRegions(['all'])
+      await js(`document.getElementById('closedupright').removeAttribute('data-test-regions')`)
+      await inspectClosedRegions(['all'])
       assert.equal(await js(`document.getElementById('closedupright').dataset.clicks`), '0')
       const privateSlot = await execute([{ action: 'inspect', selector: '#privslot', canvasRegion: 'all' }]); pass(privateSlot)
       assert.equal(privateSlot.steps[0].data.canvasRegion.code, 'unsupported-canvas'); assert.equal(privateSlot.steps[0].data.canvasRegion.bounds, undefined)
