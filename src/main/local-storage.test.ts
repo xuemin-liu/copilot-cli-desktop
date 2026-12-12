@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { appendFile, link, lstat, mkdir, mkdtemp, open, opendir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -250,35 +250,73 @@ test('detects a replacement even when directory names and timestamps stay the sa
   assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 1 })
 })
 
-test('detects pruning in an already measured checkpoint directory while scanning a later sibling', async t => {
+const pruneCases = {
+  'removes an object from': async (folder: string) => rm(join(folder, 'object')),
+  'recreates': async (folder: string, userData: string) => {
+    await rename(folder, join(userData, 'old-checkpoints'))
+    await mkdir(folder)
+  },
+}
+
+for (const [description, prune] of Object.entries(pruneCases)) {
+  test(`keeps measured bytes but reports incomplete when pruning ${description} an already measured directory`, async t => {
+    const { userData } = await profile(t)
+    const checkpoints = join(userData, 'checkpoints')
+    for (const name of ['first', 'second']) {
+      await mkdir(join(checkpoints, name), { recursive: true })
+      await writeSized(join(checkpoints, name, 'object'), 50)
+    }
+    let visited: string | undefined
+    let changed = false
+    const measure = createLocalStorageMeasure(() => userData, {
+      files: {
+        ...filesystem,
+        info: async (path) => {
+          const name = basename(path)
+          if (!changed && (name === 'first' || name === 'second')) {
+            if (visited && visited !== name) {
+              changed = true
+              await prune(join(checkpoints, visited), userData)
+              await writeSized(join(checkpoints, name, 'new-object'), 30)
+            }
+            visited = name
+          }
+          return filesystem.info(path)
+        },
+      },
+    })
+    assert.deepEqual(measured(await measure()).categories.checkpoints, { status: 'partial', bytes: 130 })
+    assert.ok(changed)
+    assert.deepEqual(measured(await measure()).categories.checkpoints, { status: 'complete', bytes: 80 })
+  })
+}
+
+test('marks sizes incomplete when session logs grow in place during measurement', async t => {
   const { userData } = await profile(t)
-  const checkpoints = join(userData, 'checkpoints')
-  for (const name of ['first', 'second']) {
-    await mkdir(join(checkpoints, name), { recursive: true })
-    await writeSized(join(checkpoints, name, 'object'), 50)
-  }
+  const logs = join(userData, 'logs')
+  await mkdir(logs)
+  await Promise.all([writeSized(join(logs, 'one.log'), 50), writeSized(join(logs, 'two.log'), 50)])
   let visited: string | undefined
   let changed = false
   const measure = createLocalStorageMeasure(() => userData, {
     files: {
       ...filesystem,
-      opendir: async (path) => {
-        const name = basename(await realPathNative(path))
-        if (!changed && (name === 'first' || name === 'second')) {
+      info: async (path) => {
+        const name = basename(path)
+        if (!changed && (name === 'one.log' || name === 'two.log')) {
           if (visited && visited !== name) {
             changed = true
-            await rm(join(checkpoints, visited, 'object'))
-            await writeSized(join(checkpoints, name, 'new-object'), 30)
+            await appendFile(join(logs, visited), Buffer.alloc(20))
+            await appendFile(join(logs, name), Buffer.alloc(30))
           }
           visited = name
         }
-        return opendir(path)
+        return filesystem.info(path)
       },
     },
   })
-  assert.deepEqual(measured(await measure()).categories.checkpoints, { status: 'partial', bytes: 130 })
-  assert.ok(changed)
-  assert.deepEqual(measured(await measure()).categories.checkpoints, { status: 'complete', bytes: 80 })
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'partial', bytes: 130 })
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 150 })
 })
 
 test('streams a wide store and identifies entry and depth limits', async t => {

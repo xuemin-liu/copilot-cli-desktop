@@ -39,6 +39,7 @@ interface Options {
 const unavailable: LocalStorageSize = { status: 'unavailable', bytes: null }
 const missing: LocalStorageSize = { status: 'complete', bytes: 0 }
 type MeasuredSizes = Partial<Record<LocalStorageCategory, LocalStorageSize>>
+interface ObservedEntry { ino: bigint; fileBytes: bigint | null }
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
@@ -116,7 +117,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     let bytes = 0n
     let partial = false
     const addedFiles: bigint[] = []
-    const directories: { path: string; info: BigIntStats; entries: Map<string, bigint> }[] = []
+    const directories: { path: string; info: BigIntStats; entries: Map<string, ObservedEntry> }[] = []
 
     function forgetFiles(offset: number): void {
       while (addedFiles.length > offset) countedFiles.delete(addedFiles.pop()!)
@@ -157,15 +158,18 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       }
     }
 
-    async function sameEntries(directory: Dir, path: string, observed: Map<string, bigint>): Promise<boolean> {
+    async function sameEntries(directory: Dir, path: string, observed: Map<string, ObservedEntry>): Promise<boolean> {
       while (observed.size) {
         signal.throwIfAborted()
         const entry = await directory.read()
         signal.throwIfAborted()
-        if (!entry || !observed.has(entry.name)) return false
+        if (!entry) return false
+        const before = observed.get(entry.name)
+        if (!before) return false
         const current = await files.info(hostPath.join(path, entry.name))
         signal.throwIfAborted()
-        if (current.dev !== profileInfo.dev || current.ino !== observed.get(entry.name)) return false
+        if (current.dev !== profileInfo.dev || current.ino !== before.ino
+          || (current.isFile() ? current.size : null) !== before.fileBytes) return false
         observed.delete(entry.name)
       }
       signal.throwIfAborted()
@@ -209,7 +213,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     }
 
     async function walkDirectory(path: string, canonical: string, expected: BigIntStats, depth: number): Promise<void> {
-      const observed = new Map<string, bigint>()
+      const observed = new Map<string, ObservedEntry>()
       let opened = false
       try {
         await inDirectory(path, canonical, expected, async (dir, childRoot) => {
@@ -236,7 +240,10 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
             else if (childInfo.isFile()) countFile(childInfo)
             else if (childInfo.isDirectory()) await scanDirectory(child, hostPath.join(canonical, entry.name), childInfo, depth + 1)
             else partial = true
-            if (!partial) observed.set(entry.name, childInfo.ino)
+            if (!partial) observed.set(entry.name, {
+              ino: childInfo.ino,
+              fileBytes: childInfo.isFile() ? childInfo.size : null,
+            })
           }
         })
       } catch (error) {
@@ -258,7 +265,8 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
           if (!unchanged) partial = true
           await verifyDirectoryTimestamps(path, path, info)
         } catch (error) {
-          if (signal.aborted || (error instanceof DirectoryChanged && !(error instanceof DirectoryMissing))) throw error
+          // This pass only verifies earlier observations. A replaced directory cannot add bytes.
+          if (signal.aborted) throw error
           partial = true
         }
       }
