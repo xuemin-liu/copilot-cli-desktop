@@ -32,6 +32,8 @@ const FORK = '22222222-2222-4222-8222-222222222222'
 interface Harness {
   shellCalls: { action: string; target: string }[]
   createTestWindow(): void
+  startupWindow(hidden: boolean, platform: NodeJS.Platform): void
+  secondInstance(args: string[]): void
   startTestDesktopControl(): Promise<void>
   flushToolPersistence(): Promise<boolean>
   /** Answer every native message box with this button, and collect what each one asked. */
@@ -306,6 +308,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           static getFocusedWindow() { return this.focusedWindow; }
           static fromWebContents(contents) { return allWindows.find(window => window.webContents === contents && !window.destroyed) || null; }
           webContents = Object.assign(new EventEmitter(), {
+            isDestroyed: () => this.destroyed,
             getURL: () => this.url || '',
             send: (channel, payload) => this.messages.push({ channel, payload }),
             setWindowOpenHandler() {},
@@ -556,6 +559,11 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           shellCalls: shell.calls,
           watchedFile: (id) => projectTools().watchedFile(id),
           createTestWindow() { mainWindow = createWindow(false); mainWindow.url = shellUrl(); },
+          startupWindow(hidden, platform) {
+            mainWindow = createWindow(false);
+            if (consumeStartupVisibility(hidden)) revealOnStartup(mainWindow, platform);
+          },
+          secondInstance(args) { handleSecondInstance(args, 'linux'); },
           async flushAppLog() { await Promise.allSettled(diagnosticWrites); await appLogWriteQueue; },
           async startTestDesktopControl() {
             await startDesktopControl();
@@ -1235,6 +1243,68 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   }
 }
+
+function trackStartup(window: ReturnType<Harness['windowFor']>) {
+  const calls: string[] = []
+  Object.assign(window, {
+    isMinimized: () => true,
+    restore: () => calls.push('restore'),
+    show: () => { calls.push('show'); window.emit('show') },
+    focus: () => calls.push('focus'),
+  })
+  return calls
+}
+
+test('Linux startup reveals once on first paint or load and respects an earlier show or close', async () => fixture(async harness => {
+  for (const mode of ['paint', 'load', 'explicit', 'close']) {
+    harness.startupWindow(false, 'linux')
+    const window = harness.windowFor()
+    const calls = trackStartup(window)
+    if (mode === 'explicit') harness.secondInstance([])
+    if (mode === 'close') window.close()
+    if (mode === 'paint') window.emit('ready-to-show')
+    else window.webContents.emit('did-finish-load')
+    const expected = mode === 'close' ? [] : ['restore', 'show', 'focus']
+    assert.deepEqual(calls, expected)
+    window.webContents.emit('did-finish-load')
+    window.emit('ready-to-show')
+    assert.deepEqual(calls, expected)
+  }
+}))
+
+test('Linux login stays hidden unless a manual launch arrives before or after creation', async () => fixture(async harness => {
+  harness.secondInstance(['--background'])
+  harness.startupWindow(true, 'linux')
+  const window = harness.windowFor()
+  const calls = trackStartup(window)
+  harness.secondInstance(['--background'])
+  window.webContents.emit('did-finish-load')
+  window.emit('ready-to-show')
+  assert.deepEqual(calls, [])
+  harness.secondInstance([])
+  assert.deepEqual(calls, ['restore', 'show', 'focus'])
+}))
+
+test('Linux consumes an early manual launch once', async () => fixture(async harness => {
+  harness.secondInstance([])
+  for (const expected of [['restore', 'show', 'focus'], []]) {
+    harness.startupWindow(true, 'linux')
+    const window = harness.windowFor()
+    const calls = trackStartup(window)
+    window.webContents.emit('did-finish-load')
+    assert.deepEqual(calls, expected)
+  }
+}))
+
+test('other platforms still wait for first paint without forcing focus', async () => fixture(async harness => {
+  harness.startupWindow(false, 'win32')
+  const window = harness.windowFor()
+  const calls = trackStartup(window)
+  window.webContents.emit('did-finish-load')
+  assert.deepEqual(calls, [])
+  window.emit('ready-to-show')
+  assert.deepEqual(calls, ['show'])
+}))
 
 test('a newly launched CLI can request desktop approval before manual activation', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
