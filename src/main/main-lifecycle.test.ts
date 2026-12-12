@@ -222,6 +222,7 @@ interface Harness {
   beginQuit(): boolean
   waitForQuit(): Promise<void>
   configureUsageStop(stop: () => Promise<void>): void
+  updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'): void
   configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
   configureUsageUnavailable(phase: 'pause' | 'flush'): void
   updateError(): void
@@ -1188,6 +1189,21 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           waitForQuit: async () => { await quitCleanupForTest; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
+          updateSession(id, mode) {
+            const { session } = managedTabs.get(id)
+            if (mode === 'blocked') configWritesBlocked = true
+            if (mode === 'write') persistConfig = async () => { throw new Error('ENOSPC') }
+            if (mode === 'refuse') projectTools().releaseSession = async () => null
+            if (mode === 'fail') session.stop = async () => { throw new Error('stop failed') }
+            if (mode === 'stuck') {
+              session.stop = async () => {}
+              Object.defineProperty(session, 'processId', { get: () => 42 })
+            }
+            if (mode === 'idle' || mode === 'busy') {
+              session.activityValue = mode === 'idle' ? 'idle' : 'working'
+              sessionLastOutputAt.delete(id)
+            }
+          },
           configureUpdate(flush, install, deb = null, openError = '', duringStage) {
             shell.openPath = async target => { shell.calls.push({ action: 'installer', target }); return openError; };
             usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, prepareInstall: async () => { duringStage?.(); return deb; }, install, installationDidNotQuit() {} }; },
@@ -2799,7 +2815,83 @@ test('a no-op installer releases the admission lock without stopping collection'
   assert.equal(flushes, 2)
 }))
 
-test('an update refuses to interrupt a running session or a guest meeting', async () => {
+async function savedUpdateTab(h: Harness, directory: string, profileId?: string) {
+  const state = profileId ? await h.request('desktop:create-tab', 'new', profileId) : await h.createMain()
+  const tab = state.tabs.find(candidate => candidate.id === state.activeTabId)!
+  const folder = join(directory, 'session-state', tab.lastSessionId!)
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'events.jsonl'), '{"type":"session.start"}\n')
+  return tab
+}
+
+test('Desktop update sleeps a quiet session without prompting and persists its resume ID', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'idle')
+  const asked = h.answerMessageBoxes(0)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 0)
+  assert.equal(installed, true)
+  assert.equal(h.spawns[0]!.stopped, true)
+  assert.equal((await h.request('desktop:get-state')).tabs[0]!.status, 'dormant')
+  const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
+  assert.equal(saved.profiles[0]!.tabs[0]!.lastSessionId, tab.lastSessionId)
+}))
+
+test('Desktop update asks once, cancels without stopping, and rechecks activity before sleep', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const first = await savedUpdateTab(h, directory)
+  await savedUpdateTab(h, directory, profile.id)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const cancelled = h.answerMessageBoxes(0, async () => {
+    await assert.rejects(install(), /already in progress/)
+    await assert.rejects(h.createMain())
+  })
+  await install()
+  assert.equal(cancelled.length, 1)
+  assert.equal(h.updateBusy(), false)
+  h.updateSession(first.id, 'idle')
+  h.answerMessageBoxes(1, () => h.updateSession(first.id, 'busy'))
+  await assert.rejects(install(), /activity changed/)
+  assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  assert.equal(installed, false)
+  const asked = h.answerMessageBoxes(1)
+  await install()
+  assert.equal(asked.length, 1)
+  assert.ok(h.spawns.every(spawn => spawn.stopped))
+  assert.equal(installed, true)
+}))
+
+test('Desktop update aborts on blocked persistence, tool refusal or unconfirmed process exit', async () => {
+  for (const mode of ['blocked', 'write', 'refuse', 'stuck'] as const) await fixture(async (h, directory) => {
+    configure(h, directory)
+    const tab = await savedUpdateTab(h, directory)
+    h.updateSession(tab.id, mode)
+    h.answerMessageBoxes(1)
+    h.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
+    await assert.rejects(h.requestSettings('desktop-settings:install-update'), /cannot be saved|tool prevented|has not exited|ENOSPC/)
+    assert.equal(h.updateBusy(), false)
+    assert.equal(h.spawns[0]!.stopped, false)
+  })
+})
+
+test('Desktop update stops at a failed unload and leaves earlier tabs asleep', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  await savedUpdateTab(h, directory)
+  const second = await savedUpdateTab(h, directory, profile.id)
+  h.updateSession(second.id, 'fail')
+  h.answerMessageBoxes(1)
+  h.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /stop failed.*Sleeping tabs/)
+  assert.equal(h.updateBusy(), false)
+  assert.deepEqual(h.spawns.map(spawn => spawn.stopped), [true, false])
+}))
+
+test('an update refuses to interrupt an unsaved session or a guest meeting', async () => {
   await fixture(async (harness, directory) => {
     const { profile, capabilities } = configure(harness, directory)
     harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)

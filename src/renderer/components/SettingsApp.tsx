@@ -844,6 +844,7 @@ export function SettingsApp(): JSX.Element | null {
   const lastCatalogRefresh = useRef(0)
   const providerKey = snapshot ? JSON.stringify([snapshot.provider, snapshot.copilotModelCatalogRevision]) : null
   const [credentialDrafts, setCredentialDrafts] = useState<Record<string, string>>({})
+  const [installPending, setInstallPending] = useState(false)
   const [cliMaintenancePending, setCliMaintenancePending] = useState(false)
   const [capabilityCheckPending, setCapabilityCheckPending] = useState(false)
   const [cliAutoUpdatePending, setCliAutoUpdatePending] = useState(false)
@@ -1696,7 +1697,9 @@ export function SettingsApp(): JSX.Element | null {
         <p>Desktop {snapshot.update.currentVersion}{snapshot.update.availableVersion ? ` · Available ${snapshot.update.availableVersion}` : ''}</p>
         <p role="status">{snapshot.update.message}</p>
         {snapshot.update.canInstall && <p className="settings-disclaimer">
-          Finish meetings and reviews and close running sessions and terminals first.
+          Installing puts running local CLI sessions to sleep. You can resume saved conversations afterward.
+          Desktop will ask before interrupting sessions that may be active. Finish meetings, chats and reviews
+          and close tool terminals and sessions that cannot be resumed first.
           {snapshot.update.deb && <> Desktop will save the .deb in a new Copilot-CLI-Desktop folder in Downloads.
             Wait for Desktop to quit before approving the installation, then reopen Desktop.
             If no installer opens, use your system package manager to install the saved file.</>}
@@ -1721,9 +1724,13 @@ export function SettingsApp(): JSX.Element | null {
           </button>
           <button
             type="button"
-            disabled={!snapshot.update.canInstall}
-            onClick={() => void window.copilotDesktopSettings.installUpdate()
-              .catch((error: unknown) => notifyError(error, 'Could not install the update'))}
+            disabled={installPending || !snapshot.update.canInstall}
+            onClick={() => {
+              setInstallPending(true)
+              void window.copilotDesktopSettings.installUpdate()
+                .catch((error: unknown) => notifyError(error, 'Could not install the update'))
+                .finally(() => setInstallPending(false))
+            }}
           >
             {snapshot.update.deb ? 'Open installer and quit' : 'Restart to update'}
           </button>

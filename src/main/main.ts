@@ -9453,10 +9453,11 @@ async function flushSessionName(tabId: string): Promise<void> {
 
 /** Stops a session's process and its browser to free their memory, but keeps the tab: it becomes Not running, keeping
  * its conversation, folder and browser data, and resumes when Resume (Restart) is chosen. */
-async function unloadSessionTab(tabId: string): Promise<DesktopState> {
+async function unloadSessionTab(tabId: string, checkUpdate?: (transition: Promise<unknown>) => void): Promise<DesktopState> {
   const requested=tabsState.tabs.find(tab=>tab.id===tabId)
-  if(requested&&!requested.remote&&!requested.tempReviewer&&!requested.reviewer&&requested.status!=='dormant')cancelHeldInput(tabId)
-  return queueTabTransition(tabId, async () => {
+  if(!checkUpdate&&requested&&!requested.remote&&!requested.tempReviewer&&!requested.reviewer&&requested.status!=='dormant')cancelHeldInput(tabId)
+  const transition = queueTabTransition(tabId, async (): Promise<DesktopState> => {
+    checkUpdate?.(transition)
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     if (!tab) throw new Error('This session tab no longer exists')
     if (tab.remote) throw new Error('A remote session cannot be unloaded')
@@ -9464,13 +9465,29 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
     if (tab.reviewer) throw new Error('Sandboxed PR review sessions cannot be unloaded; close the tab to end the review')
     if (tab.status === 'dormant') return snapshot()
     const finishTools = await projectTools().releaseSession(tabId, true)
-    if (!finishTools) return snapshot()
+    if (!finishTools) {
+      if (checkUpdate) throw new Error('A tool prevented the session from sleeping.')
+      return snapshot()
+    }
     try {
-      cancelHeldInput(tabId)
+      checkUpdate?.(transition)
+      if (!checkUpdate) cancelHeldInput(tabId)
       const managed = managedTabs.get(tabId)
       if (managed) {
         await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
-        await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
+        if (checkUpdate) {
+          checkUpdate(transition)
+          await requireSavedConversation(tab.cli, tab.lastSessionId!)
+          checkUpdate(transition)
+          cancelHeldInput(tabId)
+          // A force-kill timeout can resolve stop before exit, even on backends without a PID.
+          let exited = false
+          const onExit = (): void => { exited = true }
+          managed.session.once('exit', onExit)
+          try { await managed.session.stop() }
+          finally { managed.session.off('exit', onExit) }
+          if (!exited || managed.session.processId !== null) throw new Error('The CLI process has not exited.')
+        } else await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
         // A stop can return before `exit` fires, and the listeners go next.
         retireAndCleanupQuotaSpawn(tabId, true)
         noteTurn((turns) => turns.tabClosed(tabId))
@@ -9481,7 +9498,7 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
       }
       forgetSessionName(tabId)
       // An unloaded session cannot answer: it leaves its meeting (closing it, for a host).
-      forgetMeetingSession(tabId)
+      if (!checkUpdate || !meetingHub.views().some(meeting => meeting.stage !== 'closed')) forgetMeetingSession(tabId)
       // Until the tab is marked as not running, a browser request finds it closing rather than creating a new browser.
       await projectToolService?.stopBridge(tabId)
       // The session resumes where it ran, so its folder and worktree stay known and protected.
@@ -9496,6 +9513,7 @@ async function unloadSessionTab(tabId: string): Promise<DesktopState> {
       return snapshot()
     } finally { finishTools() }
   })
+  return transition
 }
 
 async function closeSessionTab(tabId: string, options: { failedCatalogResume?: true; summaryToken?: string } = {}): Promise<DesktopState> {
@@ -14448,16 +14466,19 @@ ipcMain.handle('desktop-settings:download-update', async (event) => {
   await updateController?.download()
   return settingsSnapshot()
 })
-function assertUpdateIdle(): void {
+function assertUpdateReady(owned?: Promise<unknown>): void {
+  if (quittingAllSessions || explicitQuitRequested || quitAfterCodexUpdate) throw new Error('The app is shutting down')
+  if (preparingUpdate && updatePreparationFailed) throw new Error('The updater failed while preparing installation')
   if (meetingHub.views().some(meeting => meeting.stage !== 'closed')
     || meetingReviewers.list().some(group => group.stage !== 'ended')
     || tempReviewers.list().some(group => group.stage !== 'ended')
-    || tieredReviews.hasActive() || reviewerTasks.size) {
+    || meetingJournalTurns.size || meetingOutbox.hasWork() || tieredReviews.hasActive() || reviewerTasks.size) {
     throw new Error('Finish meetings, chats and reviews before updating Desktop.')
   }
-  if (tabTransitionQueue.size || pendingSessionCreations || projectToolService?.hasActiveTerminals()
-    || [...managedTabs.values()].some(({ session }) => !['completed', 'crashed', 'dormant'].includes(session.status))) {
-    throw new Error('Close running CLI sessions and tool terminals before updating Desktop.')
+  if ([...tabTransitionQueue.values()].some(entry => entry !== owned) || pendingSessionCreations
+    || pendingProfileRestores.size || pendingRestarts.size || pendingForks.size || pendingAutomaticLaunches.size
+    || automaticTurns.size || desktopSendTurns.size || desktopSendsStarting.size || projectToolService?.hasActiveTerminals()) {
+    throw new Error('Finish session changes and automatic tasks and close tool terminals before updating Desktop.')
   }
   if (migrationService?.exclusive || copilotMaintenance.status === 'running' || codexUpdateState.status === 'updating'
     || (closePromptWindow && !closePromptWindow.isDestroyed())) {
@@ -14465,27 +14486,131 @@ function assertUpdateIdle(): void {
   }
 }
 
+
+function assertUpdateIdle(): void {
+  assertUpdateReady()
+  if ([...managedTabs.values()].some(({ session }) => !['completed', 'crashed', 'dormant'].includes(session.status))) {
+    throw new Error('A CLI session is still running. Try the update again.')
+  }
+}
+
+function updateSleepTargets(owned?: Promise<unknown>) {
+  assertUpdateReady(owned)
+  const targets = []
+  for (const [id, { session }] of managedTabs) {
+    if (['completed', 'crashed', 'dormant'].includes(session.status)) continue
+    const tab = tabsState.tabs.find(candidate => candidate.id === id)
+    const sessionId = session.lastSessionId
+    if (!tab || tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer || tab.withholdAutoStart
+      || !['running', 'approval-needed'].includes(session.status) || tab.status !== session.status
+      || !session.acceptsInput || !session.sessionBindingReady || !sessionId || tab.lastSessionId !== sessionId || knownReviewerSessionIds.has(sessionId)
+      || configWritesBlocked || !profilesWithSessionTabs.has(tab.workspaceProfileId)
+      || !desktopConfig.profiles.some(profile => profile.id === tab.workspaceProfileId)) {
+      throw new Error('Close running CLI sessions that cannot be saved and resumed before updating Desktop.')
+    }
+    // The Copilot activity monitor can lag behind a submitted prompt by one poll.
+    const draft = promptDrafts.get(id)
+    const quiet = !tab.cli && session.status === 'running' && session.activity === 'idle'
+      && draft?.empty && draft.quiet(Date.now(), 5_000) && !sessionDialogMayBeOpen(id)
+      && Date.now() - (sessionLastOutputAt.get(id) ?? 0) >= 5_000
+      && !heldInput.has(id) && !keepGoingLoops.get(id)?.active
+    targets.push({ id, session, sessionId, profileId: tab.workspaceProfileId, cli: tab.cli, title: tab.title, quiet })
+  }
+  return targets
+}
+
+async function requireSavedConversation(cli: DesktopSessionTab['cli'], id: string): Promise<void> {
+  // Codex IDs come from discovery in its store. Other CLIs can allocate an ID before the first prompt.
+  const stored = cli === 'codex' || (cli === 'claude' ? await claudeSessionStored(id)
+    : cli === 'antigravity' ? await antigravitySessionStored(id) : await copilotSessionStored(id))
+  if (!stored) throw new Error('Close running CLI sessions without a saved conversation before updating Desktop.')
+}
+
+async function prepareUpdateSessions(slept: string[]): Promise<boolean> {
+  const pending = updateSleepTargets()
+  let expired = false
+  function check(owned?: Promise<unknown>): void {
+    if (expired) throw new Error('Update preparation expired.')
+    const live = updateSleepTargets(owned)
+    if (live.length !== pending.length || live.some((tab, index) => {
+      const expected = pending[index]!
+      return tab.id !== expected.id || tab.session !== expected.session || tab.sessionId !== expected.sessionId
+        || tab.profileId !== expected.profileId || tab.cli !== expected.cli || (expected.quiet && !tab.quiet)
+    })) throw new Error('Session activity changed. Review your tabs and try the update again.')
+  }
+  for (const tab of pending) {
+    await requireSavedConversation(tab.cli, tab.sessionId)
+    check()
+  }
+  if (pending.some(tab => !tab.quiet)) {
+    const answer = await dialog.showMessageBox(settingsWindow ?? mainWindow!, {
+      type: 'warning', buttons: ['Cancel', 'Sleep sessions and update'], defaultId: 0, cancelId: 0,
+      message: 'Put running sessions to sleep and update Desktop?',
+      detail: 'Some sessions may still be working. Updating stops their processes and discards unsent input. Saved conversations can be resumed after the update.',
+    })
+    if (answer.response !== 1) return false
+    check()
+  }
+  followUpConfirmations.clearAll()
+  if (codexUpdateState.status === 'checking') {
+    codexStartupUpdateAbort.abort()
+    await codexStartupUpdate
+    check()
+  }
+  if (!pending.length) return true
+  // Bound sequential unloads. A late tool dialog or rename must never start a stop after recovery.
+  try {
+    await withShutdownDeadline((async () => {
+      // Detect an unwritable profile before interrupting the first session.
+      await persistConfig(writeProfileTabsIntoConfig)
+      while (pending.length) {
+        check()
+        const target = pending[0]!
+        await unloadSessionTab(target.id, check)
+        const tab = tabsState.tabs.find(candidate => candidate.id === target.id)
+        if (tab?.status !== 'dormant' || managedTabs.has(target.id)) throw new Error('A session did not go to sleep.')
+        slept.push(target.title)
+        pending.shift()
+        check()
+        if (configWritesBlocked || tab.lastSessionId !== target.sessionId || tab.workspaceProfileId !== target.profileId) {
+          throw new Error('Could not preserve the saved conversation.')
+        }
+        // persistProfileTabs and the queue tail absorb write failures. Await the actual write here.
+        await persistConfig(writeProfileTabsIntoConfig)
+        check()
+        const profile = desktopConfig.profiles.find(candidate => candidate.id === target.profileId)
+        if (configWritesBlocked || !profile?.tabs.some(saved => saved.lastSessionId === target.sessionId)) {
+          throw new Error('Could not save sleeping sessions.')
+        }
+      }
+    })())
+  } finally { expired = true }
+  return true
+}
+
 ipcMain.handle('desktop-settings:install-update', async (event) => {
   assertTrustedSettingsSender(event)
   if (installInProgress) throw new Error('An update installation is already in progress')
   if (quittingAllSessions || explicitQuitRequested) throw new Error('The app is shutting down')
   if (!updateController?.snapshot.canInstall) throw new Error('No downloaded update is ready to install')
-  assertUpdateIdle()
+  assertUpdateReady()
   installInProgress = true
-  followUpConfirmations.clearAll()
+  const slept: string[] = []
   preparingUpdate = true
   updatePreparationFailed = false
   let staged: string | null = null
   refreshMenus()
   try {
-    if (codexUpdateState.status === 'checking') {
-      codexStartupUpdateAbort.abort()
-      await codexStartupUpdate
+    if (!await prepareUpdateSessions(slept)) {
+      preparingUpdate = false
+      installInProgress = false
+      refreshMenus()
+      return
     }
-    if (quittingAllSessions || quitAfterCodexUpdate) return
     assertUpdateIdle()
     await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
     if (quittingAllSessions) return
+    assertUpdateIdle()
     // Flush before the installer can launch, retaining the service until before-quit.
     // A failed or no-op installer therefore never requires a second database owner.
     try {
@@ -14499,7 +14624,7 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
       await writeAppLog(`Usage unavailable during update preparation: ${String(error)}`).catch(() => {})
     }
     if (quittingAllSessions) return
-    if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
+    assertUpdateIdle()
     staged = await updateController.prepareInstall(app.getPath('downloads'))
     if (quittingAllSessions || explicitQuitRequested) return
     if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
@@ -14526,6 +14651,7 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     preparingUpdate = false
     recoverUpdateAttempt()
     if (quittingAllSessions) return
+    if (slept.length) throw new Error(`${error instanceof Error ? error.message : String(error)} Sleeping tabs: ${slept.join(', ')}.`)
     throw error
   } finally {
     preparingUpdate = false
