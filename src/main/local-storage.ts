@@ -82,7 +82,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
 
   let remaining = maxEntries
   // Every accepted entry is on the profile's device, so its inode identifies the file.
-  const countedFiles = new Map<bigint, boolean>()
+  const countedFiles = new Map<bigint, { linked: boolean; size: bigint; owner: LocalStorageCategory }>()
 
   async function verifyDirectory(path: string, canonical: string, expected: BigIntStats): Promise<BigIntStats> {
     signal.throwIfAborted()
@@ -100,6 +100,30 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     throw new DirectoryChanged()
   }
 
+  // A later store can see a change either when counting an alias or when verifying it.
+  // Keep the original estimate, but flag the row that owns those bytes as well.
+  function consistentFile(entry: BigIntStats, duplicate: boolean): boolean {
+    const prior = countedFiles.get(entry.ino)
+    if (!prior) return true
+    const linked = entry.nlink > 1n
+    if (prior.size === entry.size && prior.linked === linked && (!duplicate || linked)) return true
+    const owner = sizes[prior.owner]
+    if (owner) sizes[prior.owner] = { ...owner, status: 'partial' }
+    return false
+  }
+
+  async function unchangedStoreEntry(path: string, expected: BigIntStats | null): Promise<boolean> {
+    try {
+      const current = await files.info(path)
+      signal.throwIfAborted()
+      return expected !== null && current.isFile() && current.dev === expected.dev
+        && current.ino === expected.ino && consistentFile(current, false) && current.size === expected.size
+    } catch (error) {
+      if (signal.aborted) throw error
+      return expected === null && isMissing(error)
+    }
+  }
+
   async function scanStore(store: typeof stores[number]): Promise<LocalStorageSize> {
     await verifyDirectory(root, root, profileInfo)
     const path = hostPath.join(root, store.name)
@@ -109,8 +133,9 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     })
     signal.throwIfAborted()
     if (!info) {
+      const stillMissing = await unchangedStoreEntry(path, null)
       await verifyDirectory(root, root, profileInfo)
-      return missing
+      return stillMissing ? missing : { status: 'partial', bytes: 0 }
     }
     if (info.dev !== profileInfo.dev || (store.directory ? !info.isDirectory() : !info.isFile())) return unavailable
 
@@ -129,13 +154,12 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
         return
       }
       const linked = entry.nlink > 1n
-      const prior = countedFiles.get(entry.ino)
-      if (prior !== undefined) {
+      if (countedFiles.has(entry.ino)) {
         // A singly linked inode observed a second time may have moved during log rotation.
-        if (!linked || !prior) partial = true
+        if (!consistentFile(entry, true)) partial = true
         return
       }
-      countedFiles.set(entry.ino, linked)
+      countedFiles.set(entry.ino, { linked, size: entry.size, owner: store.category })
       addedFiles.push(entry.ino)
       bytes += entry.size
     }
@@ -169,6 +193,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
         const current = await files.info(hostPath.join(path, entry.name))
         signal.throwIfAborted()
         if (current.dev !== profileInfo.dev || current.ino !== before.ino
+          || (current.isFile() && !consistentFile(current, false))
           || (current.isFile() ? current.size : null) !== before.fileBytes) return false
         observed.delete(entry.name)
       }
@@ -276,7 +301,10 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       if (store.directory) {
         await scanDirectory(path, path, info, 0)
         await verifyStore()
-      } else countFile(info)
+      } else {
+        countFile(info)
+        if (!partial && !await unchangedStoreEntry(path, info)) partial = true
+      }
       await verifyDirectory(root, root, profileInfo)
     } catch (error) {
       forgetFiles(0)

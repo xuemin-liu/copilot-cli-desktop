@@ -366,3 +366,157 @@ test('starts lazily, shares active calls, times out promptly and prevents overla
   assert.equal(retry.totalBytes, 0)
   assert.equal(result.totalBytes, null)
 })
+
+for (const change of ['growth', 'replacement', 'deletion', 'directory', 'denied', 'changed root']) {
+  test(`rechecks desktop.json before reporting its size: ${change}`, async t => {
+    const { userData, outside } = await profile(t)
+    const metadata = join(userData, 'desktop.json')
+    await writeSized(metadata, 7)
+    let reads = 0
+    const measure = createLocalStorageMeasure(() => userData, {
+      files: {
+        ...filesystem,
+        info: async path => {
+          if (basename(path) === 'desktop.json' && ++reads === 2) {
+            switch (change) {
+              case 'growth': await appendFile(metadata, 'more'); break
+              case 'replacement':
+                await rename(metadata, join(outside, 'original'))
+                await writeSized(metadata, 7)
+                break
+              case 'deletion': await rm(metadata); break
+              case 'directory': await rm(metadata); await mkdir(metadata); break
+              case 'denied': throw Object.assign(new Error('denied'), { code: 'EACCES' })
+              case 'changed root':
+                await rename(userData, join(outside, 'original'))
+                await mkdir(userData)
+                break
+            }
+          }
+          return filesystem.info(path)
+        },
+      },
+    })
+    const result = measured(await measure())
+    assert.deepEqual(result.categories.sessionMetadata, change === 'changed root'
+      ? { status: 'unavailable', bytes: null } : { status: 'partial', bytes: 7 })
+  })
+}
+
+test('rechecks missing stores before reporting zero bytes', async t => {
+  const { userData } = await profile(t)
+  const created = new Set<string>()
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      info: async path => {
+        const name = basename(path)
+        if (['checkpoints', 'desktop.json', 'logs'].includes(name) && !created.has(name)) {
+          created.add(name)
+          if (name === 'desktop.json') await writeSized(path, 3)
+          else await mkdir(path)
+          throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+        }
+        return filesystem.info(path)
+      },
+    },
+  })
+  const result = measured(await measure())
+  for (const size of Object.values(result.categories)) assert.deepEqual(size, { status: 'partial', bytes: 0 })
+  assert.equal(measured(await measure()).totalBytes, 3)
+})
+
+test('a stalled metadata recheck respects the scan deadline', async t => {
+  const { userData } = await profile(t)
+  await writeSized(join(userData, 'desktop.json'), 7)
+  let reads = 0
+  let release!: () => void
+  const stalled = new Promise<void>(resolve => { release = resolve })
+  const measure = createLocalStorageMeasure(() => userData, {
+    timeoutMs: 1000,
+    files: {
+      ...filesystem,
+      info: async path => {
+        const info = await filesystem.info(path)
+        if (basename(path) === 'desktop.json' && ++reads === 2) await stalled
+        return info
+      },
+    },
+  })
+  const result = measured(await measure())
+  release()
+  assert.equal(reads, 2)
+  assert.deepEqual(result.categories.sessionMetadata, { status: 'timed-out', bytes: null })
+})
+
+for (const rollback of [false, true]) {
+  test(rollback ? 'forgets hard links from a discarded checkpoint scan'
+    : 'flags both stores when a hard link grows between category scans', async t => {
+    const { userData } = await profile(t)
+    await mkdir(join(userData, 'checkpoints'))
+    await mkdir(join(userData, 'logs'))
+    const object = join(userData, 'checkpoints', 'object')
+    await writeSized(object, 1)
+    await link(object, join(userData, 'logs', 'alias'))
+    let counted = false
+    let changed = false
+    const measure = createLocalStorageMeasure(() => userData, {
+      files: {
+        ...filesystem,
+        info: async path => {
+          if (basename(path) === 'object') counted = true
+          if (rollback && counted && basename(path) === 'checkpoints' && !changed) {
+            counted = false
+            throw new Error('checkpoint directory unavailable')
+          }
+          if (!changed && basename(path) === 'logs') {
+            changed = true
+            await appendFile(object, 'bcdef')
+          }
+          return filesystem.info(path)
+        },
+      },
+    })
+    const first = measured(await measure())
+    assert.deepEqual(first.categories.checkpoints, rollback
+      ? { status: 'unavailable', bytes: null } : { status: 'partial', bytes: 1 })
+    assert.deepEqual(first.categories.logs, rollback
+      ? { status: 'complete', bytes: 6 } : { status: 'partial', bytes: 0 })
+    assert.equal(first.totalBytes, rollback ? 6 : 1)
+    const retry = measured(await measure())
+    assert.deepEqual(retry.categories.checkpoints, { status: 'complete', bytes: 6 })
+    assert.deepEqual(retry.categories.logs, { status: 'complete', bytes: 0 })
+    assert.equal(retry.totalBytes, 6)
+  })
+}
+
+for (const change of ['unlink', 'log recheck', 'metadata recheck']) {
+  test(`invalidates the original hard-link owner on a later change: ${change}`, async t => {
+    const { userData } = await profile(t)
+    await mkdir(join(userData, 'checkpoints'))
+    await mkdir(join(userData, 'logs'))
+    const original = join(userData, 'checkpoints', 'object')
+    const metadata = change === 'metadata recheck'
+    const alias = join(userData, metadata ? 'desktop.json' : 'logs/alias')
+    await writeSized(original, 1)
+    await link(original, alias)
+    let reads = 0
+    const measure = createLocalStorageMeasure(() => userData, {
+      files: {
+        ...filesystem,
+        info: async path => {
+          if (basename(path) === basename(alias)) {
+            reads++
+            if (change === 'unlink' && reads === 1) await rm(original)
+            if (change !== 'unlink' && reads === 2) await appendFile(alias, 'more')
+          }
+          return filesystem.info(path)
+        },
+      },
+    })
+    const result = measured(await measure())
+    assert.deepEqual(result.categories.checkpoints, { status: 'partial', bytes: 1 })
+    assert.deepEqual(metadata ? result.categories.sessionMetadata : result.categories.logs, { status: 'partial', bytes: 0 })
+    assert.equal(result.totalBytes, 1)
+  })
+}
