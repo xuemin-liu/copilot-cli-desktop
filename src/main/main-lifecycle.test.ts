@@ -220,7 +220,7 @@ interface Harness {
   beginQuit(): boolean
   waitForQuit(): Promise<void>
   configureUsageStop(stop: () => Promise<void>): void
-  configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string): void
+  configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
   configureUsageUnavailable(phase: 'pause' | 'flush'): void
   updateError(): void
   updateBusy(): boolean
@@ -1180,9 +1180,9 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           waitForQuit: async () => { await quitCleanupForTest; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
-          configureUpdate(flush, install, deb = null, openError = '') {
+          configureUpdate(flush, install, deb = null, openError = '', duringStage) {
             shell.openPath = async target => { shell.calls.push({ action: 'installer', target }); return openError; };
-            usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, prepareInstall: async () => deb, install, installationDidNotQuit() {} }; },
+            usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, prepareInstall: async () => { duringStage?.(); return deb; }, install, installationDidNotQuit() {} }; },
           configureUsageUnavailable(phase) {
             const error = new UsageServiceUnavailableError('Usage worker repeatedly failed');
             if (phase === 'pause') usageService.pauseCollection = () => { throw error; };
@@ -2749,6 +2749,18 @@ test('an update refuses to interrupt a running session or a guest meeting', asyn
     guest.endHost(host.seatId)
   })
 })
+
+test('a close prompt appearing during verification discards only the unopened deb and allows retry', async () => fixture(async (harness, directory) => {
+  const folder = await mkdtemp(join(directory, 'Copilot-CLI-Desktop-'))
+  const deb = join(folder, 'installer.deb')
+  await writeFile(deb, 'fixture')
+  await writeFile(join(folder, 'keep'), 'unrelated')
+  harness.configureUpdate(async () => {}, () => assert.fail('must not install'), deb, '', () => harness.configureClosePrompt())
+  await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /close prompts/)
+  assert.deepEqual(harness.shellCalls, [])
+  assert.deepEqual(await readdir(folder), ['keep'])
+  assert.equal(harness.updateBusy(), false)
+}))
 
 test('deb handler errors allow retry, launch requests normal quit without the installer timeout', async t => fixture(async harness => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

@@ -316,7 +316,7 @@ import {
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
 import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, TempReviewerGroupView, WorkspaceProfile } from './types.js'
-import { updateFormat } from './update-artifact.js'
+import { discardUnopenedDeb, updateFormat } from './update-artifact.js'
 import { DesktopUpdateController, type DesktopUpdateState } from './update-controller.js'
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
@@ -14357,16 +14357,17 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
   followUpConfirmations.clearAll()
   preparingUpdate = true
   updatePreparationFailed = false
+  let staged: string | null = null
   refreshMenus()
   try {
     if (codexUpdateState.status === 'checking') {
       codexStartupUpdateAbort.abort()
       await codexStartupUpdate
     }
-    if (quittingAllSessions || quitAfterCodexUpdate) { preparingUpdate = false; return }
+    if (quittingAllSessions || quitAfterCodexUpdate) return
     assertUpdateIdle()
     await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
-    if (quittingAllSessions) { preparingUpdate = false; return }
+    if (quittingAllSessions) return
     // Flush before the installer can launch, retaining the service until before-quit.
     // A failed or no-op installer therefore never requires a second database owner.
     try {
@@ -14381,10 +14382,13 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     }
     if (quittingAllSessions) return
     if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
-    const deb = await updateController.prepareInstall(app.getPath('downloads'))
+    staged = await updateController.prepareInstall(app.getPath('downloads'))
     if (quittingAllSessions || explicitQuitRequested) return
+    if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
     assertUpdateIdle()
-    if (deb) {
+    if (staged) {
+      const deb = staged
+      staged = null
       // The handler can be a store or even an archive viewer. A successful
       // launch is not proof of installation. Never invoke DebUpdater.doInstall.
       const error = await shell.openPath(deb)
@@ -14405,6 +14409,9 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     recoverUpdateAttempt()
     if (quittingAllSessions) return
     throw error
+  } finally {
+    preparingUpdate = false
+    if (staged) await discardUnopenedDeb(staged)
   }
 })
 ipcMain.handle('desktop-settings:open-releases', async (event) => {

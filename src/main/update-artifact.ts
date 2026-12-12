@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { constants, createReadStream } from 'node:fs'
-import { copyFile, lstat, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, mkdtemp, rmdir, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export type UpdateFormat = 'exe' | 'AppImage' | 'deb'
@@ -49,12 +49,24 @@ export function releaseArtifact(info: ReleaseInfo, format: UpdateFormat): Artifa
 }
 
 export async function verifyArtifact(path: string, expected: Artifact): Promise<void> {
-  if (!isAbsolute(path) || basename(path) !== expected.name || !(await lstat(path)).isFile()) {
-    throw new Error('Unexpected update file.')
+  if (!isAbsolute(path) || basename(path) !== expected.name) throw new Error('Unexpected update file.')
+  try {
+    if (!(await lstat(path)).isFile()) throw new Error('Unexpected update file.')
+    const hash = createHash('sha512')
+    for await (const chunk of createReadStream(path)) hash.update(chunk)
+    if (hash.digest('base64') !== expected.sha512) throw new Error('Update SHA-512 checksum mismatch.')
+  } catch (error) {
+    // electron-updater reuses this session's file based on existence alone.
+    // Invalidate only the expected installer, never a symlink's target.
+    await unlink(path).catch(() => {})
+    throw error
   }
-  const hash = createHash('sha512')
-  for await (const chunk of createReadStream(path)) hash.update(chunk)
-  if (hash.digest('base64') !== expected.sha512) throw new Error('Update SHA-512 checksum mismatch.')
+}
+
+export async function discardUnopenedDeb(copy: string): Promise<void> {
+  await unlink(copy).catch(() => {})
+  // Leave any files the user placed alongside the package alone.
+  await rmdir(dirname(copy)).catch(() => {})
 }
 
 /** Give graphical package handlers a visible file outside the hidden updater cache. */
@@ -67,7 +79,7 @@ export async function stageDeb(path: string, expected: Artifact, downloads: stri
     await verifyArtifact(copy, expected)
     return copy
   } catch (error) {
-    await rm(dir, { recursive: true, force: true }).catch(() => {})
+    await rmdir(dir).catch(() => {})
     throw error
   }
 }

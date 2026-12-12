@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -115,11 +115,23 @@ test('a bad download event or modified cache cannot authorize an install', async
   const { adapter, controller } = await fixture(t)
   await writeFile(adapter.path, 'corrupt')
   assert.equal((await controller.check(() => true)).status, 'error')
+  await assert.rejects(lstat(adapter.path), { code: 'ENOENT' })
   await writeFile(adapter.path, 'installer')
   assert.equal((await controller.check(() => true)).status, 'downloaded')
   await writeFile(adapter.path, 'substituted')
   await assert.rejects(controller.prepareInstall(tmpdir()), /checksum/)
   assert.equal(controller.snapshot.canInstall, false)
+  await assert.rejects(lstat(adapter.path), { code: 'ENOENT' })
+  await writeFile(adapter.path, 'installer')
+  assert.equal((await controller.check(() => true)).status, 'downloaded')
+})
+
+test('an unexpected filename cannot authorize deletion', async t => {
+  const { adapter, controller, dir } = await fixture(t)
+  adapter.path = join(dir, 'unrelated.deb')
+  await writeFile(adapter.path, 'other')
+  assert.equal((await controller.check(() => true)).status, 'error')
+  assert.equal(await readFile(adapter.path, 'utf8'), 'other')
 })
 
 test('a symlink is not a regular installer', { skip: process.platform === 'win32' }, async t => {
@@ -128,6 +140,8 @@ test('a symlink is not a regular installer', { skip: process.platform === 'win32
   await writeFile(join(dir, 'target'), 'installer')
   await symlink(join(dir, 'target'), adapter.path)
   assert.equal((await controller.check(() => true)).status, 'error')
+  await assert.rejects(lstat(adapter.path), { code: 'ENOENT' })
+  assert.equal(await readFile(join(dir, 'target'), 'utf8'), 'installer')
 })
 
 test('Windows and AppImage restart only on request and recover from a no-op installer', async t => {
