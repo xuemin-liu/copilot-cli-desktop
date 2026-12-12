@@ -13,10 +13,10 @@
 // created once, and the release workflow refuses a tag that is out of order (scripts/release-guard.mjs).
 
 import { execFile } from 'node:child_process'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import {
   ORDER_RECOVERY,
@@ -425,7 +425,11 @@ async function main(argv) {
   throw new Error(USAGE)
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Early Node 24 releases lack import.meta.main. Resolve symlinks on both sides there.
+const isMain = import.meta.main ?? (
+  process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(import.meta.filename)
+)
+if (isMain) {
   main(process.argv.slice(2)).catch((error) => {
     console.error(`release: ${error.message}`)
     process.exitCode = 1
