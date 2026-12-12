@@ -1684,8 +1684,23 @@ export function SettingsApp(): JSX.Element | null {
 
       <section>
         <h2>Desktop updates</h2>
+        <label className="settings-row">
+          <input
+            type="checkbox"
+            checked={snapshot.automaticUpdateChecks}
+            disabled={snapshot.update.status === 'unavailable'}
+            onChange={(event) => updatePreference({ automaticUpdateChecks: event.target.checked })}
+          />
+          Automatically check for and download Desktop updates
+        </label>
         <p>Desktop {snapshot.update.currentVersion}{snapshot.update.availableVersion ? ` · Available ${snapshot.update.availableVersion}` : ''}</p>
-        <p>{snapshot.update.message}</p>
+        <p role="status">{snapshot.update.message}</p>
+        {snapshot.update.canInstall && <p className="settings-disclaimer">
+          Finish meetings and reviews and close running sessions and terminals first.
+          {snapshot.update.deb && <> Desktop will save the .deb in a new Copilot-CLI-Desktop folder in Downloads.
+            Wait for Desktop to quit before approving the installation, then reopen Desktop.
+            If no installer opens, use your system package manager to install the saved file.</>}
+        </p>}
         {snapshot.update.downloadPercent !== null && <progress max={100} value={snapshot.update.downloadPercent} />}
         <div className="settings-actions">
           <button
@@ -1707,9 +1722,10 @@ export function SettingsApp(): JSX.Element | null {
           <button
             type="button"
             disabled={!snapshot.update.canInstall}
-            onClick={() => void window.copilotDesktopSettings.installUpdate()}
+            onClick={() => void window.copilotDesktopSettings.installUpdate()
+              .catch((error: unknown) => notifyError(error, 'Could not install the update'))}
           >
-            Install and restart
+            {snapshot.update.deb ? 'Open installer and quit' : 'Restart to update'}
           </button>
           <button type="button" onClick={() => void window.copilotDesktopSettings.openReleases()}>
             View releases

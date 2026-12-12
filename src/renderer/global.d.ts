@@ -268,16 +268,7 @@ export interface DesktopSettingsSnapshot extends DesktopPreferences {
     storeError: boolean
     entries: Array<{ name: CredentialName; configured: boolean; source: 'environment' | 'protected-store' | 'none' }>
   } | null
-  update: {
-    status: string
-    currentVersion: string
-    availableVersion: string | null
-    downloadPercent: number | null
-    message: string
-    canCheck: boolean
-    canDownload: boolean
-    canInstall: boolean
-  }
+  update: import('../main/update-controller.js').DesktopUpdateState
   profiles: DesktopState['profiles']
   activeProfileId: string | null
   rollbackVersion: string | null

@@ -220,7 +220,7 @@ interface Harness {
   beginQuit(): boolean
   waitForQuit(): Promise<void>
   configureUsageStop(stop: () => Promise<void>): void
-  configureUpdate(stop: () => Promise<void>, install: () => void): void
+  configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
   configureUsageUnavailable(phase: 'pause' | 'flush'): void
   updateError(): void
   updateBusy(): boolean
@@ -1180,7 +1180,9 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           waitForQuit: async () => { await quitCleanupForTest; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
-          configureUpdate(flush, install) { usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, install, installationDidNotQuit() {} }; },
+          configureUpdate(flush, install, deb = null, openError = '', duringStage) {
+            shell.openPath = async target => { shell.calls.push({ action: 'installer', target }); return openError; };
+            usageService = { flush, stop: flush, abort: async () => {}, pauseCollection() {}, resumeCollection() {}, noteSourceChanged() {}, associate() {}, collect: async () => {} }; updateController = { snapshot: { canInstall: true }, prepareInstall: async () => { duringStage?.(); return deb; }, install, installationDidNotQuit() {} }; },
           configureUsageUnavailable(phase) {
             const error = new UsageServiceUnavailableError('Usage worker repeatedly failed');
             if (phase === 'pause') usageService.pauseCollection = () => { throw error; };
@@ -2727,35 +2729,54 @@ test('a no-op installer releases the admission lock without stopping collection'
   assert.equal(flushes, 2)
 }))
 
-test('sessions an install stopped are shown as not running, and resume, when the app outlives the install', async (t) => {
-  for (const outcome of ['flush fails', 'installer does nothing'] as const) await fixture(async (harness, directory) => {
+test('an update refuses to interrupt a running session or a guest meeting', async () => {
+  await fixture(async (harness, directory) => {
     const { profile, capabilities } = configure(harness, directory)
     harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
-    const created = await harness.createMain()
-    const tabId = created.activeTabId!
-    const spawned = harness.spawns.length
-    if (outcome === 'flush fails') {
-      harness.configureUpdate(async () => { throw new Error('source collection failed') }, () => assert.fail('installer must not start'))
-      await assert.rejects(async () => harness.requestSettings('desktop-settings:install-update'), /source collection failed/)
-    } else {
-      harness.configureUpdate(async () => {}, () => {})
-      t.mock.timers.enable({ apis: ['setTimeout'] })
-      try {
-        await harness.requestSettings('desktop-settings:install-update')
-        assert.equal(harness.updateBusy(), true)
-        t.mock.timers.tick(10_001)
-      } finally { t.mock.timers.reset() }
-    }
+    await harness.createMain()
+    harness.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
+    await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /Close running CLI sessions/)
     assert.equal(harness.updateBusy(), false)
-    assert.equal(harness.spawns.at(-1)!.stopped, true, `${outcome}: the install stopped the session`)
-    const settled = (await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === tabId)!
-    assert.equal(settled.status, 'dormant', `${outcome}: the stopped session is shown as not running, not stopping`)
-    assert.equal(settled.processId ?? null, null)
-    await harness.request('desktop:restart-tab', tabId)
-    assert.equal(harness.spawns.length, spawned + 1, `${outcome}: Resume starts the session again`)
-    assert.notEqual((await harness.request('desktop:get-state')).tabs.find((tab) => tab.id === tabId)!.status, 'dormant')
+    assert.ok(!harness.spawns.at(-1)!.stopped)
+  })
+  await fixture(async (harness, directory) => {
+    const guest = harness.guestMeetingForTest()
+    const host = guest.startHost('Guest', directory, false, 'Update test', 'Review')
+    harness.configureUpdate(async () => {}, () => assert.fail('must not install'), 'test.deb')
+    await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /Finish meetings/)
+    assert.equal(harness.updateBusy(), false)
+    assert.deepEqual(harness.shellCalls, [])
+    guest.endHost(host.seatId)
   })
 })
+
+test('a close prompt appearing during verification discards only the unopened deb and allows retry', async () => fixture(async (harness, directory) => {
+  const folder = await mkdtemp(join(directory, 'Copilot-CLI-Desktop-'))
+  const deb = join(folder, 'installer.deb')
+  await writeFile(deb, 'fixture')
+  await writeFile(join(folder, 'keep'), 'unrelated')
+  harness.configureUpdate(async () => {}, () => assert.fail('must not install'), deb, '', () => harness.configureClosePrompt())
+  await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /close prompts/)
+  assert.deepEqual(harness.shellCalls, [])
+  assert.deepEqual(await readdir(folder), ['keep'])
+  assert.equal(harness.updateBusy(), false)
+}))
+
+test('deb handler errors allow retry, launch requests normal quit without the installer timeout', async t => fixture(async harness => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const install = () => assert.fail('never call quitAndInstall for deb')
+  const calls = harness.quitCalls()
+  harness.configureUpdate(async () => {}, install, 'test.deb', 'No handler')
+  await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /No handler/)
+  assert.equal(harness.updateBusy(), false)
+  assert.equal(harness.quitCalls(), calls)
+  harness.configureUpdate(async () => {}, install, 'test.deb')
+  await harness.requestSettings('desktop-settings:install-update')
+  assert.equal(harness.quitCalls(), calls + 1)
+  assert.deepEqual(harness.shellCalls.at(-1), { action: 'installer', target: 'test.deb' })
+  t.mock.timers.tick(10_001)
+  assert.equal(harness.updateBusy(), true)
+}))
 
 test('a quit leaves the sessions it stopped as they stood', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)

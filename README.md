@@ -628,6 +628,30 @@ The resolver and real pty launch path are exercised against Copilot CLI in
 local smoke testing. Approval detection still requires maintenance if the
 CLI's human-readable output changes.
 
+## Desktop updates
+
+On installed Windows and x64 Linux builds, **Settings → Desktop updates** controls background
+checks and downloads from GitHub Releases. The existing automatic check preference now also
+downloads the installer by default. Checks run shortly after startup and every six hours.
+Turn it off to use **Check for updates** and **Download** manually. Turning it off does
+not cancel a download already in progress. A verified update stays pending until restart.
+
+Desktop checks the download against the release metadata's SHA-512 checksum and checks
+again before handoff. This detects changed bytes. It cannot authenticate the publisher
+independently of GitHub or prevent a local process replacing the file after verification.
+With notifications enabled, click the ready notification to open Settings. Desktop never
+installs on ordinary quit. Finish reviews, meetings and chats, and close running CLI sessions
+and tool terminals first. Saved, dormant tabs can stay open.
+
+- **Windows and AppImage** users can choose **Restart to update**.
+- **Debian and Ubuntu** users can choose **Open installer and quit**. Desktop saves a
+  verified copy in a new `Copilot-CLI-Desktop-*` folder under Downloads and opens it with
+  your default .deb handler. Wait for Desktop to quit before approving the install.
+  If the handler cannot install packages, open that folder in a terminal and run
+  `sudo apt install ./Copilot-CLI-Desktop-*.deb` yourself. Reopen Desktop after installation.
+  You can then delete the downloaded copy.
+- **Unsigned macOS and other builds** use **View releases** for manual updates.
+
 ## CLI automatic updates
 
 Use **Settings → CLI updates** to configure each CLI.
@@ -683,7 +707,7 @@ The features are the same on all three platforms, except:
 | Shortcut key | Ctrl | Cmd; Ctrl keys go to the terminal | Ctrl |
 | Saved secrets | DPAPI | Keychain | libsecret or KWallet; without one, saving is refused |
 | Launch at login | login item | login item | `~/.config/autostart` entry |
-| In-app updates | installer | not available unsigned: download from Releases | AppImage only; a `.deb` updates through the package manager |
+| In-app updates | installer | not available unsigned: download from Releases | AppImage restart or .deb handoff to the system installer |
 | Migration (Settings → Migration) | yes | no | no |
 | Network shares in Git folders | refused | not detected (a network mount looks like a local folder) | same as macOS |
 

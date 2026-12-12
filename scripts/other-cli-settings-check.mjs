@@ -152,6 +152,8 @@ if (!process.versions.electron) {
     const codexUpdate = updateControl('Automatically update Codex CLI through npm')
     const copilotUpdate = updateControl('Automatically update Copilot CLI when a session starts')
     await suntil(claudeUpdate, 'per-CLI update controls')
+    const desktopUpdate = updateControl('Automatically check for and download Desktop updates')
+    assert.deepEqual(await sui(`[${desktopUpdate}.checked, ${desktopUpdate}.disabled]`), [false, true], 'unpackaged builds show the saved preference without enabling updates')
     assert.deepEqual(await sui(`[${claudeUpdate}, ${agyUpdate}, ${codexUpdate}, ${copilotUpdate}].map(input => input.checked)`), [true, true, false, true])
     await sui(`${claudeUpdate}.click()`)
     await suntil('window.copilotDesktopSettings.get().then(settings => !settings.allowClaudeAutoUpdate)', 'Claude update preference saved')

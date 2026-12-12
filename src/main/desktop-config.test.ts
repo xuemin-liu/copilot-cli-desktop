@@ -734,3 +734,11 @@ test('a stored profile id is kept only when valid and unused; a repeated folder 
   // Loading again gives the same ids: the fallback is deterministic.
   assert.deepEqual(normalizeDesktopConfig(JSON.parse(JSON.stringify(loaded))).profiles.map((profile) => profile.id), loaded.profiles.map((profile) => profile.id))
 })
+
+test('automatic Desktop updates default on and preserve an existing opt-out', async () => {
+  assert.equal(normalizeDesktopConfig({}).automaticUpdateChecks, true)
+  await withTempFile(async filename => {
+    await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG, automaticUpdateChecks: false })
+    assert.equal((await readDesktopConfig(filename)).automaticUpdateChecks, false)
+  })
+})
