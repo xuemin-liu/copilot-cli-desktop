@@ -13,6 +13,7 @@
 // created once, and the release workflow refuses a tag that is out of order (scripts/release-guard.mjs).
 
 import { execFile } from 'node:child_process'
+import { existsSync, realpathSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -22,6 +23,7 @@ import {
   checkReleaseCommitShape,
   checkReleaseOrder,
   draftOnlyTags,
+  existingReleaseBase,
   highestVersionTag,
   isActiveRun,
   isVersionTag,
@@ -114,9 +116,29 @@ async function remoteTags(root) {
   return parseLsRemoteTags(await git(['ls-remote', '--tags', 'origin'], { cwd: root }))
 }
 
-async function baseOfCommit(sha, root) {
+async function releaseDiff(cwd, revisions = []) {
+  const diff = ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames']
+  const numstat = await git([...diff, '--numstat', ...revisions, '--'], { cwd })
+  const files = numstat.split('\n').filter(Boolean).map((line) => {
+    const [additions, deletions, filename] = line.split('\t')
+    return { filename, additions: Number(additions), deletions: Number(deletions) }
+  })
+  if (files.length === 1 && files[0].filename === 'package.json') {
+    files[0].patch = await git([...diff, ...revisions, '--', 'package.json'], { cwd })
+  }
+  return files
+}
+
+export async function localReleaseBase(tag, sha, root) {
   await ensureCommit(sha, root)
-  return git(['rev-parse', `${sha}^`], { cwd: root })
+  // Read the actual parents even at a shallow boundary. Ignore parent-like lines in the message.
+  const commit = await git(['cat-file', 'commit', sha], { cwd: root })
+  const headers = commit.split('\n\n', 1)[0]
+  const parents = [...headers.matchAll(/^parent ([0-9a-f]+)$/gm)].map((match) => match[1])
+  if (parents.length !== 1) return sha
+  await ensureCommit(parents[0], root)
+  const files = await releaseDiff(root, [parents[0], sha])
+  return existingReleaseBase(tag, { sha, parents, files })
 }
 
 // --- tag -------------------------------------------------------------------------------------------------------------
@@ -138,9 +160,12 @@ async function tagCommand(options) {
     const tag = nextVersionTag([...tags.keys(), ...releaseTags], options.version)
     say(`next version ${tag}, from main ${base.slice(0, 12)}`)
 
+    const bases = new Map()
     const baseOfTag = async (name) => {
       const sha = tags.get(name)
-      return sha ? baseOfCommit(sha, root) : null
+      if (!sha) return null
+      if (!bases.has(name)) bases.set(name, await localReleaseBase(name, sha, root))
+      return bases.get(name)
     }
     const drafts = draftOnlyTags(releases)
     const problems = await checkReleaseOrder({
@@ -172,16 +197,7 @@ async function tagCommand(options) {
     const packagePath = path.join(worktree, 'package.json')
     const version = tag.slice(1)
     await writeFile(packagePath, setPackageVersion(await readFile(packagePath, 'utf8'), version))
-    const numstat = await git(['diff', '--numstat'], { cwd: worktree })
-    const files = numstat
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => {
-        const [additions, deletions, filename] = line.split('\t')
-        return { filename, additions: Number(additions), deletions: Number(deletions), patch: undefined }
-      })
-    const patch = await git(['diff', '--', 'package.json'], { cwd: worktree })
-    if (files[0]) files[0].patch = patch
+    const files = await releaseDiff(worktree)
     const shape = checkReleaseCommitShape({ tag, parents: [base], files })
     if (shape.length > 0) throw new Error(`The release commit would be wrong: ${shape.join('; ')}`)
 
@@ -409,7 +425,13 @@ async function main(argv) {
   throw new Error(USAGE)
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  console.error(`release: ${error.message}`)
-  process.exitCode = 1
-})
+// Early Node 24 releases lack import.meta.main. Resolve symlinks on both sides there.
+const isMain = import.meta.main ?? (
+  process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(import.meta.filename)
+)
+if (isMain) {
+  main(process.argv.slice(2)).catch((error) => {
+    console.error(`release: ${error.message}`)
+    process.exitCode = 1
+  })
+}
