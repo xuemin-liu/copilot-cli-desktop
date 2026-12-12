@@ -157,6 +157,22 @@ export class PtySession extends EventEmitter {
     return this.options.closeSummaryLaunch
   }
 
+  /** Check for a conversation already written to disk without waiting for the background discovery poll. */
+  async refreshDiscoveredSessionId(signal: AbortSignal): Promise<void> {
+    const discovery = this.storeDiscovery
+    if (!discovery?.check || this.lastKnownSessionId !== null || !this.acceptsInput || signal.aborted) return
+    const sessionId = await discovery.check()
+    if (sessionId !== null && !signal.aborted && this.acceptsInput) this.acceptDiscoveredSessionId(discovery, sessionId)
+  }
+
+  private acceptDiscoveredSessionId(discovery: SessionIdDiscovery, sessionId: string): void {
+    if (this.storeDiscovery !== discovery || this.lastKnownSessionId !== null || this.exitHandled) return
+    this.lastKnownSessionId = sessionId
+    this.emit('session-id', sessionId)
+    void this.attachPermissionMonitor(sessionId, false)
+    void this.refreshSessionBinding()
+  }
+
   get acceptsInput(): boolean { return this.pty !== null && !this.stopping && !this.exitHandled }
 
   get monitorDiagnostic(): { sessionId: string; logPath: string; replayHistory: boolean | number } | null {
@@ -492,12 +508,7 @@ export class PtySession extends EventEmitter {
     if (this.storeDiscovery) {
       const discovery = this.storeDiscovery
       void discovery.find().then((sessionId) => {
-        if (sessionId === null || this.storeDiscovery !== discovery || this.lastKnownSessionId !== null || this.exitHandled) return
-        this.lastKnownSessionId = sessionId
-        this.emit('session-id', sessionId)
-        // Store discovery proves this directory did not exist before spawn and belongs to this launch's unique worktree.
-        void this.attachPermissionMonitor(sessionId, false)
-        void this.refreshSessionBinding()
+        if (sessionId !== null) this.acceptDiscoveredSessionId(discovery, sessionId)
       }).catch((error) => this.emit('permission-monitor-error', `Session store discovery failed: ${String(error)}`))
     }
     // A resize() that arrives while spawnPty() is still resolving updates

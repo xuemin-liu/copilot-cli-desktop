@@ -50,7 +50,7 @@ if (!process.versions.electron) {
     if (name === 'desktop:open-settings') return origHandle(name, async () => { settingsCalls.push(Date.now()) })
     if (name === 'desktop:prepare-close-summary') {
       return origHandle(name, async () => closeMode === 'preview'
-        ? await new Promise(resolve => { finishSummary = () => resolve({ token: summaryToken, text: summaryText, previous: 'A saved note' }) })
+        ? await new Promise(resolve => { finishSummary = () => resolve({ token: summaryToken, text: summaryText, source: 'local', previous: 'A saved note' }) })
         : null)
     }
     if (name === 'desktop:close-tab') {
@@ -98,7 +98,7 @@ if (!process.versions.electron) {
       ...baseProfile,
       manualSessionStart: true,
       tabs: [
-        { title: 'Alpha', lastSessionId: null, withholdAutoStart: true, active: true },
+        { title: 'Alpha', cli: 'codex', lastSessionId: null, withholdAutoStart: true, active: true },
         { title: 'Beta', lastSessionId: null, withholdAutoStart: true },
         { title: 'Gamma', lastSessionId: null, withholdAutoStart: true },
         { title: 'Delta', lastSessionId: null, withholdAutoStart: true },
@@ -178,6 +178,7 @@ if (!process.versions.electron) {
     assert.equal(await ui('document.activeElement?.textContent'), 'Cancel', 'Cancel button has default focus')
     assert.equal(closeCalls.length, 0, 'normal click did not close session yet')
     await until('document.querySelector(".close-session-summary")?.textContent.includes("Generating")', 'summary shows loading')
+    assert.equal(await ui('document.querySelector(".close-session-summary").textContent'), 'Generating a local summary.')
     assert.equal(await ui('document.querySelector(".close-session-dialog .danger-button").disabled'), false)
     for (let index = 0; index < 50 && !finishSummary; index++) await delay(30)
     assert.ok(finishSummary, 'preview request reached IPC')
@@ -185,6 +186,7 @@ if (!process.versions.electron) {
     closeMode = 'real'
     await until(`document.querySelector('.close-session-summary p')?.textContent === ${JSON.stringify(summaryText)}`, 'summary is shown')
     assert.match(await ui('document.querySelector(".close-session-summary").textContent'), /Closing replaces the saved summary\.A saved note/)
+    assert.equal(await ui('document.querySelector(".close-session-summary strong").textContent'), 'Local summary')
     assert.equal(await ui('document.activeElement?.textContent'), 'Cancel', 'summary does not steal focus')
 
     // Tab and Shift+Tab stay inside the dialog.
