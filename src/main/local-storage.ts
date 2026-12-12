@@ -100,12 +100,24 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     throw new DirectoryChanged()
   }
 
+  // A later store can see a change either when counting an alias or when verifying it.
+  // Keep the original estimate, but flag the row that owns those bytes as well.
+  function consistentFile(entry: BigIntStats, duplicate: boolean): boolean {
+    const prior = countedFiles.get(entry.ino)
+    if (!prior) return true
+    const linked = entry.nlink > 1n
+    if (prior.size === entry.size && prior.linked === linked && (!duplicate || linked)) return true
+    const owner = sizes[prior.owner]
+    if (owner) sizes[prior.owner] = { ...owner, status: 'partial' }
+    return false
+  }
+
   async function unchangedStoreEntry(path: string, expected: BigIntStats | null): Promise<boolean> {
     try {
       const current = await files.info(path)
       signal.throwIfAborted()
       return expected !== null && current.isFile() && current.dev === expected.dev
-        && current.ino === expected.ino && current.size === expected.size
+        && current.ino === expected.ino && consistentFile(current, false) && current.size === expected.size
     } catch (error) {
       if (signal.aborted) throw error
       return expected === null && isMissing(error)
@@ -142,16 +154,9 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
         return
       }
       const linked = entry.nlink > 1n
-      const prior = countedFiles.get(entry.ino)
-      if (prior !== undefined) {
+      if (countedFiles.has(entry.ino)) {
         // A singly linked inode observed a second time may have moved during log rotation.
-        if (!linked || !prior.linked) partial = true
-        if (prior.size !== entry.size) {
-          // The first store owns the bytes. Keep its estimate but flag both observations.
-          partial = true
-          const owner = sizes[prior.owner]
-          if (owner) sizes[prior.owner] = { ...owner, status: 'partial' }
-        }
+        if (!consistentFile(entry, true)) partial = true
         return
       }
       countedFiles.set(entry.ino, { linked, size: entry.size, owner: store.category })
@@ -188,6 +193,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
         const current = await files.info(hostPath.join(path, entry.name))
         signal.throwIfAborted()
         if (current.dev !== profileInfo.dev || current.ino !== before.ino
+          || (current.isFile() && !consistentFile(current, false))
           || (current.isFile() ? current.size : null) !== before.fileBytes) return false
         observed.delete(entry.name)
       }

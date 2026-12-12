@@ -489,3 +489,34 @@ for (const rollback of [false, true]) {
     assert.equal(retry.totalBytes, 6)
   })
 }
+
+for (const change of ['unlink', 'log recheck', 'metadata recheck']) {
+  test(`invalidates the original hard-link owner on a later change: ${change}`, async t => {
+    const { userData } = await profile(t)
+    await mkdir(join(userData, 'checkpoints'))
+    await mkdir(join(userData, 'logs'))
+    const original = join(userData, 'checkpoints', 'object')
+    const metadata = change === 'metadata recheck'
+    const alias = join(userData, metadata ? 'desktop.json' : 'logs/alias')
+    await writeSized(original, 1)
+    await link(original, alias)
+    let reads = 0
+    const measure = createLocalStorageMeasure(() => userData, {
+      files: {
+        ...filesystem,
+        info: async path => {
+          if (basename(path) === basename(alias)) {
+            reads++
+            if (change === 'unlink' && reads === 1) await rm(original)
+            if (change !== 'unlink' && reads === 2) await appendFile(alias, 'more')
+          }
+          return filesystem.info(path)
+        },
+      },
+    })
+    const result = measured(await measure())
+    assert.deepEqual(result.categories.checkpoints, { status: 'partial', bytes: 1 })
+    assert.deepEqual(metadata ? result.categories.sessionMetadata : result.categories.logs, { status: 'partial', bytes: 0 })
+    assert.equal(result.totalBytes, 1)
+  })
+}
