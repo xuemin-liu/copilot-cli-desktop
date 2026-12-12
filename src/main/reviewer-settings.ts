@@ -153,6 +153,24 @@ export function reviewerModelEffortError(
   return supported && !supported.includes(effort) ? `${model} does not support ${effort} reasoning effort.` : null
 }
 
+type ModelEffort = { model?: string; reasoningEffort?: string }
+
+export function needsProfileCatalog(choice: ModelEffort | undefined, saved: ModelEffort | undefined): boolean {
+  return !!choice?.model?.trim() && !!choice.reasoningEffort && choice.reasoningEffort !== 'default'
+    && (choice.model.trim() !== saved?.model?.trim() || choice.reasoningEffort !== saved?.reasoningEffort)
+}
+
+export function profileModelEffortError(
+  cli: string,
+  catalog: readonly CliModelOption[] | undefined,
+  choice: ModelEffort | undefined,
+  saved: ModelEffort | undefined,
+): string | null {
+  if (!choice || !needsProfileCatalog(choice, saved)) return null
+  const error = reviewerModelEffortError(choice.model?.trim(), choice.reasoningEffort, catalog)
+  return error ? `${cli}. ${error} Choose Model default or a supported reasoning effort.` : null
+}
+
 export function reviewerWorkspaceModels(
   launch: Pick<SessionLaunchConfig, 'model'>,
   otherCli: OtherCliConfig | undefined,

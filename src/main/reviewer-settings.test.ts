@@ -3,7 +3,7 @@ import test from 'node:test'
 import { buildOtherCliLaunchArgs } from './agent-cli-settings.js'
 import { queueConfigWrite } from './desktop-config.js'
 import {
-  desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
+  desktopReviewerWorkspaces, profileModelEffortError, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides, type ReviewerEntry,
   emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
   reviewersCheckedOnSave,
@@ -226,4 +226,15 @@ test('workspace lists from Settings may be empty, the global list may not', () =
   assert.throws(() => validateReviewerEntries([]), /Choose between 1 and/)
   assert.throws(() => validateWorkspaceReviewerEntries([{ id: 'x', cli: 'nope' }]), /Invalid settings for reviewer 1/)
   assert.throws(() => validateWorkspaceReviewerEntries(null), /Choose between 1 and/)
+})
+
+test('profile saves reject only newly incompatible model efforts and name the affected CLI', () => {
+  const choice = { model: ' small ', reasoningEffort: 'high' }
+  const catalog = [{ id: 'small', label: 'Small', efforts: ['low'] }]
+  for (const cli of ['Copilot CLI', 'Codex CLI']) {
+    assert.ok(profileModelEffortError(cli, catalog, choice, undefined)?.includes(cli + '. small does not support high'))
+    assert.equal(profileModelEffortError(cli, catalog, choice, { ...choice, model: 'small' }), null)
+    assert.equal(profileModelEffortError(cli, undefined, choice, undefined), null)
+    assert.equal(profileModelEffortError(cli, catalog, { ...choice, reasoningEffort: 'low' }, undefined), null)
+  }
 })

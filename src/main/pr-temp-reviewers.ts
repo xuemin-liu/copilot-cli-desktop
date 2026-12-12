@@ -499,6 +499,15 @@ export function buildOtherCliReviewerCliArgs(
   }
   // Codex CLI: in one-shot mode use `codex exec` (never `codex exec resume --last` and preserving `--add-dir` for brief access).
   if (oneShot && (!help || /\bexec\b/.test(help))) {
+    // The legacy allow-all fallback uses a root option that exec does not accept.
+    const approval = configArgs.indexOf('--ask-for-approval')
+    if (approval >= 0 && configArgs[approval + 1] === 'never') {
+      const args = [...configArgs]
+      const root = args.splice(approval, 2)
+      const config = help && (helpListsFlag(help, '--config') ? '--config' : helpListsFlag(help, '-c') ? '-c' : null)
+      if (config) args.splice(approval, 0, config, 'approval_policy="never"')
+      return [...(config ? [] : root), 'exec', ...args, ...addDirArgs, prompt]
+    }
     return ['exec', ...configArgs, ...addDirArgs, prompt]
   }
   return [...configArgs, ...addDirArgs, prompt]

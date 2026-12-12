@@ -1299,3 +1299,19 @@ test('runs that end at the same moment go in the order they ended, not the order
   assert.ok(registry.group(untagged.group.id), 'the run started first but ended last keeps its record')
   assert.equal(registry.authorizeHostKey(untagged.hostKey)?.id, untagged.group.id, 'its host key still reads its outcome')
 })
+
+test('legacy Codex reviewers keep root approval flags out of exec for PR and meeting seats', () => {
+  const help = 'exec --ask-for-approval --sandbox'
+  const { allowAllArgs } = resolveOtherCliReviewerArgs('codex', undefined, true, help, 'demo')
+  const model = ['--model', 'gpt-6.3-astra']
+  const meeting = ['-c', 'mcp_servers.meeting.url="http://localhost"']
+  const options = { help, generation: 'seat', addDirArgs: ['--add-dir', 'brief'], prompt: 'review', oneShot: true,
+    configArgs: [...model, ...allowAllArgs] }
+  const tail = ['--add-dir', 'brief', 'review']
+  const sandbox = ['--sandbox', 'danger-full-access']
+  assert.deepEqual(buildOtherCliReviewerCliArgs('codex', options),
+    ['--ask-for-approval', 'never', 'exec', ...model, ...sandbox, ...tail])
+  assert.deepEqual(buildOtherCliReviewerCliArgs('codex', { ...options, help: help + ' --config', configArgs: [...options.configArgs, ...meeting] }),
+    ['exec', ...model, '--config', 'approval_policy="never"', ...sandbox, ...meeting, ...tail])
+  assert.deepEqual(buildOtherCliReviewerCliArgs('codex', { ...options, oneShot: false }), [...options.configArgs, ...tail])
+})

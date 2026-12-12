@@ -171,3 +171,11 @@ test('validateOtherCliConfig keeps an unsupported saved level only when it is un
   assert.deepEqual(validateOtherCliConfig({ claude: { approval: 'dontAsk', model: 'm' } }, previous), { claude: { approval: 'dontAsk', model: 'm' } })
   assert.throws(() => validateOtherCliConfig({ codex: { approval: 'dontAsk' } }, previous), /does not support approval/)
 })
+
+test('Codex persistent effort survives validation and launch', () => {
+  const codex = { model: 'gpt-6.3-astra', reasoningEffort: 'persistent' }
+  assert.deepEqual(validateOtherCliConfig({ codex }, undefined), { codex })
+  assert.deepEqual(buildOtherCliLaunchArgs('codex', codex), [
+    '--model', codex.model, '--config', 'model_reasoning_effort="persistent"',
+  ])
+})

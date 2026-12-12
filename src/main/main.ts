@@ -159,11 +159,12 @@ import {
 import { PtySession, type PtySessionExit } from './pty-session.js'
 import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityConversationInFolder, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
 import { createOtherCliCache } from './agent-cli-cache.js'
+import { ModelCatalogCache } from './model-catalog-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
 import { cliHasExplicitEnvOverride, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
-  desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
+  desktopReviewerWorkspaces, needsProfileCatalog, profileModelEffortError, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
   emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
   reviewersCheckedOnSave,
@@ -3553,12 +3554,7 @@ function startCodexStartupUpdate(): void {
   }).then(status, () => status({ status: 'failed', message: 'Could not prepare the Codex CLI update.' }))
 }
 
-interface CachedModelCatalog {
-  providerKey: string
-  promise: Promise<CliModelOption[]>
-  models?: CliModelOption[]
-}
-const modelCatalogs = new Map<SessionCli, CachedModelCatalog>()
+const modelCatalogs = new ModelCatalogCache()
 let copilotModelCatalogRevision = 0
 
 function invalidateCopilotModelCatalog(): void {
@@ -3569,19 +3565,7 @@ function invalidateCopilotModelCatalog(): void {
 function getModelCatalog(cli: SessionCli, reload = false): Promise<CliModelOption[]> {
   const provider = desktopConfig.provider
   const providerKey = cli === 'copilot' ? JSON.stringify(provider) : ''
-  const cached = modelCatalogs.get(cli)
-  if (!reload && cached?.providerKey === providerKey) return cached.promise
-  const entry: CachedModelCatalog = {
-    providerKey,
-    ...(cached?.providerKey === providerKey && cached.models ? { models: cached.models } : {}),
-    promise: load().catch(() => []).then((models) => {
-      entry.models = models
-      if (models.length === 0 && modelCatalogs.get(cli) === entry) modelCatalogs.delete(cli)
-      return models
-    }),
-  }
-  modelCatalogs.set(cli, entry)
-  return entry.promise
+  return modelCatalogs.get(cli, providerKey, reload, load)
 
   async function load(): Promise<CliModelOption[]> {
     const models = cli === 'copilot'
@@ -3606,8 +3590,9 @@ function persistReviewerSettings(
   return saveWithReviewerCatalogs(
     () => {
       const known: ReviewerModelCatalogs = {}
-      for (const [cli, entry] of modelCatalogs) {
-        if (entry.models) known[cli] = entry.models
+      for (const cli of SESSION_CLIS) {
+        const models = modelCatalogs.known(cli, cli === 'copilot' ? JSON.stringify(desktopConfig.provider) : '')
+        if (models) known[cli] = models
       }
       return { required: requiredClis(), known, copilotRevision: copilotModelCatalogRevision }
     },
@@ -11287,7 +11272,14 @@ async function updateWorkspaceProfile(
     return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
   }
   const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
-  const requiredClis = () => reviewerCatalogClis(usedReviewers().entries, [workspaceModels])
+  // Re-evaluate saved exceptions inside the write queue, including after a catalog refresh.
+  const draft = (cli: SessionCli) => cli === 'copilot' ? validatedLaunch : validatedOtherCli[cli]
+  const saved = (cli: SessionCli) => cli === 'copilot' ? profile.launch : profile.otherCli?.[cli]
+  const requiredClis = () => {
+    const required = new Set(reviewerCatalogClis(usedReviewers().entries, [workspaceModels]))
+    for (const cli of SESSION_CLIS) if (needsProfileCatalog(draft(cli), saved(cli))) required.add(cli)
+    return [...required]
+  }
   // Taken when this save's turn comes, right before the change, so undoing a failed save keeps what earlier saves wrote.
   let before: Pick<WorkspaceProfile, 'name' | 'permissionPreset' | 'defaultResumeMode' | 'launch'> & {
     otherCli: WorkspaceProfile['otherCli'] | undefined
@@ -11301,6 +11293,10 @@ async function updateWorkspaceProfile(
   }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
+    for (const cli of SESSION_CLIS) {
+      const error = profileModelEffortError(sessionCliLabel(cli), catalogs[cli], draft(cli), saved(cli))
+      if (error) throw new Error(error)
+    }
     const used = usedReviewers()
     validateReviewerModelOverrides(used.entries, catalogs, workspaceModels, used.label)
     const next = nextReviewers()

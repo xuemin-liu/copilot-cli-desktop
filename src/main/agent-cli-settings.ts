@@ -45,7 +45,7 @@ const EFFORT_FIELD = 'reasoningEffort'
 
 const effortLevels: Readonly<Record<OtherCli, readonly string[]>> = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max', 'ultracode'],
-  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  codex: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
   // Antigravity's model catalog already encodes the effort in each model ID.
   antigravity: [],
 }

@@ -79,14 +79,14 @@ test('Codex follows the model cursor and stops on a repeated cursor', async () =
       const model = 'model-' + pages
       console.log(JSON.stringify({id:request.id,result:{
         nextCursor:'page-two',data:[
-          {id:'internal-' + pages, model, displayName:model, supportedReasoningEfforts:[{reasoningEffort:'high'}]},
+          {id:'internal-' + pages, model, displayName:model, supportedReasoningEfforts:[{reasoningEffort:'high'}, {reasoningEffort:pages === 1 ? 'persistent' : 'unknown'}]},
           {id:'hidden', hidden:true},
         ],
       }}))
     })
   `)
   assert.deepEqual(await readOtherCliModelCatalog(resolution), [
-    { id: 'model-1', label: 'model-1', efforts: ['high'] },
+    { id: 'model-1', label: 'model-1', efforts: ['high', 'persistent'] },
     { id: 'model-2', label: 'model-2', efforts: ['high'] },
   ])
 })
