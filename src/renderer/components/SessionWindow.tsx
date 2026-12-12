@@ -1,3 +1,4 @@
+import { SessionStatus } from './SessionStatus.js'
 import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
@@ -32,7 +33,6 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
   const keepGoingShown = keepGoingAvailable(tab) && (keepGoingPanel || keepGoing !== undefined
     || schedules.some(view => view.sessionId === tab.lastSessionId && (view.state === 'active' || view.pending !== null)))
   const showDesktop = desktopControl !== undefined && !tab.sideChat && !tab.remote && !tab.cli && (desktopControl.allowed || desktopControl.view?.enabled === true)
-  const status = tab.status === 'running' ? (tab.activity === 'working' ? 'Working' : tab.activity === 'idle' ? 'Idle' : 'Open') : tab.status === 'dormant' ? 'Not running' : tab.status
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
@@ -42,7 +42,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
       {keepGoingAvailable(tab) && <button type="button" className="icon-button session-keep-going-toggle" aria-pressed={keepGoingShown}
         aria-label={`Keep going and scheduled prompts for ${tab.title}`} title="Keep going and scheduled prompts" onClick={() => setKeepGoingPanel(open => !open)}>⟳</button>}
-      <span role="status">{status}</span>
+      <span role="status"><SessionStatus tab={tab} /></span>
       {tab.sideChat && <span className="side-chat-badge" title={tab.permissionWarning ?? undefined}>Read/search only</span>}
       {!tab.remote && <button type="button" className="icon-button" aria-label={`Restart ${tab.title}`} title="Restart session"
         disabled={tab.status === 'starting' || tab.status === 'stopping'} onClick={onRestart}>↻</button>}

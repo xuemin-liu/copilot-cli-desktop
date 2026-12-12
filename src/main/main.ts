@@ -2217,7 +2217,8 @@ function syncWorkspaceState(): void {
 }
 
 function syncTabState(): void {
-  state.tabs = tabsState.tabs.map((tab) => ({ ...tab }))
+  state.tabs = tabsState.tabs.map(tab => managedTabs.get(tab.id)?.session.displayReady
+    ? { ...tab, displayReady: true } : { ...tab })
   state.activeTabId = tabsState.activeTabId
   const active = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
   if (active && !active.tempReviewer) lastFocusedWorkspaceTab.set(active.workspaceProfileId, active.id)
@@ -3099,12 +3100,18 @@ function wireSessionEvents(id: string, session: PtySession): void {
     followUpConfirmations.clear(id)
     meetingReader(id).reset(reason)
   })
+  session.on('display-ready', () => {
+    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
+  })
   session.on('delivery-binding-changed', () => {
     if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
   })
   session.on('activity', () => {
     if (managedTabs.get(id)?.session !== session) return
-    tabsState = { ...tabsState, tabs: tabsState.tabs.map((tab) => tab.id === id ? { ...tab, activity: session.activity } : tab) }
+    // The detail event follows this broadcast. Drop the prior turn's tools immediately.
+    tabsState = { ...tabsState, tabs: tabsState.tabs.map(tab => tab.id === id
+      ? { ...tab, activity: session.activity, activityDetail: session.activity === 'working' ? tab.activityDetail ?? null : null }
+      : tab) }
     gitResolvers.observe(sessionStateOf)
     syncTabState()
     broadcastState()
@@ -10807,7 +10814,7 @@ function listDesktopSessions(filter: unknown): DesktopSessionsPage {
     const native = catalogNativeKey(tab)
     const archivedId = native ? closedByNative.get(native) : undefined
     return { id, title: tab.title, workspaceId: profile.id, workspaceName: profile.name, cli: tab.cli ?? 'copilot',
-      status: kind === 'live' ? tab.status : 'dormant', lastActivityAt: tab.lastActivityAt ?? null, closedAt: null,
+      ...(kind === 'live' ? { tabId: tab.id, status: tab.status } : { status: 'dormant' as const }), lastActivityAt: tab.lastActivityAt ?? null, closedAt: null,
       summary: archive.summaries[id] ?? (archivedId ? archive.summaries[archivedId] : undefined) ?? '', openBlocked: null }
   })
   for (const row of archive.closed) {

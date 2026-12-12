@@ -67,7 +67,7 @@ test('collapsed sidebar exposes the Projects flyout trigger, named session navig
 test('sidebar distinguishes an open process, active work, idle, and approval', () => {
   const profile: WorkspaceProfile = { id: 'one', name: 'one', path: 'D:/one', permissionPreset: 'default', defaultResumeMode: 'new', launch: { ...DEFAULT_SESSION_LAUNCH_CONFIG }, tabs: [] }
   const tab: DesktopSessionTab = { id: 'one', title: 'Chat', workspaceProfileId: 'one', status: 'running', processId: 42, cliVersion: '1.0.82', sessionPermissionPreset: 'default', sessionPermissionMode: null, permissionWarning: null, remote: false, lastSessionId: null, lastActivityAt: 1 }
-  for (const [activity, label] of [[null, 'Open'], ['working', 'Working'], ['idle', 'Idle']] as const) {
+  for (const [activity, label] of [[null, 'Unknown'], ['working', 'Working'], ['idle', 'Idle']] as const) {
     assert.match(renderAccess([profile], { ...tab, activity }), new RegExp(`Chat — ${label}`))
     assert.match(renderAccess([profile], { ...tab, activity }, true), new RegExp(`Chat — ${label}`))
   }
@@ -167,7 +167,7 @@ test('Sidebar groups live sessions under their workspace and exposes primary act
   assert.match(markup, /Workspaces/)
   assert.match(markup, /copilot-cli-desktop/)
   assert.match(markup, /Review pull request/)
-  assert.match(markup, /Open/)
+  assert.match(markup, /Unknown/)
   assert.match(markup, /Settings/)
 })
 
@@ -312,16 +312,16 @@ test('running sessions show which tools run now with an elapsed clock; compact r
   const approval = { ...base, id: 'approval', title: 'Approval', status: 'approval-needed' as const }
   const idle = { ...base, id: 'idle', title: 'Idle', activity: 'idle' as const, activityDetail: null }
   const markup = renderAccess([profile], base, false, [base, thinking, approval, idle])
-  assert.match(markup, /sidebar-session-activity">Running command, Viewing x\.ts \+1</)
-  assert.match(markup, /aria-label="Tools — Running command, Viewing x\.ts \+1 · 2m \d{1,2}s"/)
-  assert.match(markup, /sidebar-session-status">2m \d{1,2}s</)
-  assert.match(markup, /sidebar-session-activity">Thinking</)
+  assert.match(markup, /sidebar-session-activity">Running command, Viewing x\.ts \+1 · 2m \d{1,2}s</)
+  assert.match(markup, /aria-label="Tools — Working · Running command, Viewing x\.ts \+1 · 2m \d{1,2}s"/)
+  assert.match(markup, /sidebar-session-status">Working</)
+  assert.match(markup, /sidebar-session-activity">Thinking · \d+s</)
   assert.match(markup, /aria-label="Approval — Needs approval"/, 'a pending approval hides the tool detail')
   assert.match(markup, /aria-label="Idle — Idle"/)
   assert.equal((markup.match(/sidebar-session-activity/g) ?? []).length, 2)
   const compact = renderAccess([profile], base, true, [base, thinking])
   assert.doesNotMatch(compact, /sidebar-session-activity/)
-  assert.match(compact, /aria-label="1: Tools — Running command, Viewing x\.ts \+1 · 2m \d{1,2}s — one"/, 'the compact tooltip still carries the detail')
+  assert.match(compact, /aria-label="1: Tools — Working · Running command, Viewing x\.ts \+1 · 2m \d{1,2}s — one"/, 'the compact tooltip still carries the detail')
 })
 
 test('a session that runs in a worktree shows its branch as a chip, in the tooltip too, but not in compact rows', () => {

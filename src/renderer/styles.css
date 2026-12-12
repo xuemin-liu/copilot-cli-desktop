@@ -526,6 +526,7 @@ button:disabled {
   grid-row: 1;
 }
 
+.session-status { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .sidebar-status-dot {
   width: 7px;
   height: 7px;
@@ -564,11 +565,16 @@ button:disabled {
 
 .tab-status-dormant { background: transparent; box-shadow: inset 0 0 0 1.5px #8b949e; }
 .tab-status-starting { background: #929baa; }
-.tab-status-running, .tab-status-idle { background: #8b949e; }
+.tab-status-running { background: #8b949e; }
+.tab-status-idle { background: #3bc97b; }
+@keyframes session-working { 50% { opacity: .55; transform: scale(.85); } }
+@media (prefers-reduced-motion: no-preference) {
+  .tab-status-working { animation: session-working 1.6s ease-in-out infinite; }
+}
 .tab-status-working { background: #4f88ff; box-shadow: 0 0 0 3px rgb(79 136 255 / 12%); }
 .tab-status-approval-needed { background: #ffb84d; box-shadow: 0 0 0 3px rgb(255 184 77 / 12%); }
 .tab-status-stopping { background: #929baa; }
-.tab-status-completed { background: #20c9a6; }
+.tab-status-completed { background: #b69afb; }
 .tab-status-crashed { background: #ff6873; }
 
 .terminal-area {

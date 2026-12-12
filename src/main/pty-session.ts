@@ -14,10 +14,14 @@ import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
 import type { SessionLifecycleStatus } from './types.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
-import { BracketedPasteTracker, isPassiveTerminalInput, isTerminalReply } from './session-task.js'
+import { startupTrustPromptOnScreen, visibleTerminalText } from './bundled-skills.js'
+import { BracketedPasteTracker, dialogOnScreen, isPassiveTerminalInput, isTerminalReply } from './session-task.js'
 import { SessionBindingReader, sessionResumeOffset, type SessionBinding } from './session-binding.js'
 import { stat } from 'node:fs/promises'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
+
+// Copilot may include the current mode and approval policy between the navigation hints.
+const PROMPT_FOOTER = /(?:^|\s)open sidebar · (?:[\w -]{1,40} · ){0,2}\/ commands · \? help · tab next tab(?: auto)?$/i
 
 const execFileAsync = promisify(execFile)
 const MAX_OUTPUT_LINES = 500
@@ -112,6 +116,34 @@ export class PtySession extends EventEmitter {
     // Only Desktop's explicit launch target can anchor first delivery; persisted ids or output hints alone cannot.
     this.initialDeliverySessionId = options.sessionId && options.args.some(arg => arg === `--resume=${options.sessionId}` || arg === `--session-id=${options.sessionId}`)
       ? options.sessionId : null
+  }
+
+  // Display hint for the first local Copilot prompt only. Once submitted, only
+  // structured activity can establish idle, even if the footer is redrawn.
+  private startupTail: string | null = null
+  private promptVisible = false
+  get displayReady(): boolean { return this.promptVisible }
+
+  private endStartupPrompt(): void {
+    this.startupTail = null
+    if (this.promptVisible) {
+      this.promptVisible = false
+      this.emit('display-ready')
+    }
+  }
+
+  private observeStartupPrompt(chunk: string): void {
+    if (this.startupTail === null) return
+    const tail = (this.startupTail + chunk).slice(-4096)
+    this.startupTail = tail
+    if (startupTrustPromptOnScreen(tail) || dialogOnScreen(tail) || (this.promptVisible && !this.bracketedPaste)) {
+      this.endStartupPrompt()
+      return
+    }
+    if (!this.promptVisible && this.bracketedPaste && PROMPT_FOOTER.test(visibleTerminalText(tail))) {
+      this.promptVisible = true
+      this.emit('display-ready')
+    }
   }
 
   get status(): SessionLifecycleStatus {
@@ -336,6 +368,7 @@ export class PtySession extends EventEmitter {
 
   private setStatus(status: SessionLifecycleStatus): void {
     if (this.statusValue === status) return
+    if (status !== 'running') this.endStartupPrompt()
     this.statusValue = status
     this.emit('status', status)
   }
@@ -497,6 +530,12 @@ export class PtySession extends EventEmitter {
       throw error
     }
     this.pty = pty
+    if (this.options.monitorSessionPermissions && !this.options.args.includes('--resume') && this.activity === null) {
+      this.startupTail = ''
+      for (const event of ['activity', 'session-record-reset', 'session-id']) {
+        this.once(event, () => this.endStartupPrompt())
+      }
+    }
     if (this.options.monitorSessionPermissions === true) {
       this.bindingReader = this.options.sessionBindingReader ?? (pty.pid && pty.pid > 1
         ? new SessionBindingReader(copilotSessionRoot({ ...process.env, ...this.options.env }), pty.pid) : null)
@@ -552,10 +591,12 @@ export class PtySession extends EventEmitter {
         // or a split prompt) happened not to match the approval heuristic.
         this.setStatus('running')
       }
+      this.observeStartupPrompt(data)
     })
 
     pty.onExit(({ exitCode, signal }) => {
       if (this.exitHandled) return
+      this.endStartupPrompt()
       this.exitHandled = true
       this.stopBindingWatch()
       this.pty = null
@@ -591,6 +632,7 @@ export class PtySession extends EventEmitter {
     if (source === undefined && !isTerminalReply(data)) this.initialDeliverySessionId = null
     // What the terminal sends by itself, and a pointer that only moves or scrolls, answers nothing: the badge stays.
     if (data !== '\u001bv' && data !== '\u0016' && !isPassiveTerminalInput(data)) {
+      if (/[\r\n]/.test(data)) this.endStartupPrompt()
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
