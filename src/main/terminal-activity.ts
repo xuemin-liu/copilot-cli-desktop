@@ -14,7 +14,12 @@ const shortcuts = /\? for shortcuts/i
 export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity | null {
   const lines = rows.map(line => line.trim().replace(/\s+/g, ' ')).filter(Boolean)
   const prompt = { codex: /^›(?: |$)/, claude: /^❯(?: |$)/, antigravity: /^>(?: |$)/, copilot: /^❯(?: |$)/ }[cli]
-  const index = lines.findLastIndex(line => prompt.test(line))
+  // A draft can span several lines, including lines resembling UI hints.
+  const bottom = lines.findLastIndex(line => divider.test(line))
+  const top = bottom > 0 ? lines.slice(0, bottom).findLastIndex(line => divider.test(line)) : -1
+  const boxed = top >= 0 && bottom > top + 1 && prompt.test(lines[top + 1]!)
+    && bottom >= lines.length - 4 && !lines.slice(bottom + 1).some(line => prompt.test(line))
+  const index = boxed ? top + 1 : lines.findLastIndex(line => prompt.test(line))
   const tail = lines.slice(-10)
   const last = lines.at(-1) ?? ''
   if (tail.some(line => /^is this a project you trust/i.test(line)
@@ -31,20 +36,26 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
       && (menu.test(last) || decline.test(last))) return 'approval-needed'
   }
 
-  if (index < 0 || index < lines.length - 5) return null
-  const boxed = divider.test(lines[index - 1] ?? '') && divider.test(lines[index + 1] ?? '')
-  const status = lines[index - (boxed ? 2 : 1)] ?? ''
-  const footer = lines.slice(index + (boxed ? 2 : 1)).join(' ')
+  if (index < 0 || (!boxed && index < lines.length - 5)) return null
+  const statusIndex = (boxed ? top : index) - 1
+  const status = lines[statusIndex] ?? ''
+  const footer = lines.slice((boxed ? bottom : index) + 1).join(' ')
   if (cli === 'codex') {
-    if (/^[•◦●○◉◌] [^(]{1,120}\([^)]{0,100}esc to interrupt\)$/i.test(status)) return 'working'
-    if (menu.test(footer) || interrupt.test(footer) || /esc to interrupt/i.test(status)) return null
+    // The queued-input panel sits between the progress row and the composer.
+    const queueRow = /^(?:↳ |(?:• )?(?:Queued follow-up inputs|Messages to be submitted at end of turn)|.{0,32}edit last queued message$)/i
+    let progressIndex = statusIndex
+    while (progressIndex >= 0 && queueRow.test(lines[progressIndex]!)) progressIndex--
+    const progress = lines[progressIndex] ?? ''
+    if (/^[•◦●○◉◌] [^(]{1,120}\([^)]{0,100}esc to interrupt\)$/i.test(progress)) return 'working'
+    if (progressIndex !== statusIndex) return null
+    if (menu.test(footer) || /^(?:loading|connecting|starting|reconnecting)\b/i.test(footer) || interrupt.test(footer) || /esc to interrupt/i.test(status)) return null
     return shortcuts.test(footer) || /\d+% (?:context )?left\b/i.test(footer)
       || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer) ? 'idle' : null
   }
   if (!boxed) return null
   if (interrupt.test(footer)) return 'working'
   if (cli === 'antigravity' && !/enter.*(?:confirm|select)/i.test(footer)
-    && (/esc to cancel/i.test(footer) || /(?:thinking|working|generating).*(?:esc to (?:cancel|interrupt|stop))/i.test(status))) return 'working'
+    && (/esc to cancel/i.test(footer) || /^[⠁-⣿✦●◉] (?:thinking|working|generating)\b.{0,80}esc to (?:cancel|interrupt|stop)\)?$/i.test(status))) return 'working'
   if (menu.test(footer) || /\b(?:loading|connecting|starting|reconnecting)\b/i.test(footer)) return null
   switch (cli) {
     case 'claude':
@@ -89,12 +100,14 @@ export class TerminalActivity {
 
   input(data: string): void {
     if (this.disposed || isPassiveTerminalInput(data)) return
-    for (const [key] of data.matchAll(/\x1b\[20[01]~|\x1b\r|\x1b\[13(?:;1)?u|\r|[^\x1b\r]+/g)) {
+    for (const [key] of data.matchAll(/\x1b\[20[01]~|\x1b\r|\x1b\[[0-?]*[ -/]*[@-~]|\r|[^\x1b\r]+/g)) {
       if (key === '\x1b[200~') this.pasting = true
       else if (key === '\x1b[201~') this.pasting = false
       else if (key === '\x1b\r') continue
-      else if (this.pasting || (key !== '\r' && !key.startsWith('\x1b[13'))) this.draft = true
-      else {
+      else if (this.pasting) this.draft = true
+      else if (key !== '\r' && key !== '\x1b[13u' && key !== '\x1b[13;1u') {
+        if (!key.startsWith('\x1b') && /[^\x00-\x1f\x7f]/.test(key)) this.draft = true
+      } else {
         // The old prompt can be echoed or repainted after Enter. Wait for
         // actual turn controls before trusting that same idle layout again.
         if (this.value === 'idle' || (this.value === null && this.draft)) {

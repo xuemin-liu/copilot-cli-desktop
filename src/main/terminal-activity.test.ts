@@ -25,6 +25,14 @@ test('recognizes controls even when the composer remains visible during work', (
   assert.equal(classifyScreen('copilot', box('❯', '◉ Working ctrl+c interrupt   ui-check-model')), 'working')
 })
 
+test('Codex queued messages separate the active turn from the still-visible idle footer', () => {
+  const composer = box('› Ask Codex to do anything', '← for agents · ? for shortcuts')
+  const queued = ['• Queued follow-up inputs', '↳ a followup', 'shift+← edit last queued message']
+  assert.equal(classifyScreen('codex', [working, ...queued, ...composer]), 'working')
+  assert.equal(classifyScreen('codex', [working, ...queued.slice(1), ...ready.split('\r\n')]), 'working')
+  assert.equal(classifyScreen('codex', [...queued, ...composer]), null)
+})
+
 test('rejects transcript fragments, draft text, trust screens, loading and menus', () => {
   assert.equal(classifyScreen('codex', [working, 'previous answer', '› esc to interrupt', '? for shortcuts']), 'idle')
   assert.equal(classifyScreen('claude', ['esc to interrupt', ...box('❯ esc to interrupt', '? for shortcuts')]), 'idle')
@@ -82,4 +90,25 @@ test('resizes stay ordered with writes and overflow or disposal permanently clea
   next.dispose()
   await delay(150)
   assert.equal(screen.activity, null)
+})
+
+test('boxed multiline drafts separate prompt text from the progress row and footer', () => {
+  const draft = [rule, '› line 1', '  line 2', '  line 3', '  line 4', rule, '? for shortcuts']
+  assert.equal(classifyScreen('codex', [working, ...draft]), 'working')
+  for (const cli of ['claude', 'copilot', 'antigravity'] as const) {
+    const marker = cli === 'antigravity' ? '>' : '❯'
+    assert.equal(classifyScreen(cli, [rule, marker + ' line 1', 'line 2', rule, 'esc to interrupt']), 'working')
+  }
+  assert.equal(classifyScreen('antigravity', ['When thinking, press Esc to cancel.', ...box('>', 'auto · Gemini 4 Neon · high')]), 'idle')
+  assert.equal(classifyScreen('antigravity', ['✦ Thinking (esc to interrupt)', ...box('>', 'auto · Gemini 4 Neon · high')]), 'working')
+  assert.equal(classifyScreen('claude', [rule, '❯ first', 'esc to interrupt', rule, '? for shortcuts']), 'idle')
+})
+
+test('arrows and mouse selection on a startup menu do not submit a draft', async t => {
+  const screen = new TerminalActivity('codex', { cols: 80, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+  screen.output('Do you trust this folder?')
+  screen.input('\x1b[A\x1b[B\x1b[<0;10;6M\x1b[<0;10;6m\r')
+  screen.output(redraw + ready)
+  await expectState(screen, 'idle')
 })
