@@ -163,7 +163,7 @@ import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption 
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
 import { cliHasExplicitEnvOverride, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
-  desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
+  desktopReviewerWorkspaces, needsProfileCatalog, profileModelEffortError, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
   emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
   reviewersCheckedOnSave,
@@ -11217,7 +11217,14 @@ async function updateWorkspaceProfile(
     return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
   }
   const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
-  const requiredClis = () => reviewerCatalogClis(usedReviewers().entries, [workspaceModels])
+  // Re-evaluate saved exceptions inside the write queue, including after a catalog refresh.
+  const draft = (cli: SessionCli) => cli === 'copilot' ? validatedLaunch : validatedOtherCli[cli]
+  const saved = (cli: SessionCli) => cli === 'copilot' ? profile.launch : profile.otherCli?.[cli]
+  const requiredClis = () => {
+    const required = new Set(reviewerCatalogClis(usedReviewers().entries, [workspaceModels]))
+    for (const cli of SESSION_CLIS) if (needsProfileCatalog(draft(cli), saved(cli))) required.add(cli)
+    return [...required]
+  }
   // Taken when this save's turn comes, right before the change, so undoing a failed save keeps what earlier saves wrote.
   let before: Pick<WorkspaceProfile, 'name' | 'permissionPreset' | 'defaultResumeMode' | 'launch'> & {
     otherCli: WorkspaceProfile['otherCli'] | undefined
@@ -11231,6 +11238,10 @@ async function updateWorkspaceProfile(
   }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
+    for (const cli of SESSION_CLIS) {
+      const error = profileModelEffortError(sessionCliLabel(cli), catalogs[cli], draft(cli), saved(cli))
+      if (error) throw new Error(error)
+    }
     const used = usedReviewers()
     validateReviewerModelOverrides(used.entries, catalogs, workspaceModels, used.label)
     const next = nextReviewers()

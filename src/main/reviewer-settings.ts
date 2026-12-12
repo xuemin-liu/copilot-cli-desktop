@@ -155,13 +155,18 @@ export function reviewerModelEffortError(
 
 type ModelEffort = { model?: string; reasoningEffort?: string }
 
+export function needsProfileCatalog(choice: ModelEffort | undefined, saved: ModelEffort | undefined): boolean {
+  return !!choice?.model?.trim() && !!choice.reasoningEffort && choice.reasoningEffort !== 'default'
+    && (choice.model.trim() !== saved?.model?.trim() || choice.reasoningEffort !== saved?.reasoningEffort)
+}
+
 export function profileModelEffortError(
   cli: string,
   catalog: readonly CliModelOption[] | undefined,
   choice: ModelEffort | undefined,
   saved: ModelEffort | undefined,
 ): string | null {
-  if (!choice || (choice.model?.trim() === saved?.model?.trim() && choice.reasoningEffort === saved?.reasoningEffort)) return null
+  if (!choice || !needsProfileCatalog(choice, saved)) return null
   const error = reviewerModelEffortError(choice.model?.trim(), choice.reasoningEffort, catalog)
   return error ? `${cli}. ${error} Choose Model default or a supported reasoning effort.` : null
 }
