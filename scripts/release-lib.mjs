@@ -76,8 +76,8 @@ export function parseLsRemoteTags(text) {
  *   (b) its base (the first parent of its release commit) is on main, and
  *   (c) the base of the newest other release is contained in its base, and so is the base of the newest published
  *       release when a draft is newer than it (a draft cut from an old commit must not hide a published release).
- * Only releases count: a tag that never got a release cannot block later ones. Because every release passing (b) has its
- * base on main, a new tag cut from current main always passes, which is the recovery for any refusal here.
+ * Only releases count. Existing tags use their own commit unless it is a version-only release commit.
+ * Cutting from current main works once missing published tags and off-main release bases are resolved.
  *
  * `isAncestorOrEqual(a, b)` answers whether commit a is an ancestor of, or equal to, commit b. `baseOf(name)` returns
  * null when the release's tag does not exist: a draft made by hand before its tag only reserves its number, so (c) then
@@ -109,14 +109,17 @@ export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, ba
         break
       }
       if (!(await isAncestorOrEqual(otherBase, tagBase))) {
-        if (isDraft(other) && !(await isAncestorOrEqual(otherBase, mainSha))) {
+        const draft = isDraft(other)
+        if (!(await isAncestorOrEqual(otherBase, mainSha))) {
+          const recovery = draft
+            ? 'Delete that draft (its tag can stay) or merge its base into main, then retry'
+            : 'Merge its source into main before retrying'
           problems.push(
-            `the draft release ${other} was built from ${otherBase}, which is not on main, so no new tag can contain it. ` +
-              `Delete that draft (its tag can stay) or merge its base into main, then retry`,
+            `the ${draft ? 'draft' : 'published'} release ${other} was built from ${otherBase}, which is not on main. ${recovery}`,
           )
         } else {
           problems.push(
-            `the base of ${tag} (${tagBase}) does not contain the base of ${isDraft(other) ? 'the draft' : 'the published'} ` +
+            `the base of ${tag} (${tagBase}) does not contain the base of ${draft ? 'the draft' : 'the published'} ` +
               `release ${other} (${otherBase}), so ${tag} would ship without changes ${other} already has`,
           )
         }
@@ -130,7 +133,7 @@ export async function checkReleaseOrder({ tag, tagBase, mainSha, releaseTags, ba
 /** How to recover from an order refusal, printed with it. */
 export const ORDER_RECOVERY =
   'Do not delete or move tags. Unless a problem above says otherwise, cut a new release from current main ' +
-  '(pnpm release tag), which is always in order.'
+  '(pnpm release tag).'
 
 /**
  * The release commit shape: one parent, and the only change is the "version" line of package.json, set to the tag's
@@ -149,6 +152,9 @@ export function checkReleaseCommitShape({ tag, parents, files }) {
     return problems
   }
   const [file] = files
+  if (file.status && file.status !== 'modified') {
+    problems.push('the release commit must modify the existing package.json')
+  }
   if (file.additions !== 1 || file.deletions !== 1) {
     problems.push(`the release commit must change one line of package.json, not +${file.additions}/-${file.deletions}`)
   }
@@ -163,6 +169,11 @@ export function checkReleaseCommitShape({ tag, parents, files }) {
     }
   }
   return problems
+}
+
+/** Only a version-only release commit can be dropped without losing shipped changes. */
+export function existingReleaseBase(tag, { sha, parents, files }) {
+  return checkReleaseCommitShape({ tag, parents, files }).length === 0 ? parents[0] : sha
 }
 
 /**
