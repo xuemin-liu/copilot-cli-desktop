@@ -824,7 +824,8 @@ test('fresh Copilot prompt affects display only and cannot return after submissi
     await session.start()
     pty.emit('data', footer.slice(0, -4))
     assert.equal(session.displayReady, false)
-    pty.emit('data', footer.slice(-4))
+    const suffix = reason === 'submit' ? '     ui-check-model' : reason === 'activity' ? '\r\nclaude-sonnet-4.5 (1x)' : ''
+    pty.emit('data', footer.slice(-4) + suffix)
     session.write('typing')
     session.write('\x1b[I')
     assert.equal(session.displayReady, true)

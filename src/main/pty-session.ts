@@ -21,7 +21,7 @@ import { stat } from 'node:fs/promises'
 import { sessionToolsSpawnEnvironment } from './session-tools-policy.js'
 
 // Copilot may include the current mode and approval policy between the navigation hints.
-const PROMPT_FOOTER = /(?:^|\s)open sidebar · (?:[\w -]{1,40} · ){0,2}\/ commands · \? help · tab next tab(?: auto)?$/i
+const PROMPT_FOOTER = /(?:^|\s)open sidebar · (?:[\w -]{1,40} · ){0,2}\/ commands · \? help · tab next tab(?: [\w./:-]{1,80}(?: \(\d+(?:\.\d+)?x\))?)?$/i
 
 const execFileAsync = promisify(execFile)
 const MAX_OUTPUT_LINES = 500
