@@ -192,12 +192,12 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
       CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, chunk_index UNINDEXED,
         user_body, agent_body, user_step_byte_offsets UNINDEXED, agent_step_byte_offsets UNINDEXED)
     `)
-    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(id, '1970-01-01T00:00:00.025Z', 2)
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(id, '1970-01-01T00:00:00.025Z', -1)
     const put = db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?, ?, ?, ?)')
     const chunk = (conversation: string, index: number, user: string, agent: string, userOffsets: number[][], agentOffsets: number[][]) =>
       put.run(conversation, index, user, agent, Buffer.from(JSON.stringify(userOffsets)), Buffer.from(JSON.stringify(agentOffsets)))
     chunk(id, -1, 'Ignore metadata prompt', 'Ignore metadata reply', [[0, 0]], [[1, 0]])
-    chunk(id, 0, 'Find the first note.\n', 'An older reply.\n', [[2, 0]], [[3, 0]])
+    chunk(id, 0, 'Find the first note.\n', 'An older reply.\n', [[0, 0]], [[3, 0]])
     chunk(other, 3, 'Wrong conversation', 'Wrong reply', [[1, 0]], [[2, 0]])
     const prior = 'Found the café.\n'
     const newest = 'The café note is ready.\n'

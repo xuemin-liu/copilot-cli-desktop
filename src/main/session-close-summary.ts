@@ -288,7 +288,9 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
     } catch { /* Older indexes can have text without activity metadata. */ }
     const indexHasLastPrompt = latestUser && (typeof lastInputStep !== 'number' || latestUser.step >= lastInputStep)
     const reply = indexHasLastPrompt && latestReply && latestReply.step > latestUser.step ? latestReply.text : undefined
-    return { request, reply, lastInput, verifiesLatestPrompt: latestUser !== undefined && latestUser.step === lastInputStep }
+    // The native activity row can still use the -1 sentinel after indexing the only user step of a finished turn.
+    const initialPrompt = lastInputStep === -1 && latestUser?.step === 0 ? latestUser.text : undefined
+    return { request, reply, lastInput, initialPrompt, verifiesLatestPrompt: latestUser !== undefined && latestUser.step === lastInputStep }
   } catch {
     return null
   } finally {
@@ -302,14 +304,19 @@ async function readAntigravitySummary(sessionId: string, env: NodeJS.ProcessEnv,
   const index = await readAntigravityIndex(root, id, signal)
   const history = await readTranscript(join(root, 'history.jsonl')).catch(() => null)
   let prompt: Row | undefined
+  let promptCount = 0
   for (const line of history?.tail.split('\n') ?? []) {
     const entry = parse(line)
     if (typeof entry.conversationId === 'string' && entry.conversationId.toLowerCase() === id
-      && typeof entry.display === 'string' && entry.display.trim() && !entry.display.trimStart().startsWith('/')) prompt = entry
+      && typeof entry.display === 'string' && entry.display.trim() && !entry.display.trimStart().startsWith('/')) {
+      prompt = entry
+      promptCount++
+    }
   }
   const request = prompt && typeof prompt.display === 'string' ? localExcerpt(prompt.display) : ''
-  if (request && (!index?.verifiesLatestPrompt || !Number.isFinite(index.lastInput)
-    || typeof prompt?.timestamp !== 'number' || prompt.timestamp > index.lastInput)) return { request }
+  const coversHistory = index && (index.verifiesLatestPrompt || (promptCount === 1 && index.initialPrompt === request))
+    && Number.isFinite(index.lastInput) && typeof prompt?.timestamp === 'number' && prompt.timestamp <= index.lastInput
+  if (request && !coversHistory) return { request }
   return { ...(index?.request ? { request: index.request } : request ? { request } : {}), ...(index?.reply ? { reply: index.reply } : {}) }
 }
 
