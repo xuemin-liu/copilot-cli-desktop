@@ -6,6 +6,8 @@ import { stripVTControlCharacters } from 'node:util'
 import { antigravityDataRoot, codexSessionRollouts, parseAntigravityWorkspaceUris } from './agent-cli.js'
 import { isForkSessionId } from './copilot-rpc.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
+import { isLocalFilesystemPath } from './external-targets.js'
+import { sameFolderOnDisk } from './git-discovery.js'
 import { samePath } from './host-path.js'
 import type { SessionCli } from './session-cli.js'
 import { antigravitySteps, transcriptPath } from './session-transcript.js'
@@ -63,11 +65,16 @@ function parts(value: unknown, type = 'text'): string {
     .map(part => part.text).join('\n') : ''
 }
 
+function nestedCopilotRecord(event: Row): boolean {
+  const data = row(event.data)
+  return !!(event.agentId || event.parentToolCallId || data.agentId || data.parentToolCallId || data.detachedFromSpawningParentSessionId)
+}
+
 function messageOf(cli: SessionCli, event: Row, id: string): Message | null {
   if (event.agentId || event.parentToolCallId || event.isMeta || event.isSidechain) return null
   if (cli === 'copilot') {
     const data = row(event.data)
-    if (data.agentId || data.parentToolCallId || typeof data.content !== 'string') return null
+    if (nestedCopilotRecord(event) || typeof data.content !== 'string') return null
     if (event.type === 'user.message') return { role: 'user', text: data.content }
     if (event.type === 'assistant.message') return { role: 'assistant', text: data.content }
   } else if (cli === 'claude') {
@@ -98,6 +105,13 @@ async function optionalFile(path: string) {
     if (error.code !== 'ENOENT') throw error
     return null
   })
+}
+
+// Archived projects may have been removed. Resolve aliases only if the saved names differ.
+async function matchesWorkspace(recorded: unknown, cwd: string): Promise<boolean> {
+  if (typeof recorded !== 'string' || !isAbsolute(recorded)) return false
+  return samePath(recorded, cwd) || (isLocalFilesystemPath(recorded) && isLocalFilesystemPath(cwd)
+    && await sameFolderOnDisk(recorded, cwd))
 }
 
 async function readLog(cli: Exclude<SessionCli, 'antigravity'>, id: string, cwd: string, env: NodeJS.ProcessEnv) {
@@ -139,10 +153,13 @@ async function readLog(cli: Exclude<SessionCli, 'antigravity'>, id: string, cwd:
       if (!line.trim()) continue
       let event: Row
       try { event = row(JSON.parse(line)) } catch { partial = true; continue }
-      if (!first && cli === 'copilot' && event.type === 'session.start') return null
+      if (!first && cli === 'copilot' && event.type === 'session.start') {
+        if (nestedCopilotRecord(event)) continue
+        return null
+      }
       if (first && cli === 'copilot') {
         const data = row(event.data)
-        if (event.type !== 'session.start' || data.sessionId !== id) return null
+        if (event.type !== 'session.start' || nestedCopilotRecord(event) || data.sessionId !== id) return null
         recorded = latest ?? row(data.context).cwd
       } else if (first && cli === 'codex') {
         const meta = row(event.payload)
@@ -158,7 +175,7 @@ async function readLog(cli: Exclude<SessionCli, 'antigravity'>, id: string, cwd:
       if (cli === 'codex' && message.role === 'user' && previous?.role === 'user' && previous.text === message.text) continue
       messages.push(message)
     }
-    if (typeof recorded !== 'string' || !isAbsolute(recorded) || !samePath(recorded, cwd)) return null
+    if (!await matchesWorkspace(recorded, cwd)) return null
     return handoff(cli, messages, partial)
   })
 }
@@ -182,14 +199,27 @@ async function readIndex(id: string, cwd: string, env: NodeJS.ProcessEnv) {
       WHERE conversation_id = ? LIMIT 2`).all(id)
     const summary = summaries[0]
     if (summaries.length !== 1 || summary?.parent_conversation_id !== '' || summary.nesting_depth !== 0) return null
-    if (!parseAntigravityWorkspaceUris(summary.workspace_uris).some(path => samePath(path, cwd))) return null
-    const chunks = db.prepare(`SELECT user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets
+    const folders = parseAntigravityWorkspaceUris(summary.workspace_uris)
+    if (!folders.length || folders.length > 64) return null
+    let matched = false
+    for (const folder of folders) {
+      if (await matchesWorkspace(folder, cwd)) { matched = true; break }
+    }
+    if (!matched) return null
+    // A chunk may contain just one role. Include the beginning even if the newest chunks fill the budget.
+    const readChunks = (order: 'ASC' | 'DESC', limit: number) => db.prepare(`
+      SELECT chunk_index, user_body, agent_body, user_step_byte_offsets, agent_step_byte_offsets
       FROM conversations_fts WHERE conversation_id = ? AND chunk_index >= 0
-        AND length(CAST(user_body AS BLOB)) + length(CAST(agent_body AS BLOB))
-          + length(user_step_byte_offsets) + length(agent_step_byte_offsets) <= 131072
-      ORDER BY chunk_index DESC LIMIT 32`).all(id)
+        AND coalesce(length(CAST(user_body AS BLOB)), 0) + coalesce(length(CAST(agent_body AS BLOB)), 0)
+          + coalesce(length(user_step_byte_offsets), 0) + coalesce(length(agent_step_byte_offsets), 0) <= 131072
+      ORDER BY chunk_index ${order} LIMIT ?`).all(id, limit)
+    const chunks = [...readChunks('ASC', 4), ...readChunks('DESC', 28)]
+    const seen = new Set<number>()
     const steps: (Message & { step: number })[] = []
     for (const chunk of chunks) {
+      const index = Number(chunk.chunk_index)
+      if (!Number.isSafeInteger(index) || seen.has(index)) continue
+      seen.add(index)
       for (const role of ['user', 'agent'] as const) {
         const items = antigravitySteps(chunk[role + '_body'], chunk[role + '_step_byte_offsets'], text => text.trimEnd())
         for (const item of items) steps.push({ ...item, role: role === 'agent' ? 'assistant' : 'user' })

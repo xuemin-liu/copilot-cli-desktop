@@ -1,8 +1,8 @@
 import { useEffect, useState, type JSX } from 'react'
-import { AGENT_CLI_SETTINGS } from '../../main/agent-cli-settings.js'
+import { describeOtherCliPermissions } from '../../main/agent-cli-settings.js'
 import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
 import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice } from '../../main/session-cli.js'
-import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from '../../main/session-transfer-format.js'
+import { cleanTransferText, MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from '../../main/session-transfer-format.js'
 import type { DesktopState, WorkspaceProfile } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
 
@@ -13,9 +13,7 @@ export interface TransferPreview {
 
 function permissions(profile: WorkspaceProfile, cli: SessionCli): string {
   if (cli === 'copilot') return PERMISSION_PRESET_INFO[profile.permissionPreset].label
-  const settings = profile.otherCli?.[cli]
-  return AGENT_CLI_SETTINGS[cli].selectors.map(selector =>
-    selector.levels.find(level => level.value === settings?.[selector.key])?.label ?? selector.inheritLabel).join(' · ')
+  return describeOtherCliPermissions(cli, profile.otherCli?.[cli])
 }
 
 export function SessionTransferPanel({ preview, desktop, close }: {
@@ -26,6 +24,7 @@ export function SessionTransferPanel({ preview, desktop, close }: {
   const importing = preview.mode === 'import'
   const { data } = preview
   const [text, setText] = useState(data.text)
+  const [normalized, setNormalized] = useState(false)
   const [cli, setCli] = useState(data.cli)
   const [choices, setChoices] = useState<SessionCliChoice[]>([])
   const [destination, setDestination] = useState(desktop.activeProfileId ?? '')
@@ -75,8 +74,14 @@ export function SessionTransferPanel({ preview, desktop, close }: {
       : 'Review the saved conversation for secrets and paths. Automatic redaction can miss sensitive text. Anyone with the JSON file can read it.'}</p>
     <label>Conversation and notes
       <textarea autoFocus rows={12} value={text} maxLength={MAX_TRANSFER_CHARS} disabled={pending} spellCheck={false}
-        onChange={event => { setText(event.target.value); setConfirmed(null) }} />
+        onChange={event => {
+          const clean = cleanTransferText(event.target.value)
+          if (clean !== event.target.value) setNormalized(true)
+          setText(clean)
+          setConfirmed(null)
+        }} />
     </label>
+    {normalized && <p role="status">Hidden formatting or control characters were replaced with spaces. Check the edited text.</p>}
     <span className="desktop-session-details">{text.length} / {MAX_TRANSFER_CHARS} characters · 256 KiB file limit</span>
     {importing ? <>
       <label>Destination workspace

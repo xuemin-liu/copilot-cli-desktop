@@ -40,6 +40,8 @@ test('Copilot exports multiline root text and code, removes controls and common 
     { type: 'session.start', data: { sessionId: id, context: { cwd: home } } },
     { type: 'user.message', data: { content: 'Check\n' + code + '\ntoken=SENSITIVE' } },
     { type: 'tool.execution_complete', data: { content: 'SENSITIVE' } },
+    { type: 'session.start', agentId: 'nested', data: { sessionId: other } },
+    { type: 'session.start', data: { sessionId: other, parentToolCallId: 'child' } },
     { type: 'assistant.message', agentId: 'nested', data: { content: 'SENSITIVE' } },
     { type: 'assistant.message', data: { content: 'OK\x1b[201~\u202E\n-----BEGIN PRIVATE KEY-----\nSENSITIVE\n-----END PRIVATE KEY-----' } },
   ))
@@ -51,6 +53,8 @@ test('Copilot exports multiline root text and code, removes controls and common 
   assert.match(result.text, /Assistant\nOK/)
   assert.doesNotMatch(result.text, /SENSITIVE|\x1b|\u202E|201~/)
   assert.equal(await readTransfer('copilot', '../outside', cwd, env), null)
+  await writeFile(join(directory, 'events.jsonl'), lines({ type: 'session.start', data: { sessionId: other } }), { flag: 'a' })
+  assert.equal(await load(), null)
 })
 
 test('Claude text parts exclude local command output, tool results, side chains and mismatched IDs', async t => {
@@ -66,6 +70,10 @@ test('Claude text parts exclude local command output, tool results, side chains 
   await writeFile(join(folder, id + '.jsonl'), log)
   const result = await roundTrip(await readTransfer('claude', id, cwd, env))
   assert.equal(result.text, 'User\nhello\n\nAssistant\nworld')
+  await mkdir(cwd)
+  const alias = join(home, 'alias')
+  await symlink(cwd, alias, process.platform === 'win32' ? 'junction' : 'dir')
+  assert.deepEqual(await readTransfer('claude', id, alias, env), result)
   const duplicate = join(home, 'projects', 'second')
   await mkdir(duplicate)
   await writeFile(join(duplicate, id + '.jsonl'), log)
@@ -110,6 +118,11 @@ test('Antigravity interleaves UTF-8 indexed steps across chunks, excludes childr
     const result = await roundTrip(await readTransfer('antigravity', id, cwd, env))
     assert.equal(result.partial, true)
     assert.match(result.text, /你好.*Hi.*Next.*Yes.*Last.*Done/s)
+    assert.equal(result.text.match(/你好/g)?.length, 1)
+    for (let i = 2; i < 40; i++) insert.run(id, i, 'question ' + i, Buffer.from(JSON.stringify([[i + 10, 0]])), null, null)
+    insert.run(id, 40, null, null, 'Latest', Buffer.from('[[50,0]]'))
+    const long = await readTransfer('antigravity', id, cwd, env)
+    assert.match(long!.text, /你好.*question 39.*Latest/s)
     assert.equal(await readTransfer('antigravity', id, home, env), null)
     db.exec('UPDATE conversation_summaries SET nesting_depth = 1')
     assert.equal(await readTransfer('antigravity', id, cwd, env), null)

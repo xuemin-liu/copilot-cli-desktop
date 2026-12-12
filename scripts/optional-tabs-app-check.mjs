@@ -94,7 +94,7 @@ if (!process.versions.electron) {
       clipboard.writeText = text => { copied = text }
       await click('.desktop-sessions-results [aria-label^="Export session"]')
       await until('document.querySelector(".session-transfer textarea")', 'editable export')
-      await type('.session-transfer textarea', 'Review the desktop fixtures.')
+      await type('.session-transfer textarea', 'Review the desktop\u200dfixtures.')
       assert.ok(await ui('document.querySelector(".transfer-actions button").disabled'))
       await click('.transfer-confirm input')
       await click('.transfer-actions button')
