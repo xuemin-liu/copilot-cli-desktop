@@ -865,8 +865,7 @@ export function App(): JSX.Element {
             pending={closeConfirm.pending}
             error={closeConfirm.error}
             showSummary={closeConfirm.summaryRequestId !== null}
-            summary={closeConfirm.summary?.text ?? (closeConfirm.summary === null ? null : undefined)}
-            previousSummary={closeConfirm.summary?.previous}
+            summary={closeConfirm.summary}
             onCancel={cancelCloseConfirm}
             onConfirm={confirmCloseTab}
           />

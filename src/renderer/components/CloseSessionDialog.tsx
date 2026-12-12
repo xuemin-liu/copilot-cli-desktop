@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type JSX } from 'react'
 import type { DesktopSessionTab } from '../../main/types.js'
+import type { CloseSummaryPreview } from '../../main/session-close-summary.js'
 import { describeSessionClosePrompt, type SessionClosePromptContext } from '../session-close-confirm.js'
 
 export interface CloseSessionDialogProps {
@@ -8,15 +9,14 @@ export interface CloseSessionDialogProps {
   pending: boolean
   error: string | null
   showSummary?: boolean
-  summary?: string | null | undefined
-  previousSummary?: string | undefined
+  summary?: CloseSummaryPreview | null | undefined
   onCancel: () => void
   onConfirm: () => void
 }
 
 const FOCUSABLE_SELECTOR = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"]):not(:disabled)'
 
-export function CloseSessionDialog({ tab, context, pending, error, showSummary, summary, previousSummary, onCancel, onConfirm }: CloseSessionDialogProps): JSX.Element {
+export function CloseSessionDialog({ tab, context, pending, error, showSummary, summary, onCancel, onConfirm }: CloseSessionDialogProps): JSX.Element {
   const titleId = useId()
   const bodyId = useId()
   const dialogRef = useRef<HTMLDivElement>(null)
@@ -27,6 +27,10 @@ export function CloseSessionDialog({ tab, context, pending, error, showSummary, 
   onCancelRef.current = onCancel
 
   const copy = describeSessionClosePrompt(tab, context)
+  const summaryProgress = tab.cli === 'codex' || tab.cli === 'antigravity'
+    ? 'Generating a local summary.'
+    : tab.cli === 'claude' ? 'Generating a summary with this session’s model. This may use model quota.'
+      : 'Generating a summary. This may use model quota.'
 
   // Move focus into the dialog on open, and keep focus inside when `pending` toggles disabled buttons.
   useEffect(() => {
@@ -110,11 +114,11 @@ export function CloseSessionDialog({ tab, context, pending, error, showSummary, 
         <p id={bodyId} className="close-session-message">{copy.message}</p>
         <p className="fork-hint">{copy.hint}</p>
         {showSummary && <div className="close-session-summary" role="status">
-          {summary === undefined ? 'Generating a summary with this session’s model. This may use model quota.'
+          {summary === undefined ? summaryProgress
             : summary === null ? 'A summary is unavailable for this session.'
               : <>
-                <strong>Session summary</strong><p>{summary}</p>
-                {previousSummary && <><small>Closing replaces the saved summary.</small><p>{previousSummary}</p></>}
+                <strong>{summary.source === 'local' ? 'Local summary' : 'Session summary'}</strong><p>{summary.text}</p>
+                {summary.previous && <><small>Closing replaces the saved summary.</small><p>{summary.previous}</p></>}
                 <small>Edit it later in the Sessions tab.</small>
               </>}
         </div>}

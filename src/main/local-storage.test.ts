@@ -251,7 +251,8 @@ test('detects a replacement even when directory names and timestamps stay the sa
 })
 
 const pruneCases = {
-  'removes an object from': async (folder: string) => rm(join(folder, 'object')),
+  // Keep the pruned file outside the measured store so its inode cannot be reused by the new object.
+  'removes an object from': async (folder: string, userData: string) => rename(join(folder, 'object'), join(userData, 'pruned-object')),
   'recreates': async (folder: string, userData: string) => {
     await rename(folder, join(userData, 'old-checkpoints'))
     await mkdir(folder)
