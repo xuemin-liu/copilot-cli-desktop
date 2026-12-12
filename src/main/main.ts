@@ -20,6 +20,7 @@ import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
 import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
+import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
@@ -3166,6 +3167,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
     }
     tabsState = setTabSessionId(tabsState, id, sessionId)
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
+    if ((tab?.cli === 'codex' || tab?.cli === 'antigravity') && discoveredCloseSummarySessions.has(session)
+      && isCatalogTab(tab, knownReviewerSessionIds)) void verifyDiscoveredCloseSummary(session, tab.cli, sessionId)
     if (!tab?.remote && !tab?.cli) usageService?.associate(sessionId, tab?.sideChat === true)
     syncTabState()
     persistProfileTabs()
@@ -3612,6 +3615,12 @@ async function listSessionClis(): Promise<SessionCliChoice[]> {
 /** Session ids already given to a Codex or Antigravity tab, so two new tabs in one folder never take the same one. */
 const claimedOtherCliSessions = new Set<string>()
 
+// Workspace-based discovery can swap IDs when fresh tabs overlap. Withhold summaries for both processes even after
+// one closes, since the surviving tab's guessed ID may still belong to the other process.
+const ambiguousCloseSummarySessions = new WeakSet<PtySession>()
+const discoveredCloseSummarySessions = new WeakSet<PtySession>()
+const verifiedCloseSummaryIds = new WeakMap<PtySession, string>()
+
 /**
  * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
  * the fork before it answers its id, so until the id is claimed a regular tab's search must not take it.
@@ -3983,7 +3992,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
   const env = otherCliEnvironment(cli, resolution, side !== undefined, extraEnv)
   const resuming = sessionId !== null && stored
   const knownId = cli === 'claude' || resuming ? sessionId : null
-  return new PtySession({
+  const session = new PtySession({
     file: resolution.command,
     // Inline mode gives the embedded terminal scrollback. Keep it on the PTY's argv, outside shared Codex config args.
     args: [...resolution.prefixArgs, ...configArgs, ...buildAgentCliArgs(cli, {
@@ -3991,7 +4000,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     })],
     cwd,
     env,
-    ...(cli === 'claude' ? { closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env } } : {}),
+    closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env },
     ...(toolEnv ? { toolEnv } : {}),
     spawnPty: spawnNodePty,
     sessionId: knownId,
@@ -4010,6 +4019,21 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     }) } : {}),
     ...(dimensions ? { cols: dimensions.cols, rows: dimensions.rows } : {}),
   })
+  if (knownId === null && (cli === 'codex' || cli === 'antigravity')) {
+    discoveredCloseSummarySessions.add(session)
+    const dataRoot = cli === 'codex' ? codexSessionsRoot : antigravityDataRoot
+    for (const tab of tabsState.tabs) {
+      if (tab.cli !== cli) continue
+      const other = managedTabs.get(tab.id)?.session
+      const launch = other?.closeSummaryLaunch
+      if (!other || !launch || other.lastSessionId !== null || other.status === 'completed' || other.status === 'crashed') continue
+      if (sameRealPath(cwd, launch.cwd) && sameRealPath(dataRoot(env), dataRoot(launch.env))) {
+        ambiguousCloseSummarySessions.add(other)
+        ambiguousCloseSummarySessions.add(session)
+      }
+    }
+  }
+  return session
 }
 
 /** A new tab that runs another CLI in the project folder, or in an existing worktree of the project. */
@@ -10448,17 +10472,23 @@ function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
   return tab.catalogId ??= randomUUID()
 }
 
-interface CloseSummaryRequest {
+interface CloseSummaryTarget {
   tabId: string
-  requestId: string
   catalogId: string
   nativeKey: string
   sessionId: string
   session: PtySession
   noteRevision: number | undefined
   catalogNoteRevision: number | undefined
+}
+
+type CloseSummaryReady = CloseSummaryTarget & { preview: CloseSummaryPreview }
+
+interface CloseSummaryRequest {
+  tabId: string
+  requestId: string
   controller: AbortController
-  preview?: CloseSummaryPreview
+  ready?: CloseSummaryReady
 }
 
 let closeSummaryRequest: CloseSummaryRequest | undefined
@@ -10470,21 +10500,39 @@ function cancelCloseSummary(request = closeSummaryRequest): void {
   request.controller.abort()
 }
 
-function takeCloseSummary(tabId: string, token: string | undefined): (CloseSummaryRequest & { preview: CloseSummaryPreview }) | undefined {
+function takeCloseSummary(tabId: string, token: string | undefined): CloseSummaryReady | undefined {
   const request = closeSummaryRequest
   if (request?.tabId !== tabId) return undefined
   cancelCloseSummary(request)
-  if (!request.preview || request.preview.token !== token) return undefined
-  return { ...request, preview: request.preview }
+  return request.ready?.preview.token === token ? request.ready : undefined
 }
 
-async function matchesCloseSummarySession(request: CloseSummaryRequest): Promise<boolean> {
+async function verifyDiscoveredCloseSummary(session: PtySession, cli: 'codex' | 'antigravity', sessionId: string, signal?: AbortSignal): Promise<boolean> {
+  const launch = session.closeSummaryLaunch
+  if (!launch || signal?.aborted || ambiguousCloseSummarySessions.has(session) || session.lastSessionId !== sessionId) return false
+  const pid = session.processId
+  // After /exit the process can no longer supply evidence. Use only an ID this very PTY proved while it was running.
+  if (!session.acceptsInput) return pid === null && verifiedCloseSummaryIds.get(session) === sessionId
+  const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal)
+  if (signal?.aborted || !session.acceptsInput || session.processId !== pid || session.lastSessionId !== sessionId
+    || ambiguousCloseSummarySessions.has(session)) return false
+  if (owns) verifiedCloseSummaryIds.set(session, sessionId)
+  else verifiedCloseSummaryIds.delete(session)
+  return owns
+}
+
+async function matchesCloseSummarySession(request: CloseSummaryTarget, signal?: AbortSignal): Promise<boolean> {
   const { session, sessionId } = request
   const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
-  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId) return false
+  if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId
+    || ambiguousCloseSummarySessions.has(session)) return false
   if (!tab.cli && session.acceptsInput) {
     await session.refreshSessionRecords()
     if (!session.sessionBindingReady || session.sessionBindingPending) return false
+  }
+  if (discoveredCloseSummarySessions.has(session)) {
+    if ((tab.cli !== 'codex' && tab.cli !== 'antigravity')
+      || !await verifyDiscoveredCloseSummary(session, tab.cli, sessionId, signal)) return false
   }
   return session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
     && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
@@ -10495,36 +10543,43 @@ async function prepareCloseSummary(tabId: string, requestId: string): Promise<Cl
   const tab = tabsState.tabs.find(tab => tab.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const launch = session?.closeSummaryLaunch
-  const sessionId = session?.lastSessionId
-  if (!tab || !session || !launch || !isForkSessionId(sessionId) || !isCatalogTab(tab, knownReviewerSessionIds)
+  if (!tab || !session || !launch || !isCatalogTab(tab, knownReviewerSessionIds) || ambiguousCloseSummarySessions.has(session)
     || shuttingDown() || configWritesBlocked) return null
-  const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
-  if (!nativeKey) return null
-  const catalogId = desktopCatalogId(tab)
-  const request: CloseSummaryRequest = {
-    tabId, requestId, catalogId, nativeKey, sessionId, session,
-    noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
-    controller: new AbortController(),
-  }
+  const request: CloseSummaryRequest = { tabId, requestId, controller: new AbortController() }
   closeSummaryRequest = request
   const signal = AbortSignal.any([request.controller.signal, AbortSignal.timeout(30_000)])
   try {
+    if (session.lastSessionId === null && (tab.cli === 'codex' || tab.cli === 'antigravity')) {
+      await session.refreshDiscoveredSessionId(signal)
+    }
+    const sessionId = session.lastSessionId
+    if (signal.aborted || managedTabs.get(tabId)?.session !== session || !isForkSessionId(sessionId)) return null
+    const nativeKey = catalogNativeKey({ ...tab, lastSessionId: sessionId })
+    if (!nativeKey) return null
+    const catalogId = desktopCatalogId(tab)
+    const target: CloseSummaryTarget = {
+      tabId, catalogId, nativeKey, sessionId, session,
+      noteRevision: summaryNoteRevisions.get(nativeKey), catalogNoteRevision: summaryNoteRevisions.get(catalogId),
+    }
     const archive = desktopSessionArchive()
     const inherited = archive.closed.find(row => catalogNativeKey(row.tab) === nativeKey)
     const previous = archive.summaries[catalogId] ?? (inherited ? archive.summaries[inherited.id] : undefined)
-    if (!await matchesCloseSummarySession(request)) return null
+    if (!await matchesCloseSummarySession(target, signal)) return null
+    signal.throwIfAborted()
     const summary = await generateCloseSummary(tab.cli ?? 'copilot', sessionId, launch, signal)
-    if (!summary || !await matchesCloseSummarySession(request)) return null
+    if (!summary || !await matchesCloseSummarySession(target, signal)) return null
     if (closeSummaryRequest !== request || signal.aborted) return null
-    return request.preview = { token: randomUUID(), text: summary, ...(previous ? { previous } : {}) }
+    const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
+    request.ready = { ...target, preview }
+    return preview
   } catch {
     return null
   } finally {
-    if (!request.preview) cancelCloseSummary(request)
+    if (!request.ready) cancelCloseSummary(request)
   }
 }
 
-async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryRequest & { preview: CloseSummaryPreview }): Promise<void> {
+async function saveClosedSessionPreview(row: ClosedDesktopSession, request: CloseSummaryReady): Promise<void> {
   let fallback: DesktopSessionArchive | undefined
   let updated: ReturnType<typeof editDesktopSessionArchive> | undefined
   await persistConfig(() => {

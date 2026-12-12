@@ -251,7 +251,8 @@ test('detects a replacement even when directory names and timestamps stay the sa
 })
 
 const pruneCases = {
-  'removes an object from': async (folder: string) => rm(join(folder, 'object')),
+  // Keep the pruned file outside the measured store so its inode cannot be reused by the new object.
+  'removes an object from': async (folder: string, userData: string) => rename(join(folder, 'object'), join(userData, 'pruned-object')),
   'recreates': async (folder: string, userData: string) => {
     await rename(folder, join(userData, 'old-checkpoints'))
     await mkdir(folder)
@@ -276,10 +277,8 @@ for (const [description, prune] of Object.entries(pruneCases)) {
           if (!changed && (name === 'first' || name === 'second')) {
             if (visited && visited !== name) {
               changed = true
-              // Allocate the new file before unlinking the old one so Linux cannot reuse
-              // its inode and make the two distinct objects look like a single moved file.
-              await writeSized(join(checkpoints, name, 'new-object'), 30)
               await prune(join(checkpoints, visited), userData)
+              await writeSized(join(checkpoints, name, 'new-object'), 30)
             }
             visited = name
           }
