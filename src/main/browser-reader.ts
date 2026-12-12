@@ -9,7 +9,7 @@ import { RuntimeHolds, type RuntimeRelease } from './browser-recorder.js'
 import { cropAndMask, maskAndCrop, sameScreenshotLayout, screenshotCrop, type Rectangle } from './browser-screenshot-mask.js'
 import type { ScreenshotMaskGeometry, ScreenshotLayout } from './browser-screenshot-mask.js'
 import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, redactBrowserValue } from './browser-read-privacy.js'
-import { browserTestScript } from './browser-test-script.js'
+import { bodyScrollportLayout, browserTestScript, measureBodyScrollport } from './browser-test-script.js'
 import { browserPickScript } from './browser-pick-script.js'
 import { formatPickedElement } from './browser-pick-format.js'
 import { testStopMessage, validateBrowserTestPlan } from './browser-test-plan.js'
@@ -937,6 +937,20 @@ export class BrowserReader {
     return outcome.evidence
   }
 
+  private async readBodyScrollport(page: PageReader, sessionId: string | undefined, contextId: number, token: string,
+    input: boolean, preserveTimeout: boolean, signal?: AbortSignal): Promise<boolean> {
+    try {
+      // IntersectionObserver reports the actual scrollport, including any scrollbar it currently shows.
+      const result = await this.command(page, 'Runtime.evaluate', { contextId, returnByValue: true, awaitPromise: true, userGesture: false,
+        expression: `(${measureBodyScrollport.toString()})(${JSON.stringify(token)},(${bodyScrollportLayout.toString()}))`,
+      }, sessionId, 10000, signal)
+      return !result.exceptionDetails
+    } catch (error) {
+      if (signal?.aborted || input || preserveTimeout && inspectionStatus(error, false) === 'timed-out') throw error
+      return false
+    }
+  }
+
   private async evaluate(page: PageReader, frameId: string, operation: string, args: Params, testing = false, signal?: AbortSignal,
     preserveTimeout = false): Promise<any> {
     this.assertNoDialog(page)
@@ -945,10 +959,19 @@ export class BrowserReader {
     const inspect = testing && operation === 'inspectElement'
     // Canvas-region input points share the top-layer context of region resolution, so both stop their ancestor walks alike.
     const canvasBounds = testing && (operation === 'canvasBounds' || operation === 'canvasRegion' || operation === 'target' && !!args.canvasPoint)
-    const expression = `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...args, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${inspect ? ',modal' : canvasBounds ? ',null,topLayer' : ''})`
+    const bodyScrollportToken = canvasBounds && operation !== 'canvasBounds' ? randomBytes(16).toString('hex') : undefined
+    const extraArguments = inspect ? ',modal' : canvasBounds ? `,null,topLayer,(${bodyScrollportLayout.toString()})` : ''
+    const expressionFor = (values: Params): string => `(${(testing ? browserTestScript : browserReadScript).toString()})(${JSON.stringify(operation)},${JSON.stringify({ ...values, deadline: Date.now() + 8000 })},(${browserPrivateElements.toString()})(${JSON.stringify(CREDENTIAL_PATTERN_SOURCE)})${extraArguments})`
+    const expression = expressionFor({ ...args, bodyScrollportToken })
     if (inspect) return this.evaluateInspect(page, sessionId, contextId, expression, signal)
     if (canvasBounds) {
-      const result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, operation === 'target', preserveTimeout)
+      const input = operation === 'target'
+      let result = await this.evaluateCanvasBounds(page, sessionId, contextId, expression, signal, input, preserveTimeout)
+      if (result.code === 'body-scrollport-needed' && bodyScrollportToken) {
+        const observed = await this.readBodyScrollport(page, sessionId, contextId, bodyScrollportToken, input, preserveTimeout, signal)
+        result = await this.evaluateCanvasBounds(page, sessionId, contextId,
+          expressionFor({ ...args, useBodyScrollport: observed, bodyScrollportToken: observed ? bodyScrollportToken : undefined }), signal, input, preserveTimeout)
+      }
       if (operation !== 'target' || !result.code || result.error) return result
       return result.code === 'canvas-moved'
         ? { code: 'stale-geometry', error: 'The top layer changed during the action. Inspect the canvas region again.' }
