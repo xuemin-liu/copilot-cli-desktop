@@ -250,6 +250,37 @@ test('detects a replacement even when directory names and timestamps stay the sa
   assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 1 })
 })
 
+test('detects pruning in an already measured checkpoint directory while scanning a later sibling', async t => {
+  const { userData } = await profile(t)
+  const checkpoints = join(userData, 'checkpoints')
+  for (const name of ['first', 'second']) {
+    await mkdir(join(checkpoints, name), { recursive: true })
+    await writeSized(join(checkpoints, name, 'object'), 50)
+  }
+  let visited: string | undefined
+  let changed = false
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      opendir: async (path) => {
+        const name = basename(await realPathNative(path))
+        if (!changed && (name === 'first' || name === 'second')) {
+          if (visited && visited !== name) {
+            changed = true
+            await rm(join(checkpoints, visited, 'object'))
+            await writeSized(join(checkpoints, name, 'new-object'), 30)
+          }
+          visited = name
+        }
+        return opendir(path)
+      },
+    },
+  })
+  assert.deepEqual(measured(await measure()).categories.checkpoints, { status: 'partial', bytes: 130 })
+  assert.ok(changed)
+  assert.deepEqual(measured(await measure()).categories.checkpoints, { status: 'complete', bytes: 80 })
+})
+
 test('streams a wide store and identifies entry and depth limits', async t => {
   const { userData } = await profile(t)
   const checkpoints = join(userData, 'checkpoints')

@@ -116,6 +116,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     let bytes = 0n
     let partial = false
     const addedFiles: bigint[] = []
+    const directories: { path: string; info: BigIntStats; entries: Map<string, bigint> }[] = []
 
     function forgetFiles(offset: number): void {
       while (addedFiles.length > offset) countedFiles.delete(addedFiles.pop()!)
@@ -156,28 +157,24 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       }
     }
 
-    async function sameEntries(path: string, observed: Map<string, bigint>): Promise<boolean> {
-      signal.throwIfAborted()
-      const directory = await files.opendir(path)
-      try {
-        while (observed.size) {
-          signal.throwIfAborted()
-          const entry = await directory.read()
-          signal.throwIfAborted()
-          if (!entry || !observed.has(entry.name)) return false
-          const current = await files.info(hostPath.join(path, entry.name))
-          signal.throwIfAborted()
-          if (current.dev !== profileInfo.dev || current.ino !== observed.get(entry.name)) return false
-          observed.delete(entry.name)
-        }
+    async function sameEntries(directory: Dir, path: string, observed: Map<string, bigint>): Promise<boolean> {
+      while (observed.size) {
         signal.throwIfAborted()
-        return await directory.read() === null
-      } finally {
-        await directory.close()
+        const entry = await directory.read()
+        signal.throwIfAborted()
+        if (!entry || !observed.has(entry.name)) return false
+        const current = await files.info(hostPath.join(path, entry.name))
+        signal.throwIfAborted()
+        if (current.dev !== profileInfo.dev || current.ino !== observed.get(entry.name)) return false
+        observed.delete(entry.name)
       }
+      signal.throwIfAborted()
+      return await directory.read() === null
     }
 
-    async function walkDirectory(path: string, canonical: string, expected: BigIntStats, depth: number): Promise<void> {
+    async function inDirectory<T>(
+      path: string, canonical: string, expected: BigIntStats, inspect: (dir: Dir, childRoot: string) => Promise<T>,
+    ): Promise<T> {
       await verifyDirectory(path, canonical, expected)
       let handle: FileHandle | undefined
       let dir: Dir | undefined
@@ -196,37 +193,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
         signal.throwIfAborted()
         dir ??= await files.opendir(path)
         await verifyDirectory(path, canonical, expected)
-        const observed = new Map<string, bigint>()
-        while (true) {
-          signal.throwIfAborted()
-          const entry = await dir.read()
-          signal.throwIfAborted()
-          if (!entry) break
-          if (remaining === 0) {
-            partial = true
-            break
-          }
-          remaining--
-          const child = hostPath.join(childRoot, entry.name)
-          const childInfo = await files.info(child).catch(() => {
-            partial = true
-            return null
-          })
-          signal.throwIfAborted()
-          // Log rotation and checkpoint pruning may remove entries after enumeration.
-          if (!childInfo) continue
-          if (childInfo.dev !== profileInfo.dev) partial = true
-          else if (childInfo.isFile()) countFile(childInfo)
-          else if (childInfo.isDirectory()) await scanDirectory(child, hostPath.join(canonical, entry.name), childInfo, depth + 1)
-          else partial = true
-          if (!partial) observed.set(entry.name, childInfo.ino)
-        }
-        // Verify names and identities before reporting a complete measurement. Directory timestamps
-        // alone can miss a rotation or checkpoint prune on filesystems with coarse timestamps.
-        if (!partial && !await sameEntries(childRoot, observed)) partial = true
-      } catch (error) {
-        if (signal.aborted || error instanceof DirectoryChanged || (depth === 0 && !dir)) throw error
-        partial = true
+        return await inspect(dir, childRoot)
       } finally {
         try {
           await dir?.close()
@@ -234,14 +201,74 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
           await handle?.close()
         }
       }
+    }
+
+    async function verifyDirectoryTimestamps(path: string, canonical: string, expected: BigIntStats): Promise<void> {
       const after = await verifyDirectory(path, canonical, expected)
-      // A rotation can create a filename after enumeration has already buffered the entries.
       if (after.mtimeNs !== expected.mtimeNs || after.ctimeNs !== expected.ctimeNs) partial = true
     }
 
+    async function walkDirectory(path: string, canonical: string, expected: BigIntStats, depth: number): Promise<void> {
+      const observed = new Map<string, bigint>()
+      let opened = false
+      try {
+        await inDirectory(path, canonical, expected, async (dir, childRoot) => {
+          opened = true
+          while (true) {
+            signal.throwIfAborted()
+            const entry = await dir.read()
+            signal.throwIfAborted()
+            if (!entry) break
+            if (remaining === 0) {
+              partial = true
+              break
+            }
+            remaining--
+            const child = hostPath.join(childRoot, entry.name)
+            const childInfo = await files.info(child).catch(() => {
+              partial = true
+              return null
+            })
+            signal.throwIfAborted()
+            // Log rotation and checkpoint pruning may remove entries after enumeration.
+            if (!childInfo) continue
+            if (childInfo.dev !== profileInfo.dev) partial = true
+            else if (childInfo.isFile()) countFile(childInfo)
+            else if (childInfo.isDirectory()) await scanDirectory(child, hostPath.join(canonical, entry.name), childInfo, depth + 1)
+            else partial = true
+            if (!partial) observed.set(entry.name, childInfo.ino)
+          }
+        })
+      } catch (error) {
+        if (signal.aborted || error instanceof DirectoryChanged || (depth === 0 && !opened)) throw error
+        partial = true
+      }
+      await verifyDirectoryTimestamps(path, canonical, expected)
+      if (!partial) directories.push({ path: canonical, info: expected, entries: observed })
+    }
+
+    // Recheck every directory only after collecting the category. A prune can change an early
+    // child while a later sibling is scanned, and timestamps alone can miss changes.
+    async function verifyStore(): Promise<void> {
+      for (const directory of directories) {
+        if (partial) return
+        const { path, info, entries } = directory
+        try {
+          const unchanged = await inDirectory(path, path, info, (dir, childRoot) => sameEntries(dir, childRoot, entries))
+          if (!unchanged) partial = true
+          await verifyDirectoryTimestamps(path, path, info)
+        } catch (error) {
+          if (signal.aborted || (error instanceof DirectoryChanged && !(error instanceof DirectoryMissing))) throw error
+          partial = true
+        }
+      }
+    }
+
     try {
-      if (store.directory) await scanDirectory(path, path, info, 0)
-      else countFile(info)
+      if (store.directory) {
+        await scanDirectory(path, path, info, 0)
+        await verifyStore()
+      } else countFile(info)
       await verifyDirectory(root, root, profileInfo)
     } catch (error) {
       forgetFiles(0)
