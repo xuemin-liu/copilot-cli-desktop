@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('copilotDesktopSettings', {
     return () => ipcRenderer.removeListener('desktop-settings:cli-quotas-changed', handler)
   },
   get: () => ipcRenderer.invoke('desktop-settings:get'),
+  measureLocalStorage: () => ipcRenderer.invoke('desktop-settings:measure-local-storage'),
   getModelCatalog: (cli, reload) => ipcRenderer.invoke('desktop-settings:model-catalog', cli, reload),
   updatePreferences: (preferences) => ipcRenderer.invoke('desktop-settings:update-preferences', preferences),
   saveTieredReview: (profileId, settings) => ipcRenderer.invoke('desktop-settings:save-tiered-review', profileId, settings),

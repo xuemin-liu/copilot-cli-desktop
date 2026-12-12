@@ -14,8 +14,10 @@ import { OTHER_CLIS, SESSION_CLIS, SUPPORTED_REVIEWER_CLIS, sessionCliLabel, typ
 import type { CopilotResourceAction, CopilotResourceKind } from '../../main/copilot-resources.js'
 import type { CopilotUpdateChannel } from '../../main/copilot-auto-update.js'
 import type { CliUpdatePreferences } from '../../main/cli-update-preferences.js'
+import type { LocalStorageResult } from '../../main/local-storage.js'
 import { UsageSettings } from './UsageSettings.js'
 import { MigrationSettings } from './MigrationSettings.js'
+import { LocalStorageSettings } from './LocalStorageSettings.js'
 import { isMac, isWindows, TRASH_LABEL } from '../platform.js'
 import { MAX_WORKTREE_TIMEOUT_MINUTES } from '../../main/worktree-timeout.js'
 import { MAX_MEETING_MAX_ROUNDS, MAX_MEETING_ROUND_TIMEOUT_MINUTES } from '../../main/meeting-settings.js'
@@ -891,9 +893,20 @@ export function SettingsApp(): JSX.Element | null {
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [query, setQuery] = useState('')
   const [visibleSections, setVisibleSections] = useState<Array<{ element: HTMLElement; title: string }>>([])
+  const [storageResult, setStorageResult] = useState<LocalStorageResult | 'unavailable' | null>(null)
+  const [measuringStorage, setMeasuringStorage] = useState(false)
+  const [savingCheckpoints, setSavingCheckpoints] = useState(false)
+  const checkpointSavePending = useRef(false)
+  const storagePending = useRef(false)
+  const storageGeneration = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const terms = searchTerms(query)
+
+  useLayoutEffect(() => {
+    setStorageResult(null)
+    return () => { storageGeneration.current++ }
+  }, [snapshot?.turnCheckpoints])
 
   // Filtering reads the rendered text instead of a hand-kept keyword list, so a new
   // setting is findable by its label, help text and option names without extra work.
@@ -911,7 +924,23 @@ export function SettingsApp(): JSX.Element | null {
       element,
       title: element.querySelector('h2')?.textContent ?? '',
     })))
-  }, [query, snapshot, modelCatalogs])
+  }, [query, snapshot, modelCatalogs, storageResult, measuringStorage, savingCheckpoints])
+
+  async function measureStorage(): Promise<void> {
+    if (storagePending.current || checkpointSavePending.current) return
+    storagePending.current = true
+    setMeasuringStorage(true)
+    const generation = storageGeneration.current
+    try {
+      const result = await window.copilotDesktopSettings.measureLocalStorage()
+      if (generation === storageGeneration.current) setStorageResult(result)
+    } catch {
+      if (generation === storageGeneration.current) setStorageResult('unavailable')
+    } finally {
+      storagePending.current = false
+      if (scrollRef.current) setMeasuringStorage(false)
+    }
+  }
 
   useEffect(() => {
     if (providerKey === null) return
@@ -1017,6 +1046,14 @@ export function SettingsApp(): JSX.Element | null {
       keyof CliUpdatePreferences | 'closeBehavior' | 'trayEnabled' | 'notifications' | 'automaticUpdateChecks' | 'globalShortcutEnabled' | 'browserProfile' | 'browserOverrides' | 'worktreeTimeoutMinutes' | 'worktreeCleanup' | 'meetingMaxRounds' | 'meetingRoundTimeoutMinutes' | 'meetingDiscussion' | 'maxSessionTabs' | 'desktopControl' | 'openFilesOutsideWorkspace' | 'turnCheckpoints' | 'reviewerAllowAll' | 'reviewerStartPrompt' | 'prReviewRoundLimit' | 'prReviewMaxRounds' | 'minorFindingDeferral' | 'minorFindingDeferralRounds' | 'showCliUsage'
     >>,
   ): void => {
+    const changesCheckpoints = patch.turnCheckpoints !== undefined
+    if (changesCheckpoints) {
+      if (checkpointSavePending.current) return
+      checkpointSavePending.current = true
+      storageGeneration.current++
+      setStorageResult(null)
+      setSavingCheckpoints(true)
+    }
     setSnapshot((previous) => (previous ? { ...previous, ...patch } : previous))
     void window.copilotDesktopSettings
       .updatePreferences(patch)
@@ -1028,6 +1065,12 @@ export function SettingsApp(): JSX.Element | null {
         notifyError(error, 'Setting not saved')
         // Drop the optimistic value so the control shows what is really stored.
         void window.copilotDesktopSettings.get().then(refresh)
+      })
+      .finally(() => {
+        if (changesCheckpoints) {
+          checkpointSavePending.current = false
+          if (scrollRef.current) setSavingCheckpoints(false)
+        }
       })
   }
 
@@ -1409,6 +1452,7 @@ export function SettingsApp(): JSX.Element | null {
           <input
             type="checkbox"
             checked={snapshot.turnCheckpoints}
+            disabled={savingCheckpoints}
             onChange={(event) => updatePreference({ turnCheckpoints: event.target.checked })}
           />
           Snapshot the working folder at each turn
@@ -1420,6 +1464,8 @@ export function SettingsApp(): JSX.Element | null {
           are removed by themselves. Turning this off deletes every snapshot. On by default.
         </p>
       </section>
+
+      <LocalStorageSettings result={storageResult} measuring={measuringStorage} savingCheckpoints={savingCheckpoints} measure={() => void measureStorage()} />
 
       <section>
         <h2>Project browsers</h2>

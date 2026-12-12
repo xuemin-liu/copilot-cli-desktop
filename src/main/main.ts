@@ -32,6 +32,7 @@ import { writeFileAtomic } from './atomic-file.js'
 import { resolveConfigRecovery, type ConfigRecoveryOutcome, type RecoveryOperations } from './config-recovery.js'
 import { access, appendFile, lstat, mkdir, readdir, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import { SessionLogs } from './session-logs.js'
+import { createLocalStorageMeasure, type LocalStorageResult } from './local-storage.js'
 import { createGeneralWorkspaceFolder, GENERAL_WORKSPACES_FOLDER } from './general-workspace.js'
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -13916,6 +13917,20 @@ ipcMain.handle('desktop:file-command', async (event, profileId: unknown, toolTab
 })
 
 // --- IPC: settings window ----------------------------------------------
+const measureLocalStorage = createLocalStorageMeasure(() => app.getPath('userData'))
+let checkpointSettingsWrites = 0
+let localStorageRevision = 0
+ipcMain.handle('desktop-settings:measure-local-storage', async (event): Promise<LocalStorageResult> => {
+  assertTrustedSettingsSender(event)
+  if (!settingsWindow || settingsWindow.isDestroyed() || event.sender !== settingsWindow.webContents
+    || event.senderFrame !== settingsWindow.webContents.mainFrame) {
+    throw new Error('Local storage measurement requires the Settings window.')
+  }
+  if (checkpointSettingsWrites) return { status: 'checkpoint-update' }
+  const revision = localStorageRevision
+  const result = await measureLocalStorage(revision)
+  return revision === localStorageRevision ? result : { status: 'checkpoint-update' }
+})
 ipcMain.handle('desktop-settings:get', (event) => {
   assertTrustedSettingsSender(event, true)
   return settingsSnapshot()
@@ -13931,6 +13946,18 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
     throw new Error('Invalid desktop preferences')
   }
   const values = preferences as Record<string, unknown>
+  if (typeof values.turnCheckpoints !== 'boolean') return updateDesktopPreferences(values)
+  // This spans the preference write and checkpoint deletion, even if Settings is reopened.
+  localStorageRevision++
+  checkpointSettingsWrites++
+  try {
+    return await updateDesktopPreferences(values)
+  } finally {
+    checkpointSettingsWrites--
+  }
+})
+
+async function updateDesktopPreferences(values: Record<string, unknown>): Promise<DesktopSettingsSnapshot> {
   const allowedKeys = new Set<keyof DesktopPreferences>([
     'closeBehavior',
     'trayEnabled',
@@ -14114,7 +14141,7 @@ ipcMain.handle('desktop-settings:update-preferences', async (event, preferences:
   }
   if (updateChecksChanged) scheduleAutomaticUpdateCheck(1_000)
   return settingsSnapshot()
-})
+}
 ipcMain.handle('desktop-settings:clear-shared-browser-data', async (event) => {
   assertTrustedSettingsSender(event)
   const userData = app.getPath('userData')
