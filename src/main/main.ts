@@ -20,6 +20,9 @@ import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
 import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
+import { readTransfer } from './session-transfer.js'
+import { importTransfer, writeTransfer } from './session-transfer-file.js'
+import { validateTransfer, type SessionTransfer } from './session-transfer-format.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
@@ -10555,7 +10558,7 @@ async function verifyDiscoveredCloseSummary(session: PtySession, cli: 'codex' | 
   return owns
 }
 
-async function matchesCloseSummarySession(request: CloseSummaryTarget, signal?: AbortSignal): Promise<boolean> {
+async function matchesCloseSummarySession(request: Omit<CloseSummaryTarget, 'noteRevision' | 'catalogNoteRevision'>, signal?: AbortSignal): Promise<boolean> {
   const { session, sessionId } = request
   const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
   if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId
@@ -10729,6 +10732,46 @@ function openCatalogSessions(): OpenCatalogSession[] {
 
 function catalogWorkspace(row: ClosedDesktopSession): WorkspaceProfile | undefined {
   return desktopConfig.profiles.find(profile => profile.id === row.workspaceId && samePath(profile.path, row.workspacePath))
+}
+
+// Resolve a catalog entry again here. The renderer never supplies a native ID, store path or working directory.
+async function previewSessionTransfer(id: string): Promise<SessionTransfer> {
+  const entry = openCatalogSessions().find(item => item.id === id)
+  const closed = entry ? undefined : desktopSessionArchive().closed.find(item => item.id === id)
+  const tab = entry?.tab ?? closed?.tab
+  const workspace = entry?.profile.path ?? closed?.workspacePath
+  const saved = entry?.kind === 'saved' ? entry.tab : closed?.tab
+  if (!tab || !workspace || !isCatalogTab(tab, knownReviewerSessionIds)
+    || (saved && isAmbiguousUnboundReviewerTabForProfile(workspace, saved, copilotSessionRoot(process.env)))) {
+    throw new Error('This session is unavailable for transfer.')
+  }
+  const cli = tab.cli ?? 'copilot'
+  const manual: SessionTransfer = { version: 1, cli, partial: true, text: '' }
+  const live = entry?.kind === 'live' ? entry.tab : null
+  const session = live && managedTabs.get(live.id)?.session
+  const sessionId = tab.lastSessionId
+  const cwd = closed ? closed.cwd : live?.sessionCwd ?? live?.worktree?.path ?? tab.launchWorktreePath
+    ?? (tab.launchWorktree ? null : session?.closeSummaryLaunch?.cwd ?? workspace)
+  const nativeKey = catalogNativeKey(tab)
+  if (!isForkSessionId(sessionId) || !cwd || !nativeKey || (live && !session && live.status !== 'dormant')) return manual
+  const verified = async (): Promise<boolean> => {
+    if (shuttingDown() || knownReviewerSessionIds.has(sessionId)) return false
+    if (live && session) {
+      return matchesCloseSummarySession({ tabId: live.id, catalogId: id, nativeKey, sessionId, session })
+    }
+    const current = openCatalogSessions().find(item => item.id === id)
+    if (closed) return !current && desktopSessionArchive().closed.some(item => item.id === id && catalogNativeKey(item.tab) === nativeKey)
+    return !!current && current.kind === entry?.kind && catalogNativeKey(current.tab) === nativeKey
+      && (current.kind === 'saved' || current.tab.status === 'dormant')
+  }
+  try {
+    if (!await verified()) return manual
+    const preview = await readTransfer(cli, sessionId, cwd, session?.closeSummaryLaunch?.env ?? process.env)
+    return preview && await verified() ? preview : manual
+  } catch {
+    // A missing, stale or unsupported store may still be handed off with user-written notes.
+    return manual
+  }
 }
 
 function listDesktopSessions(filter: unknown): DesktopSessionsPage {
@@ -12750,6 +12793,38 @@ ipcMain.handle('desktop:list-desktop-sessions', (event, filter: unknown) => {
   assertTrustedIpcSender(event)
   if (event.sender !== mainWindow?.webContents) throw new Error('Sessions belong to the main window')
   return listDesktopSessions(filter)
+})
+function transferWindow(event: IpcMainInvokeEvent): BrowserWindow {
+  assertTrustedIpcSender(event)
+  if (!mainWindow || event.sender !== mainWindow.webContents || shuttingDown()) throw new Error('Transfers require the main window.')
+  return mainWindow
+}
+
+const transferFilters = [{ name: 'Session transfer', extensions: ['json'] }]
+ipcMain.handle('desktop:preview-session-transfer', (event, rawId: unknown) => {
+  transferWindow(event)
+  const id = normalizeCatalogId(rawId)
+  if (!id) throw new Error('Invalid Desktop session request')
+  return previewSessionTransfer(id)
+})
+ipcMain.handle('desktop:save-session-transfer', async (event, value: unknown) => {
+  const owner = transferWindow(event)
+  const data = validateTransfer(value)
+  const result = await dialog.showSaveDialog(owner, {
+    title: 'Save session transfer as a new file', defaultPath: `session-${data.cli}-${Date.now()}.json`, filters: transferFilters,
+  })
+  if (result.canceled || !result.filePath) return false
+  transferWindow(event)
+  await writeTransfer(result.filePath, data)
+  return true
+})
+ipcMain.handle('desktop:import-session-transfer', async event => {
+  const result = await dialog.showOpenDialog(transferWindow(event), {
+    title: 'Import session transfer', filters: transferFilters, properties: ['openFile'],
+  })
+  if (result.canceled || !result.filePaths[0]) return null
+  transferWindow(event)
+  return importTransfer(result.filePaths[0])
 })
 ipcMain.handle('desktop:open-desktop-session', (event, rawId: unknown) => {
   assertTrustedIpcSender(event)

@@ -16,7 +16,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow, webContents } = await import('electron')
+  const { app, BrowserWindow, webContents, dialog, clipboard } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -87,6 +87,32 @@ if (!process.versions.electron) {
       await until(`document.querySelector('.desktop-sessions-results li .desktop-session-summary')?.textContent === 'Revisit desktop fixtures' && [...document.querySelectorAll('.desktop-session-details')].every(detail => !detail.innerText.includes('Open'))`, 'closed session keeps the summary')
       await type('[aria-label="Search sessions"]', 'desktop fixtures')
       await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'search by summary')
+      const transferFile = join(directory, 'handoff.json')
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: transferFile })
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [transferFile] })
+      let copied = ''
+      clipboard.writeText = text => { copied = text }
+      await click('.desktop-sessions-results [aria-label^="Export session"]')
+      await until('document.querySelector(".session-transfer textarea")', 'editable export')
+      await type('.session-transfer textarea', 'Review the desktop fixtures.')
+      assert.ok(await ui('document.querySelector(".transfer-actions button").disabled'))
+      await click('.transfer-confirm input')
+      await click('.transfer-actions button')
+      await until('document.querySelector(".transfer-notice")', 'new transfer file')
+      assert.equal(JSON.parse(await readFile(transferFile, 'utf8')).text, 'Review the desktop fixtures.')
+      await click('.desktop-sessions-filters button')
+      await until('document.querySelector(".session-transfer textarea")?.value === "Review the desktop fixtures."', 'import preview')
+      assert.equal(copied, '')
+      assert.equal((await ui('window.copilotDesktop.getState()')).tabs.length, 0)
+      await click('.transfer-confirm input')
+      await type('.session-transfer textarea', 'Updated context.')
+      assert.ok(await ui('document.querySelector(".transfer-actions button").disabled'))
+      await click('.transfer-confirm input')
+      await until('document.querySelector(".transfer-actions button:not(:disabled).primary-button")', 'destination CLI available')
+      await click('.transfer-actions button.primary-button')
+      await until('document.querySelector(".session-pane")', 'fresh session')
+      assert.match(copied, /Updated context\.$/)
+      assert.equal((await ui('window.copilotDesktop.getState()')).tabs.length, 1)
       console.log('Sessions dock real app check passed.')
       server.close(); app.quit()
       return
@@ -308,7 +334,6 @@ if (!process.versions.electron) {
     assert.equal(await ui(`document.querySelectorAll('[aria-label="Prompt destination"], [aria-label="Connect browser to session"]').length`), 0)
     const { fixture } = await import('./myterminal-ssh-fixture.mjs')
     const ssh = await fixture()
-    const { dialog } = await import('electron')
     const showMessageBox = dialog.showMessageBox, showSaveDialog = dialog.showSaveDialog
     const connectionExport = join(directory, 'exported-connections.json')
     dialog.showSaveDialog = (...args) => args.at(-1).title === 'Export Sessions' ? Promise.resolve({canceled:false,filePath:connectionExport}) : showSaveDialog(...args)

@@ -394,7 +394,7 @@ interface AntigravitySummaryRow {
   isSubagent: boolean
 }
 
-function parseAntigravityWorkspaceUris(raw: unknown): string[] {
+export function parseAntigravityWorkspaceUris(raw: unknown): string[] {
   if (typeof raw !== 'string' || !raw.trim()) return []
   let parsed: unknown
   try { parsed = JSON.parse(raw) } catch { return [] }

@@ -1,3 +1,4 @@
+import type { SessionTransfer } from '../main/session-transfer-format.js'
 import type { DesktopState, RevealPathResult, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo, SidebarView } from '../main/types.js'
 import type { BrowserBounds, BrowserCaptureSetting, BrowserDebugState, BrowserViewMode } from '../main/browser-debug-types.js'
 import type { PermissionPreset } from '../main/permission-presets.js'
@@ -135,6 +136,9 @@ export interface CopilotDesktopBridge {
   onSettingsShortcutRequest(listener: () => void): () => void
   listSessionHistory(): Promise<SessionHistoryEntry[]>
   openSessionHistory(sessionId: string): Promise<DesktopState>
+  previewSessionTransfer(id: string): Promise<SessionTransfer>
+  saveSessionTransfer(data: SessionTransfer): Promise<boolean>
+  importSessionTransfer(): Promise<SessionTransfer | null>
   listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
   openDesktopSession(id: string): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>
