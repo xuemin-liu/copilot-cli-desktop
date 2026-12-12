@@ -632,9 +632,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               }
               const margin = (parseFloat(components.find(component => component.endsWith('px')) ?? '0') || 0) * zoom
               clipLeft -= margin; clipTop -= margin; clipRight += margin; clipBottom += margin
-            } else if (node === body && document.compatMode === 'BackCompat') {
-              // A quirks-mode body's client dimensions describe the viewport, even for a local clip.
-              if ([style.overflowX, style.overflowY].some(value => value === 'scroll' || value === 'auto')) {
+            } else if (node === body && (document.compatMode === 'BackCompat' || style.scrollbarGutter !== 'auto')) {
+              // Quirks-mode client dimensions describe the viewport. A reserved gutter can include space that still paints.
+              const bodyOverflow = [style.overflowX, style.overflowY]
+              if (bodyOverflow.some(value => value === 'scroll' || value === 'auto')
+                || style.scrollbarGutter !== 'auto' && bodyOverflow.includes('hidden')) {
                 if (!args.useBodyScrollport && typeof args.bodyScrollportToken === 'string') {
                   canvasScope.__desktopBodyScrollport = { token: args.bodyScrollportToken, body, canvas }
                   return 'body-scrollport-needed'

@@ -361,6 +361,31 @@ if (!process.versions.electron) {
       code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
       assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
 
+      // A gutter can narrow the standards-mode client's width while the whole region is still hittable.
+      await js(`(() => {
+        document.documentElement.style.cssText = 'width:950px;contain:style'
+        document.body.style.cssText = 'width:300px;height:1500px;overflow:hidden;scrollbar-gutter:stable'
+        const style = document.createElement('style')
+        style.textContent = 'body::-webkit-scrollbar{width:30px}'
+        document.head.append(style)
+        Object.assign(document.getElementById('rootclip').style, { left: '230px', width: '65px' })
+      })()`)
+      for (const overflow of ['hidden', 'auto']) {
+        await js(`document.body.style.overflowY = '${overflow}'`)
+        assert.equal(await js(`document.body.clientWidth`), 270)
+        assert.equal(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+        const gutter = await execute([{ action: 'inspect', ...rootCanvas, canvasRegion: 'all' }]); pass(gutter)
+        assert.equal(gutter.steps[0].data.canvasRegion.hit, 'self')
+      }
+      await js(`(() => {
+        const overflow = document.createElement('div')
+        overflow.style.cssText = 'position:absolute;top:1550px;left:0;width:1px;height:1px'
+        document.body.append(overflow)
+      })()`)
+      assert.notEqual(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
       // A quirks-mode body's viewport-based client height must not shorten its scrolled local overflow clip.
       await load('/quirks-root-clip')
       await js(`document.documentElement.style.cssText = 'width:950px;contain:style'
