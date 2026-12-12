@@ -22,6 +22,7 @@ import {
   checkReleaseOrder,
   classifyAsset,
   draftOnlyTags,
+  existingReleaseBase,
   expectedInventory,
   formatSha256Sums,
   isVersionTag,
@@ -98,7 +99,7 @@ export async function commitInfo(repo, sha) {
     'api',
     `repos/${repo}/commits/${sha}`,
     '--jq',
-    '{sha, parents: [.parents[].sha], files: [.files[] | {filename, additions, deletions, patch}]}',
+    '{sha, parents: [(.parents // [])[].sha], files: [(.files // [])[] | {filename, status, additions, deletions, patch}]}',
   ])
 }
 
@@ -130,7 +131,7 @@ async function orderCommand({ repo, tag }) {
           bases.set(name, null)
           return null
         }
-        bases.set(name, (await commitInfo(repo, commit)).parents[0])
+        bases.set(name, existingReleaseBase(name, await commitInfo(repo, commit)))
       }
       return bases.get(name)
     }

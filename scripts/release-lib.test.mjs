@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { localReleaseBase } from './release.mjs'
 import { test } from 'node:test'
 import {
   checkReleaseCommitShape,
@@ -7,6 +11,7 @@ import {
   classifyAsset,
   compareVersionTags,
   draftOnlyTags,
+  existingReleaseBase,
   expectedInventory,
   formatSha256Sums,
   highestVersionTag,
@@ -212,6 +217,49 @@ test('the order rule only counts release tags, so a stray tag or a tag without a
 })
 
 const versionPatch = (from, to) => `--- a/package.json\n+++ b/package.json\n@@ -1,4 +1,4 @@\n-  "version": "${from}",\n+  "version": "${to}",\n`
+
+test('an off-main published release needs a merge even when cutting from current main', async () => {
+  const problems = await order('v0.1.201', 'm3', { 'v0.1.200': 'm3', 'v0.1.199': 'side' }, ['v0.1.200'])
+  assert.equal(problems.length, 1)
+  assert.match(problems[0], /published release v0\.1\.199 was built from side, which is not on main.*Merge its source into main/)
+  assert.doesNotMatch(problems[0], /delete/i)
+})
+
+test('a manual tag at m3 prevents shipping from m2 unless m3 is just the release version bump', async () => {
+  const tag = 'v0.1.200'
+  const file = { filename: 'package.json', status: 'modified', additions: 1, deletions: 1, patch: versionPatch('0.1.199', '0.1.200') }
+  const base = (files, parents = ['m2']) => existingReleaseBase(tag, { sha: 'm3', parents, files })
+  const manual = base([{ filename: 'src/app.ts', additions: 1, deletions: 0 }])
+  assert.match((await order('v0.1.201', 'm2', { [tag]: manual })).join(), /published release v0\.1\.200 \(m3\)/)
+  assert.deepEqual(await order('v0.1.201', 'm2', { [tag]: base([file]) }), [])
+  assert.equal(base([file], ['m2', 'side']), 'm3')
+  assert.equal(base([{ ...file, status: 'renamed' }]), 'm3')
+  assert.equal(base([{ ...file, patch: undefined }]), 'm3')
+  assert.equal(base([]), 'm3')
+})
+
+test('local release bases distinguish version bumps from source commits despite git diff settings', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'release-base-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  git('config', 'color.ui', 'always')
+  git('config', 'diff.external', 'false')
+  const commit = (version) => {
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ version }, null, 2))
+    git('add', '.')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '--no-gpg-sign', '-qm', version)
+    return git('rev-parse', 'HEAD')
+  }
+  const first = commit('0.1.199')
+  const bump = commit('0.1.200')
+  writeFileSync(join(root, 'app.js'), '42')
+  const source = commit('0.1.201')
+  assert.equal(await localReleaseBase('v0.1.199', first, root), first)
+  assert.equal(await localReleaseBase('v0.1.200', bump, root), first)
+  assert.equal(await localReleaseBase('v0.1.201', bump, root), bump)
+  assert.equal(await localReleaseBase('v0.1.201', source, root), source)
+})
 
 test('a release commit changes only the package version, to the tag', () => {
   const file = { filename: 'package.json', additions: 1, deletions: 1, patch: versionPatch('0.1.174', '0.1.199') }
