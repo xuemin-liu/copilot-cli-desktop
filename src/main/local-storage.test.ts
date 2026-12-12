@@ -5,6 +5,7 @@ import { basename, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { test, type TestContext } from 'node:test'
 import { createLocalStorageMeasure, type LocalStorageResult } from './local-storage.js'
+import { appendBoundedLog } from './log-retention.js'
 import { realPathNative } from './real-path.js'
 
 const filesystem = { info: (path: string) => lstat(path, { bigint: true }), open, opendir, realpath: realPathNative }
@@ -85,7 +86,7 @@ test('missing stores are zero while wrong types, linked roots and denied reads a
   assert.equal(redirected.totalBytes, null)
 })
 
-test('skips a nested junction and tolerates a file disappearing during log rotation', async t => {
+test('skips a nested junction and retains known bytes when a listed log disappears', async t => {
   const { userData, outside } = await profile(t)
   const logs = join(userData, 'logs')
   await mkdir(logs)
@@ -106,7 +107,7 @@ test('skips a nested junction and tolerates a file disappearing during log rotat
   assert.deepEqual(measured(await measure()).categories.logs, { status: 'partial', bytes: 20 })
   await rm(join(logs, 'redirect'), { recursive: true })
   await writeSized(replaced, 50)
-  assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 20 })
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'partial', bytes: 20 })
 })
 
 test('does not report bytes from a directory replaced during enumeration', async t => {
@@ -184,6 +185,33 @@ test('recognizes a singly linked log observed twice when it moves between listed
   const result = measured(await measure())
   assert.ok(moved)
   assert.deepEqual(result.categories.logs, { status: 'partial', bytes: 50 })
+})
+
+test('reports a partial result when log rotation creates a name after enumeration starts', async t => {
+  const { userData } = await profile(t)
+  const logs = join(userData, 'logs')
+  const log = join(logs, 'app.log')
+  await mkdir(logs)
+  await writeSized(log, 50)
+  let rotated = false
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      info: async (path) => {
+        if (!rotated && basename(path) === 'app.log') {
+          rotated = true
+          await appendBoundedLog(log, 'x', 50)
+        }
+        return filesystem.info(path)
+      },
+    },
+  })
+  const result = measured(await measure())
+  assert.ok(rotated)
+  assert.equal(result.categories.logs.status, 'partial')
+  assert.equal((await lstat(`${log}.1`)).size, 50)
+  assert.equal((await lstat(log)).size, 1)
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 51 })
 })
 
 test('streams a wide store and identifies entry and depth limits', async t => {

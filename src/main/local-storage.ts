@@ -83,14 +83,14 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
   // Every accepted entry is on the profile's device, so its inode identifies the file.
   const countedFiles = new Map<bigint, boolean>()
 
-  async function verifyDirectory(path: string, canonical: string, expected: BigIntStats): Promise<void> {
+  async function verifyDirectory(path: string, canonical: string, expected: BigIntStats): Promise<BigIntStats> {
     signal.throwIfAborted()
     try {
       const info = await files.info(path)
       signal.throwIfAborted()
       if (sameDirectory(info, expected) && samePath(await files.realpath(path), canonical)) {
         signal.throwIfAborted()
-        return
+        return info
       }
     } catch (error) {
       if (signal.aborted) throw error
@@ -208,7 +208,9 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
           await handle?.close()
         }
       }
-      await verifyDirectory(path, canonical, expected)
+      const after = await verifyDirectory(path, canonical, expected)
+      // A rotation can create a filename after enumeration has already buffered the entries.
+      if (after.mtimeNs !== expected.mtimeNs || after.ctimeNs !== expected.ctimeNs) partial = true
     }
 
     try {
