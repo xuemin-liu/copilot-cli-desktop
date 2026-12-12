@@ -2460,6 +2460,26 @@ function applyGlobalShortcut(enabled: boolean): void {
   })
 }
 
+// A launcher click can arrive while login startup is still preparing the window.
+let foregroundRequested = false
+
+function handleSecondInstance(args: string[], platform = process.platform): void {
+  if (platform === 'linux') {
+    if (args.includes(BACKGROUND_START_ARGUMENT) || shuttingDown()) return
+    if (!mainWindow) {
+      foregroundRequested = true
+      return
+    }
+  }
+  restoreMainWindow()
+}
+
+function consumeStartupVisibility(startHidden: boolean): boolean {
+  const reveal = !startHidden || foregroundRequested
+  foregroundRequested = false
+  return reveal
+}
+
 function restoreMainWindow(): void {
   const window = mainWindow
   if (!window || window.isDestroyed()) return
@@ -11834,6 +11854,31 @@ function installApplicationMenu(): void {
   for (const { window } of toolWindows.list()) window.setMenu(null)
 }
 
+function revealOnStartup(window: BrowserWindow, platform = process.platform): void {
+  if (platform !== 'linux') {
+    window.once('ready-to-show', () => { if (!window.isDestroyed()) window.show() })
+    return
+  }
+
+  // A hidden Linux window can finish loading without painting its first frame.
+  // An explicit show (e.g. from the tray) also satisfies the startup request.
+  const contents = window.webContents
+  function cancel() {
+    window.off('ready-to-show', reveal)
+    contents.off('did-finish-load', reveal)
+    window.off('show', cancel)
+    window.off('closed', cancel)
+  }
+  function reveal() {
+    cancel()
+    if (!window.isDestroyed() && !contents.isDestroyed()) focusSessionWindow(window)
+  }
+  window.once('ready-to-show', reveal)
+  contents.once('did-finish-load', reveal)
+  window.once('show', cancel)
+  window.once('closed', cancel)
+}
+
 function createWindow(
   showOnReady = true,
   packageSmokeCallbacks?: { didFinishLoad: () => void; didFailLoad: (description: string) => void },
@@ -11868,9 +11913,7 @@ function createWindow(
       if (!mainFrameLoadFailed) packageSmokeCallbacks.didFinishLoad()
     })
   }
-  window.once('ready-to-show', () => {
-    if (showOnReady) window.show()
-  })
+  if (showOnReady) revealOnStartup(window)
   window.on('focus', refreshMenus)
   window.on('focus', () => {
     cliQuotaService?.noteWindowVisibility(true)
@@ -14652,7 +14695,7 @@ function checkMigrationIdle(): void {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  app.on('second-instance', () => restoreMainWindow())
+  app.on('second-instance', (_event, args) => handleSecondInstance(args))
   app.on('activate', restoreMainWindow)
   observeProcessFailures(process, line => { void writeAppLog(line) }, line => console.error(line))
   app.on('child-process-gone', (_event, details) => { void writeAppLog(`Helper process ended: ${describeProcessExit(details)}`) })
@@ -14819,7 +14862,7 @@ if (!app.requestSingleInstanceLock()) {
         void writeAppLog(`Could not provision PR workflow skills at startup: ${String(error)}`).catch(() => {})
       })
     }
-    mainWindow = createWindow(!startHidden, packageSmokeTest
+    mainWindow = createWindow(consumeStartupVisibility(startHidden), packageSmokeTest
       ? {
         didFinishLoad: () => {
           // Loading the renderer alone cannot detect a worker missing from app.asar.
