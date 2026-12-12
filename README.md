@@ -34,8 +34,10 @@ handle, only input/output/resize events.
 - **Export and import your setup** from Settings → Migration: move CLI settings,
   instructions, skills, Desktop profiles, and optional project files and usage in
   one ZIP, with conflict previews, workspace mapping, and recovery backups.
-  Windows-to-Windows; history migration is not yet supported. See
+  This Windows-to-Windows archive excludes conversation history. See
   [migration and recovery](docs/migration.md).
+- **[Transfer a session](#transfer-a-session)** from the Sessions panel. Take editable conversation text
+  from Copilot, Claude Code, Codex or Antigravity to a fresh session on another computer.
 - **Turn checkpoints** snapshot a Copilot session's Git project when you send a prompt and again when Copilot
   finishes, so the changes of each turn can be told apart. Snapshots are kept in the app's data folder: nothing is
   written to your repository. Ignored files, links, files over 25 MB and submodules are left out, and old
@@ -222,6 +224,33 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 
 `pnpm other-cli:check` checks how the desktop launches and restarts these tabs. It uses Claude Code and Codex CLI
 with isolated homes, and a local executable fixture for `agy`.
+
+## Transfer a session
+
+Use this when the original computer will be offline. Move your code and any uncommitted changes separately.
+The destination starts a **fresh conversation** with the text you choose. The original session stays on its computer.
+Native session IDs, permissions, tools, attachments, worktrees and running processes stay local.
+
+1. In the tools panel, choose **New tab → Sessions**. Find the open or closed session and choose **Export…**.
+2. Check the goal and latest replies. Edit the text, remove sensitive material and add what to do next.
+   If Desktop cannot verify the conversation, write your own notes in the empty preview.
+3. Select **Save transfer…** and choose a new filename. Transfer the JSON file privately.
+4. On the destination computer, add your local project to Desktop. In **Sessions → Import session…**, open the file,
+   review the text, workspace, CLI and local permissions, then choose **Copy & start new session**.
+   You can switch CLIs or use **Copy only** for an existing conversation.
+5. Wait for the CLI prompt, paste the context, add your request and review before sending. Desktop never submits it.
+   If the CLI has a smaller input limit, shorten the text or paste it in parts.
+
+**Privacy.** The file is plain text. Store it in a private folder (owner-only mode on Unix, inherited folder permissions
+on Windows). Cloud folders and clipboard history can sync the contents. Automatic redaction of saved messages is best
+effort. Paths, secrets and quoted tool output can remain, and your edits are saved as written. Only import files you trust.
+A message can contain instructions that a new agent might follow.
+
+**Coverage.** Desktop reads local, top-level conversation text. Remote sessions, reviewers and side chats are excluded.
+For long logs it keeps the first request when available and recent messages, up to 200 messages and 48,000 characters.
+The file limit is 256 KiB. Antigravity uses its local search index, so its exports are always marked partial and may
+lag behind. Unknown formats, missing folders or uncertain session ownership can require manual notes. This includes
+newly discovered live Codex and Antigravity conversations on Windows, where Desktop cannot verify process ownership.
 
 ## Bundled skills picker
 

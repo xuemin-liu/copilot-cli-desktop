@@ -2254,7 +2254,17 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .desktop-sessions-panel { display:flex; flex:1; flex-direction:column; min-height:0; min-width:0; }
 .desktop-sessions-panel[hidden] { display:none; }
 .desktop-sessions-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:6px; padding:10px; border-bottom:1px solid #303640; }
-.desktop-sessions-filters input { grid-column:1/-1; }
+.desktop-sessions-filters input, .desktop-sessions-filters button { grid-column:1/-1; }
+.desktop-sessions-filters button { justify-self:start; }
+.desktop-session-edit + .desktop-session-edit { margin-left:6px; }
+.transfer-notice { padding:0 10px; }
+.session-transfer { padding:12px; overflow:auto; overflow-wrap:anywhere; }
+.session-transfer h3, .session-transfer p { margin:0 0 10px; }
+.session-transfer label { display:grid; gap:5px; margin:10px 0 4px; }
+.session-transfer label.transfer-confirm, .transfer-actions { display:flex; gap:6px; align-items:center; }
+.transfer-actions { flex-wrap:wrap; margin-top:12px; }
+.session-transfer textarea { width:100%; resize:vertical; }
+.session-transfer textarea, .session-transfer select,
 .desktop-sessions-filters input, .desktop-sessions-filters select, .desktop-session-note textarea {
   min-width:0; padding:5px 7px; border:1px solid #414957; border-radius:5px; color:inherit; background:#0d1118; font:inherit;
 }

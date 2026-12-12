@@ -4,6 +4,7 @@ import { MAX_SESSION_SUMMARY } from '../../main/session-name.js'
 import type { DesktopSessionQuery, DesktopSessionRow, DesktopSessionsPage } from '../../main/desktop-session-catalog.js'
 import type { DesktopState } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
+import { SessionTransferPanel, type TransferPreview } from './SessionTransferPanel.js'
 import { formatLastUsed } from '../session-history.js'
 
 const initialQuery: DesktopSessionQuery = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
@@ -21,6 +22,8 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
   const [actionError, setActionError] = useState<string | null>(null)
   const [pending, setPending] = useState<string | null>(null)
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null)
+  const [preview, setPreview] = useState<TransferPreview | null>(null)
+  const [notice, setNotice] = useState('')
   const [refresh, setRefresh] = useState(0)
   // Terminal output updates desktop state frequently. Refresh for changes to the session list, not each output chunk.
   const revision = JSON.stringify([
@@ -63,9 +66,23 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
     finally { setPending(null) }
   }
 
+  const transfer = async (id?: string): Promise<void> => {
+    setPending(id ?? 'import')
+    setActionError(null)
+    setNotice('')
+    try {
+      const data = id ? await window.copilotDesktop.previewSessionTransfer(id) : await window.copilotDesktop.importSessionTransfer()
+      if (data) setPreview({ mode: id ? 'export' : 'import', data })
+    } catch (error) { setActionError(errorMessage(error)) }
+    finally { setPending(null) }
+  }
+
   const now = Date.now()
   return <section id={`tool-content-${tabId}`} className="desktop-sessions-panel" role="tabpanel" aria-label="Sessions" hidden={!active}>
+    {preview ? <SessionTransferPanel preview={preview} desktop={desktop}
+      close={message => { setPreview(null); setNotice(message ?? '') }} /> : <>
     <div className="desktop-sessions-filters">
+      <button type="button" disabled={pending !== null || !!editing} onClick={() => void transfer()}>Import session…</button>
       <input type="search" aria-label="Search sessions" placeholder="Search sessions" maxLength={200} value={query.text}
         onChange={event => filter({ text: event.target.value })} />
       <select aria-label="Filter by workspace" value={query.workspaceId ?? ''} onChange={event => filter({ workspaceId: event.target.value || null })}>
@@ -82,6 +99,7 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
         <option value="closed">Closed</option>
       </select>
     </div>
+    {notice && <p className="transfer-notice" role="status">{notice}</p>}
     {(loadError || page?.archiveError || actionError) && <div className="desktop-sessions-errors">
       {loadError && <p role="alert">{loadError} <button type="button" onClick={() => setRefresh(value => value + 1)}>Retry</button></p>}
       {page?.archiveError && <p role="alert">{page.archiveError}</p>}
@@ -114,6 +132,8 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
               <button type="button" className="desktop-session-edit" disabled={pending !== null || Boolean(page.archiveError)}
                 aria-label={`${row.summary ? 'Edit' : 'Add'} summary for ${row.title}`}
                 onClick={() => { setEditing({ id: row.id, text: row.summary }); setActionError(null) }}>{row.summary ? 'Edit summary' : 'Add summary'}</button>
+              <button type="button" className="desktop-session-edit" disabled={pending !== null || !!editing}
+                aria-label={`Export session ${row.title}`} onClick={() => void transfer(row.id)}>Export…</button>
             </>}
           </li>
         })}
@@ -125,5 +145,6 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
           onClick={() => setQuery(previous => ({ ...previous, offset: page.nextOffset ?? previous.offset }))}>Next</button>
       </nav>}
     </div>
+    </>}
   </section>
 }

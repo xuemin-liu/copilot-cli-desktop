@@ -1,0 +1,120 @@
+import { useEffect, useState, type JSX } from 'react'
+import { describeOtherCliPermissions } from '../../main/agent-cli-settings.js'
+import { PERMISSION_PRESET_INFO } from '../../main/permission-presets.js'
+import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice } from '../../main/session-cli.js'
+import { cleanTransferText, MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from '../../main/session-transfer-format.js'
+import type { DesktopState, WorkspaceProfile } from '../../main/types.js'
+import { errorMessage } from '../errors.js'
+
+export interface TransferPreview {
+  mode: 'import' | 'export'
+  data: SessionTransfer
+}
+
+function permissions(profile: WorkspaceProfile, cli: SessionCli): string {
+  if (cli === 'copilot') return PERMISSION_PRESET_INFO[profile.permissionPreset].label
+  return describeOtherCliPermissions(cli, profile.otherCli?.[cli])
+}
+
+export function SessionTransferPanel({ preview, desktop, close }: {
+  preview: TransferPreview
+  desktop: DesktopState
+  close: (notice?: string) => void
+}): JSX.Element {
+  const importing = preview.mode === 'import'
+  const { data } = preview
+  const [text, setText] = useState(data.text)
+  const [normalized, setNormalized] = useState(false)
+  const [cli, setCli] = useState(data.cli)
+  const [choices, setChoices] = useState<SessionCliChoice[]>([])
+  const [destination, setDestination] = useState(desktop.activeProfileId ?? '')
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const [confirmed, setConfirmed] = useState<string | null>(null)
+  const profile = desktop.profiles.find(item => item.id === destination)
+  const access = profile && permissions(profile, cli)
+  const review = JSON.stringify([destination, profile?.path, cli, access])
+  const ready = confirmed === review && !!text.trim() && !pending
+
+  useEffect(() => {
+    if (!importing) return
+    void window.copilotDesktop.listSessionClis().then(setChoices, cause => setError(errorMessage(cause)))
+  }, [importing])
+
+  async function finish(start: boolean): Promise<void> {
+    if (!ready) return
+    setPending(true)
+    setError('')
+    let copied = false
+    try {
+      const edited = { ...data, text, partial: data.partial || text !== data.text }
+      if (!importing) {
+        if (await window.copilotDesktop.saveSessionTransfer(edited)) close('Transfer saved. Move the JSON file privately to the other computer.')
+        return
+      }
+      await window.copilotDesktop.copyText(transferPrompt(edited))
+      copied = true
+      if (start) {
+        await window.copilotDesktop.createTab('new', destination, null, cli === 'copilot' ? { worktree: false } : { cli })
+      }
+      close('Context copied. Paste it at the CLI prompt, add your next request and review before sending.')
+    } catch (cause) {
+      setError((copied ? 'Context copied, but the session could not start. ' : '') + errorMessage(cause))
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return <div className="session-transfer">
+    <h3>{importing ? 'Import session' : 'Export session'} · {sessionCliLabel(data.cli)}</h3>
+    {!data.text ? <p role="status">No verified text is available. Write a handoff with the goal, progress and next steps.</p>
+      : data.partial && <p role="status">Partial conversation. Earlier or recent messages may be missing. Check the goal and latest progress.</p>}
+    <p>{importing
+      ? 'Only use files you trust. Remove unsafe instructions and secrets. Clipboard history may sync across devices.'
+      : 'Review the saved conversation for secrets and paths. Automatic redaction can miss sensitive text. Anyone with the JSON file can read it.'}</p>
+    <label>Conversation and notes
+      <textarea autoFocus rows={12} value={text} maxLength={MAX_TRANSFER_CHARS} disabled={pending} spellCheck={false}
+        onChange={event => {
+          const clean = cleanTransferText(event.target.value)
+          if (clean !== event.target.value) setNormalized(true)
+          setText(clean)
+          setConfirmed(null)
+        }} />
+    </label>
+    {normalized && <p role="status">Hidden formatting or control characters were replaced with spaces. Check the edited text.</p>}
+    <span className="desktop-session-details">{text.length} / {MAX_TRANSFER_CHARS} characters · 256 KiB file limit</span>
+    {importing ? <>
+      <label>Destination workspace
+        <select value={profile?.id ?? ''} disabled={pending} onChange={event => setDestination(event.target.value)}>
+          <option value="">Choose a workspace</option>
+          {desktop.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+        </select>
+      </label>
+      <label>Run
+        <select value={cli} disabled={pending} onChange={event => setCli(event.target.value as SessionCli)}>
+          {SESSION_CLIS.map(value => {
+            const choice = choices.find(item => item.cli === value)
+            return <option value={value} key={value} disabled={!choice || !!choice.error}>
+              {sessionCliLabel(value)}{choice?.error ? ' (unavailable)' : ''}
+            </option>
+          })}
+        </select>
+      </label>
+      {profile ? <p>Start in {profile.path}<br />Permissions · {access}</p> : <p>Add or select a workspace to start a session.</p>}
+      <p>Paste at the new CLI prompt when ready. Desktop sends nothing. Bring your code separately.</p>
+    </> : <p>Transfers conversation text only. The other computer starts a fresh session. Files, tools and permissions stay here.</p>}
+    <label className="transfer-confirm">
+      <input type="checkbox" checked={confirmed === review} disabled={pending}
+        onChange={event => setConfirmed(event.target.checked ? review : null)} />
+      {importing ? 'I reviewed the text and destination settings.' : 'I reviewed the text for sensitive information.'}
+    </label>
+    {error && <p className="desktop-sessions-errors" role="alert">{error}</p>}
+    <div className="transfer-actions">
+      {importing && <button type="button" className="primary-button"
+        disabled={!ready || !profile || !choices.some(choice => choice.cli === cli && !choice.error)}
+        onClick={() => void finish(true)}>Copy &amp; start new session</button>}
+      <button type="button" disabled={!ready} onClick={() => void finish(false)}>{importing ? 'Copy only' : 'Save transfer…'}</button>
+      <button type="button" disabled={pending} onClick={() => close()}>Cancel</button>
+    </div>
+  </div>
+}

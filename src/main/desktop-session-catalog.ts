@@ -61,7 +61,10 @@ export function catalogNativeKey(tab: Pick<RestoredTab, 'cli' | 'lastSessionId'>
   return id ? `${tab.cli ?? 'copilot'}:${UUID.test(id) ? id.toLowerCase() : id}` : null
 }
 
-export function isCatalogTab(tab: DesktopSessionTab, knownReviewerIds: ReadonlySet<string>): boolean {
+type CatalogCandidate = Pick<DesktopSessionTab, 'sideChat' | 'lastSessionId'>
+  & Partial<Pick<DesktopSessionTab, 'remote' | 'reviewer' | 'tempReviewer'>>
+
+export function isCatalogTab(tab: CatalogCandidate, knownReviewerIds: ReadonlySet<string>): boolean {
   return !tab.remote && !tab.sideChat && !tab.reviewer && !tab.tempReviewer
     && !(tab.lastSessionId && knownReviewerIds.has(tab.lastSessionId))
 }

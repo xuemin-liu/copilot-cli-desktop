@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { lstat, mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -11,6 +11,7 @@ import { CopilotRpc, isForkSessionId } from './copilot-rpc.js'
 import { redactDiagnosticText } from './desktop-diagnostics.js'
 import { normalizeSessionSummary } from './desktop-session-catalog.js'
 import { windowsSystemExecutable } from './resolve-copilot.js'
+import { antigravitySteps, transcriptPath } from './session-transcript.js'
 import { copilotSessionRoot } from './session-fork.js'
 import { secretEnvArgs } from './secure-credentials.js'
 import type { SessionCli } from './session-cli.js'
@@ -147,20 +148,6 @@ export function extractCloseSummaryContext(cli: ModelSummaryCli, head: string, t
   return { model, messages, local }
 }
 
-async function transcriptPath(cli: ModelSummaryCli, sessionId: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  if (cli === 'copilot') return join(copilotSessionRoot(env), sessionId, 'events.jsonl')
-  const projects = join(claudeConfigRoot(env), 'projects')
-  let found: string | undefined
-  for (const folder of await readdir(projects, { withFileTypes: true })) {
-    if (!folder.isDirectory()) continue
-    const file = join(projects, folder.name, `${sessionId}.jsonl`)
-    if (!(await lstat(file).catch(() => null))?.isFile()) continue
-    if (found) return undefined
-    found = file
-  }
-  return found
-}
-
 async function readTranscript(path: string) {
   if (!(await lstat(path).catch(() => null))?.isFile()) return null
   const file = await open(path, 'r')
@@ -222,34 +209,6 @@ async function readCodexSummary(sessionId: string, env: NodeJS.ProcessEnv, signa
   return local
 }
 
-/** The search index joins its plain-text steps with newlines and stores their UTF-8 byte positions in a JSON BLOB. */
-function antigravitySteps(body: unknown, rawOffsets: unknown): Array<{ step: number; text: string }> {
-  if (typeof body !== 'string' || !(rawOffsets instanceof Uint8Array)) return []
-  try {
-    const bytes = Buffer.from(body)
-    const offsets: unknown = JSON.parse(Buffer.from(rawOffsets).toString('utf8'))
-    if (!Array.isArray(offsets)) return []
-    const steps: Array<{ step: number; text: string }> = []
-    let previousStep = -1
-    let previousOffset = -1
-    for (let index = 0; index < offsets.length; index++) {
-      const offset: unknown = offsets[index]
-      if (!Array.isArray(offset) || offset.length !== 2) return []
-      const [step, start] = offset
-      const end = index + 1 === offsets.length ? bytes.length : offsets[index + 1]?.[1]
-      if (!Number.isSafeInteger(step) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
-        || step <= previousStep || start <= previousOffset || start < 0 || end < start || end > bytes.length) return []
-      const text = localExcerpt(bytes.toString('utf8', start, end))
-      if (text) steps.push({ step, text })
-      previousStep = step
-      previousOffset = start
-    }
-    return steps
-  } catch {
-    return []
-  }
-}
-
 async function readAntigravityIndex(root: string, id: string, signal: AbortSignal) {
   const path = join(root, 'conversation_summaries.db')
   const [info, wal] = await Promise.all([path, path + '-wal'].map(file => lstat(file).catch(() => null)))
@@ -271,7 +230,7 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
         ORDER BY chunk_index ${latest ? 'DESC' : 'ASC'} LIMIT 8
       `).all(id, MAX_ANTIGRAVITY_CHUNK_BYTES, MAX_ANTIGRAVITY_CHUNK_BYTES)
       for (const chunk of chunks) {
-        const step = antigravitySteps(chunk.body, chunk.offsets).at(latest ? -1 : 0)
+        const step = antigravitySteps(chunk.body, chunk.offsets, localExcerpt).at(latest ? -1 : 0)
         if (step) return step
       }
       return undefined

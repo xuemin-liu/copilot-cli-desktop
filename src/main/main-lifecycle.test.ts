@@ -4520,6 +4520,33 @@ test('a concurrent ordinary close overlapping a failed manual summary save prese
   assert.ok(!Object.values(saved.sessionArchive.summaries).includes('Failed manual note'))
 }))
 
+test('session transfer resolves only catalog entries in the main window and can read closed history offline', async () => fixture(async (harness, directory) => {
+  const { profile } = configure(harness, directory)
+  profile.tabs = [{ title: 'Fixture', lastSessionId: SOURCE }]
+  harness.createTestWindow()
+  await harness.restore()
+  const query = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
+  const [entry] = (await harness.request<DesktopSessionsPage>('desktop:list-desktop-sessions', query)).rows
+  assert.ok(entry)
+  const tab = (await harness.request<DesktopState>('desktop:get-state')).tabs[0]!
+  const preview = (id: string) => harness.request<import('./session-transfer-format.js').SessionTransfer>('desktop:preview-session-transfer', id)
+  await assert.rejects(async () => preview('../outside'), /Invalid/)
+  await assert.rejects(async () => preview(SOURCE), /unavailable/)
+  assert.equal((await preview(entry.id)).text, '')
+  await harness.request('desktop:pop-out-tab', tab.id)
+  await assert.rejects(async () => harness.requestIn(tab.id, 'desktop:preview-session-transfer', entry.id), /main window/)
+  harness.windowFor(tab.id).close()
+  await harness.request('desktop:close-tab', tab.id)
+  const store = join(directory, 'session-state', SOURCE)
+  await mkdir(store, { recursive: true })
+  await writeFile(join(store, 'events.jsonl'), [
+    { type: 'session.start', data: { sessionId: SOURCE, context: { cwd: directory } } },
+    { type: 'user.message', data: { content: 'Review the goal' } },
+  ].map(value => JSON.stringify(value)).join('\n'))
+  assert.equal((await preview(entry.id)).text, 'User\nReview the goal')
+  assert.equal((await harness.request<DesktopState>('desktop:get-state')).tabs.length, 0)
+}))
+
 test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]

@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   AGENT_CLI_SETTINGS,
   buildOtherCliLaunchArgs,
+  describeOtherCliPermissions,
   helpListsFlag,
   incompatibleOtherCliFields,
   otherCliModelsOnly,
@@ -178,4 +179,13 @@ test('Codex persistent effort survives validation and launch', () => {
   assert.deepEqual(buildOtherCliLaunchArgs('codex', codex), [
     '--model', codex.model, '--config', 'model_reasoning_effort="persistent"',
   ])
+})
+
+test('permission previews show unsupported settings and omit bypassed Codex sandbox settings', () => {
+  const bypass = describeOtherCliPermissions('codex', { approval: 'allow-all', sandbox: 'read-only' })
+  assert.match(bypass, /Allow all/)
+  assert.doesNotMatch(bypass, /Read only/)
+  assert.match(describeOtherCliPermissions('codex', { sandbox: 'read-only' }), /Read only/)
+  assert.equal(describeOtherCliPermissions('claude', { approval: 'future' }), 'future (unsupported)')
+  assert.equal(describeOtherCliPermissions('antigravity', undefined), 'Use CLI settings')
 })
