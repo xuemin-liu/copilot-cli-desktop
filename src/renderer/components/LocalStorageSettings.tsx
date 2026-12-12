@@ -31,6 +31,7 @@ export function LocalStorageSettings({ result, measuring, savingCheckpoints, mea
     : measuring ? 'Measuring local storage…'
     : result === 'unavailable' ? 'Local storage measurement is unavailable. Try again.'
     : result?.status === 'busy' ? 'Still finishing the last measurement. Try again shortly.'
+    : result?.status === 'checkpoint-update' ? 'Measure again after the checkpoint settings update.'
     : !measurement ? 'Storage has not been measured yet.'
     : incomplete ? 'Some storage could not be measured.' : 'Measurement complete.'
   const measuredAt = measurement ? new Date(measurement.measuredAt) : null

@@ -15,7 +15,7 @@ export interface LocalStorageSize {
   status: 'complete' | 'partial' | 'unavailable' | 'timed-out'
   bytes: number | null
 }
-export type LocalStorageResult = { status: 'busy' } | {
+export type LocalStorageResult = { status: 'busy' | 'checkpoint-update' } | {
   status: 'measured'
   measuredAt: number
   categories: Record<LocalStorageCategory, LocalStorageSize>
@@ -232,10 +232,11 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
 }
 
 /** A deadline answers the caller without starting another walk while any outstanding filesystem call drains. */
-export function createLocalStorageMeasure(userData: () => string, options: Options = {}): () => Promise<LocalStorageResult> {
-  let active: { result: Promise<LocalStorageResult>; signal: AbortSignal } | undefined
-  return () => {
-    if (active) return active.signal.aborted ? Promise.resolve({ status: 'busy' }) : active.result
+export function createLocalStorageMeasure(userData: () => string, options: Options = {}): (revision?: number) => Promise<LocalStorageResult> {
+  let active: { result: Promise<LocalStorageResult>; signal: AbortSignal; revision: number } | undefined
+  return (revision = 0) => {
+    // A request after a data change cannot reuse the walk that began before it.
+    if (active) return active.signal.aborted || active.revision !== revision ? Promise.resolve({ status: 'busy' }) : active.result
     const controller = new AbortController()
     const sizes: MeasuredSizes = {}
     let timer: ReturnType<typeof setTimeout>
@@ -254,7 +255,7 @@ export function createLocalStorageMeasure(userData: () => string, options: Optio
         active = undefined
       })
     const result = Promise.race([walk, timeout])
-    active = { result, signal: controller.signal }
+    active = { result, signal: controller.signal, revision }
     return result
   }
 }
