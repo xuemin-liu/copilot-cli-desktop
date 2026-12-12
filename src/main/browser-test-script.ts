@@ -619,8 +619,10 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
             let clipTop = bounds.top + parseFloat(style.borderTopWidth) * zoom
             let clipRight = bounds.right - parseFloat(style.borderRightWidth) * zoom
             let clipBottom = bounds.bottom - parseFloat(style.borderBottomWidth) * zoom
+            const overflowValues = [style.overflowX, style.overflowY]
+            const scrollContainer = overflowValues.some(value => value !== 'visible' && value !== 'clip')
             // Chromium clips the root at its padding edge regardless of the computed overflow clip margin.
-            const clipMargin = node === body && overflow && style.overflowX === 'clip' && style.overflowY === 'clip'
+            const clipMargin = node === body && !scrollContainer && (paint || overflow && overflowValues.every(value => value === 'clip'))
               ? style.getPropertyValue('overflow-clip-margin') : ''
             if (clipMargin && clipMargin !== '0px') {
               const components = clipMargin.split(' ')
@@ -634,9 +636,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
               clipLeft -= margin; clipTop -= margin; clipRight += margin; clipBottom += margin
             } else if (node === body && (document.compatMode === 'BackCompat' || style.scrollbarGutter !== 'auto')) {
               // Quirks-mode client dimensions describe the viewport. A reserved gutter can include space that still paints.
-              const bodyOverflow = [style.overflowX, style.overflowY]
-              if (bodyOverflow.some(value => value === 'scroll' || value === 'auto')
-                || style.scrollbarGutter !== 'auto' && bodyOverflow.includes('hidden')) {
+              if (overflowValues.some(value => value === 'scroll' || value === 'auto')
+                || style.scrollbarGutter !== 'auto' && overflowValues.includes('hidden')) {
                 if (!args.useBodyScrollport && typeof args.bodyScrollportToken === 'string') {
                   canvasScope.__desktopBodyScrollport = { token: args.bodyScrollportToken, body, canvas }
                   return 'body-scrollport-needed'

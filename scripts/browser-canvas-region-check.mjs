@@ -330,6 +330,25 @@ if (!process.versions.electron) {
       code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
       assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
 
+      // Body paint containment uses the chosen clip edge even without two-axis overflow clipping.
+      for (const containment of ['contain:paint;overflow:visible', 'content-visibility:auto;overflow-x:clip;overflow-y:visible']) {
+        await js(`(async () => {
+          document.body.style.cssText = 'width:300px;box-sizing:border-box;padding-right:60px;${containment};overflow-clip-margin:content-box'
+          document.getElementById('rootclip').style.width = '100px'
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        })()`)
+        assert.equal(await js(`document.elementFromPoint(230, 560)?.id`), 'rootclip')
+        assert.notEqual(await js(`document.elementFromPoint(279, 560)?.id`), 'rootclip')
+        code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+        assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+        await js(`document.body.style.overflowClipMargin = '100px'; document.getElementById('rootclip').style.width = ''`)
+        assert.equal(await js(`document.elementFromPoint(379, 560)?.id`), 'rootclip')
+        rootPresses += 1
+        pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+          { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      }
+
       // In either direction a one-axis body overflow clip leaves the rounded corner region usable.
       await js(`document.body.style.cssText = 'width:300px;overflow-x:clip;overflow-y:visible;border-radius:100px'`)
       pass(await execute([{ action: 'click', ...rootCorner },
