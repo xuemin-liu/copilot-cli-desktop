@@ -207,7 +207,27 @@ if (!process.versions.electron) {
       window.publish = publish; publish()
     </script>`
     const frameHtml = `<!doctype html><canvas id="inner" width="100" height="50" style="width:100px;height:50px" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>`
-    const server = createServer((req, res) => { res.setHeader('Cache-Control', 'no-store'); res.end(req.url === '/frame' ? frameHtml : html) })
+    const rootClipHtml = `<!doctype html><style>
+      html{height:1600px}body{position:relative;margin:0;height:1600px}
+      canvas{position:absolute;left:180px;width:200px;height:40px}
+      #rootclip{top:540px}#rootscroll{top:1200px}
+      #rootcorner{left:20px;top:5px;width:90px;height:30px}
+    </style>
+    <canvas id="rootclip" width="200" height="40" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1},{"name":"inset","x":0.1,"y":0.1,"width":0.4,"height":0.8}]'></canvas>
+    <canvas id="rootscroll" width="200" height="40" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <canvas id="rootcorner" width="90" height="30" data-presses="0" data-test-regions='[{"name":"all","x":0,"y":0,"width":1,"height":1}]'></canvas>
+    <script>
+      for (const canvas of document.querySelectorAll('canvas')) {
+        canvas.addEventListener('pointerdown', () => { canvas.dataset.presses = String(Number(canvas.dataset.presses) + 1) })
+      }
+    </script>`
+    const server = createServer((req, res) => {
+      res.setHeader('Cache-Control', 'no-store')
+      if (req.url === '/frame') res.end(frameHtml)
+      else if (req.url === '/root-clip') res.end(rootClipHtml)
+      else if (req.url === '/quirks-root-clip') res.end(rootClipHtml.replace('<!doctype html>', ''))
+      else res.end(html)
+    })
     let window, reader
     const reports = []
     try {
@@ -224,8 +244,7 @@ if (!process.versions.electron) {
       reader = new BrowserReader({ pages: () => [wc], active: () => wc.id, select: () => {}, owner: () => hidden ? shown : window, recording: () => false, visible: () => true,
         console: { mark: () => buffer.mark(), slice: (id, after, through, max) => buffer.slice(id, after, through, max), watch: () => () => {} } })
       reader.add(wc)
-      const load = async () => { await wc.loadURL(origin); window.restore(); window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 200)) }
-      await load(); await reader.capturing(wc)
+      const load = async (path = '') => { await wc.loadURL(origin + path); window.restore(); window.show(); window.focus(); await new Promise(resolve => setTimeout(resolve, 200)) }
       const execute = async (steps, signal = new AbortController().signal) => {
         // Every plan asserts something; a trailing visibility check keeps the step indices below unchanged.
         const report = await reader.test({ description: 'Canvas region acceptance', expected: 'Named canvas regions take safe pointer input',
@@ -236,6 +255,272 @@ if (!process.versions.electron) {
       const failed = report => { assert.equal(report.status, 'failed', JSON.stringify(report.steps, null, 1)); return report.steps.find(step => step.status === 'failed') }
       const code = (report, expected) => { const step = failed(report); assert.equal(step.data?.canvasRegion?.code, expected, JSON.stringify(step)); return step }
       const js = expression => wc.executeJavaScript(expression)
+
+      await load('/root-clip'); await reader.capturing(wc)
+      const rootCanvas = { selector: '#rootclip' }
+      // Root overflow alone goes to the viewport, so a region may extend outside the root box.
+      await js(`document.documentElement.style.cssText = 'width:300px;overflow:hidden'`)
+      const viewportOverflow = await execute([{ action: 'inspect', ...rootCanvas, canvasRegion: 'all' }]); pass(viewportOverflow)
+      assert.equal(viewportOverflow.steps[0].data.canvasRegion.hit, 'self')
+
+      let rootPresses = 0
+      for (const containment of ['contain:paint', 'content-visibility:auto']) {
+        await js(`(async () => {
+          document.documentElement.style.cssText = 'width:300px;${containment}'
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        })()`)
+        assert.equal(await js(`document.elementFromPoint(280, 560)?.id`), 'rootclip')
+        const clippedRoot = await execute([{ action: 'inspect', ...rootCanvas, canvasRegion: 'all' },
+          { action: 'inspect', ...rootCanvas, canvasRegion: 'inset' }]); pass(clippedRoot)
+        assert.equal(clippedRoot.steps[0].data.canvasRegion.code, 'clipped-region')
+        assert.equal(clippedRoot.steps[1].data.canvasRegion.hit, 'self')
+        code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+        assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+        rootPresses += 1
+        pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'inset' },
+          { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      }
+
+      // Chromium's root paint clip retains its padding edge even with an explicit overflow clip margin.
+      await js(`document.documentElement.style.cssText = 'width:300px;contain:paint;overflow:clip;overflow-clip-margin:100px'`)
+      assert.equal(await js(`document.elementFromPoint(280, 560)?.id`), 'rootclip')
+      assert.notEqual(await js(`document.elementFromPoint(379, 560)?.id`), 'rootclip')
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+      // A canvas promoted to the top layer escapes the root clip.
+      await js(`(() => {
+        document.documentElement.style.overflowClipMargin = '0px'
+        const canvas = document.getElementById('rootclip')
+        canvas.popover = 'manual'; canvas.style.cssText = 'position:fixed;inset:auto;left:180px;top:540px;margin:0;padding:0;border:0'
+        canvas.showPopover()
+      })()`)
+      assert.equal(await js(`document.elementFromPoint(379, 560)?.id`), 'rootclip')
+      const rootPopover = await execute([{ action: 'inspect', ...rootCanvas, canvasRegion: 'all' }]); pass(rootPopover)
+      assert.equal(rootPopover.steps[0].data.canvasRegion.hit, 'self')
+      await js(`(() => { const canvas = document.getElementById('rootclip'); canvas.hidePopover(); canvas.removeAttribute('popover'); canvas.style.cssText = '' })()`)
+
+      const rootCorner = { selector: '#rootcorner', canvasRegion: 'all' }
+      // A rounded root paint clip cuts the corner region. A square corner shape keeps the same region usable.
+      await js(`document.documentElement.style.cssText = 'width:300px;contain:paint;border-radius:100px'`)
+      code(await execute([{ action: 'click', ...rootCorner }]), 'clipped-region')
+      await js(`document.documentElement.style.setProperty('corner-shape', 'square')`)
+      pass(await execute([{ action: 'click', ...rootCorner },
+        { action: 'assert', selector: rootCorner.selector, condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
+      // The root is wide enough; style containment stops propagation of the narrower body's overflow.
+      await js(`document.documentElement.style.cssText = 'width:950px;contain:style'; document.body.style.cssText = 'width:300px;overflow:hidden'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      // Size query containers stop propagation even when the computed contain property is none.
+      await js(`document.documentElement.style.cssText = 'width:950px;container-type:inline-size'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.documentElement.style.containerType = ''; document.body.style.containerType = 'size'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      await js(`document.body.style.containerType = ''`)
+      rootPresses += 1
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+
+      // The body's local clip margin can retain the full region or cut it off when the margin shrinks.
+      await js(`document.documentElement.style.contain = 'style'; document.body.style.cssText = 'width:300px;overflow:clip;overflow-clip-margin:100px'`)
+      rootPresses += 1
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      await js(`document.body.style.cssText = 'width:300px;padding-right:20px;overflow:clip;overflow-clip-margin:content-box 70px'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+      // Body paint containment uses the chosen clip edge even without two-axis overflow clipping.
+      for (const containment of ['contain:paint;overflow:visible', 'content-visibility:auto;overflow-x:clip;overflow-y:visible']) {
+        await js(`(async () => {
+          document.body.style.cssText = 'width:300px;box-sizing:border-box;padding-right:60px;${containment};overflow-clip-margin:content-box'
+          document.getElementById('rootclip').style.width = '100px'
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        })()`)
+        assert.equal(await js(`document.elementFromPoint(230, 560)?.id`), 'rootclip')
+        assert.notEqual(await js(`document.elementFromPoint(279, 560)?.id`), 'rootclip')
+        code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+        assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+        await js(`document.body.style.overflowClipMargin = '100px'; document.getElementById('rootclip').style.width = ''`)
+        assert.equal(await js(`document.elementFromPoint(379, 560)?.id`), 'rootclip')
+        rootPresses += 1
+        pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+          { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      }
+
+      // In either direction a one-axis body overflow clip leaves the rounded corner region usable.
+      await js(`document.body.style.cssText = 'width:300px;overflow-x:clip;overflow-y:visible;border-radius:100px'`)
+      pass(await execute([{ action: 'click', ...rootCorner },
+        { action: 'assert', selector: rootCorner.selector, condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
+      await js(`document.body.style.cssText = 'width:300px;overflow-x:visible;overflow-y:clip;border-radius:100px'`)
+      pass(await execute([{ action: 'click', ...rootCorner },
+        { action: 'assert', selector: rootCorner.selector, condition: 'attribute', attribute: 'data-presses', expected: '3' }]))
+
+      // These body boxes can position an absolute canvas without applying local overflow.
+      for (const display of ['inline', 'ruby', 'table-row', 'table-row-group']) {
+        await js(`document.body.style.cssText = 'display:${display};overflow:hidden'`)
+        rootPresses += 1
+        pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+          { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: String(rootPresses) }]))
+      }
+      await js(`document.body.style.cssText = 'display:block ruby;width:300px;overflow:hidden'`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+
+      // The root's scrolled clip edge comes from its box. Adding the viewport client height to the scrolled origin would reject this canvas.
+      await js(`document.body.style.cssText = ''; document.documentElement.style.contain = 'paint'; scrollTo(0, 500)`)
+      assert.equal(await js('scrollY'), 500)
+      pass(await execute([{ action: 'click', selector: '#rootscroll', canvasRegion: 'all' },
+        { action: 'assert', selector: '#rootscroll', condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
+      // Narrow the paint clip on pointer entry while keeping the canvas and the center point in place.
+      await js(`scrollTo(0, 0); document.getElementById('rootclip').addEventListener('pointerenter', () => {
+        document.documentElement.style.width = '300px'
+      }, { once: true })`)
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+      // A gutter can narrow the standards-mode client's width while the whole region is still hittable.
+      await js(`(() => {
+        document.documentElement.style.cssText = 'width:950px;contain:style'
+        document.body.style.cssText = 'width:300px;height:1500px;overflow:hidden;scrollbar-gutter:stable'
+        const style = document.createElement('style')
+        style.textContent = 'body::-webkit-scrollbar{width:30px}'
+        document.head.append(style)
+        Object.assign(document.getElementById('rootclip').style, { left: '230px', width: '65px' })
+      })()`)
+      for (const overflow of ['hidden', 'auto']) {
+        await js(`document.body.style.overflowY = '${overflow}'`)
+        assert.equal(await js(`document.body.clientWidth`), 270)
+        assert.equal(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+        const gutter = await execute([{ action: 'inspect', ...rootCanvas, canvasRegion: 'all' }]); pass(gutter)
+        assert.equal(gutter.steps[0].data.canvasRegion.hit, 'self')
+      }
+      await js(`(() => {
+        const overflow = document.createElement('div')
+        overflow.style.cssText = 'position:absolute;top:1550px;left:0;width:1px;height:1px'
+        document.body.append(overflow)
+      })()`)
+      assert.notEqual(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), String(rootPresses))
+
+      // A quirks-mode body's viewport-based client height must not shorten its scrolled local overflow clip.
+      await load('/quirks-root-clip')
+      await js(`document.documentElement.style.cssText = 'width:950px;contain:style'
+        document.body.style.cssText = 'width:300px;overflow:hidden'
+        document.getElementById('rootscroll').style.width = '110px'
+        scrollTo(0, 500)`)
+      assert.deepEqual(await js('[document.compatMode, scrollY]'), ['BackCompat', 500])
+      const quirksCanvas = { selector: '#rootscroll', canvasRegion: 'all' }
+      const quirksVisible = await execute([{ action: 'inspect', ...quirksCanvas }]); pass(quirksVisible)
+      assert.equal(quirksVisible.steps[0].data.canvasRegion.hit, 'self')
+      await js(`document.body.style.height = '1230px'`)
+      assert.equal(await js(`document.elementFromPoint(235, 720)?.id`), 'rootscroll')
+      code(await execute([{ action: 'click', ...quirksCanvas }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootscroll').dataset.presses`), '0')
+
+      // A border-box body in quirks mode can have a local scrollbar inside its fixed width.
+      await js(`(async () => {
+        scrollTo(0, 0)
+        const style = document.createElement('style')
+        style.textContent = 'body::-webkit-scrollbar{width:30px}'
+        document.head.append(style)
+        document.body.style.cssText = 'width:300px;height:700px;box-sizing:border-box;overflow-y:scroll'
+        Object.assign(document.getElementById('rootclip').style, { left: '230px', width: '65px' })
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })()`)
+      assert.equal(await js(`document.elementFromPoint(262.5, 560)?.id`), 'rootclip')
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '0')
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'inset' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '1' }]))
+
+      // A reserved gutter leaves the region hittable until content actually makes the scrollbar appear.
+      await js(`document.body.style.cssText = 'width:300px;height:1500px;box-sizing:border-box;overflow-x:hidden;overflow-y:auto;scrollbar-gutter:stable'`)
+      assert.equal(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+      pass(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' },
+        { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '2' }]))
+      await js(`(() => {
+        const overflow = document.createElement('div')
+        overflow.id = 'gutter-overflow'
+        overflow.style.cssText = 'position:absolute;top:1550px;left:0;width:1px;height:1px'
+        document.body.append(overflow)
+      })()`)
+      assert.notEqual(await js(`document.elementFromPoint(294, 560)?.id`), 'rootclip')
+      code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region')
+      assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '2')
+
+      const sendCommand = wc.debugger.sendCommand
+      const isMeasurement = (method, params) => method === 'Runtime.evaluate' && params.expression.startsWith('(function measureBodyScrollport(')
+      const changeWhileMeasuring = async change => {
+        let measurements = 0, attemptedPresses = 0
+        wc.debugger.sendCommand = function (method, params, ...rest) {
+          if (method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed') attemptedPresses += 1
+          if (isMeasurement(method, params) && ++measurements === 3) {
+            // Register a callback before the final pre-press observer. Chromium samples both entries before it runs either callback.
+            return sendCommand.call(this, method, { ...params, expression: `(() => {
+              const observer = new IntersectionObserver(() => {
+                observer.disconnect();
+                ${change};
+              }, { root: document.body });
+              observer.observe(document.getElementById('rootclip'));
+              return ${params.expression};
+            })()` }, ...rest)
+          }
+          return sendCommand.call(this, method, params, ...rest)
+        }
+        try { code(await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all' }]), 'clipped-region') }
+        finally { wc.debugger.sendCommand = sendCommand }
+        assert.equal(measurements, 3)
+        assert.equal(attemptedPresses, 0)
+        assert.equal(await js(`document.getElementById('rootclip').dataset.presses`), '2')
+      }
+      await js(`document.getElementById('gutter-overflow').hidden = true`)
+      await changeWhileMeasuring(`document.getElementById('gutter-overflow').hidden = false`)
+      assert.equal(await js(`document.getElementById('gutter-overflow').hidden`), false)
+
+      // A right border changes the scrollport even when the previous bounds and scroll metrics stay fixed.
+      await js(`(() => {
+        document.body.style.cssText = 'width:300px;height:350px;box-sizing:border-box;overflow-y:scroll'
+        document.getElementById('gutter-overflow').style.cssText = 'position:absolute;top:450px;left:450px;width:1px;height:1px'
+        Object.assign(document.getElementById('rootclip').style, { left: '212px', top: '200px', width: '55px' })
+        scrollTo(0, 0)
+      })()`)
+      const bodyGeometry = () => js(`(() => {
+        const body = document.body, bounds = body.getBoundingClientRect()
+        return [bounds.left, bounds.top, bounds.right, bounds.bottom, body.scrollWidth, body.scrollHeight, body.clientLeft, body.clientTop]
+      })()`)
+      const previousGeometry = await bodyGeometry()
+      assert.equal(await js(`document.elementFromPoint(266, 220)?.id`), 'rootclip')
+      await changeWhileMeasuring(`document.body.style.borderRight = '20px solid black'`)
+      assert.deepEqual(await bodyGeometry(), previousGeometry)
+      assert.equal(await js(`document.elementFromPoint(239.5, 220)?.id`), 'rootclip')
+      assert.notEqual(await js(`document.elementFromPoint(266, 220)?.id`), 'rootclip')
+
+      // Keep a delivered click and a timeout in its follow-up scrollport read separate.
+      await js(`document.body.style.borderRight = ''`)
+      let scrollportClickReleased = false, scrollportTimedOut = false
+      wc.debugger.sendCommand = async function (method, params, ...rest) {
+        if (scrollportClickReleased && isMeasurement(method, params)) {
+          scrollportTimedOut = true
+          throw new Error('Browser inspection timed out. Content may not be loaded.')
+        }
+        const result = await sendCommand.call(this, method, params, ...rest)
+        if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased') scrollportClickReleased = true
+        return result
+      }
+      try {
+        const afterTimeout = await execute([{ action: 'click', ...rootCanvas, canvasRegion: 'all', discoverAfter: true },
+          { action: 'assert', ...rootCanvas, condition: 'attribute', attribute: 'data-presses', expected: '3' }])
+        pass(afterTimeout)
+        assert.equal(afterTimeout.steps[0].delivery, 'delivered')
+        assert.equal(afterTimeout.steps[0].data.inspection.status, 'timed-out')
+        assert.equal(afterTimeout.steps[0].data.inspection.discoverAfter, 'not-run')
+        assert.equal(scrollportTimedOut, true)
+      } finally { wc.debugger.sendCommand = sendCommand }
+
+      await load()
       const editor = { selector: '#editor' }
 
       // Inspect: one region's bounds, and the list for the canvas.
