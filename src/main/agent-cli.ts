@@ -357,10 +357,20 @@ async function readHead(path: string, bytes: number): Promise<string | undefined
  * folder could not be read.
  */
 export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null | undefined> {
-  if (!UUID.test(sessionId)) return undefined
+  for await (const path of codexSessionRollouts(sessionId, env)) {
+    const meta = await rolloutMeta(path)
+    return meta ? meta.cwd : null
+  }
+  return undefined
+}
+
+/** Matching rollout paths in newest calendar-folder order. Callers must validate the stored identity. */
+export async function* codexSessionRollouts(sessionId: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): AsyncGenerator<string> {
+  if (!UUID.test(sessionId)) return
   const id = sessionId.toLowerCase()
   const root = codexSessionsRoot(env)
   const children = async (folder: string): Promise<string[]> => {
+    signal?.throwIfAborted()
     try { return (await readdir(folder)).sort().reverse() } catch { return [] }
   }
   for (const year of await children(root)) {
@@ -370,14 +380,12 @@ export async function codexSessionCwd(sessionId: string, env: NodeJS.ProcessEnv 
       for (const day of await children(join(root, year, month))) {
         if (!/^\d{2}$/.test(day)) continue
         const folder = join(root, year, month, day)
-        const name = (await children(folder)).find((file) => ROLLOUT.exec(file)?.[1]?.toLowerCase() === id)
-        if (!name) continue
-        const meta = await rolloutMeta(join(folder, name))
-        return meta ? meta.cwd : null
+        for (const name of await children(folder)) {
+          if (ROLLOUT.exec(name)?.[1]?.toLowerCase() === id) yield join(folder, name)
+        }
       }
     }
   }
-  return undefined
 }
 
 interface AntigravitySummaryRow {
