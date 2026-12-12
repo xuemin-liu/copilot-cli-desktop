@@ -60,6 +60,10 @@ export class ToolTerminals {
     streamed?(profileId: string, state: TerminalSnapshot): void
     closed(profileId: string, id: string, unexpected: boolean): void
   }) {}
+  hasActive(): boolean {
+    return [...this.runtimes.values()].some(({ state }) => state.status === 'starting' || state.status === 'running')
+  }
+
   async start(profileId: string, id: string, kind: TerminalKind, config: TerminalConfig, cwd: string | null, env: NodeJS.ProcessEnv): Promise<TerminalSnapshot> {
     if (this.runtimes.has(id)) return this.read(profileId, id)
     if (this.runtimes.size >= 32) throw new Error('Close a terminal tab before opening more (32 maximum)')

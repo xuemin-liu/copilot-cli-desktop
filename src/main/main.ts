@@ -316,7 +316,8 @@ import {
 } from './session-tab-machine.js'
 import { SessionNavigation } from './session-navigation.js'
 import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopState, RestoredTab, RevealPathResult, SessionHistoryEntry, SidebarView, TempReviewerGroupView, WorkspaceProfile } from './types.js'
-import { DesktopUpdateController, type DesktopUpdateState, type UpdateAdapter } from './update-controller.js'
+import { updateFormat } from './update-artifact.js'
+import { DesktopUpdateController, type DesktopUpdateState } from './update-controller.js'
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
@@ -427,7 +428,16 @@ async function bestEffortUsage(work: Promise<unknown> | undefined): Promise<void
   catch (error) { void writeAppLog(`Usage maintenance failed: ${String(error)}`).catch(() => {}) }
 }
 
-const { autoUpdater } = electronUpdater
+async function createUpdateController(): Promise<DesktopUpdateController> {
+  const marker = app.isPackaged && process.platform === 'linux'
+    ? await readFile(join(process.resourcesPath, 'package-type'), 'utf8').catch(() => '') : ''
+  const format = updateFormat(app.isPackaged, process.platform, process.arch, process.resourcesPath, process.env, marker.trim())
+  const adapter = format === 'deb' ? new electronUpdater.DebUpdater()
+    : format === 'AppImage' ? new electronUpdater.AppImageUpdater()
+    : format === 'exe' ? new electronUpdater.NsisUpdater() : null
+  return new DesktopUpdateController(adapter, app.getVersion(), format,
+    app.isPackaged ? 'Get new versions from the Releases page (Help → Open Releases).' : undefined)
+}
 const BACKGROUND_START_ARGUMENT = '--background'
 const PACKAGE_SMOKE_ENVIRONMENT = 'COPILOT_DESKTOP_PACKAGE_SMOKE'
 const PACKAGE_SMOKE_READY_MARKER = '[package-smoke] renderer-ready'
@@ -449,6 +459,7 @@ let mainWindow: BrowserWindow | null = null
 let projectToolService: ProjectToolService | null = null
 function projectTools(): ProjectToolService {
   return projectToolService ??= new ProjectToolService({
+    shuttingDown,
     userData: app.getPath('userData'), owner: () => mainWindow,
     project: id => desktopConfig.profiles.find(profile => profile.id === id),
     session: id => tabsState.tabs.find(tab => tab.id === id),
@@ -5744,6 +5755,7 @@ const guestDeps: GuestDeps = {
     return readFile(name === 'transcript' ? paths.transcript : paths[name], 'utf8').catch(() => null)
   },
   start: (seat, topic, post, changes, coWork) => {
+    if (shuttingDown()) return { error: 'Desktop is closing.' }
     try { return { meetingId: meetingHub.start({ tabId: seat.id, title: guestHostTitle(seat), folder: seat.folder }, { topic, post, changes, coWork: coWork === true }).id } }
     catch (error) { if (error instanceof MeetingError) return { error: error.message }; throw error }
   },
@@ -6977,6 +6989,7 @@ async function startTempReviewersFlow(options: {
   }
   let created: { group: TempReviewerGroup; hostKey: string }
   try {
+    if (shuttingDown()) return { ok: false, message: 'Desktop is closing.' }
     created = tempReviewers.createGroup({
       hostTabId: options.hostTabId,
       hostSessionId: options.hostSessionId,
@@ -8903,6 +8916,7 @@ type NativeDelivery = Awaited<ReturnType<typeof prepareNativeDelivery>>
 async function startHostedMeeting(tab: DesktopSessionTab, session: PtySession, request: MeetingRequest, fromPerson: boolean, delivery?: NativeDelivery): Promise<MeetingResponse> {
   const tabId = tab.id
   session.commitSessionBinding()
+  if (shuttingDown()) throw new Error('Desktop is closing.')
   const meeting = meetingHub.start(request.coWork === true ? coWorkMeetingParty(tabId) : meetingParty(tabId), {
     topic: request.topic, post: request.text, changes: request.changes, coWork: request.coWork === true,
   }, meetingReader(tabId).usage)
@@ -11568,6 +11582,7 @@ const COPILOT_MAINTENANCE_BLOCKS_SESSIONS = 'Copilot CLI is being installed or u
 let copilotBeingReplaced = false
 
 async function maintainCopilotCli(operation: 'install' | 'update'): Promise<void> {
+  if (shuttingDown()) throw new Error('Desktop is closing.')
   if (copilotMaintenance.status === 'running') throw new Error('A Copilot CLI maintenance operation is already running')
   // Only Copilot's own sessions run the program being replaced; a Claude Code or Codex tab is no reason to refuse.
   const copilotTabs = tabsState.tabs.filter((tab) => managedTabs.has(tab.id) && (tab.cli ?? 'copilot') === 'copilot').length
@@ -12102,6 +12117,7 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
       availableVersion: null,
       downloadPercent: null,
       message: 'Update service is not initialized.',
+      deb: false,
       canCheck: false,
       canDownload: false,
       canInstall: false,
@@ -12134,7 +12150,8 @@ function scheduleAutomaticUpdateCheck(delayMs = 15_000): void {
   if (!desktopConfig.automaticUpdateChecks || !updateController) return
   updateCheckTimer = setTimeout(() => {
     updateCheckTimer = null
-    const operation = !installInProgress && updateController?.snapshot.canCheck ? updateController.check() : Promise.resolve()
+    const enabled = () => desktopConfig.automaticUpdateChecks && !shuttingDown()
+    const operation = enabled() && updateController?.snapshot.canCheck ? updateController.check(enabled) : Promise.resolve()
     void operation.catch((error) => writeAppLog(`Automatic update check failed: ${String(error)}`))
       .finally(() => scheduleAutomaticUpdateCheck(6 * 60 * 60 * 1_000))
   }, delayMs)
@@ -14313,20 +14330,41 @@ ipcMain.handle('desktop-settings:download-update', async (event) => {
   await updateController?.download()
   return settingsSnapshot()
 })
+function assertUpdateIdle(): void {
+  if (meetingHub.views().some(meeting => meeting.stage !== 'closed')
+    || meetingReviewers.list().some(group => group.stage !== 'ended')
+    || tempReviewers.list().some(group => group.stage !== 'ended')
+    || tieredReviews.hasActive() || reviewerTasks.size) {
+    throw new Error('Finish meetings, chats and reviews before updating Desktop.')
+  }
+  if (tabTransitionQueue.size || pendingSessionCreations || projectToolService?.hasActiveTerminals()
+    || [...managedTabs.values()].some(({ session }) => !['completed', 'crashed', 'dormant'].includes(session.status))) {
+    throw new Error('Close running CLI sessions and tool terminals before updating Desktop.')
+  }
+  if (migrationService?.exclusive || copilotMaintenance.status === 'running' || codexUpdateState.status === 'updating'
+    || (closePromptWindow && !closePromptWindow.isDestroyed())) {
+    throw new Error('Finish maintenance, migrations and close prompts before updating Desktop.')
+  }
+}
+
 ipcMain.handle('desktop-settings:install-update', async (event) => {
   assertTrustedSettingsSender(event)
   if (installInProgress) throw new Error('An update installation is already in progress')
   if (quittingAllSessions || explicitQuitRequested) throw new Error('The app is shutting down')
   if (!updateController?.snapshot.canInstall) throw new Error('No downloaded update is ready to install')
+  assertUpdateIdle()
   installInProgress = true
   followUpConfirmations.clearAll()
   preparingUpdate = true
   updatePreparationFailed = false
   refreshMenus()
   try {
-    if (codexUpdateState.status === 'checking') codexStartupUpdateAbort.abort()
-    if (codexUpdateState.status === 'checking' || codexUpdateState.status === 'updating') await codexStartupUpdate
+    if (codexUpdateState.status === 'checking') {
+      codexStartupUpdateAbort.abort()
+      await codexStartupUpdate
+    }
     if (quittingAllSessions || quitAfterCodexUpdate) { preparingUpdate = false; return }
+    assertUpdateIdle()
     await withShutdownDeadline(stopAllSessions().then(() => configWriteQueue))
     if (quittingAllSessions) { preparingUpdate = false; return }
     // Flush before the installer can launch, retaining the service until before-quit.
@@ -14341,9 +14379,21 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
       if (!(error instanceof UsageServiceUnavailableError)) throw error
       await writeAppLog(`Usage unavailable during update preparation: ${String(error)}`).catch(() => {})
     }
-    preparingUpdate = false
     if (quittingAllSessions) return
     if (updatePreparationFailed) throw new Error('The updater failed while preparing installation')
+    const deb = await updateController.prepareInstall(app.getPath('downloads'))
+    if (quittingAllSessions || explicitQuitRequested) return
+    assertUpdateIdle()
+    if (deb) {
+      // The handler can be a store or even an archive viewer. A successful
+      // launch is not proof of installation. Never invoke DebUpdater.doInstall.
+      const error = await shell.openPath(deb)
+      if (error) throw new Error(`Could not open the package installer. Find the .deb in Downloads. ${error}`)
+      preparingUpdate = false
+      app.quit()
+      return
+    }
+    preparingUpdate = false
     explicitQuitRequested = true
     dismissClosePromptForUpdate()
     // quitAndInstall can return without quitting or emitting an error.
@@ -14733,22 +14783,18 @@ if (!app.requestSingleInstanceLock()) {
     setInterval(pruneTurnCheckpoints, 6 * 60 * 60 * 1000).unref()
     syncWorkspaceState()
 
-    updateController = new DesktopUpdateController(
-      // In-app updates: the Windows installer, and a Linux AppImage. A .deb updates through its package manager, and macOS
-      // can only replace a signed app.
-      app.isPackaged && (process.platform === 'win32' || (process.platform === 'linux' && process.env.APPIMAGE)) ? autoUpdater as unknown as UpdateAdapter : null,
-      app.getVersion(),
-      ...(app.isPackaged ? ['Get new versions from the Releases page (Help → Open Releases).'] : []),
-    )
+    updateController = await createUpdateController()
+    let notifiedVersion: string | null = null
     updateController.on('state-changed', (update: DesktopUpdateState) => {
       if (installInProgress && update.status === 'error') {
         recoverUpdateAttempt()
       }
       broadcastUpdateState(update)
-      if (update.status === 'available') {
+      if (update.status === 'downloaded' && notifiedVersion !== update.availableVersion) {
+        notifiedVersion = update.availableVersion
         showNotification(
-          'Copilot CLI Desktop update available',
-          `Version ${update.availableVersion ?? 'new'} is ready to download.`,
+          `Copilot CLI Desktop ${update.availableVersion} is ready`,
+          update.deb ? 'Open the installer from Desktop Settings.' : 'Restart to update from Desktop Settings.',
           () => observe(showSettingsWindow(), 'Could not open Settings'),
         )
       }

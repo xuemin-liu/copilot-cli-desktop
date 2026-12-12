@@ -70,6 +70,7 @@ export interface PreparedSessionBridge {
   dispose(): Promise<void>
 }
 interface Options {
+  shuttingDown?(): boolean
   userData: string
   owner(): BrowserWindow | null
   project(id: string): { name: string; path: string | null } | undefined
@@ -1303,7 +1304,13 @@ export class ProjectToolService {
     try { const bridge = await pending; bridge.server.closeAllConnections(); bridge.server.close(); await rm(bridge.directory, { recursive: true, force: true }) }
     catch (error) { this.options.error(error) }
   }
+  hasActiveTerminals(): boolean {
+    return this.terminalStarts.size > 0 || this.terminals.hasActive()
+      || [...this.terminalLifecycles.values()].some(lifecycle => lifecycle.retry.remaining !== null)
+  }
+
   private async startTerminal(profileId: string, id: string): Promise<unknown> {
+    if (this.options.shuttingDown?.()) throw new Error('Desktop is closing.')
     if (this.releasing.has(this.terminalTab(profileId, id)?.ownerId ?? '')) throw new Error('Session tools are closing')
     const running = this.terminalStarts.get(id); if (running) return running
     const pending = (async () => {

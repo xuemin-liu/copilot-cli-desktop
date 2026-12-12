@@ -33,11 +33,14 @@ test('background lifecycle distinguishes transport failure from explicit close a
   manager.close('p', 't'); assert.deepEqual(ended, [true, false])
   spawn = async () => pty
   await manager.start('p', 't', 'ssh', config, '/work', {})
+  assert.equal(manager.hasActive(), true)
   pty.exit(); assert.equal(ended.at(-1), true)
+  assert.equal(manager.hasActive(), false)
   manager.close('p', 't'); pty.exit(); assert.equal(ended.at(-1), false, 'late exit cannot schedule retry')
   let release!: (pty: PtyLike) => void
   spawn = () => new Promise(resolve => { release = resolve })
   const pending = manager.start('p', 't', 'ssh', config, '/work', {})
+  assert.equal(manager.hasActive(), true)
   manager.close('p', 't'); const count = ended.length; release(mockPty())
   await assert.rejects(pending, /closed during startup/)
   assert.equal(ended.length, count, 'cancelled startup never schedules another retry')
