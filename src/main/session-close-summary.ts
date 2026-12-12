@@ -257,30 +257,38 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
   signal.throwIfAborted()
   let db: DatabaseSync | undefined
   try {
-    db = new DatabaseSync(path, { readOnly: true, timeout: 50 })
-    db.exec('PRAGMA trusted_schema = OFF')
-    const chunks = db.prepare(`
-      SELECT CASE WHEN length(CAST(user_body AS BLOB)) <= ?1 AND length(user_step_byte_offsets) <= ?1 THEN user_body END AS user,
-             CASE WHEN length(CAST(user_body AS BLOB)) <= ?1 AND length(user_step_byte_offsets) <= ?1 THEN user_step_byte_offsets END AS user_offsets,
-             CASE WHEN length(CAST(agent_body AS BLOB)) <= ?1 AND length(agent_step_byte_offsets) <= ?1 THEN agent_body END AS assistant,
-             CASE WHEN length(CAST(agent_body AS BLOB)) <= ?1 AND length(agent_step_byte_offsets) <= ?1 THEN agent_step_byte_offsets END AS assistant_offsets
-      FROM conversations_fts WHERE conversation_id = ?2 AND chunk_index >= 0 ORDER BY chunk_index DESC LIMIT 8
-    `).all({ 1: MAX_ANTIGRAVITY_CHUNK_BYTES, 2: id }).reverse()
-    const users = chunks.flatMap(chunk => antigravitySteps(chunk.user, chunk.user_offsets))
-    const replies = chunks.flatMap(chunk => antigravitySteps(chunk.assistant, chunk.assistant_offsets))
-    const latestUser = users.at(-1)
-    const latestReply = replies.at(-1)
+    const connection = new DatabaseSync(path, { readOnly: true, timeout: 50 })
+    db = connection
+    // The CLI can publish a new chunk while the dialog is reading. Use one read snapshot for both roles and activity metadata.
+    connection.exec('PRAGMA trusted_schema = OFF; BEGIN')
+    const indexedStep = (role: 'user' | 'agent', latest: boolean) => {
+      const body = role + '_body'
+      const offsets = role + '_step_byte_offsets'
+      const chunks = connection.prepare(`
+        SELECT ${body} AS body, ${offsets} AS offsets FROM conversations_fts
+        WHERE conversation_id = ? AND chunk_index >= 0 AND length(CAST(${body} AS BLOB)) <= ?
+          AND length(${offsets}) <= ? AND length(trim(${body}, char(9, 10, 13, 32))) > 0
+        ORDER BY chunk_index ${latest ? 'DESC' : 'ASC'} LIMIT 8
+      `).all(id, MAX_ANTIGRAVITY_CHUNK_BYTES, MAX_ANTIGRAVITY_CHUNK_BYTES)
+      for (const chunk of chunks) {
+        const step = antigravitySteps(chunk.body, chunk.offsets).at(latest ? -1 : 0)
+        if (step) return step
+      }
+      return undefined
+    }
+    const request = indexedStep('user', false)?.text
+    const latestUser = indexedStep('user', true)
+    const latestReply = indexedStep('agent', true)
     let lastInput = Number.NaN
     let lastInputStep: unknown
     try {
-      const summary = db.prepare('SELECT last_user_input_time, last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ?').get(id)
+      const summary = connection.prepare('SELECT last_user_input_time, last_user_input_step_index FROM conversation_summaries WHERE conversation_id = ?').get(id)
       if (typeof summary?.last_user_input_time === 'string') lastInput = Date.parse(summary.last_user_input_time)
       lastInputStep = summary?.last_user_input_step_index
     } catch { /* Older indexes can have text without activity metadata. */ }
-    const request = users[0]?.text
     const indexHasLastPrompt = latestUser && (typeof lastInputStep !== 'number' || latestUser.step >= lastInputStep)
     const reply = indexHasLastPrompt && latestReply && latestReply.step > latestUser.step ? latestReply.text : undefined
-    return { request, reply, lastInput, indexHasLastPrompt, latestPrompt: latestUser?.text }
+    return { request, reply, lastInput, verifiesLatestPrompt: latestUser !== undefined && latestUser.step === lastInputStep }
   } catch {
     return null
   } finally {
@@ -300,9 +308,8 @@ async function readAntigravitySummary(sessionId: string, env: NodeJS.ProcessEnv,
       && typeof entry.display === 'string' && entry.display.trim() && !entry.display.trimStart().startsWith('/')) prompt = entry
   }
   const request = prompt && typeof prompt.display === 'string' ? localExcerpt(prompt.display) : ''
-  if (request && (!index?.indexHasLastPrompt
-    || (typeof prompt?.timestamp === 'number' && Number.isFinite(index.lastInput)
-      ? prompt.timestamp > index.lastInput : request !== index.latestPrompt))) return { request }
+  if (request && (!index?.verifiesLatestPrompt || !Number.isFinite(index.lastInput)
+    || typeof prompt?.timestamp !== 'number' || prompt.timestamp > index.lastInput)) return { request }
   return { ...(index?.request ? { request: index.request } : request ? { request } : {}), ...(index?.reply ? { reply: index.reply } : {}) }
 }
 

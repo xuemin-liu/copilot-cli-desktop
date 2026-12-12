@@ -206,7 +206,17 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
     ])
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
       { source: 'local', text: 'Find the first note. · Latest reply — The café note is ready.' })
-    await writeFile(history, jsonl({ conversationId: id, display: latest, timestamp: 50 }))
+    chunk(id, 2, latest, '', [[7, 0]], [])
+    for (let index = 3; index < 13; index++) {
+      chunk(id, index, '', 'Checked chunk ' + index + '.', [], [[index + 5, 0]])
+    }
+    db.prepare('UPDATE conversation_summaries SET last_user_input_step_index = 7 WHERE conversation_id = ?').run(id)
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal),
+      { source: 'local', text: 'Find the first note. · Latest reply — Checked chunk 12.' })
+    await writeFile(history, jsonl(
+      { conversationId: id, display: latest, timestamp: 20 },
+      { conversationId: id, display: latest, timestamp: 50 },
+    ))
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal), { source: 'local', text: latest })
     db.exec('DROP TABLE conversation_summaries; CREATE TABLE conversation_summaries (conversation_id TEXT)')
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal), { source: 'local', text: latest })
