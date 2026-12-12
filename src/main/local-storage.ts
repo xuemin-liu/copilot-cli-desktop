@@ -82,7 +82,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
 
   let remaining = maxEntries
   // Every accepted entry is on the profile's device, so its inode identifies the file.
-  const countedFiles = new Map<bigint, boolean>()
+  const countedFiles = new Map<bigint, { linked: boolean; size: bigint; owner: LocalStorageCategory }>()
 
   async function verifyDirectory(path: string, canonical: string, expected: BigIntStats): Promise<BigIntStats> {
     signal.throwIfAborted()
@@ -100,6 +100,18 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     throw new DirectoryChanged()
   }
 
+  async function unchangedStoreEntry(path: string, expected: BigIntStats | null): Promise<boolean> {
+    try {
+      const current = await files.info(path)
+      signal.throwIfAborted()
+      return expected !== null && current.isFile() && current.dev === expected.dev
+        && current.ino === expected.ino && current.size === expected.size
+    } catch (error) {
+      if (signal.aborted) throw error
+      return expected === null && isMissing(error)
+    }
+  }
+
   async function scanStore(store: typeof stores[number]): Promise<LocalStorageSize> {
     await verifyDirectory(root, root, profileInfo)
     const path = hostPath.join(root, store.name)
@@ -109,8 +121,9 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
     })
     signal.throwIfAborted()
     if (!info) {
+      const stillMissing = await unchangedStoreEntry(path, null)
       await verifyDirectory(root, root, profileInfo)
-      return missing
+      return stillMissing ? missing : { status: 'partial', bytes: 0 }
     }
     if (info.dev !== profileInfo.dev || (store.directory ? !info.isDirectory() : !info.isFile())) return unavailable
 
@@ -132,10 +145,16 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       const prior = countedFiles.get(entry.ino)
       if (prior !== undefined) {
         // A singly linked inode observed a second time may have moved during log rotation.
-        if (!linked || !prior) partial = true
+        if (!linked || !prior.linked) partial = true
+        if (prior.size !== entry.size) {
+          // The first store owns the bytes. Keep its estimate but flag both observations.
+          partial = true
+          const owner = sizes[prior.owner]
+          if (owner) sizes[prior.owner] = { ...owner, status: 'partial' }
+        }
         return
       }
-      countedFiles.set(entry.ino, linked)
+      countedFiles.set(entry.ino, { linked, size: entry.size, owner: store.category })
       addedFiles.push(entry.ino)
       bytes += entry.size
     }
@@ -276,7 +295,10 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       if (store.directory) {
         await scanDirectory(path, path, info, 0)
         await verifyStore()
-      } else countFile(info)
+      } else {
+        countFile(info)
+        if (!partial && !await unchangedStoreEntry(path, info)) partial = true
+      }
       await verifyDirectory(root, root, profileInfo)
     } catch (error) {
       forgetFiles(0)
