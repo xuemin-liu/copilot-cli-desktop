@@ -18,15 +18,17 @@ function displaySize(size?: LocalStorageSize): string {
 interface Props {
   result: LocalStorageResult | 'unavailable' | null
   measuring: boolean
+  savingCheckpoints: boolean
   measure: () => void
 }
 
-export function LocalStorageSettings({ result, measuring, measure }: Props) {
+export function LocalStorageSettings({ result, measuring, savingCheckpoints, measure }: Props) {
   const measurement = result && result !== 'unavailable' && result.status === 'measured' ? result : null
   const incomplete = measurement && Object.values(measurement.categories).some(size => size.status !== 'complete')
   const total = measurement && (measurement.totalBytes === null ? 'Unavailable'
     : `${formatFileSize(measurement.totalBytes)}${incomplete ? ' · Incomplete' : ''}`)
-  const status = measuring ? 'Measuring local storage…'
+  const status = savingCheckpoints ? 'Saving checkpoint settings…'
+    : measuring ? 'Measuring local storage…'
     : result === 'unavailable' ? 'Local storage measurement is unavailable. Try again.'
     : result?.status === 'busy' ? 'Still finishing the last measurement. Try again shortly.'
     : !measurement ? 'Storage has not been measured yet.'
@@ -50,7 +52,7 @@ export function LocalStorageSettings({ result, measuring, measure }: Props) {
       {measuredAt && <> Measured <time dateTime={measuredAt.toISOString()}>{measuredAt.toLocaleString()}</time>.</>}
     </p>
     <div className="settings-actions">
-      <button type="button" disabled={measuring} onClick={measure}>{result ? 'Refresh' : 'Measure'}</button>
+      <button type="button" disabled={measuring || savingCheckpoints} onClick={measure}>{result ? 'Refresh' : 'Measure'}</button>
     </div>
   </section>
 }

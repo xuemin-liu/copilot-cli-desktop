@@ -49,6 +49,7 @@ function sameDirectory(actual: BigIntStats, expected: BigIntStats): boolean {
 }
 
 class DirectoryChanged extends Error {}
+class DirectoryMissing extends DirectoryChanged {}
 
 function measuredResult(sizes: MeasuredSizes, timedOut: boolean): LocalStorageResult {
   const fallback: LocalStorageSize = timedOut ? { status: 'timed-out', bytes: null } : unavailable
@@ -79,7 +80,8 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
   if (!isLocalFilesystemPath(root)) return
 
   let remaining = maxEntries
-  const countedLinks = new Set<string>()
+  // Every accepted entry is on the profile's device, so its inode identifies the file.
+  const countedFiles = new Map<bigint, boolean>()
 
   async function verifyDirectory(path: string, canonical: string, expected: BigIntStats): Promise<void> {
     signal.throwIfAborted()
@@ -92,6 +94,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       }
     } catch (error) {
       if (signal.aborted) throw error
+      if (isMissing(error)) throw new DirectoryMissing()
     }
     throw new DirectoryChanged()
   }
@@ -112,18 +115,26 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
 
     let bytes = 0n
     let partial = false
-    const storeLinks = new Set<string>()
+    const addedFiles: bigint[] = []
+
+    function forgetFiles(offset: number): void {
+      while (addedFiles.length > offset) countedFiles.delete(addedFiles.pop()!)
+    }
 
     function countFile(entry: BigIntStats): void {
-      if (entry.nlink > 1n) {
-        if (entry.ino === 0n) {
-          partial = true
-          return
-        }
-        const identity = `${entry.dev}:${entry.ino}`
-        if (countedLinks.has(identity) || storeLinks.has(identity)) return
-        storeLinks.add(identity)
+      if (entry.ino === 0n) {
+        partial = true
+        return
       }
+      const linked = entry.nlink > 1n
+      const prior = countedFiles.get(entry.ino)
+      if (prior !== undefined) {
+        // A singly linked inode observed a second time may have moved during log rotation.
+        if (!linked || !prior) partial = true
+        return
+      }
+      countedFiles.set(entry.ino, linked)
+      addedFiles.push(entry.ino)
       bytes += entry.size
     }
 
@@ -132,6 +143,20 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
         partial = true
         return
       }
+      const startingBytes = bytes
+      const startingFiles = addedFiles.length
+      try {
+        await walkDirectory(path, canonical, expected, depth)
+      } catch (error) {
+        if (depth === 0 || !(error instanceof DirectoryMissing)) throw error
+        // Pruning can remove a directory that was already being walked. Keep the verified siblings.
+        forgetFiles(startingFiles)
+        bytes = startingBytes
+        partial = true
+      }
+    }
+
+    async function walkDirectory(path: string, canonical: string, expected: BigIntStats, depth: number): Promise<void> {
       await verifyDirectory(path, canonical, expected)
       let handle: FileHandle | undefined
       let dir: Dir | undefined
@@ -186,10 +211,14 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       await verifyDirectory(path, canonical, expected)
     }
 
-    if (store.directory) await scanDirectory(path, path, info, 0)
-    else countFile(info)
-    await verifyDirectory(root, root, profileInfo)
-    for (const identity of storeLinks) countedLinks.add(identity)
+    try {
+      if (store.directory) await scanDirectory(path, path, info, 0)
+      else countFile(info)
+      await verifyDirectory(root, root, profileInfo)
+    } catch (error) {
+      forgetFiles(0)
+      throw error
+    }
     return { status: partial ? 'partial' : 'complete', bytes: Number(bytes) }
   }
 

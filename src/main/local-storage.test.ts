@@ -135,6 +135,57 @@ test('does not report bytes from a directory replaced during enumeration', async
   assert.equal(result.totalBytes, 0)
 })
 
+test('keeps verified sibling bytes when a nested directory vanishes during pruning', async t => {
+  const { userData } = await profile(t)
+  const kept = join(userData, 'checkpoints', 'kept')
+  const pruned = join(userData, 'checkpoints', 'pruned')
+  await Promise.all([mkdir(kept, { recursive: true }), mkdir(pruned, { recursive: true })])
+  await Promise.all([writeSized(join(kept, 'object'), 101), writeSized(join(pruned, 'object'), 17)])
+  let removed = false
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      opendir: async (path) => {
+        if (!removed && basename(await realPathNative(path)) === 'pruned') {
+          removed = true
+          await rm(pruned, { recursive: true })
+        }
+        return opendir(path)
+      },
+    },
+  })
+  const result = measured(await measure())
+  assert.ok(removed)
+  assert.deepEqual(result.categories.checkpoints, { status: 'partial', bytes: 101 })
+})
+
+test('recognizes a singly linked log observed twice when it moves between listed paths', async t => {
+  const { userData } = await profile(t)
+  const logs = join(userData, 'logs')
+  await mkdir(logs)
+  await Promise.all([writeSized(join(logs, 'app.log'), 50), writeSized(join(logs, 'app.log.1'), 50)])
+  let moved = false
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      info: async (path) => {
+        const info = await filesystem.info(path)
+        const name = basename(path)
+        if (!moved && (name === 'app.log' || name === 'app.log.1')) {
+          moved = true
+          // Move the first observed inode onto the other listed name, regardless of directory enumeration order.
+          await rename(join(logs, name), join(logs, name === 'app.log' ? 'app.log.1' : 'app.log'))
+          await writeSized(join(logs, name), 1)
+        }
+        return info
+      },
+    },
+  })
+  const result = measured(await measure())
+  assert.ok(moved)
+  assert.deepEqual(result.categories.logs, { status: 'partial', bytes: 50 })
+})
+
 test('streams a wide store and identifies entry and depth limits', async t => {
   const { userData } = await profile(t)
   const checkpoints = join(userData, 'checkpoints')
