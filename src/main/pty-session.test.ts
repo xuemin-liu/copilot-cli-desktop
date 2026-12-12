@@ -812,3 +812,48 @@ test('stop runs a final discovery check so a fast restart still captures a newly
   assert.equal(session.lastSessionId, id)
   assert.deepEqual(announced, [id])
 })
+
+test('fresh Copilot prompt affects display only and cannot return after submission or loss of evidence', async () => {
+  const footer = '\x1b[?2004h← open sidebar · Interactive · Manual Approval · \x1b[1m/\x1b[m commands · ? help · tab next tab'
+  for (const reason of ['submit', 'activity', 'session-record-reset', 'session-id', 'dialog', 'exit']) {
+    const pty = new FakePty()
+    pty.pid = 0
+    const session = new PtySession({ file: 'copilot', args: ['--resume=example'], cwd: '.', monitorSessionPermissions: true, spawnPty: fakeSpawnPty(pty) })
+    let changes = 0
+    session.on('activity', () => changes++)
+    await session.start()
+    pty.emit('data', footer.slice(0, -4))
+    assert.equal(session.displayReady, false)
+    const suffix = reason === 'submit' ? '     ui-check-model' : reason === 'activity' ? '\r\nclaude-sonnet-4.5 (1x)' : ''
+    pty.emit('data', footer.slice(-4) + suffix)
+    session.write('typing')
+    session.write('\x1b[I')
+    assert.equal(session.displayReady, true)
+    assert.equal(session.activity, null)
+    assert.equal(session.status, 'running')
+    assert.equal(changes, 0)
+    if (reason === 'submit') session.write('\r')
+    else if (reason === 'dialog') pty.emit('data', ' Esc to cancel')
+    else if (reason === 'exit') pty.emit('exit', { exitCode: 0 })
+    else session.emit(reason, null)
+    pty.emit('data', footer)
+    assert.equal(session.displayReady, false, reason)
+    if (reason !== 'exit') pty.emit('exit', { exitCode: 0 })
+  }
+})
+
+test('no startup idle inference for other CLIs, picker, trust screens or partial evidence', async () => {
+  for (const mode of ['unmonitored', 'picker', 'trust', 'no-paste', 'early-submit']) {
+    const pty = new FakePty()
+    pty.pid = 0
+    const session = new PtySession({ file: 'copilot', args: mode === 'picker' ? ['--resume'] : [], cwd: '.',
+      monitorSessionPermissions: mode !== 'unmonitored', spawnPty: fakeSpawnPty(pty) })
+    await session.start()
+    if (mode === 'trust') pty.emit('data', 'Do you trust this folder?')
+    if (mode === 'early-submit') session.write('go\r')
+    if (mode !== 'no-paste') pty.emit('data', '\x1b[?2004h')
+    pty.emit('data', '← open sidebar · / commands · ? help · tab next tab')
+    assert.equal(session.displayReady, false, mode)
+    pty.emit('exit', { exitCode: 0 })
+  }
+})

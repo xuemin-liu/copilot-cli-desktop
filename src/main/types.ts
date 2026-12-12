@@ -111,6 +111,8 @@ export interface DesktopSessionTab {
   workspaceProfileId: string
   lastSessionId: string | null
   status: SessionLifecycleStatus
+  /** Display only. Never use as permission to send input. */
+  displayReady?: boolean
   /** Observed task activity; absent when this process has no reliable evidence. */
   activity?: SessionActivity | null
   /** Running tools or thinking inside the current turn, for the sidebar's activity line. Runtime-only. */

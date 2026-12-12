@@ -1,19 +1,14 @@
+import { CatalogStatus } from './SessionStatus.js'
 import { useEffect, useState, type JSX } from 'react'
 import { SESSION_CLIS, sessionCliLabel } from '../../main/session-cli.js'
 import { MAX_SESSION_SUMMARY } from '../../main/session-name.js'
-import type { DesktopSessionQuery, DesktopSessionRow, DesktopSessionsPage } from '../../main/desktop-session-catalog.js'
+import type { DesktopSessionQuery, DesktopSessionsPage } from '../../main/desktop-session-catalog.js'
 import type { DesktopState } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
 import { SessionTransferPanel, type TransferPreview } from './SessionTransferPanel.js'
 import { formatLastUsed } from '../session-history.js'
 
 const initialQuery: DesktopSessionQuery = { text: '', workspaceId: null, cli: null, status: null, offset: 0 }
-const statuses: Record<DesktopSessionRow['status'], string> = {
-  closed: 'Closed', dormant: 'Open · Not running', starting: 'Open · Starting', running: 'Open',
-  'approval-needed': 'Open · Needs approval', stopping: 'Open · Stopping',
-  completed: 'Open · Completed', crashed: 'Open · Stopped unexpectedly',
-}
-
 export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string; desktop: DesktopState; active: boolean }): JSX.Element {
   const [query, setQuery] = useState(initialQuery)
   const [page, setPage] = useState<DesktopSessionsPage | null>(null)
@@ -77,6 +72,7 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
     finally { setPending(null) }
   }
 
+  const tabs = new Map(desktop.tabs.map(tab => [tab.id, tab]))
   const now = Date.now()
   return <section id={`tool-content-${tabId}`} className="desktop-sessions-panel" role="tabpanel" aria-label="Sessions" hidden={!active}>
     {preview ? <SessionTransferPanel preview={preview} desktop={desktop}
@@ -118,7 +114,7 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
               <button type="button" aria-label={`${action} ${row.title}`} disabled={pending !== null || Boolean(row.openBlocked)}
                 title={row.openBlocked ?? undefined} onClick={() => void open(row.id)}>{action}</button>
             </div>
-            <p className="desktop-session-details">{row.workspaceName} · {sessionCliLabel(row.cli)} · {statuses[row.status]}
+            <p className="desktop-session-details">{row.workspaceName} · {sessionCliLabel(row.cli)} · <CatalogStatus row={row} tabs={tabs} />
               {timestamp !== null && <> · <time dateTime={new Date(timestamp).toISOString()} title={new Date(timestamp).toLocaleString()}>{formatLastUsed(timestamp, now)}</time></>}
             </p>
             {row.openBlocked && <p className="desktop-session-details">{row.openBlocked}</p>}

@@ -24,6 +24,7 @@ export interface DesktopSessionArchive {
 }
 
 export interface DesktopSessionRow {
+  tabId?: string
   id: string
   title: string
   workspaceId: string
