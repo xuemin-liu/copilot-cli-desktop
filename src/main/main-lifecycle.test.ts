@@ -161,6 +161,7 @@ interface Harness {
   holdMeetingWrite(predicate:(path:string)=>boolean,work:()=>Promise<void>,started?:()=>void):void
   flushMeetingWrites(meetingId:string):Promise<void>
   setCloseSummaryGenerator(generate: (signal: AbortSignal, cli: string, id: string) => Promise<import('./session-close-summary.js').CloseSummaryResult | null>): void
+  ownedCloseSummarySessions(): Set<string>
   blockCloseSummaryConfigWrites(): void
   waitForCloseSummaryWrite(): Promise<void>
   holdDesktopConfigWrite(predicate: (config: DesktopConfig) => boolean, work: () => Promise<void>, started?: () => void): void
@@ -475,6 +476,10 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           return real.projectOrigin(runner, project, repository);
         }
       `,
+      './session-close-summary-owner.js': `
+        export const closeSummaryOwners = new Set();
+        export function ownsDiscoveredCloseSummary(_cli, id) { return Promise.resolve(closeSummaryOwners.has(id)); }
+      `,
       './session-close-summary.js': `
         let generate = async () => null;
         export function setCloseSummaryGenerator(fn) { generate = fn; }
@@ -516,6 +521,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import { setTestGithubApi } from './workflow-github.js';
         import { setTestProjectOrigin } from './pr-review-launch.js';
         import { setCloseSummaryGenerator } from './session-close-summary.js';
+        import { closeSummaryOwners } from './session-close-summary-owner.js';
         import { browserStorageClears } from 'electron';
         import { SessionBindingReader as BindingReaderForTest } from './session-binding.js';
         const diagnosticWrites = [];
@@ -524,6 +530,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         writeAppLog = (...args) => { const work = originalWriteAppLog(...args); diagnosticWrites.push(work); return work; };
         export const lifecycleTest = {
           setCloseSummaryGenerator,
+          ownedCloseSummarySessions: () => closeSummaryOwners,
           blockCloseSummaryConfigWrites() { configWritesBlocked = true; },
           waitForCloseSummaryWrite() {
             return new Promise(resolve => {
@@ -1206,7 +1213,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       // working when the lifecycle fixture bundles it into a temporary ESM entry.
       banner: { js: `import { createRequire as createFixtureRequire } from 'node:module'; const require = createFixtureRequire(${JSON.stringify(import.meta.url)});` },
       plugins: [{ name: 'inert-os-boundaries', setup(builder) {
-        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
+        builder.onResolve({ filter: /^(electron|electron-updater|\.\/(agent-cli|codex-side-chat|codex-npm-update|antigravity-mcp|pr-workflow-skills|browser-debug|node-pty-backend|resolve-copilot|copilot-maintenance|migration-service|migration-import|migration-writers|git-discovery|meeting-session|desktop-config|workflow-github|pr-review-launch|session-close-summary(?:-owner)?)\.js)$/ }, (args) => ({ path: args.path, namespace: 'test-boundary' }))
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
@@ -4167,6 +4174,10 @@ test('close summary checks a fresh Codex rollout immediately and rejects overlap
     const solo = await create('Solo')
     assert.equal(solo.lastSessionId, null)
     await store(SOURCE)
+    assert.equal(await harness.request('desktop:prepare-close-summary', solo.id, SOURCE), null)
+    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === solo.id)?.lastSessionId, SOURCE)
+    assert.deepEqual(calls, [], 'a workspace match alone does not read the transcript')
+    harness.ownedCloseSummarySessions().add(SOURCE)
     const preview = await harness.request<import('./session-close-summary.js').CloseSummaryPreview>('desktop:prepare-close-summary', solo.id, SOURCE)
     assert.equal(preview.source, 'local')
     assert.deepEqual(calls, [['codex', SOURCE]])

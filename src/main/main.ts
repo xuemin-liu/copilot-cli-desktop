@@ -20,6 +20,7 @@ import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
 import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
+import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
@@ -3630,6 +3631,7 @@ const claimedOtherCliSessions = new Set<string>()
 // Workspace-based discovery can swap IDs when fresh tabs overlap. Withhold summaries for both processes even after
 // one closes, since the surviving tab's guessed ID may still belong to the other process.
 const ambiguousCloseSummarySessions = new WeakSet<PtySession>()
+const discoveredCloseSummarySessions = new WeakSet<PtySession>()
 
 /**
  * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
@@ -4030,6 +4032,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     ...(dimensions ? { cols: dimensions.cols, rows: dimensions.rows } : {}),
   })
   if (knownId === null && (cli === 'codex' || cli === 'antigravity')) {
+    discoveredCloseSummarySessions.add(session)
     const dataRoot = cli === 'codex' ? codexSessionsRoot : antigravityDataRoot
     for (const tab of tabsState.tabs) {
       if (tab.cli !== cli) continue
@@ -10516,7 +10519,7 @@ function takeCloseSummary(tabId: string, token: string | undefined): CloseSummar
   return request.ready?.preview.token === token ? request.ready : undefined
 }
 
-async function matchesCloseSummarySession(request: CloseSummaryTarget): Promise<boolean> {
+async function matchesCloseSummarySession(request: CloseSummaryTarget, signal?: AbortSignal): Promise<boolean> {
   const { session, sessionId } = request
   const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
   if (!tab || managedTabs.get(tab.id)?.session !== session || tab.catalogId !== request.catalogId
@@ -10524,6 +10527,12 @@ async function matchesCloseSummarySession(request: CloseSummaryTarget): Promise<
   if (!tab.cli && session.acceptsInput) {
     await session.refreshSessionRecords()
     if (!session.sessionBindingReady || session.sessionBindingPending) return false
+  }
+  if (discoveredCloseSummarySessions.has(session)) {
+    const launch = session.closeSummaryLaunch
+    const pid = session.processId
+    if (!launch || (tab.cli !== 'codex' && tab.cli !== 'antigravity')
+      || !await ownsDiscoveredCloseSummary(tab.cli, sessionId, pid, launch.env, signal) || session.processId !== pid) return false
   }
   return session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
     && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)
@@ -10555,10 +10564,10 @@ async function prepareCloseSummary(tabId: string, requestId: string): Promise<Cl
     const archive = desktopSessionArchive()
     const inherited = archive.closed.find(row => catalogNativeKey(row.tab) === nativeKey)
     const previous = archive.summaries[catalogId] ?? (inherited ? archive.summaries[inherited.id] : undefined)
-    if (!await matchesCloseSummarySession(target)) return null
+    if (!await matchesCloseSummarySession(target, signal)) return null
     signal.throwIfAborted()
     const summary = await generateCloseSummary(tab.cli ?? 'copilot', sessionId, launch, signal)
-    if (!summary || !await matchesCloseSummarySession(target)) return null
+    if (!summary || !await matchesCloseSummarySession(target, signal)) return null
     if (closeSummaryRequest !== request || signal.aborted) return null
     const preview: CloseSummaryPreview = { ...summary, token: randomUUID(), ...(previous ? { previous } : {}) }
     request.ready = { ...target, preview }

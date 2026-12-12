@@ -280,7 +280,7 @@ async function readAntigravityIndex(root: string, id: string, signal: AbortSigna
     const request = users[0]?.text
     const indexHasLastPrompt = latestUser && (typeof lastInputStep !== 'number' || latestUser.step >= lastInputStep)
     const reply = indexHasLastPrompt && latestReply && latestReply.step > latestUser.step ? latestReply.text : undefined
-    return { request, reply, lastInput, indexHasLastPrompt }
+    return { request, reply, lastInput, indexHasLastPrompt, latestPrompt: latestUser?.text }
   } catch {
     return null
   } finally {
@@ -301,7 +301,8 @@ async function readAntigravitySummary(sessionId: string, env: NodeJS.ProcessEnv,
   }
   const request = prompt && typeof prompt.display === 'string' ? localExcerpt(prompt.display) : ''
   if (request && (!index?.indexHasLastPrompt
-    || (typeof prompt?.timestamp === 'number' && prompt.timestamp > index.lastInput))) return { request }
+    || (typeof prompt?.timestamp === 'number' && Number.isFinite(index.lastInput)
+      ? prompt.timestamp > index.lastInput : request !== index.latestPrompt))) return { request }
   return { ...(index?.request ? { request: index.request } : request ? { request } : {}), ...(index?.reply ? { reply: index.reply } : {}) }
 }
 
@@ -505,7 +506,7 @@ export async function generateCloseSummary(cli: SessionCli, sessionId: string, l
   if (!log) return null
   const context = extractCloseSummaryContext(cli, log.head, log.tail, sessionId)
   if (!context) return null
-  if (cli === 'copilot' && !context.local.request && log.truncated) {
+  if (cli === 'copilot' && log.truncated) {
     const complete = log.head.slice(0, log.head.lastIndexOf('\n'))
     const request = extractCloseSummaryContext(cli, log.head, complete, sessionId)?.local.request
     if (request) context.local.request = request

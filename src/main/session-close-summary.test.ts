@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
@@ -7,6 +9,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { cleanCloseSummary, extractCloseSummaryContext, generateCloseSummary } from './session-close-summary.js'
+import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 
 const id = '12345678-1234-4234-8234-123456789012'
 const jsonl = (...entries: unknown[]): string => entries.map(entry => JSON.stringify(entry)).join('\n') + '\n'
@@ -148,6 +151,23 @@ test('Codex summarizes real user and final reply records in its configured store
     { source: 'local', text: 'Find the archived report. · Latest reply — Found the report.' })
 })
 
+test('the local Copilot preview uses the initial goal even when the tail contains a newer prompt', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-copilot-goal-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const directory = join(home, 'session-state', id)
+  await mkdir(directory, { recursive: true })
+  await writeFile(join(directory, 'events.jsonl'), jsonl(
+    { type: 'session.start', data: { sessionId: id } },
+    { type: 'user.message', data: { content: 'Repair the original failure.' } },
+    { type: 'tool.execution_complete', data: { content: ' '.repeat(2 * 1024 * 1024) } },
+    { type: 'user.message', data: { content: 'Run it again.' } },
+    { type: 'assistant.message', data: { content: 'All checks now pass.' } },
+  ))
+  const launch = { command: 'unused', prefixArgs: [], version: null, cwd: home, env: { COPILOT_HOME: home } }
+  assert.deepEqual(await generateCloseSummary('copilot', id, launch, new AbortController().signal),
+    { source: 'local', text: 'Repair the original failure. · Latest reply — All checks now pass.' })
+})
+
 test('Antigravity reads indexed text by UUID and byte offset and falls back when the index is stale or absent', async t => {
   const home = await mkdtemp(join(tmpdir(), 'summary-antigravity-'))
   t.after(() => rm(home, { recursive: true, force: true }))
@@ -188,11 +208,61 @@ test('Antigravity reads indexed text by UUID and byte offset and falls back when
       { source: 'local', text: 'Find the first note. · Latest reply — The café note is ready.' })
     await writeFile(history, jsonl({ conversationId: id, display: latest, timestamp: 50 }))
     assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal), { source: 'local', text: latest })
+    db.exec('DROP TABLE conversation_summaries; CREATE TABLE conversation_summaries (conversation_id TEXT)')
+    assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal), { source: 'local', text: latest })
   } finally { db.close() }
   await rm(file)
   assert.deepEqual(await generateCloseSummary('antigravity', id, launch, signal), { source: 'local', text: latest })
   await writeFile(history, jsonl({ conversationId: other, display: 'Wrong conversation' }, { display: 'Unattributed' }))
   assert.equal(await generateCloseSummary('antigravity', id, launch, signal), null)
+})
+
+test('fresh close summaries verify the writable native store of the PTY process', {
+  skip: process.platform !== 'linux' && process.platform !== 'darwin',
+}, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'summary-process-owner-'))
+  const day = join(home, 'sessions', '2026', '12', '10')
+  const conversations = join(home, 'antigravity-cli', 'conversations')
+  const codex = join(day, 'rollout-fixture-' + id + '.jsonl')
+  const agy = join(conversations, id + '.db')
+  const another = join(day, 'rollout-fixture-32345678-1234-4234-8234-123456789012.jsonl')
+  await mkdir(day, { recursive: true })
+  await mkdir(conversations, { recursive: true })
+  for (const file of [codex, agy, another]) await writeFile(file, 'fixture')
+  const children: ReturnType<typeof spawn>[] = []
+  t.after(async () => {
+    await Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const done = once(child, 'exit')
+      child.kill()
+      await done
+    }))
+    await rm(home, { recursive: true, force: true })
+  })
+  const start = async (mode: string, ...files: string[]): Promise<number> => {
+    const child = spawn(process.execPath, ['-e', [
+      'const fs = require("node:fs")',
+      'const [mode, ...files] = process.argv.slice(1)',
+      'for (const file of files) fs.openSync(file, mode)',
+      'process.stdout.write("ready")',
+      'setInterval(() => {}, 1000)',
+    ].join('\n'), mode, ...files], { stdio: ['ignore', 'pipe', 'inherit'] })
+    children.push(child)
+    await Promise.race([
+      once(child.stdout!, 'data'),
+      once(child, 'exit').then(() => { throw new Error('Ownership fixture exited before holding the store') }),
+    ])
+    return child.pid!
+  }
+  const [codexPid, agyPid, readerPid, ambiguousPid] = await Promise.all([
+    start('r+', codex), start('r+', agy), start('r', codex), start('r+', codex, another),
+  ])
+  const env = { CODEX_HOME: home, ANTIGRAVITY_GEMINI_DIR: home }
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, codexPid, env), true)
+  assert.equal(await ownsDiscoveredCloseSummary('antigravity', id, agyPid, env), true)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, agyPid, env), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, readerPid, env), false)
+  assert.equal(await ownsDiscoveredCloseSummary('codex', id, ambiguousPid, env), false)
 })
 
 test('Copilot sends conversation only to the worker with the verified account, policy, tools and model', async t => {
