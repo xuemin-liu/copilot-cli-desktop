@@ -29,3 +29,11 @@ test('catalog overlays current activity by live tab id without refetching the ro
     assert.match(render(), new RegExp('tab-status-' + activity))
   }
 })
+
+test('screen hints stay below lifecycle, native activity and local prompt readiness', () => {
+  assert.equal(sessionStatus({ status: 'running', screenActivity: 'working' }).label, 'Working')
+  assert.equal(sessionStatus({ status: 'running', screenActivity: 'approval-needed' }).label, 'Needs approval')
+  assert.equal(sessionStatus({ status: 'approval-needed', screenActivity: 'idle' }).label, 'Needs approval')
+  assert.equal(sessionStatus({ status: 'running', activity: 'working', screenActivity: 'idle' }).label, 'Working')
+  assert.equal(sessionStatus({ status: 'running', displayReady: true, screenActivity: 'working' }).label, 'Idle')
+})

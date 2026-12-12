@@ -27,6 +27,8 @@ export type SessionLifecycleStatus =
   | 'completed'
   | 'crashed'
 
+export type ScreenActivity = SessionActivity | 'approval-needed'
+
 export interface RestoredTab {
   title: string
   lastSessionId: string | null
@@ -113,6 +115,8 @@ export interface DesktopSessionTab {
   status: SessionLifecycleStatus
   /** Display only. Never use as permission to send input. */
   displayReady?: boolean
+  /** Terminal UI hint only. Never evidence for automation, approvals or notifications. */
+  screenActivity?: ScreenActivity
   /** Observed task activity; absent when this process has no reliable evidence. */
   activity?: SessionActivity | null
   /** Running tools or thinking inside the current turn, for the sidebar's activity line. Runtime-only. */

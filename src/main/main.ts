@@ -2217,8 +2217,12 @@ function syncWorkspaceState(): void {
 }
 
 function syncTabState(): void {
-  state.tabs = tabsState.tabs.map(tab => managedTabs.get(tab.id)?.session.displayReady
-    ? { ...tab, displayReady: true } : { ...tab })
+  state.tabs = tabsState.tabs.map(tab => {
+    const session = managedTabs.get(tab.id)?.session
+    if (session?.displayReady) return { ...tab, displayReady: true }
+    if (session?.screenActivity) return { ...tab, screenActivity: session.screenActivity }
+    return { ...tab }
+  })
   state.activeTabId = tabsState.activeTabId
   const active = tabsState.tabs.find((tab) => tab.id === tabsState.activeTabId)
   if (active && !active.tempReviewer) lastFocusedWorkspaceTab.set(active.workspaceProfileId, active.id)
@@ -3100,6 +3104,9 @@ function wireSessionEvents(id: string, session: PtySession): void {
     followUpConfirmations.clear(id)
     meetingReader(id).reset(reason)
   })
+  session.on('screen-activity', () => {
+    if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
+  })
   session.on('display-ready', () => {
     if (managedTabs.get(id)?.session === session) scheduleActivityBroadcast()
   })
@@ -3490,6 +3497,7 @@ async function startSessionTab(
       ...(worktreeName ? { discoverSessionIdFromStore: { root: copilotSessionRoot({ ...process.env, ...plan.env }), since: Date.now(), launchCwd: plan.cwd, worktreeName,
         ...(plan.nameSession === false ? { timeoutMs: Number.POSITIVE_INFINITY } : {}) } } : {}),
       monitorSessionPermissions: connectSessionId === null,
+      ...(connectSessionId !== null ? { screenCli: 'copilot' as const } : {}),
     })
     nextTabs = createTab(tabsState, {
       id,
@@ -4048,6 +4056,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     discoverSessionIdFromOutput: false,
     monitorSessionPermissions: false,
     detectApprovals: false,
+    screenCli: cli,
     processLabel: sessionCliLabel(cli),
     ...(cli === 'codex' && knownId === null ? { sessionIdDiscovery: new CodexSessionDiscovery({
       root: codexSessionsRoot(env), cwd,

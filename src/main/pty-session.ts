@@ -12,6 +12,8 @@ import type { StoreDiscoveryOptions } from './session-store-discovery.js'
 import type { SessionIdDiscovery } from './agent-cli.js'
 import type { PtyLike, SpawnPtyFn } from './pty-backend.js'
 import type { SessionLifecycleStatus } from './types.js'
+import type { SessionCli } from './session-cli.js'
+import { TerminalActivity } from './terminal-activity.js'
 import type { SessionActivity } from './session-activity.js'
 import type { ActivityDetail } from './activity-label.js'
 import { startupTrustPromptOnScreen, visibleTerminalText } from './bundled-skills.js'
@@ -50,6 +52,8 @@ export interface PtySessionOptions {
   /** Watch the session store for the new session's directory (a worktree launch cannot be given an id). */
   discoverSessionIdFromStore?: StoreDiscoveryOptions
   monitorSessionPermissions?: boolean
+  /** Opt in only interactive other-CLI and remote Copilot tabs. */
+  screenCli?: SessionCli
   /** Another CLI's own way to find the id of the session it started; used instead of the Copilot store watch. */
   sessionIdDiscovery?: SessionIdDiscovery
   /** False for a CLI other than Copilot: the approval-prompt patterns are Copilot's, and would misfire on its output. */
@@ -117,6 +121,9 @@ export class PtySession extends EventEmitter {
     this.initialDeliverySessionId = options.sessionId && options.args.some(arg => arg === `--resume=${options.sessionId}` || arg === `--session-id=${options.sessionId}`)
       ? options.sessionId : null
   }
+
+  private screen?: TerminalActivity
+  get screenActivity() { return this.screen?.activity ?? null }
 
   // Display hint for the first local Copilot prompt only. Once submitted, only
   // structured activity can establish idle, even if the footer is redrawn.
@@ -530,6 +537,9 @@ export class PtySession extends EventEmitter {
       throw error
     }
     this.pty = pty
+    if (this.options.screenCli && !this.options.monitorSessionPermissions) {
+      this.screen = new TerminalActivity(this.options.screenCli, this.dimensions, () => this.emit('screen-activity'))
+    }
     if (this.options.monitorSessionPermissions && !this.options.args.includes('--resume') && this.activity === null) {
       this.startupTail = ''
       for (const event of ['activity', 'session-record-reset', 'session-id']) {
@@ -561,6 +571,7 @@ export class PtySession extends EventEmitter {
     }
 
     pty.onData((data: string) => {
+      this.screen?.output(data)
       this.recordOutput(data)
       const hadBracketedPaste = this.bracketedPaste
       this.bracketedPasteTracker.note(data)
@@ -596,6 +607,7 @@ export class PtySession extends EventEmitter {
 
     pty.onExit(({ exitCode, signal }) => {
       if (this.exitHandled) return
+      this.screen?.dispose()
       this.endStartupPrompt()
       this.exitHandled = true
       this.stopBindingWatch()
@@ -636,6 +648,7 @@ export class PtySession extends EventEmitter {
       if (this.statusValue === 'approval-needed') this.setStatus('running')
       this.heuristicBuffer = ''
     }
+    this.screen?.input(data)
     this.pty.write(data)
   }
 
@@ -645,11 +658,13 @@ export class PtySession extends EventEmitter {
     if (cols === this.options.cols && rows === this.options.rows) return
     this.options.cols = cols
     this.options.rows = rows
+    this.screen?.resize({ cols, rows })
     this.pty?.resize(cols, rows)
   }
 
   async stop(): Promise<void> {
     this.stopping = true
+    this.screen?.dispose()
     this.stopBindingWatch()
     this.startupAbort.abort()
     this.storeDiscovery?.cancel()
