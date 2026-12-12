@@ -2827,6 +2827,7 @@ async function savedUpdateTab(h: Harness, directory: string, profileId?: string)
 test('Desktop update sleeps a quiet session without prompting and persists its resume ID', async () => fixture(async (h, directory) => {
   configure(h, directory)
   const tab = await savedUpdateTab(h, directory)
+  await h.request('desktop:rename-tab', tab.id, 'Pending title')
   h.updateSession(tab.id, 'idle')
   const asked = h.answerMessageBoxes(0)
   let installed = false
@@ -2838,6 +2839,8 @@ test('Desktop update sleeps a quiet session without prompting and persists its r
   assert.equal((await h.request('desktop:get-state')).tabs[0]!.status, 'dormant')
   const saved = JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')) as DesktopConfig
   assert.equal(saved.profiles[0]!.tabs[0]!.lastSessionId, tab.lastSessionId)
+  assert.equal(saved.profiles[0]!.tabs[0]!.renamePending, true)
+  assert.deepEqual(h.spawns[0]!.written, [])
 }))
 
 test('Desktop update asks once, cancels without stopping, and rechecks activity before sleep', async () => fixture(async (h, directory) => {

@@ -9474,7 +9474,8 @@ async function unloadSessionTab(tabId: string, checkUpdate?: (transition: Promis
       if (!checkUpdate) cancelHeldInput(tabId)
       const managed = managedTabs.get(tabId)
       if (managed) {
-        await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
+        // A closing rename types into the PTY. Keep renamePending for Resume instead during updates.
+        if (!checkUpdate) await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
         if (checkUpdate) {
           checkUpdate(transition)
           await requireSavedConversation(tab.cli, tab.lastSessionId!)
@@ -14543,11 +14544,13 @@ async function prepareUpdateSessions(slept: string[]): Promise<boolean> {
     check()
   }
   if (pending.some(tab => !tab.quiet)) {
-    const answer = await dialog.showMessageBox(settingsWindow ?? mainWindow!, {
+    const parent = [settingsWindow, mainWindow].find(window => window && !window.isDestroyed())
+    const confirmation: Electron.MessageBoxOptions = {
       type: 'warning', buttons: ['Cancel', 'Sleep sessions and update'], defaultId: 0, cancelId: 0,
       message: 'Put running sessions to sleep and update Desktop?',
       detail: 'Some sessions may still be working. Updating stops their processes and discards unsent input. Saved conversations can be resumed after the update.',
-    })
+    }
+    const answer = parent ? await dialog.showMessageBox(parent, confirmation) : await dialog.showMessageBox(confirmation)
     if (answer.response !== 1) return false
     check()
   }
@@ -14558,7 +14561,7 @@ async function prepareUpdateSessions(slept: string[]): Promise<boolean> {
     check()
   }
   if (!pending.length) return true
-  // Bound sequential unloads. A late tool dialog or rename must never start a stop after recovery.
+  // Bound sequential unloads. A late tool dialog or storage check must never start a stop after recovery.
   try {
     await withShutdownDeadline((async () => {
       // Detect an unwritable profile before interrupting the first session.
