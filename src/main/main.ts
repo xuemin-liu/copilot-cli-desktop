@@ -3166,6 +3166,8 @@ function wireSessionEvents(id: string, session: PtySession): void {
     }
     tabsState = setTabSessionId(tabsState, id, sessionId)
     const tab = tabsState.tabs.find((candidate) => candidate.id === id)
+    if ((tab?.cli === 'codex' || tab?.cli === 'antigravity') && discoveredCloseSummarySessions.has(session)
+      && isCatalogTab(tab, knownReviewerSessionIds)) void verifyDiscoveredCloseSummary(session, tab.cli, sessionId)
     if (!tab?.remote && !tab?.cli) usageService?.associate(sessionId, tab?.sideChat === true)
     syncTabState()
     persistProfileTabs()
@@ -3632,6 +3634,7 @@ const claimedOtherCliSessions = new Set<string>()
 // one closes, since the surviving tab's guessed ID may still belong to the other process.
 const ambiguousCloseSummarySessions = new WeakSet<PtySession>()
 const discoveredCloseSummarySessions = new WeakSet<PtySession>()
+const verifiedCloseSummaryIds = new WeakMap<PtySession, string>()
 
 /**
  * The (lower-case) sessions a Codex side chat is being forked from right now, with how many forks of each. Codex stores
@@ -10519,6 +10522,20 @@ function takeCloseSummary(tabId: string, token: string | undefined): CloseSummar
   return request.ready?.preview.token === token ? request.ready : undefined
 }
 
+async function verifyDiscoveredCloseSummary(session: PtySession, cli: 'codex' | 'antigravity', sessionId: string, signal?: AbortSignal): Promise<boolean> {
+  const launch = session.closeSummaryLaunch
+  if (!launch || signal?.aborted || ambiguousCloseSummarySessions.has(session) || session.lastSessionId !== sessionId) return false
+  const pid = session.processId
+  // After /exit the process can no longer supply evidence. Use only an ID this very PTY proved while it was running.
+  if (!session.acceptsInput) return pid === null && verifiedCloseSummaryIds.get(session) === sessionId
+  const owns = await ownsDiscoveredCloseSummary(cli, sessionId, pid, launch.env, signal)
+  if (signal?.aborted || !session.acceptsInput || session.processId !== pid || session.lastSessionId !== sessionId
+    || ambiguousCloseSummarySessions.has(session)) return false
+  if (owns) verifiedCloseSummaryIds.set(session, sessionId)
+  else verifiedCloseSummaryIds.delete(session)
+  return owns
+}
+
 async function matchesCloseSummarySession(request: CloseSummaryTarget, signal?: AbortSignal): Promise<boolean> {
   const { session, sessionId } = request
   const tab = tabsState.tabs.find(tab => tab.id === request.tabId)
@@ -10529,10 +10546,8 @@ async function matchesCloseSummarySession(request: CloseSummaryTarget, signal?: 
     if (!session.sessionBindingReady || session.sessionBindingPending) return false
   }
   if (discoveredCloseSummarySessions.has(session)) {
-    const launch = session.closeSummaryLaunch
-    const pid = session.processId
-    if (!launch || (tab.cli !== 'codex' && tab.cli !== 'antigravity')
-      || !await ownsDiscoveredCloseSummary(tab.cli, sessionId, pid, launch.env, signal) || session.processId !== pid) return false
+    if ((tab.cli !== 'codex' && tab.cli !== 'antigravity')
+      || !await verifyDiscoveredCloseSummary(session, tab.cli, sessionId, signal)) return false
   }
   return session.lastSessionId === sessionId && catalogNativeKey({ ...tab, lastSessionId: sessionId }) === request.nativeKey
     && managedTabs.get(tab.id)?.session === session && !knownReviewerSessionIds.has(sessionId)

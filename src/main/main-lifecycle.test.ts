@@ -4150,7 +4150,7 @@ test('canceling a close summary aborts generation and an edit after preview wins
   assert.equal((await list())[0]?.summary, '')
 }))
 
-test('close summary checks a fresh Codex rollout immediately and rejects overlapping fresh tabs', async () => fixture(async (harness, directory) => {
+test('close summary requires ownership for fresh Codex tabs and remembers it after exit', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   harness.mockOtherCliSideChat()
   harness.createTestWindow()
@@ -4171,17 +4171,25 @@ test('close summary checks a fresh Codex rollout immediately and rejects overlap
       calls.push([cli, id])
       return { source: 'local', text: 'Checked the release notes.' }
     })
-    const solo = await create('Solo')
-    assert.equal(solo.lastSessionId, null)
+    const unowned = await create('Unowned')
+    assert.equal(unowned.lastSessionId, null)
     await store(SOURCE)
-    assert.equal(await harness.request('desktop:prepare-close-summary', solo.id, SOURCE), null)
-    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === solo.id)?.lastSessionId, SOURCE)
+    assert.equal(await harness.request('desktop:prepare-close-summary', unowned.id, SOURCE), null)
+    assert.equal((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === unowned.id)?.lastSessionId, SOURCE)
     assert.deepEqual(calls, [], 'a workspace match alone does not read the transcript')
-    harness.ownedCloseSummarySessions().add(SOURCE)
-    const preview = await harness.request<import('./session-close-summary.js').CloseSummaryPreview>('desktop:prepare-close-summary', solo.id, SOURCE)
-    assert.equal(preview.source, 'local')
-    assert.deepEqual(calls, [['codex', SOURCE]])
-    await harness.request('desktop:close-tab', solo.id, preview.token)
+    await harness.request('desktop:close-tab', unowned.id)
+
+    const owned = await create('Owned')
+    const ownedId = '44444444-4444-4444-8444-444444444444'
+    harness.ownedCloseSummarySessions().add(ownedId)
+    await store(ownedId)
+    const storedId = async (tabId: string) => (await harness.request('desktop:get-state')).tabs.find(tab => tab.id === tabId)?.lastSessionId
+    await waitFor(() => storedId(owned.id), id => id === ownedId, 'the running PTY discovers its ID before exit')
+    harness.spawns.at(-1)!.emitExit()
+    harness.ownedCloseSummarySessions().delete(ownedId)
+    const completed = await harness.request<import('./session-close-summary.js').CloseSummaryPreview>('desktop:prepare-close-summary', owned.id, FORK)
+    assert.equal(completed.source, 'local', 'a completed PTY retains its previously verified native ID')
+    await harness.request('desktop:close-tab', owned.id, completed.token)
 
     const first = await create('First')
     const second = await create('Second')
@@ -4191,13 +4199,9 @@ test('close summary checks a fresh Codex rollout immediately and rejects overlap
     await store(CODEX_FORK)
     assert.equal(await harness.request('desktop:prepare-close-summary', first.id, FORK), null)
     await harness.request('desktop:close-tab', first.id)
-    const until = Date.now() + 6_000
-    while (!(await harness.request('desktop:get-state')).tabs.find(tab => tab.id === second.id)?.lastSessionId && Date.now() < until) {
-      await new Promise(resolve => setTimeout(resolve, 50))
-    }
-    assert.ok((await harness.request('desktop:get-state')).tabs.find(tab => tab.id === second.id)?.lastSessionId)
+    await waitFor(() => storedId(second.id), id => Boolean(id), 'the remaining overlapping tab discovers an ID')
     assert.equal(await harness.request('desktop:prepare-close-summary', second.id, CODEX_FORK), null)
-    assert.deepEqual(calls, [['codex', SOURCE]], 'neither ambiguous preview read a transcript')
+    assert.deepEqual(calls, [['codex', ownedId]], 'neither ambiguous preview read a transcript')
   } finally {
     if (previousCodexHome === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = previousCodexHome
