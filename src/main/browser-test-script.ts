@@ -1,9 +1,61 @@
 import type { browserPrivateElements } from './browser-read-script.js'
 
+type BodyScrollportLookup = {
+  token: string
+  body: HTMLElement
+  canvas: Element
+  measurement?: { layout: string; clip: [number, number, number, number] }
+}
+
+/** A frame-local snapshot shared by the observer and the code that consumes its clip. */
+export function bodyScrollportLayout(body: HTMLElement): string {
+  const bounds = body.getBoundingClientRect()
+  const style = getComputedStyle(body)
+  const scrollbar = getComputedStyle(body, '::-webkit-scrollbar')
+  return JSON.stringify([
+    bounds.left, bounds.top, bounds.right, bounds.bottom, body.currentCSSZoom ?? 1,
+    style.borderLeftWidth, style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth,
+    style.boxSizing, body.clientLeft, body.clientTop, body.scrollWidth, body.scrollHeight,
+    style.overflowX, style.overflowY, style.direction, style.writingMode,
+    style.scrollbarGutter, style.scrollbarWidth, scrollbar.display, scrollbar.width, scrollbar.height,
+  ])
+}
+
+/** Serialized into the same isolated world as the canvas lookup. */
+export function measureBodyScrollport(token: string, layoutOf: typeof bodyScrollportLayout): Promise<void> {
+  const scope = globalThis as typeof globalThis & { __desktopBodyScrollport?: BodyScrollportLookup }
+  const lookup = scope.__desktopBodyScrollport
+  if (lookup?.token !== token) return Promise.resolve()
+  const { body, canvas } = lookup
+  if (document.body !== body || !canvas.isConnected) return Promise.resolve()
+  return new Promise(resolve => {
+    const before = layoutOf(body)
+    const observer = new IntersectionObserver(([entry]) => {
+      const clip = entry?.rootBounds
+      // The browser samples all entries before callbacks run. Another callback may have changed layout.
+      if (scope.__desktopBodyScrollport === lookup && document.body === body && canvas.isConnected
+        && clip && before === layoutOf(body)) {
+        lookup.measurement = { layout: before, clip: [clip.left, clip.top, clip.right, clip.bottom] }
+      }
+      finish()
+    }, { root: body })
+    const finish = (): void => { observer.disconnect(); clearTimeout(timer); resolve() }
+    const timer = setTimeout(finish, 500)
+    observer.observe(canvas)
+  })
+}
+
 /** Serialized fixed browser operations. Selectors and values are data, never source code. */
-export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>, modal: Element | null = null, topLayer: Element[] = []): Record<string, any> | Promise<Record<string, any>> {
-  const canvasScope = globalThis as typeof globalThis & { __desktopRegionCanvas?: { token: string; canvas: HTMLCanvasElement } }
+export function browserTestScript(operation: string, args: Record<string, any>, privacy: ReturnType<typeof browserPrivateElements>,
+  modal: Element | null = null, topLayer: Element[] = [], layoutOf?: typeof bodyScrollportLayout): Record<string, any> | Promise<Record<string, any>> {
+  const canvasScope = globalThis as typeof globalThis & {
+    __desktopRegionCanvas?: { token: string; canvas: HTMLCanvasElement }
+    __desktopBodyScrollport?: BodyScrollportLookup
+  }
   if (operation === 'canvasRegion') delete canvasScope.__desktopRegionCanvas
+  const scrollportLookup = args.useBodyScrollport && canvasScope.__desktopBodyScrollport?.token === args.bodyScrollportToken
+    ? canvasScope.__desktopBodyScrollport : undefined
+  if (operation === 'canvasRegion' || operation === 'target' && args.canvasPoint) delete canvasScope.__desktopBodyScrollport
   if (Date.now() > args.deadline) return { error: 'Test operation expired.' }
   if (args.allowedOrigin && location.origin !== args.allowedOrigin) return { error: 'Test input frame is outside the enabled origin.' }
   const parent = (element: Element): Element | null => element.parentElement
@@ -110,6 +162,7 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       delete scope.__desktopTestImageTarget
       delete scope.__desktopTestSettle
       delete canvasScope.__desktopRegionCanvas
+      delete canvasScope.__desktopBodyScrollport
       return { passed: true }
     }
     const scalarState = (): NonNullable<typeof scalarScope.__desktopTestScalars> => {
@@ -475,11 +528,12 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       return [value, value]
     }
     /** Treat any intersection with a rounded corner's box as clipped. */
-    const roundedCornerClips = (style: CSSStyleDeclaration, bounds: DOMRect, zoom: number, r: DOMRect, ownCanvas = false): boolean => {
+    const roundedCornerClips = (style: CSSStyleDeclaration, bounds: DOMRect, zoom: number, r: DOMRect, resolveUsedRadii = false,
+      clip?: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom'>): boolean => {
       const resolve = (value: string, size: number): number => {
         if (/^-?\d+(?:\.\d+)?%$/.test(value)) return parseFloat(value) / 100 * size
         if (/^-?\d+(?:\.\d+)?px$/.test(value)) return parseFloat(value) * zoom
-        if (!ownCanvas) return NaN
+        if (!resolveUsedRadii) return NaN
         // The browser can evaluate the computed math once its percentages have a border-box basis in unzoomed CSS pixels.
         const lengths = value.replace(/[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?%/gi, percent => `${parseFloat(percent) / 100 * size / zoom}px`)
         // Typed OM accepts functions such as round() inside calc(), even when it rejects them at the top level.
@@ -487,11 +541,11 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
         catch { return NaN }
       }
       const radius = (value: string, corner: string): [number, number] => {
-        if (ownCanvas) {
+        if (resolveUsedRadii) {
           const shape = style.getPropertyValue(`corner-${corner}-shape`)
           if (shape === 'square' || shape === 'superellipse(infinity)') return [0, 0]
         }
-        const [horizontal = '0px', vertical = horizontal] = ownCanvas ? splitRadius(value) : value.split(' ')
+        const [horizontal = '0px', vertical = horizontal] = resolveUsedRadii ? splitRadius(value) : value.split(' ')
         const x = resolve(horizontal, bounds.width), y = resolve(vertical, bounds.height)
         if (!Number.isFinite(x) || !Number.isFinite(y)) return [NaN, NaN]
         return x <= 0 || y <= 0 ? [0, 0] : [x, y]
@@ -499,8 +553,8 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const topLeft = radius(style.borderTopLeftRadius, 'top-left'), topRight = radius(style.borderTopRightRadius, 'top-right')
       const bottomRight = radius(style.borderBottomRightRadius, 'bottom-right'), bottomLeft = radius(style.borderBottomLeftRadius, 'bottom-left')
       if (![topLeft, topRight, bottomRight, bottomLeft].every(([x]) => Number.isFinite(x))) return true
-      // For the canvas's own edge, reduce all radii together when adjacent curves would overlap.
-      const scale = ownCanvas ? Math.min(1, bounds.width / (topLeft[0] + topRight[0]), bounds.width / (bottomLeft[0] + bottomRight[0]),
+      // Reduce all used radii together when adjacent curves would overlap.
+      const scale = resolveUsedRadii ? Math.min(1, bounds.width / (topLeft[0] + topRight[0]), bounds.width / (bottomLeft[0] + bottomRight[0]),
         bounds.height / (topLeft[1] + bottomLeft[1]), bounds.height / (topRight[1] + bottomRight[1])) : 1
       const corners = [
         [bounds.left, bounds.top, topLeft],
@@ -510,8 +564,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       ] as const
       for (const [x, y, [rx, ry]] of corners) {
         if (rx === 0 || ry === 0) continue
-        const [left, right] = x === bounds.left ? [x, x + rx * scale] : [x - rx * scale, x]
-        const [top, bottom] = y === bounds.top ? [y, y + ry * scale] : [y - ry * scale, y]
+        // Extend the outer side of the conservative corner box to an expanded overflow clip edge.
+        const [left, right] = x === bounds.left ? [Math.min(x, clip?.left ?? x), x + rx * scale] : [x - rx * scale, Math.max(x, clip?.right ?? x)]
+        const [top, bottom] = y === bounds.top ? [Math.min(y, clip?.top ?? y), y + ry * scale] : [y - ry * scale, Math.max(y, clip?.bottom ?? y)]
         if (r.left < right && r.right > left && r.top < bottom && r.bottom > top) return true
       }
       return false
@@ -520,18 +575,28 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
      * Whether the viewport, the canvas's rounded content edge, or a clipping ancestor cuts off any of the region.
      * Ancestor clipping follows the canvas's containing-block chain, and paint containment clips like overflow.
      */
-    const regionClipped = (canvas: Element, r: DOMRect): boolean => {
-      if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return true
+    const regionClipCode = (canvas: Element, r: DOMRect): 'clipped-region' | 'body-scrollport-needed' | null => {
+      if (r.left < 0 || r.top < 0 || r.right > innerWidth || r.bottom > innerHeight) return 'clipped-region'
       const canvasStyle = styleOf(canvas)
       // The canvas's rendered content is clipped by its own rounded edge even in the top layer.
-      if (roundedCornerClips(canvasStyle, canvas.getBoundingClientRect(), canvas.currentCSSZoom ?? 1, r, true)) return true
+      if (roundedCornerClips(canvasStyle, canvas.getBoundingClientRect(), canvas.currentCSSZoom ?? 1, r, true)) return 'clipped-region'
       const flow = (position: string): string => position === 'absolute' || position === 'fixed' ? position : 'static'
       let position = flow(canvasStyle.position)
       // A canvas in the top layer escapes every ancestor's clip.
-      if (topLayer.includes(canvas)) return false
-      // body's overflow clips body's own box only when html's overflow is visible-only; otherwise it goes to the viewport.
-      const htmlStyle = styleOf(document.documentElement)
-      const bodyOverflowClips = htmlStyle.overflowX !== 'visible' || htmlStyle.overflowY !== 'visible'
+      if (topLayer.includes(canvas)) return null
+      const root = document.documentElement, body = document.body
+      const rootStyle = styleOf(root)
+      const nonClippingDisplays = [
+        'inline', 'inline list-item', 'ruby', 'ruby-text',
+        'table-row', 'table-row-group', 'table-header-group', 'table-footer-group', 'table-column', 'table-column-group',
+      ]
+      const hasContainment = (style: CSSStyleDeclaration): boolean =>
+        /\b(?:size|inline-size|layout|style|paint|strict|content)\b/.test(style.contain)
+        || /(?:^|\s)(?:inline-size|size)(?:\s|$)/.test(style.containerType)
+        || (style.contentVisibility ?? 'visible') !== 'visible'
+      // Body overflow propagates to the viewport only with visible root overflow and no containment on either box.
+      const bodyOverflowClips = rootStyle.overflowX !== 'visible' || rootStyle.overflowY !== 'visible'
+        || hasContainment(rootStyle) || (body !== null && hasContainment(styleOf(body)))
       for (let node = renderedParent(canvas); node; node = renderedParent(node)) {
         const style = styleOf(node)
         // content-visibility other than visible applies layout and paint containment without changing computed contain.
@@ -540,29 +605,64 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           || contentVisibility || /\b(?:layout|paint|strict|content)\b/.test(style.contain) || /\b(?:transform|perspective|filter|contain)\b/.test(style.willChange)
         const containing = style.display !== 'contents' && (position === 'fixed' ? containsAll : position === 'absolute' ? style.position !== 'static' || containsAll : true)
         if (containing) {
-          if (node !== document.documentElement) {
-            // Paint containment clips body's box regardless; its overflow does only when it does not propagate to the viewport.
-            const paint = contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain)
-            const overflow = node !== document.body || bodyOverflowClips
-            const clipX = paint || overflow && style.overflowX !== 'visible', clipY = paint || overflow && style.overflowY !== 'visible'
-            if (clipX || clipY) {
-              const bounds = node.getBoundingClientRect()
-              const zoom = node.currentCSSZoom ?? 1
-              // Allow rounding in client metrics without extending past the fractional inner border edge.
-              const clipLeft = bounds.left + Math.max(parseFloat(style.borderLeftWidth), node.clientLeft - 0.5) * zoom
-              const clipTop = bounds.top + Math.max(parseFloat(style.borderTopWidth), node.clientTop - 0.5) * zoom
-              const clipRight = Math.min(bounds.right - parseFloat(style.borderRightWidth) * zoom, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
-              const clipBottom = Math.min(bounds.bottom - parseFloat(style.borderBottomWidth) * zoom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
-              if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return true
-              if (roundedCornerClips(style, bounds, zoom, r)) return true
+          // Non-atomic inlines and internal table boxes can position a canvas without applying local overflow.
+          const rootOrBody = node === root || node === body
+          const clipsOverflow = !rootOrBody || !nonClippingDisplays.includes(style.display)
+          // Paint containment clips the box independently of any overflow propagated to the viewport.
+          const paint = clipsOverflow && (contentVisibility || /\b(?:paint|strict|content)\b/.test(style.contain))
+          const overflow = clipsOverflow && node !== root && (node !== body || bodyOverflowClips)
+          const clipX = paint || overflow && style.overflowX !== 'visible', clipY = paint || overflow && style.overflowY !== 'visible'
+          if (clipX || clipY) {
+            const bounds = node.getBoundingClientRect()
+            const zoom = node.currentCSSZoom ?? 1
+            let clipLeft = bounds.left + parseFloat(style.borderLeftWidth) * zoom
+            let clipTop = bounds.top + parseFloat(style.borderTopWidth) * zoom
+            let clipRight = bounds.right - parseFloat(style.borderRightWidth) * zoom
+            let clipBottom = bounds.bottom - parseFloat(style.borderBottomWidth) * zoom
+            // Chromium clips the root at its padding edge regardless of the computed overflow clip margin.
+            const clipMargin = node === body && overflow && style.overflowX === 'clip' && style.overflowY === 'clip'
+              ? style.getPropertyValue('overflow-clip-margin') : ''
+            if (clipMargin && clipMargin !== '0px') {
+              const components = clipMargin.split(' ')
+              if (components.includes('border-box')) {
+                clipLeft = bounds.left; clipTop = bounds.top; clipRight = bounds.right; clipBottom = bounds.bottom
+              } else if (components.includes('content-box')) {
+                clipLeft += parseFloat(style.paddingLeft) * zoom; clipTop += parseFloat(style.paddingTop) * zoom
+                clipRight -= parseFloat(style.paddingRight) * zoom; clipBottom -= parseFloat(style.paddingBottom) * zoom
+              }
+              const margin = (parseFloat(components.find(component => component.endsWith('px')) ?? '0') || 0) * zoom
+              clipLeft -= margin; clipTop -= margin; clipRight += margin; clipBottom += margin
+            } else if (node === body && document.compatMode === 'BackCompat') {
+              // A quirks-mode body's client dimensions describe the viewport, even for a local clip.
+              if ([style.overflowX, style.overflowY].some(value => value === 'scroll' || value === 'auto')) {
+                if (!args.useBodyScrollport && typeof args.bodyScrollportToken === 'string') {
+                  canvasScope.__desktopBodyScrollport = { token: args.bodyScrollportToken, body, canvas }
+                  return 'body-scrollport-needed'
+                }
+                const measured = scrollportLookup?.measurement
+                if (!measured || scrollportLookup?.body !== body || scrollportLookup.canvas !== canvas
+                  || measured.layout !== layoutOf?.(body)) return 'clipped-region'
+                const [left, top, right, bottom] = measured.clip
+                clipLeft = Math.max(clipLeft, left); clipTop = Math.max(clipTop, top)
+                clipRight = Math.min(clipRight, right); clipBottom = Math.min(clipBottom, bottom)
+              }
+            } else if (node !== root) {
+              clipLeft = Math.max(clipLeft, bounds.left + (node.clientLeft - 0.5) * zoom)
+              clipTop = Math.max(clipTop, bounds.top + (node.clientTop - 0.5) * zoom)
+              clipRight = Math.min(clipRight, bounds.left + (node.clientLeft + node.clientWidth + 1) * zoom)
+              clipBottom = Math.min(clipBottom, bounds.top + (node.clientTop + node.clientHeight + 1) * zoom)
             }
+            if ((clipX && (r.left < clipLeft || r.right > clipRight)) || (clipY && (r.top < clipTop || r.bottom > clipBottom))) return 'clipped-region'
+            const clip = clipMargin ? { left: clipLeft, top: clipTop, right: clipRight, bottom: clipBottom } : undefined
+            // A one-axis body overflow clip is rectangular.
+            if ((!rootOrBody || clipX && clipY) && roundedCornerClips(style, bounds, zoom, r, rootOrBody, clip)) return 'clipped-region'
           }
           position = flow(style.position)
         }
         // A top-layer element escapes its ancestors' clipping.
         if (topLayer.includes(node)) break
       }
-      return false
+      return null
     }
     /** The canvas's declared regions, 'no-regions' when it declares none, or why the declaration is invalid. */
     const parseRegions = (canvas: Element): { name: string; x: number; y: number; width: number; height: number }[] | string => {
@@ -625,7 +725,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
       const r = place(region)
       const bounds = plainRect(r)
       if (r.width < 1 || r.height < 1) return failure('region-too-small', { bounds, ...geometry })
-      if (regionClipped(canvas, r)) return failure('clipped-region', { bounds, ...geometry })
+      const clipCode = regionClipCode(canvas, r)
+      if (clipCode === 'body-scrollport-needed') return unavailable(clipCode)
+      if (clipCode) return failure(clipCode, { bounds, ...geometry })
       const center = hitAt(r.left + r.width / 2, r.top + r.height / 2)
       const hit = center === canvas ? 'self' : 'covered'
       return { name: region.name, bounds, ...geometry, hit, ...(hit === 'covered' ? { coveredBy: center && protectedElement(center) ? { protected: true } : metadata(center) } : {}) }
@@ -1065,7 +1167,9 @@ export function browserTestScript(operation: string, args: Record<string, any>, 
           return at('stale-geometry', hoverPoint ? 'The point is no longer inside the named region.'
             : 'The point to be dispatched is no longer inside the named region.', { before, after })
         }
-        if (regionClipped(target, r)) return at('clipped-region', 'Part of the named region is now clipped by the viewport, an ancestor or the canvas\'s rounded edge. Bring the region into view or choose an inset region, then inspect it again.', { bounds: after })
+        const clipCode = regionClipCode(target, r)
+        if (clipCode === 'body-scrollport-needed') return { code: clipCode }
+        if (clipCode) return at(clipCode, 'Part of the named region is now clipped by the viewport, an ancestor or the canvas\'s rounded edge. Bring the region into view or choose an inset region, then inspect it again.', { bounds: after })
         if (dispatch && hitAt(dx, dy) !== target) {
           const hit = hitAt(dx, dy)
           const coveredBy = hit && protectedElement(hit) ? { protected: true } : metadata(hit)
