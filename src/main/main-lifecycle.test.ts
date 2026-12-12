@@ -102,6 +102,7 @@ interface Harness {
   failNextSessionToolPreparation(): void
   flushConfig(): Promise<void>
   checkMigrationIdle(): void
+  refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
@@ -653,6 +654,9 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             tools.prepareBridge = async () => { tools.prepareBridge = prepare; throw new Error('Session tool endpoint unavailable'); };
           },
           maintenanceCalls,
+          refreshCodexCatalog() {
+            return modelCatalogs.get('codex', '', true, async () => [{ id: 'small', label: 'Small', efforts: ['low'] }])
+          },
           configure(config, capabilities) { desktopConfig = config; copilotCapabilities = capabilities;
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
@@ -3479,6 +3483,21 @@ test('the Settings page turns opening files outside the workspace on and off, sa
   await harness.requestSettings('desktop-settings:update-preferences', { openFilesOutsideWorkspace: false })
   await harness.flushConfig()
   assert.equal(JSON.parse(await readFile(join(directory, 'desktop.json'), 'utf8')).openFilesOutsideWorkspace, false)
+}))
+
+test('workspace IPC checks changed efforts during catalog refresh even without reviewers', async () => fixture(async (harness, directory) => {
+  const profile = createWorkspaceProfile(directory, 'default')
+  harness.configure({ ...DEFAULT_DESKTOP_CONFIG, reviewerEntries: [], profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  harness.createTestWindow()
+  const refresh = harness.refreshCodexCatalog()
+  const save = (reasoningEffort: string) => harness.requestSettings('desktop-settings:update-workspace-profile',
+    profile.id, profile.name, profile.permissionPreset, profile.defaultResumeMode, profile.launch,
+    { codex: { model: 'small', reasoningEffort } })
+  await assert.rejects(save('high'), /small does not support high reasoning effort/)
+  await refresh
+  assert.equal(profile.otherCli?.codex?.reasoningEffort, undefined)
+  await save('low')
+  assert.equal(profile.otherCli?.codex?.reasoningEffort, 'low')
 }))
 
 test('a provider or workspace save that cannot be written is undone, and the next save does not write it', async () => fixture(async (harness, directory) => {
@@ -7771,9 +7790,9 @@ test('tempReviewer activation redirects to peek without changing activeTabId, to
   const showLogItem = findHelpMenuItem('Show Active Session Log')
   assert.equal(showLogItem.enabled, true, 'Show Active Session Log stays enabled while a temporary reviewer peek has focus')
   showLogItem.click?.()
-  await pause(50)
-  assert.ok(
-    h.shellCalls.slice(beforeLogShellCalls).some(call => call.action === 'reveal' && call.target.endsWith(`${revId}.log`)),
+  await waitFor(
+    () => h.shellCalls.slice(beforeLogShellCalls).some(call => call.action === 'reveal' && call.target.endsWith(`${revId}.log`)),
+    Boolean,
     'Show Active Session Log opens the focused reviewer log, not the host log',
   )
   const beforeHostedClose = win.messages.length

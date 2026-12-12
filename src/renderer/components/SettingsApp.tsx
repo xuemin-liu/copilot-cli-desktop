@@ -7,7 +7,7 @@ import type { DesktopSettingsSnapshot } from '../global.js'
 import type { CopilotProviderConfig } from '../../main/provider-config.js'
 import type { WorkspaceProfile } from '../../main/types.js'
 import { REASONING_EFFORTS, type SessionLaunchConfig } from '../../main/session-launch.js'
-import { MAX_REVIEWER_ENTRIES, reviewerEfforts, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
+import { MAX_REVIEWER_ENTRIES, reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
 import type { CliModelOption } from '../../main/cli-model-catalog.js'
 import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts, type OtherCliConfig } from '../../main/agent-cli-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, SUPPORTED_REVIEWER_CLIS, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli } from '../../main/session-cli.js'
@@ -89,27 +89,10 @@ type ModelCatalogs = Partial<Record<SessionCli, CliModelOption[]>>
 
 const effortLabels: Record<string, string> = {
   none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high',
-  max: 'Maximum', ultra: 'Ultra', ultracode: 'Ultracode',
+  max: 'Maximum', ultra: 'Ultra', persistent: 'Persistent', ultracode: 'Ultracode',
 }
 const COPILOT_EFFORTS = REASONING_EFFORTS.filter((effort) => effort !== 'default')
 const CUSTOM_MODEL = '--custom-model'
-
-type ModelEffort = { model?: string; reasoningEffort?: string }
-
-function sameModelEffort(left: ModelEffort | undefined, right: ModelEffort | undefined): boolean {
-  return left?.model === right?.model && left?.reasoningEffort === right?.reasoningEffort
-}
-
-function acceptsNewModelEffort(
-  catalog: CliModelOption[] | undefined,
-  choice: ModelEffort,
-  saved: ModelEffort | undefined,
-): boolean {
-  const effort = choice.reasoningEffort
-  if (!effort || effort === 'default' || sameModelEffort(choice, saved)) return true
-  const levels = catalog?.find((model) => model.id === choice.model?.trim())?.efforts
-  return levels === undefined || levels.includes(effort)
-}
 
 function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inheritedModel, workspaceDefaults = false, explicit = false, onChange }: {
   label: string
@@ -329,6 +312,10 @@ function WorkspaceProfileEditor({
   const activeDescriptor = AGENT_CLI_SETTINGS[activeCli]
   const activeConfig = otherCli[activeCli] ?? {}
   const workspaceModels = reviewerWorkspaceModels(launch, otherCli)
+  const effortErrors = [
+    profileModelEffortError(sessionCliLabel('copilot'), modelCatalogs.copilot, launch, profile.launch),
+    ...OTHER_CLIS.map(cli => profileModelEffortError(sessionCliLabel(cli), modelCatalogs[cli], otherCli[cli], profile.otherCli?.[cli])),
+  ].filter(Boolean)
 
   return (
     <div className="settings-card">
@@ -573,23 +560,12 @@ function WorkspaceProfileEditor({
         </>}
         </>}
       </div>
+      {effortErrors.map(error => <p key={error} className="reviewer-settings-error" role="alert">{error}</p>)}
       <div className="settings-actions">
         <button
           type="button"
-          disabled={saving}
+          disabled={saving || effortErrors.length > 0}
           onClick={() => {
-            const nextLaunch: SessionLaunchConfig = acceptsNewModelEffort(modelCatalogs.copilot, launch, profile.launch)
-              ? launch : { ...launch, reasoningEffort: 'default' }
-            const nextOtherCli = { ...otherCli }
-            const clearedEfforts: OtherCli[] = []
-            for (const cli of OTHER_CLIS) {
-              const config = otherCli[cli]
-              if (config && !acceptsNewModelEffort(modelCatalogs[cli], config, profile.otherCli?.[cli])) {
-                const { reasoningEffort: _effort, ...remaining } = config
-                nextOtherCli[cli] = remaining
-                clearedEfforts.push(cli)
-              }
-            }
             // Saving the override on makes the shown copy of the global list the workspace's own.
             const savedOwnReviewers = ownReviewers ?? (reviewerOverride ? defaultReviewers.map((entry) => ({ ...entry })) : null)
             setSaving(true)
@@ -599,31 +575,13 @@ function WorkspaceProfileEditor({
                 name,
                 permissionPreset,
                 defaultResumeMode,
-                nextLaunch,
-                Object.keys(nextOtherCli).length > 0 ? nextOtherCli : undefined,
+                launch,
+                Object.keys(otherCli).length > 0 ? otherCli : undefined,
                 // General has no reviewer controls, so its saved reviewer fields are left as they are.
                 profile.general ? undefined : savedOwnReviewers ?? undefined,
                 profile.general ? undefined : reviewerOverride,
               ).then((next) => {
                 if (savedOwnReviewers) setOwnReviewers((current) => current ?? savedOwnReviewers)
-                if (nextLaunch !== launch) {
-                  setLaunch((current) => sameModelEffort(current, launch)
-                    ? { ...current, reasoningEffort: nextLaunch.reasoningEffort }
-                    : current)
-                }
-                if (clearedEfforts.length > 0) {
-                  setOtherCli((current) => {
-                    const updated = { ...current }
-                    for (const cli of clearedEfforts) {
-                      const config = current[cli]
-                      if (config && sameModelEffort(config, otherCli[cli])) {
-                        const { reasoningEffort: _effort, ...remaining } = config
-                        updated[cli] = remaining
-                      }
-                    }
-                    return updated
-                  })
-                }
                 return next
               }),
               `Saved profile "${name.trim() || profile.name}".`,
