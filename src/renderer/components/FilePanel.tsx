@@ -197,10 +197,12 @@ export function FilePanel({ profileId, tab, active, onClose, onBackToFolder }: P
     const shown = sourceWindow(lines.length, target)
     const note = shown.note ? `<div class="file-line-note" role="status">${escapeHtml(shown.note)}</div>` : ''
     // The line a click pointed at is marked in the HTML itself, so it is still marked after the file is read again.
-    return note + lines.slice(shown.start, shown.end).map((line, offset) => {
+    return note + '<div class="file-source-rows">' + lines.slice(shown.start, shown.end).map((line, offset) => {
       const number = shown.start + offset + 1
-      return `<div class="file-line${number === target ? ' file-line-target' : ''}"><span class="file-ln">${number}</span><span class="file-lc">${line || ' '}</span></div>`
-    }).join('') + note
+      // A highlighted blank line may contain empty spans. Keep its break in native selections.
+      const content = line.replace(/<[^>]*>/g, '') ? line : '<br>'
+      return `<div class="file-line${number === target ? ' file-line-target' : ''}"><span class="file-ln" aria-hidden="true" data-line="${number}"></span><span class="file-lc">${content}</span></div>`
+    }).join('') + '</div>' + note
   }, [text, showCode, viewer, target])
   // The rendered view as HTML; null while it is not ready. A notebook that cannot be rendered is shown as its source.
   const [renderProblem, setRenderProblem] = useState<string | null>(null)
@@ -426,6 +428,15 @@ export function FilePanel({ profileId, tab, active, onClose, onBackToFolder }: P
       : <div key={fileLocation} className={`file-markdown${text.kind === 'csv' ? ' file-table-view' : text.kind === 'notebook' ? ' file-notebook' : ''}`} tabIndex={0} ref={body} onClick={onLink} onAuxClick={onLink} dangerouslySetInnerHTML={{ __html: markdownHtml }} />)}
     {emailPreview && <FileEmail email={emailPreview} viewer={viewer} openAttachment={openAttachment} />}
     {showCode && <div className={`file-code${wrap ? ' file-code-wrap' : ''}`} tabIndex={0} ref={body} role="region" aria-label={`Contents of ${tab.title}`}
+      onKeyDown={event => {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'a') {
+          const rows = event.currentTarget.querySelector('.file-source-rows')
+          if (!rows) return
+          event.preventDefault()
+          event.stopPropagation()
+          window.getSelection()?.selectAllChildren(rows)
+        }
+      }}
       dangerouslySetInnerHTML={{ __html: codeHtml }} />}
   </div>
 }

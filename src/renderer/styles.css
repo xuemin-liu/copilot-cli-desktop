@@ -2345,6 +2345,7 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .file-line { display:flex; min-width:max-content; content-visibility:auto; contain-intrinsic-size:auto 18px; }
 .file-code-wrap .file-line { min-width:0; }
 .file-ln { flex:0 0 auto; min-width:48px; padding:0 10px 0 8px; text-align:right; color:#6e7b8f; user-select:none; position:sticky; left:0; background:#0d1117; }
+.file-ln::before { content:attr(data-line); }
 .file-lc { flex:1; white-space:pre; padding-right:16px; }
 .file-code-wrap .file-lc { white-space:pre-wrap; overflow-wrap:anywhere; min-width:0; }
 .file-line-target, .file-line-target .file-ln { background:#3a3310; }

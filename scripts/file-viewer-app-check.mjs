@@ -53,8 +53,8 @@ if (!process.versions.electron) {
       await mkdir(join(workspace, 'worktrees'))
       await mkdir(outside)
       execFileSync('git', ['init', '-q'], { cwd: workspace, stdio: 'pipe' })
-      await writeFile(join(workspace, 'src', 'app.ts'), ['// main version', 'export function answer(): number {', '  const value = 42', '  return value', '}', '/* a block', '   comment */', ''].join('\n'))
-      await writeFile(join(workspace, 'folder with spaces', 'notes.txt'), 'plain notes\nsecond line\n')
+      await writeFile(join(workspace, 'src', 'app.ts'), ['// main version', 'export function answer(): number {', '  const value = 42', '  return value', '}', '/* a block', '', '   comment */', ''].join('\n'))
+      await writeFile(join(workspace, 'folder with spaces', 'notes.txt'), '\nplain notes\n\n\nsecond line\n' + 'more text\n'.repeat(100))
       await writeFile(join(workspace, 'docs', 'img', 'dot.png'), PNG)
       await writeFile(join(workspace, 'docs', 'other.md'), '# Other page\n')
       await writeFile(join(workspace, 'docs', 'guide.md'), [
@@ -107,6 +107,26 @@ if (!process.versions.electron) {
     }
     const panel = '.tool-file-host:not([hidden])'
     const q = (selector, expression = 'element') => ui(`(() => { const element = document.querySelector(${JSON.stringify(`${panel} ${selector}`)}); return element ? ${expression} : null })()`)
+    const checkSelectionCopy = async (expected, label) => {
+      await clipboard.writeText('before copy')
+      win.webContents.copy()
+      for (let index = 0; index < 50 && await clipboard.readText() === 'before copy'; index++) await delay(20)
+      assert.ok((await clipboard.readText()).replace(/\r\n?/g, '\n') === expected, `Copied source differs from ${label}`)
+      const [item] = await clipboard.read()
+      if (item?.types.includes('text/html')) {
+        const html = await (await item.getType('text/html')).text()
+        assert.ok(!/class="file-ln"[^>]*>\d+/.test(html), 'no gutter numbers in rich text')
+      }
+      await ui('getSelection().removeAllRanges()')
+    }
+    const checkSourceCopy = async path => {
+      const expected = (await readFile(join(workspace, path), 'utf8')).replace(/\r\n?/g, '\n')
+      await q('.file-code', `(() => {
+        element.focus()
+        element.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true }))
+      })()`)
+      await checkSelectionCopy(expected, path)
+    }
     const click = label => ui(`[...document.querySelectorAll(${JSON.stringify(`${panel} button`)})].find(button => button.textContent === ${JSON.stringify(label)}).click()`)
     const buttons = () => ui(`[...document.querySelectorAll(${JSON.stringify(`${panel} .file-panel-actions button, ${panel} .file-card button`)})].map(button => button.textContent)`)
     const profileId = await ui('window.copilotDesktop.getState().then(state => state.activeProfileId)')
@@ -277,6 +297,12 @@ if (!process.versions.electron) {
     await chooseFolderItem('folder with spaces')
     await chooseFolderItem('notes.txt')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('plain notes')`, 'a second file opens in its own tab')
+    await checkSourceCopy('folder with spaces/notes.txt')
+    await q('.file-code', `(() => {
+      const lines = element.querySelectorAll('.file-lc')
+      getSelection().setBaseAndExtent(lines[1].firstChild, 6, lines[4].firstChild, 6)
+    })()`)
+    await checkSelectionCopy('notes\n\n\nsecond', 'partial selection')
     assert.deepEqual((await fileTabs()).map(tab => tab.file.path), ['src/app.ts', 'folder with spaces/notes.txt'])
     await click('Back to folder')
     await until(locationEndsWith(' / folder with spaces'), 'the second file returns to its folder')
@@ -289,18 +315,20 @@ if (!process.versions.electron) {
     // --- A bare path with a location opens in a File tab, at that line. ---
     assert.deepEqual(await open('src/app.ts', { line: 3, column: 9 }), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target`)})`, 'file tab at its line')
-    assert.equal(await q('.file-line-target .file-ln', 'element.textContent'), '3')
+    assert.equal(await q('.file-line-target .file-ln', 'element.dataset.line'), '3')
     assert.match(await q('.file-line-target .file-lc', 'element.textContent'), /const value = 42/)
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code .hljs-keyword`)})`, 'syntax colors')
+    assert.deepEqual(await q('.file-line-target .file-ln', '[element.textContent, getComputedStyle(element, "::before").content]'), ['', '"3"'])
+    await checkSourceCopy('src/app.ts')
     assert.equal(await q('.file-code .hljs-keyword', 'getComputedStyle(element).color'), 'rgb(255, 123, 114)', 'keywords are colored')
     assert.equal(await q('.file-code .hljs-comment', 'getComputedStyle(element).color'), 'rgb(139, 148, 158)')
     assert.equal(await ui('typeof window.copilotFileViewers.text.markdown'), 'function', 'the viewer script loaded on first use')
     const viewerUrl = await ui(`document.querySelector('script[src*="viewer-text"]').src`)
     assert.match(viewerUrl, /^file:/, 'the viewer is a local file')
     if (asar) assert.ok(viewerUrl.includes('app.asar'), `the viewer came from the packaged archive: ${viewerUrl}`)
-    assert.equal(await q('.file-code', 'element.querySelectorAll(".file-line").length'), 8)
+    assert.equal(await q('.file-code', 'element.querySelectorAll(".file-line").length'), 9)
     assert.equal(await q('.file-code', '[...element.querySelectorAll(".file-line")].every(line => line.querySelectorAll(":scope > span").length === 2)'), true, 'a block comment across lines keeps every line well-formed')
-    assert.equal(await q('.file-code', '[...element.querySelectorAll(".file-line")][6].querySelector(".hljs-comment") !== null'), true)
+    assert.equal(await q('.file-code', '[...element.querySelectorAll(".file-line")][7].querySelector(".hljs-comment") !== null'), true)
     assert.ok((await ui('[...document.querySelectorAll(".tool-tab")].map(tab => tab.textContent.trim()).join("|")')).endsWith('app.ts'), 'the tab is named after the file')
     assert.equal((await tools()).visible, true)
     assert.deepEqual(revealed, [])
@@ -308,7 +336,7 @@ if (!process.versions.electron) {
 
     // --- The same file again, at another line: one tab, moved. ---
     assert.deepEqual(await open('./src/app.ts', { line: 5 }), { ok: true })
-    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.textContent === '5'`, 'second click moves the line')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.dataset.line === '5'`, 'second click moves the line')
     assert.equal((await fileTabs()).length, 1)
     assert.deepEqual(await open(join(workspace, 'src', 'app.ts')), { ok: true }, 'an absolute path to the same file')
     assert.equal((await fileTabs()).length, 1)
@@ -470,10 +498,13 @@ if (!process.versions.electron) {
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-markdown h1`)})?.textContent === 'Guide title'`, 'back on the guide')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('# Guide title')`, 'Markdown source')
+    await click('Wrap')
+    await checkSourceCopy('docs/guide.md')
+    await click('Wrap')
     await click('Rendered')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-markdown h1`)})`, 'rendered again')
     assert.deepEqual(await open('docs/guide.md', { line: 5 }), { ok: true })
-    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.textContent === '5'`, 'a line click shows the source')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.dataset.line === '5'`, 'a line click shows the source')
 
     // --- Pictures, and files with no viewer. ---
     assert.deepEqual(await open('pixel.png'), { ok: true })
@@ -690,11 +721,12 @@ if (!process.versions.electron) {
     await shot('email-view.png')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('Q2Fmw6k=')`, 'raw email source')
+    await checkSourceCopy('email.eml')
     assert.ok((await buttons()).includes('Find'))
     await click('Rendered')
     await until(`document.querySelector(${JSON.stringify(frameSelector)})`, 'return to preview')
     assert.deepEqual(await open('email.eml', { line: 3 }), { ok: true })
-    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.textContent === '3'`, 'email line target')
+    await until(`document.querySelector(${JSON.stringify(`${panel} .file-line-target .file-ln`)})?.dataset.line === '3'`, 'email line target')
     await closeTab('email.eml')
 
     await writeFile(join(workspace, 'fallback.eml'), 'broken email source')
@@ -720,6 +752,7 @@ if (!process.versions.electron) {
     assert.equal(await ui(`getComputedStyle(${view}.querySelector('td.file-cell-number')).textAlign`), 'right')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('"Smith, J"')`, 'CSV source')
+    await checkSourceCopy('people.csv')
     await click('Table')
     await until(`${view}?.querySelector('table.file-sheet')`, 'CSV table again')
     await writeFile(join(workspace, 'people.csv'), 'name;city\nAda;London\n')
@@ -823,6 +856,7 @@ if (!process.versions.electron) {
     await shot('notebook-view.png')
     await click('Source')
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-code`)})?.textContent.includes('"nbformat"')`, 'notebook source')
+    await checkSourceCopy('analysis.ipynb')
     await writeFile(join(workspace, 'broken.ipynb'), '{ "cells": [ this is not JSON')
     assert.deepEqual(await open('broken.ipynb'), { ok: true })
     await until(`document.querySelector(${JSON.stringify(`${panel} .file-panel-notice`)})?.textContent.includes('Showing its source')`, 'a notebook that is not JSON says so')
