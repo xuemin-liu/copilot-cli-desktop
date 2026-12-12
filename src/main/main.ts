@@ -158,6 +158,7 @@ import {
 import { PtySession, type PtySessionExit } from './pty-session.js'
 import { AntigravitySessionDiscovery, CodexSessionDiscovery, agentCliHelp, codexAcceptsMcpOverride, antigravityConversationInFolder, antigravityDataRoot, antigravitySessionStored, claudeProjectTrusted, claudeSessionCwd, claudeSessionStored, codexSessionCwd, codexSessionsRoot, buildAgentCliArgs, resolveAgentCli, type AgentCliResolution } from './agent-cli.js'
 import { createOtherCliCache } from './agent-cli-cache.js'
+import { ModelCatalogCache } from './model-catalog-cache.js'
 import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption } from './cli-model-catalog.js'
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
 import { cliHasExplicitEnvOverride, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
@@ -3550,12 +3551,7 @@ function startCodexStartupUpdate(): void {
   }).then(status, () => status({ status: 'failed', message: 'Could not prepare the Codex CLI update.' }))
 }
 
-interface CachedModelCatalog {
-  providerKey: string
-  promise: Promise<CliModelOption[]>
-  models?: CliModelOption[]
-}
-const modelCatalogs = new Map<SessionCli, CachedModelCatalog>()
+const modelCatalogs = new ModelCatalogCache()
 let copilotModelCatalogRevision = 0
 
 function invalidateCopilotModelCatalog(): void {
@@ -3566,19 +3562,7 @@ function invalidateCopilotModelCatalog(): void {
 function getModelCatalog(cli: SessionCli, reload = false): Promise<CliModelOption[]> {
   const provider = desktopConfig.provider
   const providerKey = cli === 'copilot' ? JSON.stringify(provider) : ''
-  const cached = modelCatalogs.get(cli)
-  if (!reload && cached?.providerKey === providerKey) return cached.promise
-  const entry: CachedModelCatalog = {
-    providerKey,
-    ...(cached?.providerKey === providerKey && cached.models ? { models: cached.models } : {}),
-    promise: load().catch(() => []).then((models) => {
-      entry.models = models
-      if (models.length === 0 && modelCatalogs.get(cli) === entry) modelCatalogs.delete(cli)
-      return models
-    }),
-  }
-  modelCatalogs.set(cli, entry)
-  return entry.promise
+  return modelCatalogs.get(cli, providerKey, reload, load)
 
   async function load(): Promise<CliModelOption[]> {
     const models = cli === 'copilot'
@@ -3603,8 +3587,9 @@ function persistReviewerSettings(
   return saveWithReviewerCatalogs(
     () => {
       const known: ReviewerModelCatalogs = {}
-      for (const [cli, entry] of modelCatalogs) {
-        if (entry.models) known[cli] = entry.models
+      for (const cli of SESSION_CLIS) {
+        const models = modelCatalogs.known(cli, cli === 'copilot' ? JSON.stringify(desktopConfig.provider) : '')
+        if (models) known[cli] = models
       }
       return { required: requiredClis(), known, copilotRevision: copilotModelCatalogRevision }
     },
