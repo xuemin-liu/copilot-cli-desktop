@@ -156,6 +156,27 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
       }
     }
 
+    async function sameEntries(path: string, observed: Map<string, bigint>): Promise<boolean> {
+      signal.throwIfAborted()
+      const directory = await files.opendir(path)
+      try {
+        while (observed.size) {
+          signal.throwIfAborted()
+          const entry = await directory.read()
+          signal.throwIfAborted()
+          if (!entry || !observed.has(entry.name)) return false
+          const current = await files.info(hostPath.join(path, entry.name))
+          signal.throwIfAborted()
+          if (current.dev !== profileInfo.dev || current.ino !== observed.get(entry.name)) return false
+          observed.delete(entry.name)
+        }
+        signal.throwIfAborted()
+        return await directory.read() === null
+      } finally {
+        await directory.close()
+      }
+    }
+
     async function walkDirectory(path: string, canonical: string, expected: BigIntStats, depth: number): Promise<void> {
       await verifyDirectory(path, canonical, expected)
       let handle: FileHandle | undefined
@@ -175,6 +196,7 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
         signal.throwIfAborted()
         dir ??= await files.opendir(path)
         await verifyDirectory(path, canonical, expected)
+        const observed = new Map<string, bigint>()
         while (true) {
           signal.throwIfAborted()
           const entry = await dir.read()
@@ -186,8 +208,8 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
           }
           remaining--
           const child = hostPath.join(childRoot, entry.name)
-          const childInfo = await files.info(child).catch((error: unknown) => {
-            if (!isMissing(error)) partial = true
+          const childInfo = await files.info(child).catch(() => {
+            partial = true
             return null
           })
           signal.throwIfAborted()
@@ -197,7 +219,11 @@ async function scanStorage(userData: string, sizes: MeasuredSizes, signal: Abort
           else if (childInfo.isFile()) countFile(childInfo)
           else if (childInfo.isDirectory()) await scanDirectory(child, hostPath.join(canonical, entry.name), childInfo, depth + 1)
           else partial = true
+          if (!partial) observed.set(entry.name, childInfo.ino)
         }
+        // Verify names and identities before reporting a complete measurement. Directory timestamps
+        // alone can miss a rotation or checkpoint prune on filesystems with coarse timestamps.
+        if (!partial && !await sameEntries(childRoot, observed)) partial = true
       } catch (error) {
         if (signal.aborted || error instanceof DirectoryChanged || (depth === 0 && !dir)) throw error
         partial = true

@@ -193,6 +193,7 @@ test('reports a partial result when log rotation creates a name after enumeratio
   const log = join(logs, 'app.log')
   await mkdir(logs)
   await writeSized(log, 50)
+  const directoryTimes = await filesystem.info(logs)
   let rotated = false
   const measure = createLocalStorageMeasure(() => userData, {
     files: {
@@ -202,7 +203,13 @@ test('reports a partial result when log rotation creates a name after enumeratio
           rotated = true
           await appendBoundedLog(log, 'x', 50)
         }
-        return filesystem.info(path)
+        const info = await filesystem.info(path)
+        if (basename(path) === 'logs') {
+          // Simulate rotation within one filesystem timestamp tick.
+          info.mtimeNs = directoryTimes.mtimeNs
+          info.ctimeNs = directoryTimes.ctimeNs
+        }
+        return info
       },
     },
   })
@@ -212,6 +219,35 @@ test('reports a partial result when log rotation creates a name after enumeratio
   assert.equal((await lstat(`${log}.1`)).size, 50)
   assert.equal((await lstat(log)).size, 1)
   assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 51 })
+})
+
+test('detects a replacement even when directory names and timestamps stay the same', async t => {
+  const { userData } = await profile(t)
+  const logs = join(userData, 'logs')
+  const log = join(logs, 'app.log')
+  await mkdir(logs)
+  await writeSized(log, 50)
+  const directoryTimes = await filesystem.info(logs)
+  let replaced = false
+  const measure = createLocalStorageMeasure(() => userData, {
+    files: {
+      ...filesystem,
+      info: async (path) => {
+        const info = await filesystem.info(path)
+        if (basename(path) === 'logs') {
+          info.mtimeNs = directoryTimes.mtimeNs
+          info.ctimeNs = directoryTimes.ctimeNs
+        } else if (!replaced && basename(path) === 'app.log') {
+          replaced = true
+          await rename(log, join(userData, 'old-log'))
+          await writeSized(log, 1)
+        }
+        return info
+      },
+    },
+  })
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'partial', bytes: 50 })
+  assert.deepEqual(measured(await measure()).categories.logs, { status: 'complete', bytes: 1 })
 })
 
 test('streams a wide store and identifies entry and depth limits', async t => {
