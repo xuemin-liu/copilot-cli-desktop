@@ -7700,9 +7700,9 @@ test('tempReviewer activation redirects to peek without changing activeTabId, to
   const showLogItem = findHelpMenuItem('Show Active Session Log')
   assert.equal(showLogItem.enabled, true, 'Show Active Session Log stays enabled while a temporary reviewer peek has focus')
   showLogItem.click?.()
-  await pause(50)
-  assert.ok(
-    h.shellCalls.slice(beforeLogShellCalls).some(call => call.action === 'reveal' && call.target.endsWith(`${revId}.log`)),
+  await waitFor(
+    () => h.shellCalls.slice(beforeLogShellCalls).some(call => call.action === 'reveal' && call.target.endsWith(`${revId}.log`)),
+    Boolean,
     'Show Active Session Log opens the focused reviewer log, not the host log',
   )
   const beforeHostedClose = win.messages.length

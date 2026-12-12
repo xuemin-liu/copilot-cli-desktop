@@ -276,8 +276,10 @@ for (const [description, prune] of Object.entries(pruneCases)) {
           if (!changed && (name === 'first' || name === 'second')) {
             if (visited && visited !== name) {
               changed = true
-              await prune(join(checkpoints, visited), userData)
+              // Allocate the new file before unlinking the old one so Linux cannot reuse
+              // its inode and make the two distinct objects look like a single moved file.
               await writeSized(join(checkpoints, name, 'new-object'), 30)
+              await prune(join(checkpoints, visited), userData)
             }
             visited = name
           }
