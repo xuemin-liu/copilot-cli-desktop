@@ -112,3 +112,56 @@ test('arrows and mouse selection on a startup menu do not submit a draft', async
   screen.output(redraw + ready)
   await expectState(screen, 'idle')
 })
+
+test('Codex progress with reduced motion, inline context and detail rows outranks the ready footer', () => {
+  const composer = box('» Ask Codex to do anything', 'GPT-6.3-Astra ultra · C:\\work\\repo')
+  assert.equal(classifyScreen('codex', composer), 'idle')
+  for (const rows of [
+    ['Working (1s • esc to interrupt)'],
+    ['• Ran ls', '  └ file.txt', '  Inspecting files (5s • esc to interrupt)'],
+    ['Inspecting files (1h 02m 03s · esc to interrupt) · 1 background terminal running'],
+    ['• Reviewing (src) (2s • esc to interrupt)', '  └ Reading', '    configuration', '    and tests', '↳ follow up', 'shift+← edit last queued message'],
+    ['◦ Working (1m 03s • esc to interrupt) · 1 background terminal running'],
+    ['• Working (2s • esc to interrupt)', '└ Checking files', '  and configuration'],
+  ]) assert.equal(classifyScreen('codex', [...rows, ...composer]), 'working')
+  assert.equal(classifyScreen('codex', ['Use esc to interrupt', 'previous answer', ...composer]), 'idle')
+  assert.equal(classifyScreen('codex', ['Working (1s • esc to interrupt)', 'previous answer', ...composer]), 'idle')
+})
+
+test('Codex detail scans stop at transcript boundaries and ambiguous controls stay unknown', () => {
+  const composer = ready.split('\r\n')
+  for (const rows of [
+    ['• Ran ls', '└ file.txt'],
+    [working, '└ Checking', 'final answer'],
+    [working, '└ Checking', '  • Ran ls'],
+    [working, '└ Checking', '  two', '  three', '  four'],
+  ]) assert.equal(classifyScreen('codex', [...rows, ...composer]), 'idle')
+  for (const suffix of ['inter', 'inter…', 'inter...']) {
+    assert.equal(classifyScreen('codex', ['• Ran ls', '  └ file.txt', '  Working (2s • esc to ' + suffix, ...composer]), null)
+  }
+  for (const row of ['• Press (esc to interrupt) to stop', 'Inspecting (esc to interrupt)', '• Working (1m 03s • esc to inter…']) {
+    assert.equal(classifyScreen('codex', [row, ...composer]), null)
+    assert.equal(classifyScreen('codex', [row, '└ Checking', ...composer]), null)
+  }
+})
+
+test('Codex recognizes the double-chevron marker on either approval option', () => {
+  for (const selected of [1, 2]) {
+    assert.equal(classifyScreen('codex', ['Would you like to run the following command?',
+      (selected === 1 ? '» ' : '') + '1. Yes, proceed (y)', (selected === 2 ? '» ' : '') + '2. No, tell Codex why (esc)']), 'approval-needed')
+  }
+})
+
+test('Codex follows cursor-positioned Windows-style repaints through submission and completion', async t => {
+  const screen = new TerminalActivity('codex', { cols: 80, rows: 24 }, () => {})
+  t.after(() => screen.dispose())
+  screen.output('\x1b[20;1H» Ask Codex to do anything\x1b[22;3HGPT-6.3-Astra ultra · C:\\work\\repo\x1b[20;3H')
+  await expectState(screen, 'idle')
+  screen.input('test\r')
+  assert.equal(screen.activity, null)
+  screen.output('\x1b[18;3HWorking (2s • esc to inter')
+  screen.output('rupt) · 1 background terminal running\x1b[20;3H')
+  await expectState(screen, 'working')
+  screen.output('\x1b[18;1H' + 'Finished checking the project.'.padEnd(78) + '\x1b[20;3H')
+  await expectState(screen, 'idle')
+})
