@@ -229,9 +229,9 @@ class AgyStub {
     await writeFile(join(repo, 'service.ts'), 'export const version = 2 // not committed\n')
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo)
+    const project = createWorkspaceProfile(repo, 'default', 'new')
     if (chatPhase) project.manualSessionStart = true
-    project.defaultResumeMode = 'new'
+    project.overriddenFields.push('otherCli.antigravity.model')
     project.otherCli = { antigravity: { model: 'workspace-model' } }
     const configPath = join(userData, 'desktop.json')
     await writeDesktopConfig(configPath, {

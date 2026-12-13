@@ -1,3 +1,4 @@
+import type { WorkspaceField } from './workspace-defaults.js'
 import type { PermissionPreset } from './permission-presets.js'
 import type { SessionPermissionMode } from './permission-modes.js'
 import type { ResumeMode } from './resume-args.js'
@@ -68,6 +69,8 @@ export interface RestoredTab {
 }
 
 export interface WorkspaceProfile {
+  /** Concrete launch values remain readable by older clients. Only these fields override Desktop. */
+  overriddenFields?: WorkspaceField[]
   id: string
   name: string
   path: string

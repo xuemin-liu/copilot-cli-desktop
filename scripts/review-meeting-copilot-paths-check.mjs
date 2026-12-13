@@ -180,8 +180,7 @@ if (!process.versions.electron) {
     const noPrompt = process.env.E2E_NO_PROMPT === '1'
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     // Full access: the host's model runs the meeting helper in its shell, and nobody answers an approval here.
-    const project = createWorkspaceProfile(repo, 'full-access')
-    project.defaultResumeMode = 'new'
+    const project = createWorkspaceProfile(repo, 'full-access', 'new')
     await writeDesktopConfig(join(userData, 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, reviewerClis: ['copilot'], reviewerAllowAll: true,
       ...(noPrompt ? {} : { reviewerStartPrompt: true }), meetingRoundTimeoutMinutes: 1, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false,

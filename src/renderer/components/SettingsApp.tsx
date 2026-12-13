@@ -5,11 +5,16 @@ import { PERMISSION_PRESET_INFO, PERMISSION_PRESETS, type PermissionPreset } fro
 import type { ResumeMode } from '../../main/resume-args.js'
 import type { DesktopSettingsSnapshot } from '../global.js'
 import type { CopilotProviderConfig } from '../../main/provider-config.js'
+import {
+  ACCESS_FIELDS, WORKSPACE_FIELDS, WORKSPACE_FIELD_LABELS, changedWorkspaceFields, editDefaults,
+  resolveWorkspace, workspaceValue, type DefaultsEdit, type LaunchSettings, type WorkspaceChanges,
+  type WorkspaceDefaults, type WorkspaceField,
+} from '../../main/workspace-defaults.js'
 import type { WorkspaceProfile } from '../../main/types.js'
-import { REASONING_EFFORTS, type SessionLaunchConfig } from '../../main/session-launch.js'
+import { REASONING_EFFORTS } from '../../main/session-launch.js'
 import { MAX_REVIEWER_ENTRIES, reviewerEfforts, profileModelEffortError, reviewerModelEffortError, reviewerWorkspaceModels, type ReviewerEntry } from '../../main/reviewer-settings.js'
 import type { CliModelOption } from '../../main/cli-model-catalog.js'
-import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts, type OtherCliConfig } from '../../main/agent-cli-settings.js'
+import { AGENT_CLI_SETTINGS, otherCliReasoningEfforts } from '../../main/agent-cli-settings.js'
 import { OTHER_CLIS, SESSION_CLIS, SUPPORTED_REVIEWER_CLIS, sessionCliLabel, type OtherCli, type ReviewerCli, type SessionCli } from '../../main/session-cli.js'
 import type { CopilotResourceAction, CopilotResourceKind } from '../../main/copilot-resources.js'
 import type { CopilotUpdateChannel } from '../../main/copilot-auto-update.js'
@@ -74,6 +79,7 @@ const PERMISSION_OPTIONS: Array<{ value: PermissionPreset; label: string }> = PE
 const RESUME_OPTIONS: Array<{ value: ResumeMode; label: string }> = [
   { value: 'new', label: 'Always start a new session' },
   { value: 'auto-resume', label: 'Auto-resume the last known session' },
+  { value: 'picker', label: 'Choose a saved session' },
   { value: 'continue', label: 'Continue the most recent session (--continue)' },
 ]
 
@@ -94,7 +100,7 @@ const effortLabels: Record<string, string> = {
 const COPILOT_EFFORTS = REASONING_EFFORTS.filter((effort) => effort !== 'default')
 const CUSTOM_MODEL = '--custom-model'
 
-function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inheritedModel, workspaceDefaults = false, explicit = false, onChange }: {
+function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inheritedModel, workspaceDefaults = false, explicit = false, onChange, scope }: {
   label: string
   catalog: CliModelOption[] | undefined
   model: string
@@ -103,6 +109,7 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
   inheritedModel?: string | undefined
   workspaceDefaults?: boolean
   explicit?: boolean
+  scope?: (key: 'model' | 'reasoningEffort') => JSX.Element | null
   onChange: (model: string, effort: string) => void
 }): JSX.Element {
   const [custom, setCustom] = useState(false)
@@ -113,20 +120,23 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
     onChange(next, effort && (effort === 'default' || levels.includes(effort)) ? effort : '')
   }
   return <>
-    <label>
-      {label}
-      <select value={custom ? CUSTOM_MODEL : model} onChange={(event) => {
-        const next = event.target.value
-        setCustom(next === CUSTOM_MODEL)
-        if (next !== CUSTOM_MODEL) chooseModel(next)
-      }}>
-        <option value="">{explicit ? 'Select a model' : workspaceDefaults ? (inheritedModel ? `Workspace default (${inheritedModel})` : 'Workspace default') : 'Use CLI default'}</option>
-        {model && !selected && !custom && <option value={model}>{model} (saved)</option>}
-        {catalog?.filter(entry => !explicit || entry.id !== 'auto').map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-        {!explicit && <option value={CUSTOM_MODEL}>Custom model…</option>}
-      </select>
-      {!catalog?.length && <small role="status">{catalog ? 'Model list unavailable' : 'Loading models…'}</small>}
-    </label>
+    <div className="model-field">
+      <label>
+        {label}
+        <select value={custom ? CUSTOM_MODEL : model} onChange={(event) => {
+          const next = event.target.value
+          setCustom(next === CUSTOM_MODEL)
+          if (next !== CUSTOM_MODEL) chooseModel(next)
+        }}>
+          <option value="">{explicit ? 'Select a model' : workspaceDefaults ? (inheritedModel ? `Workspace default (${inheritedModel})` : 'Workspace default') : 'Use CLI default'}</option>
+          {model && !selected && !custom && <option value={model}>{model} (saved)</option>}
+          {catalog?.filter(entry => !explicit || entry.id !== 'auto').map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
+          {!explicit && <option value={CUSTOM_MODEL}>Custom model…</option>}
+        </select>
+        {!catalog?.length && <small role="status">{catalog ? 'Model list unavailable' : 'Loading models…'}</small>}
+      </label>
+      {scope?.('model')}
+    </div>
     {custom && (
       <label>
         Custom model ID
@@ -139,15 +149,18 @@ function ModelFields({ label, catalog, model, effort, fallbackEfforts = [], inhe
       </label>
     )}
     {effort !== undefined && (
-      <label>
-        Reasoning effort
-        <select value={effort} disabled={!workspaceDefaults && !effort && selectedEfforts.length === 0} onChange={(event) => onChange(model, event.target.value)}>
-          <option value="">{workspaceDefaults ? 'Workspace default' : 'Model default'}</option>
-          {workspaceDefaults && <option value="default">Model default</option>}
-          {effort && effort !== 'default' && !selectedEfforts.includes(effort) && <option value={effort}>{effortLabels[effort] ?? effort} (saved)</option>}
-          {selectedEfforts.map((level) => <option key={level} value={level}>{effortLabels[level] ?? level}</option>)}
-        </select>
-      </label>
+      <div className="model-field">
+        <label>
+          Reasoning effort
+          <select value={effort} disabled={!workspaceDefaults && !effort && selectedEfforts.length === 0} onChange={(event) => onChange(model, event.target.value)}>
+            <option value="">{workspaceDefaults ? 'Workspace default' : 'Model default'}</option>
+            {workspaceDefaults && <option value="default">Model default</option>}
+            {effort && effort !== 'default' && !selectedEfforts.includes(effort) && <option value={effort}>{effortLabels[effort] ?? effort} (saved)</option>}
+            {selectedEfforts.map((level) => <option key={level} value={level}>{effortLabels[level] ?? level}</option>)}
+          </select>
+        </label>
+        {scope?.('reasoningEffort')}
+      </div>
     )}
   </>
 }
@@ -267,25 +280,411 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
   </fieldset>
 }
 
+function LaunchFields({ settings, modelCatalogs, update, nameField }: {
+  settings: LaunchSettings
+  modelCatalogs: ModelCatalogs
+  update: (changes: WorkspaceChanges) => void
+  nameField?: JSX.Element
+}): JSX.Element {
+  const { permissionPreset, defaultResumeMode, launch, otherCli = {}, overriddenFields } = settings
+  const [activeCli, setActiveCli] = useState<OtherCli>(OTHER_CLIS[0])
+  const nullableNumber = (value: string): number | null => value === '' ? null : Number(value)
+  const pin = (field: WorkspaceField, value: ReturnType<typeof workspaceValue>): void => update({ [field]: { value } })
+  const scope = (field: WorkspaceField): JSX.Element | null => {
+    if (!overriddenFields) return null
+    const pinned = overriddenFields.includes(field)
+    return <div className="launch-source" data-field={field}>
+      <span>{pinned ? 'Workspace override' : 'Desktop default'}</span>
+      <button type="button" aria-label={`${pinned ? 'Use Desktop default for' : 'Pin'} ${WORKSPACE_FIELD_LABELS[field]}`}
+        onClick={() => pinned ? update({ [field]: 'reset' }) : pin(field, workspaceValue(settings, field))}>
+        {pinned ? 'Use Desktop default' : 'Pin here'}
+      </button>
+    </div>
+  }
+  const activeDescriptor = AGENT_CLI_SETTINGS[activeCli]
+  const activeConfig = otherCli[activeCli] ?? {}
+  return <>
+    <div className="settings-form-grid">
+      {nameField}
+      <div className="launch-field">
+        <label>
+          Startup permission
+          <select value={permissionPreset} onChange={(event) => pin('permissionPreset', event.target.value)}>
+            {PERMISSION_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+        </label>
+        {scope('permissionPreset')}
+      </div>
+      <div className="launch-field">
+        <label>
+          Session restoration
+          <select value={defaultResumeMode} onChange={(event) => pin('defaultResumeMode', event.target.value)}>
+            {RESUME_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+          </select>
+        </label>
+        {scope('defaultResumeMode')}
+      </div>
+      <ModelFields
+        label="Initial model"
+        scope={key => scope(`launch.${key}`)}
+        catalog={modelCatalogs.copilot}
+        model={launch.model}
+        effort={launch.reasoningEffort === 'default' ? '' : launch.reasoningEffort}
+        fallbackEfforts={COPILOT_EFFORTS}
+        onChange={(model, effort) => {
+          if (model !== launch.model) pin('launch.model', model)
+          if ((effort || 'default') !== launch.reasoningEffort) pin('launch.reasoningEffort', effort || 'default')
+        }}
+      />
+      <div className="launch-field">
+        <label>
+          Custom agent
+          <input
+            type="text"
+            value={launch.agent}
+            placeholder="Default agent"
+            onChange={(event) => pin('launch.agent', event.target.value)}
+          />
+        </label>
+        {scope('launch.agent')}
+      </div>
+      <div className="launch-field">
+        <label>
+          Context window
+          <select
+            value={launch.contextTier}
+            onChange={(event) => pin('launch.contextTier', event.target.value)}
+          >
+            <option value="default">Default</option>
+            <option value="long_context">Long context</option>
+          </select>
+        </label>
+        {scope('launch.contextTier')}
+      </div>
+      <div className="launch-field">
+        <label>
+          Initial mode
+          <select
+            value={launch.mode}
+            onChange={(event) => pin('launch.mode', event.target.value)}
+          >
+            <option value="interactive">Interactive</option>
+            <option value="plan">Plan</option>
+            <option value="autopilot">Autopilot</option>
+            <option value="plan-autopilot">Plan, then autopilot</option>
+          </select>
+        </label>
+        {scope('launch.mode')}
+      </div>
+      <div className="launch-field">
+        <label>
+          Autopilot continuation limit
+          <input
+            type="number"
+            min={0}
+            max={10000}
+            value={launch.maxAutopilotContinues ?? ''}
+            placeholder="Unlimited"
+            onChange={(event) => pin('launch.maxAutopilotContinues', nullableNumber(event.target.value))}
+          />
+        </label>
+        {scope('launch.maxAutopilotContinues')}
+      </div>
+      <div className="launch-field">
+        <label>
+          AI credit limit
+          <input
+            type="number"
+            min={1}
+            max={100000}
+            value={launch.maxAiCredits ?? ''}
+            placeholder="Copilot default"
+            onChange={(event) => pin('launch.maxAiCredits', nullableNumber(event.target.value))}
+          />
+        </label>
+        {scope('launch.maxAiCredits')}
+      </div>
+      <div className="launch-field">
+        <label>
+          Remote control
+          <select
+            value={launch.remoteControl}
+            onChange={(event) => pin('launch.remoteControl', event.target.value)}
+          >
+            <option value="inherit">Use Copilot setting</option>
+            <option value="enable">Enable</option>
+            <option value="disable">Disable</option>
+          </select>
+        </label>
+        {scope('launch.remoteControl')}
+      </div>
+      <div className="launch-field">
+        <label>
+          Session export/sync
+          <select
+            value={launch.remoteExport}
+            onChange={(event) => pin('launch.remoteExport', event.target.value)}
+          >
+            <option value="inherit">Use Copilot setting</option>
+            <option value="enable">Enable export</option>
+            <option value="disable">Disable export</option>
+          </select>
+        </label>
+        {scope('launch.remoteExport')}
+      </div>
+    </div>
+    <div className="launch-field">
+      <label className="settings-row">
+        <input
+          type="checkbox"
+          checked={launch.worktree}
+          onChange={(event) => pin('launch.worktree', event.target.checked)}
+        />
+        New sessions work in an isolated Git worktree by default (each new session can choose)
+      </label>
+      {scope('launch.worktree')}
+    </div>
+    <div className="launch-field">
+      <label className="settings-row">
+        <input
+          type="checkbox"
+          checked={launch.screenReader}
+          onChange={(event) => pin('launch.screenReader', event.target.checked)}
+        />
+        Enable Copilot screen-reader optimizations
+      </label>
+      {scope('launch.screenReader')}
+    </div>
+    <div className="other-cli-settings">
+      <div className="other-cli-heading">
+        <strong>Other CLIs</strong>
+        <span>Choose how new sessions start. Use CLI settings to omit a launch flag.</span>
+      </div>
+      <div className="other-cli-tabs" role="tablist" aria-label="CLI">
+        {OTHER_CLIS.map((cli) => {
+          const configured = Object.keys(otherCli[cli] ?? {}).length > 0
+          return (
+            <button
+              key={cli}
+              type="button"
+              role="tab"
+              aria-selected={activeCli === cli}
+              className={`other-cli-tab${activeCli === cli ? ' other-cli-tab-active' : ''}`}
+              onClick={() => setActiveCli(cli)}
+            >
+              {sessionCliLabel(cli)}{configured ? ' •' : ''}
+            </button>
+          )
+        })}
+      </div>
+      <div className="settings-form-grid">
+        {activeDescriptor.selectors.map((selector) => {
+          const sandboxBypassed = activeCli === 'codex' && selector.key === 'sandbox' && activeConfig.approval === 'allow-all'
+          return (
+            <div className="launch-field" key={selector.key}>
+              <label>
+                {selector.label}
+                <select
+                  value={activeConfig[selector.key] ?? ''}
+                  disabled={sandboxBypassed}
+                  title={sandboxBypassed ? 'Bypassed when Approval is set to Allow all' : undefined}
+                  onChange={(event) => pin(`otherCli.${activeCli}.${selector.key}` as WorkspaceField, event.target.value || null)}
+                >
+                  <option value="">{selector.inheritLabel}</option>
+                  {selector.levels.map((level) => (
+                    <option key={level.value} value={level.value}>{level.label}</option>
+                  ))}
+                  {activeConfig[selector.key] && !selector.levels.some((level) => level.value === activeConfig[selector.key]) && (
+                    <option value={activeConfig[selector.key]}>{activeConfig[selector.key]} (not supported — choose another)</option>
+                  )}
+                </select>
+              </label>
+              {scope(`otherCli.${activeCli}.${selector.key}` as WorkspaceField)}
+            </div>
+          )
+        })}
+        <ModelFields
+          key={activeCli}
+          scope={key => scope(`otherCli.${activeCli}.${key}` as WorkspaceField)}
+          label={activeCli === 'antigravity' ? 'Model and thinking' : 'Model'}
+          catalog={modelCatalogs[activeCli]}
+          model={activeConfig.model ?? ''}
+          fallbackEfforts={otherCliReasoningEfforts(activeCli)}
+          {...(activeCli === 'antigravity' ? {} : { effort: activeConfig.reasoningEffort ?? '' })}
+          onChange={(model, effort) => {
+            if (model !== (activeConfig.model ?? '')) pin(`otherCli.${activeCli}.model`, model || null)
+            if (activeCli !== 'antigravity' && effort !== (activeConfig.reasoningEffort ?? '')) pin(`otherCli.${activeCli}.reasoningEffort`, effort || null)
+          }}
+        />
+      </div>
+      {activeDescriptor.permissionNote && <p className="settings-disclaimer">{activeDescriptor.permissionNote}</p>}
+    </div>
+  </>
+}
+
+function displayValue(settings: WorkspaceDefaults, field: WorkspaceField): string {
+  const value = workspaceValue(settings, field)
+  if (field === 'permissionPreset') return PERMISSION_PRESET_INFO[settings.permissionPreset].label
+  if (field === 'defaultResumeMode') return RESUME_OPTIONS.find(option => option.value === value)?.label ?? String(value)
+  if (value === null && field.startsWith('launch.')) return 'No limit set'
+  if (value === null || value === '' || value === 'inherit') return 'Use CLI settings'
+  return typeof value === 'boolean' ? value ? 'On' : 'Off' : String(value)
+}
+
+function describeField(field: WorkspaceField, before: WorkspaceDefaults, after: WorkspaceDefaults): string {
+  return `${WORKSPACE_FIELD_LABELS[field]} · ${displayValue(before, field)} → ${displayValue(after, field)}`
+}
+
+function DefaultsPreview({ snapshot, changes, follow }: {
+  snapshot: DesktopSettingsSnapshot
+  changes: WorkspaceChanges
+  follow: DefaultsEdit['follow']
+}): JSX.Element {
+  const before = snapshot.workspaceDefaults
+  const after = editDefaults(before, changes)
+  const changed = changedWorkspaceFields(before, after)
+  const affected = snapshot.profiles.flatMap(profile => {
+    const fields = changed.filter(field => !profile.overriddenFields?.includes(field))
+    const following = follow?.id === profile.id ? follow.fields : []
+    if (!fields.length && !following.length) return []
+    const copilot = profile.tabs.filter(tab => !tab.cli && !tab.sideChat)
+    const usesFallback = copilot.filter(tab => (fields.includes('permissionPreset') && !tab.sessionPermissionPreset)
+      || (fields.includes('launch.worktree') && tab.launchWorktree === undefined))
+    return [<li key={profile.id}>
+      <strong>{profile.name}{profile.general ? ' (General)' : ''}</strong> · {profile.path}
+      {fields.length > 0 && <div>{fields.map(field => WORKSPACE_FIELD_LABELS[field]).join(', ')}</div>}
+      {following.length > 0 && <div>Remove overrides for {following.map(field => WORKSPACE_FIELD_LABELS[field]).join(', ')}</div>}
+      {profile.tabs.length > 0 && <div>{profile.tabs.length} saved tabs</div>}
+      {usesFallback.length > 0 && <div className="settings-warning">Saved tabs using workspace permissions or worktree settings on next start: {usesFallback.map(tab => tab.title).join(', ')}</div>}
+    </li>]
+  })
+  return <div className="defaults-preview" role="region" aria-label="Preview Desktop defaults">
+    <strong>Review Desktop defaults</strong>
+    <ul>{changed.map(field => <li key={field}>{describeField(field, before, after)}</li>)}</ul>
+    {changed.some(field => ACCESS_FIELDS.includes(field)) && <p className="settings-warning">
+      Check access before saving. These choices can grant broader permissions, allow unattended work or enable remote access.
+    </p>}
+    {((after.launch.worktree && changed.includes('launch.worktree')) || (after.launch.agent && changed.includes('launch.agent'))) &&
+      <p className="settings-warning">Worktrees require a Git repository. General workspaces may have none. Custom agents must be available in each workspace.</p>}
+    <p>Future workspaces inherit these defaults. Running processes stay unchanged. Saved Copilot tabs can pick up launch options such as mode, agent and remote access when restarted or resumed.</p>
+    <strong>{affected.length ? 'Affected workspaces' : 'No existing workspaces change'}</strong>
+    <ul>{affected}</ul>
+  </div>
+}
+
+function DesktopDefaultsEditor({ snapshot, modelCatalogs, onSave, refresh }: {
+  snapshot: DesktopSettingsSnapshot
+  modelCatalogs: ModelCatalogs
+  onSave: Save
+  refresh: (next: DesktopSettingsSnapshot) => void
+}): JSX.Element {
+  const [open, setOpen] = useState(!snapshot.profiles.length)
+  const [changes, setChanges] = useState<WorkspaceChanges>({})
+  const [sourceId, setSourceId] = useState('')
+  const [selected, setSelected] = useState<WorkspaceField[]>([])
+  const [follow, setFollow] = useState<DefaultsEdit['follow']>()
+  const [preview, setPreview] = useState<DesktopSettingsSnapshot | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const source = snapshot.profiles.find(profile => profile.id === sourceId)
+  const defaults = editDefaults(snapshot.workspaceDefaults, changes)
+  const update = (patch: WorkspaceChanges): void => {
+    setChanges(current => ({ ...current, ...patch }))
+    setFollow(current => current && { ...current, fields: current.fields.filter(field => !patch[field]) })
+    setPreview(null)
+    setError('')
+  }
+  const reset = (): void => {
+    setChanges({})
+    setSourceId('')
+    setFollow(undefined)
+    setPreview(null)
+    setError('')
+  }
+  const review = async (): Promise<void> => {
+    setSaving(true)
+    try {
+      const latest = await window.copilotDesktopSettings.get()
+      refresh(latest)
+      setPreview(latest)
+      setError('')
+    } catch (e) { setError(errorMessage(e)) }
+    finally { setSaving(false) }
+  }
+  const save = (): void => {
+    if (!preview) return
+    setSaving(true)
+    void onSave(window.copilotDesktopSettings.updateWorkspaceDefaults({
+      changes, revision: preview.workspaceRevision, ...(follow?.fields.length ? { follow } : {}),
+    }).then(next => { reset(); return next }), 'Desktop defaults saved.', 'Could not save Desktop defaults')
+      .finally(() => { setSaving(false); setPreview(null) })
+  }
+  return <div className="settings-card desktop-defaults">
+    <div className="settings-card-heading">
+      <strong>Desktop defaults</strong>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Collapse' : 'Edit defaults'}</button>
+    </div>
+    <p className="settings-disclaimer">New workspaces use these settings. Existing workspaces follow each field unless you pin it there.</p>
+    {open && <fieldset disabled={saving}>
+      {snapshot.profiles.length > 0 && <details className="defaults-copy">
+        <summary>Copy from workspace</summary>
+        <label>Copy saved settings from <select value={sourceId} onChange={event => {
+          setSourceId(event.target.value)
+          setSelected(WORKSPACE_FIELDS.filter(field => field.endsWith('.model') || field.endsWith('.reasoningEffort')))
+        }}>
+          <option value="">Select workspace…</option>
+          {snapshot.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.path}</option>)}
+        </select></label>
+        {source && <>
+          <div className="settings-form-grid">
+            {WORKSPACE_FIELDS.map(field => <label key={field} className="settings-checkbox">
+              <input type="checkbox" checked={selected.includes(field)} onChange={event =>
+                setSelected(event.target.checked ? [...selected, field] : selected.filter(key => key !== field))} />
+              {WORKSPACE_FIELD_LABELS[field]} · {displayValue(source, field)}
+            </label>)}
+          </div>
+          <div className="settings-actions">
+            {[false, true].map(unpin => <button key={String(unpin)} type="button" disabled={!selected.length} onClick={() => {
+              update(Object.fromEntries(selected.map(field => [field, { value: workspaceValue(source, field) }])))
+              setFollow(unpin ? { id: source.id, fields: selected.filter(field => source.overriddenFields?.includes(field)) } : undefined)
+              setSourceId('')
+            }}>{unpin ? 'Copy and let this workspace follow' : 'Copy selected values'}</button>)}
+          </div>
+        </>}
+      </details>}
+      <LaunchFields settings={defaults} modelCatalogs={modelCatalogs} update={update} />
+      {error && <p role="alert" className="settings-warning">{error}</p>}
+      {preview && <DefaultsPreview snapshot={preview} changes={changes} follow={follow} />}
+      <div className="settings-actions">
+        {preview ? <button type="button" onClick={save}>Save Desktop defaults</button>
+          : <button type="button" disabled={!changedWorkspaceFields(defaults, snapshot.workspaceDefaults).length && !follow?.fields.length}
+            onClick={() => void review()}>Preview changes</button>}
+        <button type="button" onClick={reset}>Discard changes</button>
+      </div>
+    </fieldset>}
+  </div>
+}
+
 function WorkspaceProfileEditor({
   profile,
   active,
+  defaults,
   defaultReviewers,
   modelCatalogs,
   onSave,
 }: {
   profile: WorkspaceProfile
   active: boolean
+  defaults: WorkspaceDefaults
   defaultReviewers: readonly ReviewerEntry[]
   modelCatalogs: ModelCatalogs
   onSave: Save
 }): JSX.Element {
   const [saving, setSaving] = useState(false)
   const [name, setName] = useState(profile.name)
-  const [permissionPreset, setPermissionPreset] = useState(profile.permissionPreset)
-  const [defaultResumeMode, setDefaultResumeMode] = useState(profile.defaultResumeMode)
-  const [launch, setLaunch] = useState<SessionLaunchConfig>(profile.launch)
-  const [otherCli, setOtherCli] = useState<OtherCliConfig>(profile.otherCli ?? {})
+  const [changes, setChanges] = useState<WorkspaceChanges>({})
+  const settings = resolveWorkspace(defaults, profile, changes)
+  const { permissionPreset, defaultResumeMode, launch, otherCli = {}, overriddenFields } = settings
   // The switch and the workspace's own list are separate: turning the override off keeps the list for later, and null
   // means the workspace never had one. Then the override shows a copy of the global list, which becomes the workspace's
   // own only once it is edited or saved with the override on, so trying the switch leaves nothing behind.
@@ -294,23 +693,6 @@ function WorkspaceProfileEditor({
     const own = profile.reviewerOverride ? profile.reviewerEntries ?? [] : profile.inactiveReviewerEntries
     return own ? [...own] : null
   })
-  const [activeCli, setActiveCli] = useState<OtherCli>(OTHER_CLIS[0])
-
-  const nullableNumber = (value: string): number | null => value === '' ? null : Number(value)
-
-  const setOtherCliFields = (cli: OtherCli, fields: Record<string, string>): void => setOtherCli((current) => {
-    const next = { ...current }
-    const perCli = { ...(next[cli] ?? {}) }
-    for (const [key, value] of Object.entries(fields)) {
-      if (value) perCli[key] = value
-      else delete perCli[key]
-    }
-    if (Object.keys(perCli).length === 0) delete next[cli]
-    else next[cli] = perCli
-    return next
-  })
-  const activeDescriptor = AGENT_CLI_SETTINGS[activeCli]
-  const activeConfig = otherCli[activeCli] ?? {}
   const workspaceModels = reviewerWorkspaceModels(launch, otherCli)
   const effortErrors = [
     profileModelEffortError(sessionCliLabel('copilot'), modelCatalogs.copilot, launch, profile.launch),
@@ -324,200 +706,22 @@ function WorkspaceProfileEditor({
         <span>{active ? 'Active' : 'Recent'}</span>
       </div>
       <div className="profile-path">{profile.path}</div>
-      <div className="settings-form-grid">
-        <label>
-          Profile name
+      <div className="settings-actions">
+        <span>{overriddenFields.length ? `${overriddenFields.length} launch overrides` : 'All launch settings follow Desktop defaults'}</span>
+        <button type="button" disabled={!overriddenFields.length} onClick={() => {
+          const preview = overriddenFields.map(field => describeField(field, settings, defaults)).join('\n')
+          if (window.confirm(`Reset launch overrides for ${profile.name}? Review the values, then save the profile.\n\n${preview}`)) {
+            // Already reset fields no longer appear in overriddenFields. Keep those draft resets too.
+            const resets = Object.fromEntries(overriddenFields.map(field => [field, 'reset' as const]))
+            setChanges(current => ({ ...current, ...resets }))
+          }
+        }}>Reset all launch overrides</button>
+      </div>
+      <LaunchFields settings={settings} modelCatalogs={modelCatalogs}
+        update={patch => setChanges(current => ({ ...current, ...patch }))}
+        nameField={<label>Profile name
           <input type="text" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} />
-        </label>
-        <label>
-          Startup permission
-          <select value={permissionPreset} onChange={(event) => setPermissionPreset(event.target.value as PermissionPreset)}>
-            {PERMISSION_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-          </select>
-        </label>
-        <label>
-          Session restoration
-          <select value={defaultResumeMode} onChange={(event) => setDefaultResumeMode(event.target.value as ResumeMode)}>
-            {RESUME_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-          </select>
-        </label>
-        <ModelFields
-          label="Initial model"
-          catalog={modelCatalogs.copilot}
-          model={launch.model}
-          effort={launch.reasoningEffort === 'default' ? '' : launch.reasoningEffort}
-          fallbackEfforts={COPILOT_EFFORTS}
-          onChange={(model, effort) => setLaunch((current) => ({
-            ...current, model, reasoningEffort: (effort || 'default') as SessionLaunchConfig['reasoningEffort'],
-          }))}
-        />
-        <label>
-          Custom agent
-          <input
-            type="text"
-            value={launch.agent}
-            placeholder="Default agent"
-            onChange={(event) => setLaunch((current) => ({ ...current, agent: event.target.value }))}
-          />
-        </label>
-        <label>
-          Context window
-          <select
-            value={launch.contextTier}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              contextTier: event.target.value as SessionLaunchConfig['contextTier'],
-            }))}
-          >
-            <option value="default">Default</option>
-            <option value="long_context">Long context</option>
-          </select>
-        </label>
-        <label>
-          Initial mode
-          <select
-            value={launch.mode}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              mode: event.target.value as SessionLaunchConfig['mode'],
-            }))}
-          >
-            <option value="interactive">Interactive</option>
-            <option value="plan">Plan</option>
-            <option value="autopilot">Autopilot</option>
-            <option value="plan-autopilot">Plan, then autopilot</option>
-          </select>
-        </label>
-        <label>
-          Autopilot continuation limit
-          <input
-            type="number"
-            min={0}
-            max={10000}
-            value={launch.maxAutopilotContinues ?? ''}
-            placeholder="Unlimited"
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              maxAutopilotContinues: nullableNumber(event.target.value),
-            }))}
-          />
-        </label>
-        <label>
-          AI credit limit
-          <input
-            type="number"
-            min={1}
-            max={100000}
-            value={launch.maxAiCredits ?? ''}
-            placeholder="Copilot default"
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              maxAiCredits: nullableNumber(event.target.value),
-            }))}
-          />
-        </label>
-        <label>
-          Remote control
-          <select
-            value={launch.remoteControl}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              remoteControl: event.target.value as SessionLaunchConfig['remoteControl'],
-            }))}
-          >
-            <option value="inherit">Use Copilot setting</option>
-            <option value="enable">Enable</option>
-            <option value="disable">Disable</option>
-          </select>
-        </label>
-        <label>
-          Session export/sync
-          <select
-            value={launch.remoteExport}
-            onChange={(event) => setLaunch((current) => ({
-              ...current,
-              remoteExport: event.target.value as SessionLaunchConfig['remoteExport'],
-            }))}
-          >
-            <option value="inherit">Use Copilot setting</option>
-            <option value="enable">Enable export</option>
-            <option value="disable">Disable export</option>
-          </select>
-        </label>
-      </div>
-      <label className="settings-row">
-        <input
-          type="checkbox"
-          checked={launch.worktree}
-          onChange={(event) => setLaunch((current) => ({ ...current, worktree: event.target.checked }))}
-        />
-        New sessions work in an isolated Git worktree by default (each new session can choose)
-      </label>
-      <label className="settings-row">
-        <input
-          type="checkbox"
-          checked={launch.screenReader}
-          onChange={(event) => setLaunch((current) => ({ ...current, screenReader: event.target.checked }))}
-        />
-        Enable Copilot screen-reader optimizations
-      </label>
-      <div className="other-cli-settings">
-        <div className="other-cli-heading">
-          <strong>Other CLIs</strong>
-          <span>Permission and model for sessions this workspace starts with another CLI. Each setting defaults to the CLI&rsquo;s own; changes apply to new sessions.</span>
-        </div>
-        <div className="other-cli-tabs" role="tablist" aria-label="CLI">
-          {OTHER_CLIS.map((cli) => {
-            const configured = Object.keys(otherCli[cli] ?? {}).length > 0
-            return (
-              <button
-                key={cli}
-                type="button"
-                role="tab"
-                aria-selected={activeCli === cli}
-                className={`other-cli-tab${activeCli === cli ? ' other-cli-tab-active' : ''}`}
-                onClick={() => setActiveCli(cli)}
-              >
-                {sessionCliLabel(cli)}{configured ? ' •' : ''}
-              </button>
-            )
-          })}
-        </div>
-        <div className="settings-form-grid">
-          {activeDescriptor.selectors.map((selector) => {
-            const sandboxBypassed = activeCli === 'codex' && selector.key === 'sandbox' && activeConfig.approval === 'allow-all'
-            return (
-              <label key={selector.key}>
-                {selector.label}
-                <select
-                  value={activeConfig[selector.key] ?? ''}
-                  disabled={sandboxBypassed}
-                  title={sandboxBypassed ? 'Bypassed when Approval is set to Allow all' : undefined}
-                onChange={(event) => setOtherCliFields(activeCli, { [selector.key]: event.target.value })}
-                >
-                  <option value="">{selector.inheritLabel}</option>
-                  {selector.levels.map((level) => (
-                    <option key={level.value} value={level.value}>{level.label}</option>
-                  ))}
-                  {activeConfig[selector.key] && !selector.levels.some((level) => level.value === activeConfig[selector.key]) && (
-                    <option value={activeConfig[selector.key]}>{activeConfig[selector.key]} (not supported — choose another)</option>
-                  )}
-                </select>
-              </label>
-            )
-          })}
-          <ModelFields
-            key={activeCli}
-            label={activeCli === 'antigravity' ? 'Model and thinking' : 'Model'}
-            catalog={modelCatalogs[activeCli]}
-            model={activeConfig.model ?? ''}
-            fallbackEfforts={otherCliReasoningEfforts(activeCli)}
-            {...(activeCli === 'antigravity' ? {} : { effort: activeConfig.reasoningEffort ?? '' })}
-            onChange={(model, effort) => setOtherCliFields(activeCli, { model, reasoningEffort: effort })}
-          />
-        </div>
-        {activeDescriptor.permissionNote && <p className="settings-disclaimer">{activeDescriptor.permissionNote}</p>}
-      </div>
+        </label>} />
       <div className="other-cli-settings">
         <div className="other-cli-heading">
           <strong>Reviewers</strong>
@@ -580,7 +784,18 @@ function WorkspaceProfileEditor({
                 // General has no reviewer controls, so its saved reviewer fields are left as they are.
                 profile.general ? undefined : savedOwnReviewers ?? undefined,
                 profile.general ? undefined : reviewerOverride,
+                changes,
               ).then((next) => {
+                // Do not discard a draft edit made while the previous save was pending.
+                const saved = next.profiles.find(item => item.id === profile.id)
+                if (saved) setChanges(current => {
+                  const remaining = { ...current }
+                  for (const field of WORKSPACE_FIELDS) {
+                    if (changes[field] && changes[field] === current[field] && workspaceValue(saved, field) === workspaceValue(settings, field)
+                      && saved.overriddenFields?.includes(field) === overriddenFields.includes(field)) delete remaining[field]
+                  }
+                  return remaining
+                })
                 if (savedOwnReviewers) setOwnReviewers((current) => current ?? savedOwnReviewers)
                 return next
               }),
@@ -1490,15 +1705,26 @@ export function SettingsApp(): JSX.Element | null {
       <section>
         <h2>Workspace profiles</h2>
         {snapshot.profiles.length === 0 && <p>No workspaces yet. Choose one from the main window.</p>}
-        {snapshot.profiles.length > 0 && (
-          <div className="settings-actions">
-            <button type="button" disabled={SESSION_CLIS.some((cli) => !modelCatalogs[cli])} onClick={() => setCatalogRefresh((current) => current + 1)}>Refresh models</button>
+        {snapshot.settingsWarning && <p className="settings-warning" role="alert">{snapshot.settingsWarning}</p>}
+        {!snapshot.settingsReadOnly && <DesktopDefaultsEditor snapshot={snapshot} modelCatalogs={modelCatalogs} onSave={save} refresh={refresh} />}
+        <div className="settings-actions">
+          <button type="button" disabled={SESSION_CLIS.some((cli) => !modelCatalogs[cli])} onClick={() => setCatalogRefresh((current) => current + 1)}>Refresh models</button>
+        </div>
+        {snapshot.profiles.map((profile) => snapshot.settingsReadOnly ? (
+          <div key={profile.id} className="settings-card">
+            <strong>{profile.name} · Saved launch settings</strong>
+            <div className="profile-path">{profile.path}</div>
+            <dl className="settings-definition-list">
+              {WORKSPACE_FIELDS.map(field => <div key={field}>
+                <dt>{WORKSPACE_FIELD_LABELS[field]}</dt><dd>{displayValue(profile, field)}</dd>
+              </div>)}
+            </dl>
           </div>
-        )}
-        {snapshot.profiles.map((profile) => (
+        ) : (
           <WorkspaceProfileEditor
             key={profile.id}
             profile={profile}
+            defaults={snapshot.workspaceDefaults}
             active={profile.id === snapshot.activeProfileId}
             defaultReviewers={snapshot.reviewerEntries}
             modelCatalogs={modelCatalogs}

@@ -1,3 +1,4 @@
+import type { DefaultsEdit, WorkspaceChanges, WorkspaceDefaults } from '../main/workspace-defaults.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
 import type { DesktopState, RevealPathResult, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo, SidebarView } from '../main/types.js'
 import type { BrowserBounds, BrowserCaptureSetting, BrowserDebugState, BrowserViewMode } from '../main/browser-debug-types.js'
@@ -261,6 +262,10 @@ export interface CopilotDesktopBridge {
 }
 
 export interface DesktopSettingsSnapshot extends DesktopPreferences {
+  workspaceDefaults: WorkspaceDefaults
+  workspaceRevision: string
+  settingsWarning?: string
+  settingsReadOnly: boolean
   tieredReview?: TieredReviewSettings
   copilotModelCatalogRevision: number
   launchAtLogin: boolean
@@ -316,6 +321,7 @@ export interface CopilotDesktopSettingsBridge {
   setLaunchAtLogin(enabled: boolean): Promise<DesktopSettingsSnapshot>
   clearSharedBrowserData(): Promise<void>
   clearBrowserHistory(): Promise<void>
+  updateWorkspaceDefaults(edit: DefaultsEdit): Promise<DesktopSettingsSnapshot>
   updateWorkspaceProfile(
     profileId: string,
     name: string,
@@ -327,6 +333,7 @@ export interface CopilotDesktopSettingsBridge {
     reviewerEntries?: ReviewerEntry[] | null,
     /** Whether the workspace uses its own list instead of the global one. */
     reviewerOverride?: boolean,
+    changes?: WorkspaceChanges,
   ): Promise<DesktopSettingsSnapshot>
   removeWorkspaceProfile(profileId: string): Promise<DesktopSettingsSnapshot>
   updateProvider(provider: CopilotProviderConfig): Promise<DesktopSettingsSnapshot>
