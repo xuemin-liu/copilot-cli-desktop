@@ -8,11 +8,18 @@ const divider = /^[─━]{4,}$/
 const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
 const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
 const shortcuts = /\? for shortcuts/i
+const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
+const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
 
 /** Only inspect the controls adjacent to the last composer. In particular, Codex
  * keeps its idle footer visible while a separate row shows the active turn. */
 export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity | null {
-  const lines = rows.map(line => line.trim().replace(/\s+/g, ' ')).filter(Boolean)
+  const nonempty = rows.filter(line => line.trim())
+  const lines = nonempty.map(line => {
+    const text = line.trim().replace(/\s+/g, ' ')
+    // Codex uses either chevron for the composer and menu selections.
+    return cli === 'codex' ? text.replace(/^»(?= |$)/, '›') : text
+  })
   const prompt = { codex: /^›(?: |$)/, claude: /^❯(?: |$)/, antigravity: /^>(?: |$)/, copilot: /^❯(?: |$)/ }[cli]
   // A draft can span several lines, including lines resembling UI hints.
   const bottom = lines.findLastIndex(line => divider.test(line))
@@ -45,10 +52,21 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
     const queueRow = /^(?:↳ |(?:• )?(?:Queued follow-up inputs|Messages to be submitted at end of turn)|.{0,32}edit last queued message$)/i
     let progressIndex = statusIndex
     while (progressIndex >= 0 && queueRow.test(lines[progressIndex]!)) progressIndex--
-    const progress = lines[progressIndex] ?? ''
-    if (/^[•◦●○◉◌] [^(]{1,120}\([^)]{0,100}esc to interrupt\)$/i.test(progress)) return 'working'
+    // Only cross a Codex detail block (└ and up to two indented continuations).
+    // A tool result can use the same tree glyph without a progress row.
+    let header = progressIndex
+    for (let i = progressIndex; i >= Math.max(1, progressIndex - 2); i--) {
+      if (lines[i]!.startsWith('└ ')) {
+        header = i - 1
+        break
+      }
+      if (!/^ {2,}/.test(nonempty[i]!) || /^[•◦●○◉◌›↳]/.test(lines[i]!) || interrupt.test(lines[i]!)) break
+    }
+    const progress = lines[header] ?? ''
+    if (codexProgress.test(progress) || codexReducedMotion.test(progress)) return 'working'
+    if (interrupt.test(progress) || /\besc to i\w{0,7}(?:…|\.{3})?$/i.test(progress)) return null
     if (progressIndex !== statusIndex) return null
-    if (menu.test(footer) || /^(?:loading|connecting|starting|reconnecting)\b/i.test(footer) || interrupt.test(footer) || /esc to interrupt/i.test(status)) return null
+    if (menu.test(footer) || /^(?:loading|connecting|starting|reconnecting)\b/i.test(footer) || interrupt.test(footer)) return null
     return shortcuts.test(footer) || /\d+% (?:context )?left\b/i.test(footer)
       || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer) ? 'idle' : null
   }
