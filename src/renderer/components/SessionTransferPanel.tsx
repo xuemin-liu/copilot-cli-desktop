@@ -139,7 +139,9 @@ export function SessionTransferPanel({ preview, desktop, dialogProfileId, close 
     </div>
   </div>
   if (!dialogProfileId) return panel
+  // Repeated Escape can fire a non-cancelable native close. Keep errors visible until the operation settles.
   return <dialog className="session-import-dialog" aria-label="Import session" ref={dialog}
+    closedby={pending ? 'none' : 'closerequest'}
     onCancel={event => { event.preventDefault(); cancel() }}>
     {panel}
   </dialog>
