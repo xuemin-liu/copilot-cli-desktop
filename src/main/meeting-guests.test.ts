@@ -436,6 +436,7 @@ function endpoint(mailbox: GuestMailbox, onListening?: (port: number) => void, r
   const deps: GuestDeps = {
     ready: () => true, isOpen: () => true, join: () => null, leave: () => {}, turnCompleted: (_seat, _delivery, text) => replied(text),
     material: async (_id, name) => name === 'post' ? 'the post' : null, ...NO_HOST,
+    retryReviewer: (_seat, id) => ({ ok: true, message: `Retrying ${id}` }),
   }
   return new MeetingControlServer(() => ({ ok: true, message: 'host command' }), {
     handle: async (token, command, fields, signal) => {
@@ -541,6 +542,12 @@ test('the guest helper polls, pages and replies through the real endpoint', asyn
     await server.port()
     await new Promise((resolveSoon) => setTimeout(resolveSoon, 100))
     assert.equal((await run('next', '-Token', 'nope')).err, 'Meeting command failed: Pass -Token with the token from your invitation.')
+    const host = mailbox.invite('', 'Host', null, { kind: 'host' })
+    mailbox.started(host.seat, 'K7QF')
+    const retry = await run('retry-reviewer', '-Token', host.token, '-SeatId', 'agent_2-a')
+    assert.equal(retry.out, 'Retrying agent_2-a', retry.err)
+    assert.equal((await run('retry-reviewer', '-Token', token, '-SeatId', 'agent_2-a')).code, 1)
+    assert.equal((await run('retry-reviewer', '-Token', host.token, '-SeatId', 'bad id')).code, 1)
     assert.equal((await run('next', '-Token', token, '-Wait', '1')).out, 'Nothing yet. Run next again; do not end your turn until the meeting is closed, unless the person tells you to.')
     mailbox.enqueue(seat.id, delivery(1, '[meeting K7QF · round 1 · from the desktop]\nReview "this" — café'))
     assert.equal((await run('next', '-Token', token)).out, '[meeting K7QF · round 1 · from the desktop]\nReview "this" — café')

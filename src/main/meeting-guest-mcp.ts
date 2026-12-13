@@ -115,8 +115,13 @@ export const GUEST_MCP_TOOLS = [
   },
   {
     name: 'meeting_status',
-    description: 'Where the meeting stands: the round, the reviewers, and whom it waits for.',
+    description: 'Shows the round, hidden reviewer seat IDs and status, and whom the meeting waits for.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'meeting_retry_reviewer',
+    description: 'As host, retry a failed or departed hidden reviewer in this open review meeting. Use the seat_id from meeting_status and check there for the outcome. The replacement joins from the next eligible round.',
+    inputSchema: { type: 'object', properties: { seat_id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,80}$' } }, required: ['seat_id'], additionalProperties: false },
   },
   {
     name: 'pr_reviewers_start',
@@ -182,6 +187,7 @@ export const GUEST_MCP_TOOLS = [
 const TOOL_COMMANDS: Record<string, GuestCommand> = {
   meeting_next: 'next', meeting_reply: 'reply', meeting_show: 'show', meeting_leave: 'leave',
   meeting_round: 'round', meeting_propose_close: 'propose-close', meeting_end: 'end', meeting_status: 'status',
+  meeting_retry_reviewer: 'retry-reviewer',
 }
 
 /**
@@ -1056,6 +1062,7 @@ async function callTool(
     : command === 'show' ? { name: args.name, round: args.round, offset: args.offset }
     : command === 'round' ? { text: args.post, changes: args.changes }
     : command === 'propose-close' ? { text: args.items }
+    : command === 'retry-reviewer' ? { seatId: args.seat_id }
     : {}
   const answer = await handleGuestRequest(mailbox, deps, seat, command, fields, signal, 'mcp')
   // The meeting a start opened is over for this session: its answer, delivered or not, says nothing true any more.

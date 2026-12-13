@@ -16,9 +16,9 @@ import type { PrReviewerFinishOptions, PrReviewerFinishOutcome } from './pr-revi
 
 export const GUEST_ID_PATTERN = /^guest:[0-9a-f]{16}$/
 /** A reviewer's commands, then a host's. */
-export const GUEST_COMMANDS = ['next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status'] as const
+export const GUEST_COMMANDS = ['next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status', 'retry-reviewer'] as const
 export type GuestCommand = typeof GUEST_COMMANDS[number]
-const HOST_COMMANDS: readonly GuestCommand[] = ['start', 'round', 'propose-close', 'end']
+const HOST_COMMANDS: readonly GuestCommand[] = ['start', 'round', 'propose-close', 'end', 'retry-reviewer']
 export type GuestKind = 'reviewer' | 'host'
 export const GUEST_MATERIAL = ['post', 'changes', 'replies', 'transcript'] as const
 export type GuestMaterial = typeof GUEST_MATERIAL[number]
@@ -880,6 +880,7 @@ export interface GuestDeps {
    * Answers what the host is told. It holds the first round before it waits for anything.
    */
   startReviewers?(seat: GuestSeat, desktopTag: string | null, hasChanges: boolean): Promise<string>
+  retryReviewer?(seat: GuestSeat, seatId: string): GuestResponse
   leave(seat: GuestSeat): void
   turnCompleted(seat: GuestSeat, delivery: MeetingDelivery, reply: string): void
   /** A meeting file by its fixed name, or null when there is none. */
@@ -955,6 +956,11 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
   const nothingYet = (): string => {
     const waitingOn = deps.waitingOn(seat)
     return `Nothing yet. ${waitingOn ? `${waitingOn} ` : ''}${nextStep(via)} again; ${GUEST_STAY_IN_TURN}.`
+  }
+  // A rejected retry must leave the host's one-time closing message for next.
+  if (command === 'retry-reviewer') {
+    if (!deps.ready()) return { ok: false, message: 'The desktop is still starting.' }
+    if (seat.closed !== null || !deps.isOpen(seat.meetingId)) return { ok: false, message: 'Retry requires an open meeting. This seat or meeting is closed.' }
   }
   // A closed meeting's closing message names its material, so that stays readable. A seat taken out of an open meeting reads no more.
   const closedReading = command === 'show' && seat.closed === CLOSED
@@ -1105,6 +1111,11 @@ export async function handleGuestRequest(mailbox: GuestMailbox, deps: GuestDeps,
       return deps.end(seat)
     case 'status':
       return { ok: true, message: deps.status(seat) }
+    case 'retry-reviewer':
+      if (typeof fields.seatId !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(fields.seatId)) {
+        return { ok: false, message: 'Specify a reviewer seat ID from meeting status.' }
+      }
+      return deps.retryReviewer?.(seat, fields.seatId) ?? { ok: false, message: 'Reviewer retry is unavailable.' }
     case 'start':
       return { ok: false, message: 'Only a host invitation starts a meeting.' }
   }
@@ -1431,7 +1442,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** The Windows guest helper. It finds the desktop's port in `endpoint.json` beside it, so it keeps working after a restart. */
 export const GUEST_HELPER = String.raw`[CmdletBinding(PositionalBinding=$false)]
 param(
-  [Parameter(Position=0)][ValidateSet('next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status')][string]$Command = 'next',
+  [Parameter(Position=0)][ValidateSet('next', 'reply', 'show', 'leave', 'start', 'round', 'propose-close', 'end', 'status', 'retry-reviewer')][string]$Command = 'next',
+  [string]$SeatId = '',
   [string]$Token = '',
   [int]$Wait = 100,
   [string]$File,
@@ -1450,6 +1462,10 @@ try {
   $guestEndpoint = Get-Content -LiteralPath $guestEndpointFile -Raw | ConvertFrom-Json
   if ($guestEndpoint.port -notmatch '^\d+$' -or [long]$guestEndpoint.port -lt 1 -or [long]$guestEndpoint.port -gt 65535) { throw 'The desktop endpoint file is invalid.' }
   $guestBody = @{}
+  if ($Command -eq 'retry-reviewer') {
+    if ($SeatId -notmatch '\A[0-9A-Za-z_-]{1,80}\z') { throw 'Use retry-reviewer -SeatId <id from status>.' }
+    $guestBody.seatId = $SeatId
+  } elseif ($SeatId) { throw 'Only retry-reviewer takes -SeatId.' }
   $guestTimeout = 30
   if ($Command -eq 'next') {
     if ($Wait -lt 1 -or $Wait -gt 540) { throw '-Wait takes 1 to 540 seconds.' }
@@ -1499,12 +1515,14 @@ export const GUEST_HELPER_SH = String.raw`# Copilot CLI Desktop review meetings,
 fail() { printf 'Meeting command failed: %s\n' "$1" >&2; exit 1; }
 quote() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\r\n\t' '   '; }
 command=next
+seat_id=''
 if [ $# -gt 0 ]; then command=$1; shift; fi
 token=''; wait=100; file=''; name=''; round=1; offset=0; topic=''; changes=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -Token) [ $# -ge 2 ] || fail 'Usage: -Token <token>'; token=$2; shift 2 ;;
     -Topic) [ $# -ge 2 ] || fail 'Usage: -Topic "<one line>"'; topic=$2; shift 2 ;;
+    -SeatId) [ $# -ge 2 ] || fail 'Usage: -SeatId <id from status>'; seat_id=$2; shift 2 ;;
     -Changes) changes=1; shift ;;
     -Wait) [ $# -ge 2 ] || fail 'Usage: -Wait <seconds>'; wait=$2; shift 2 ;;
     -File) [ $# -ge 2 ] || fail 'Usage: -File <path>'; file=$2; shift 2 ;;
@@ -1514,7 +1532,11 @@ while [ $# -gt 0 ]; do
     *) fail "Unknown argument: $1" ;;
   esac
 done
-case "$command" in next|reply|show|leave|start|round|propose-close|end|status) ;; *) fail "Unknown command: $command" ;; esac
+case "$command" in next|reply|show|leave|start|round|propose-close|end|status|retry-reviewer) ;; *) fail "Unknown command: $command" ;; esac
+if [ "$command" = retry-reviewer ]; then
+  case "$seat_id" in ''|*[!0-9A-Za-z_-]*) fail 'Use retry-reviewer -SeatId <id from status>.' ;; esac
+  [ "$(printf '%s' "$seat_id" | wc -c)" -le 80 ] || fail 'Use retry-reviewer -SeatId <id from status>.'
+elif [ -n "$seat_id" ]; then fail 'Only retry-reviewer takes -SeatId.'; fi
 case "$command" in start|round) ;; *) [ "$changes" -eq 0 ] || fail "$command takes no -Changes." ;; esac
 printf '%s' "$token" | grep -Eq '^[a-f0-9]{64}$' || fail 'Pass -Token with the token from your invitation.'
 for number in "$wait" "$round" "$offset"; do case "$number" in ''|*[!0-9]*) fail '-Wait, -Round and -Offset take whole numbers.' ;; esac; done
@@ -1533,6 +1555,7 @@ timeout=30
   printf 'form-string = "helper=sh"\n'
 } > "$work/config"
 chmod 600 "$work/config"
+if [ -n "$seat_id" ]; then printf 'form-string = "seatId=%s"\n' "$seat_id" >> "$work/config"; fi
 case "$command" in
   next)
     if [ "$wait" -lt 1 ] || [ "$wait" -gt 540 ]; then fail '-Wait takes 1 to 540 seconds.'; fi

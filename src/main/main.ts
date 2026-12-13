@@ -5852,6 +5852,7 @@ const guestDeps: GuestDeps = {
     return reviewers ? `${meetingStatus(seat.id)}\n${reviewers}` : meetingStatus(seat.id)
   },
   startReviewers: (seat, desktopTag, hasChanges) => startMeetingReviewers({ meetingId: seat.meetingId, desktopTag, folder: seat.folder, hasChanges }),
+  retryReviewer: (seat, seatId) => retryHostedReviewer(seat.id, seatId),
   waitingOn: (seat) => {
     const view = meetingHub.views().find((meeting) => meeting.id === seat.meetingId)
     return view ? meetingWaitingOn(view, seat.id) : null
@@ -8188,34 +8189,69 @@ async function meetingReviewerAction(group: MeetingReviewerGroup, action: unknow
     return snapshot(windowSessionId)
   }
   if (action === 'retry') {
-    const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
-    if (!profile) throw new Error('Workspace profile is no longer available')
-    // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
-    const current = group.seats.get(payload)
-    if (current && current.tabId === null && current.lifecycle !== 'starting' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
-      throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
-    }
-    if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && meetingReviewerPlacesUsed(group.meetingId) >= MAX_MEETING_PARTICIPANTS) {
-      throw new Error(`Meeting ${group.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
-    }
-    const { previous, next } = meetingReviewers.replace(group.id, payload)
-    broadcastState()
-    await releaseMeetingReviewerSeat(previous, 'This reviewer was started again.')
-    // The run may have ended meanwhile (the meeting closed): then there is nothing to start.
-    if (group.stage === 'ended' || group.seats.get(payload) !== next || next.lifecycle !== 'starting') { broadcastState(); return snapshot(windowSessionId) }
-    try {
-      await launchMeetingReviewerSeat(group, next, profile)
-    } catch (error) {
-      if (meetingReviewers.failSeat(next, next.generation, error instanceof Error ? error.message : String(error))) {
-        await releaseMeetingReviewerSeat(next, 'This reviewer could not be started.')
-      }
-      settleMeetingReviewerGate(group)
-      broadcastState()
-      throw error
-    }
+    await retryMeetingReviewer(group, payload, 'ui')
     return snapshot(windowSessionId)
   }
   throw new Error('Invalid temporary reviewer action')
+}
+
+/** Resolve the meeting from the authenticated party, never from a workspace, display tab or supplied meeting id. */
+function retryHostedReviewer(partyId: string, seatId: string, expected?: Pick<MeetingReviewerSeat, 'generation' | 'lifecycle'> | null): MeetingResponse {
+  const meeting = meetingHub.meetingOf(partyId)
+  if (!meeting || meeting.role !== 'host' || meetingHub.isChat(meeting.id) || meetingHub.isCoWork(meeting.id)) {
+    return { ok: false, message: 'Only the host of an open review meeting can retry a hidden reviewer.' }
+  }
+  const group = meetingReviewers.forMeeting(meeting.id)
+  if (!group || group.chat) return { ok: false, message: 'This meeting has no active hidden reviewer run.' }
+  if (!seatId) return { ok: false, message: 'Specify a reviewer seat ID from meeting status.' }
+  const current = group.seats.get(seatId)
+  if (expected !== undefined && (current?.generation !== expected?.generation || current?.lifecycle !== expected?.lifecycle)) {
+    return { ok: false, message: 'This reviewer seat changed while the retry was pending. Check meeting status.' }
+  }
+  try {
+    // Keep the helper queue free for status and end while Desktop prepares the checkout and starts the CLI.
+    void retryMeetingReviewer(group, seatId, 'host').catch((error) => {
+      void writeAppLog(`Meeting reviewer retry failed: ${String(error)}`).catch(() => {})
+    })
+    return { ok: true, message: `Retry started for seat ${seatId}. Check meeting status for the outcome.` }
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Validate and claim synchronously so callers see rejections before any background work begins. */
+function retryMeetingReviewer(group: MeetingReviewerGroup, seatId: string, caller: 'ui' | 'host'): Promise<void> {
+  if (shuttingDown() || !meetingHub.isOpen(group.meetingId)) throw new Error('The meeting is closed.')
+  const profile = desktopConfig.profiles.find((candidate) => candidate.id === group.profileId)
+  if (!profile) throw new Error('Workspace profile is no longer available')
+  // A seat that still has its tab keeps that slot through the retry; one without a tab needs a free one, like a start.
+  const current = group.seats.get(seatId)
+  if (current && current.tabId === null && current.lifecycle !== 'starting' && hiddenReviewerSlotsInUse() + 1 > MAX_TEMP_REVIEWER_TABS) {
+    throw new Error(`All ${MAX_TEMP_REVIEWER_TABS} hidden reviewer slots are in use. Close a finished reviewer run, then retry.`)
+  }
+  if (current && current.lifecycle !== 'starting' && current.lifecycle !== 'joined' && meetingReviewerPlacesUsed(group.meetingId) >= MAX_MEETING_PARTICIPANTS) {
+    throw new Error(`Meeting ${group.meetingId} already has ${MAX_MEETING_PARTICIPANTS} reviewers and invitations.`)
+  }
+  const { previous, next } = meetingReviewers.replace(group.id, seatId, caller)
+  broadcastState()
+  return restartMeetingReviewer(group, previous, next, profile)
+}
+
+async function restartMeetingReviewer(group: MeetingReviewerGroup, previous: MeetingReviewerSeat, next: MeetingReviewerSeat, profile: WorkspaceProfile): Promise<void> {
+  try {
+    await releaseMeetingReviewerSeat(previous, 'This reviewer was started again.')
+    if (group.stage === 'ended' || group.seats.get(next.id) !== next || next.lifecycle !== 'starting'
+      || shuttingDown() || !meetingHub.isOpen(group.meetingId)) return
+    await launchMeetingReviewerSeat(group, next, profile)
+  } catch (error) {
+    if (meetingReviewers.failSeat(next, next.generation, error instanceof Error ? error.message : String(error))) {
+      await releaseMeetingReviewerSeat(next, 'This reviewer could not be started.')
+    }
+    throw error
+  } finally {
+    settleMeetingReviewerGate(group)
+    broadcastState()
+  }
 }
 
 async function waitGroupTempReviewers(group: TempReviewerGroup, waitSeconds: number, signal?: AbortSignal): Promise<MeetingResponse> {
@@ -8850,7 +8886,7 @@ async function validateMeetingCallerBinding(
       return { ok: false, response: { ok: command === 'status', message: 'This CLI session is not bound to an open meeting in this tab.' } }
     }
     const callerSession = managedTabs.get(tabId)?.session
-    if (canRebind || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
+    if (canRebind || command === 'retry-reviewer' || request.sessionId !== undefined) await callerSession?.refreshSessionRecords(request.sessionId)
     const currentTab = tabsState.tabs.find(candidate => candidate.id === tabId)
     if (!currentTab || currentTab.remote || managedTabs.get(tabId)?.session !== callerSession) {
       return { ok: false, response: { ok: false, message: 'This session is not open in the desktop.' } }
@@ -8905,6 +8941,23 @@ function handleMeetingCommand(tabId: string, command: MeetingCommand, request: M
   startReceipt = command === 'start' ? captureMeetingStart(tabId, request.sessionId) : null): Promise<MeetingResponse> {
   if (command === 'start' && (startReceipt?.confirmationPending || followUpConfirmations.isConfirming(tabId))) {
     return Promise.resolve(FOLLOW_UP_CONFIRMATION_PENDING)
+  }
+  if (command === 'retry-reviewer') {
+    // Pin the generation before queuing. The first retry can fail again while a concurrent helper waits for binding.
+    const seatId = request.seatId ?? ''
+    const meeting = meetingHub.meetingOf(tabId)
+    const seat = meeting?.role === 'host' ? meetingReviewers.forMeeting(meeting.id)?.seats.get(seatId) : undefined
+    const expected = seat ? { generation: seat.generation, lifecycle: seat.lifecycle } : null
+    return queueMeetingCommand(tabId, async () => {
+      const checked = await validateMeetingCallerBinding(tabId, command, request)
+      if (!checked.ok) return checked.response
+      const { currentTab, callerSession } = checked
+      if (currentTab.tempReviewer || currentTab.reviewer || currentTab.sideChat || callerSession?.status !== 'running'
+        || !callerSession.sessionBindingReady || callerSession.lastSessionId !== currentTab.lastSessionId) {
+        return { ok: false, message: 'Retry a reviewer from the active meeting host conversation.' }
+      }
+      return retryHostedReviewer(tabId, seatId, expected)
+    })
   }
   // Long-polling wait commands validate session binding atomically inside the per-tab queue, then await changes outside
   // the queue so status/stop commands in the same tab are never blocked behind an open wait.
@@ -9052,7 +9105,7 @@ async function confirmFollowUpStart(tabId: string, session: PtySession, request:
   }
 }
 
-async function runMeetingCommand(tabId: string, command: MeetingCommand, request: MeetingRequest, signal: AbortSignal | undefined,
+async function runMeetingCommand(tabId: string, command: Exclude<MeetingCommand, 'retry-reviewer'>, request: MeetingRequest, signal: AbortSignal | undefined,
   agreedStart: MeetingStartReceipt['agreed']): Promise<MeetingResponse | { confirm: () => Promise<MeetingResponse> }> {
   const validated = await validateMeetingCallerBinding(tabId, command, request)
   if (!validated.ok) return validated.response
