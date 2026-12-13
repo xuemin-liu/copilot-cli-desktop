@@ -65,9 +65,9 @@ if (!process.versions.electron) {
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
     const project = createWorkspaceProfile(projects.project)
     // A project whose fresh sessions start in a worktree. The check never starts one there, so no worktree is created in it.
-    const trees = createWorkspaceProfile(projects.trees)
+    const trees = createWorkspaceProfile(projects.trees, 'default', 'new')
     trees.launch = { ...trees.launch, worktree: true }
-    trees.defaultResumeMode = 'new'
+    trees.overriddenFields.push('launch.worktree')
     await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [project, trees], activeProfileId: project.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     await import('../dist/src/main/main.js')

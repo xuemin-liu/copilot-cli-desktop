@@ -64,8 +64,8 @@ if (!process.versions.electron) {
     // A workspace whose Antigravity model the fixture cannot take, and one saved Antigravity tab that snapshotted it.
     const configPath = join(userData, 'desktop.json')
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig, readDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo)
-    project.defaultResumeMode = 'new'
+    const project = createWorkspaceProfile(repo, 'default', 'new')
+    project.overriddenFields.push('otherCli.antigravity.model')
     project.otherCli = { antigravity: { model: 'model-x' } }
     project.tabs = [{ title: 'Saved Antigravity', lastSessionId: null, cli: 'antigravity', otherCliConfig: { model: 'model-x' }, active: true }]
     await writeDesktopConfig(configPath, { ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
@@ -203,6 +203,50 @@ if (!process.versions.electron) {
     await saveLaunch('custom-review-model', 'high')
     await selectOption(`${copilotGrid} option[value="local-test-model"]`)
     await saveLaunch('local-test-model', 'high')
+    // Pin a value equal to today's default, edit the Desktop default, then inherit again.
+    const workspaceAgent = `${copilotGrid} input[placeholder="Default agent"]`
+    const defaultsAgent = '.desktop-defaults input[placeholder="Default agent"]'
+    const saveGlobalAgent = async value => {
+      await setInput(defaultsAgent, value)
+      await clickButton('Preview changes')
+      await suntil('document.querySelector(".defaults-preview")', 'preview current workspace membership')
+      await clickButton('Save Desktop defaults')
+      await suntil('!document.querySelector(".defaults-preview")', 'defaults saved')
+      assert.equal((await readDesktopConfig(configPath)).workspaceDefaults.launch.agent, value)
+    }
+    await sui(`document.querySelector('[aria-label="Pin Custom agent"]').click()`)
+    await clickButton('Save profile')
+    await suntil('[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)', 'pin saved')
+    await clickButton('Edit defaults')
+    await saveGlobalAgent('first-agent')
+    assert.equal(await sui(`document.querySelector(${JSON.stringify(workspaceAgent)}).value`), '')
+    await sui(`document.querySelector('[aria-label="Use Desktop default for Custom agent"]').click()`)
+    await clickButton('Save profile')
+    await suntil('[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)', 'reset saved')
+    await saveGlobalAgent('second-agent')
+    assert.equal(await sui(`document.querySelector(${JSON.stringify(workspaceAgent)}).value`), 'second-agent')
+    const inherited = (await readDesktopConfig(configPath)).profiles[0]
+    assert.equal(inherited.launch.agent, 'second-agent')
+    assert.equal(inherited.launch.model, 'local-test-model')
+    assert.ok(!inherited.overriddenFields.includes('launch.agent'))
+    await saveGlobalAgent('')
+    // Copy the pinned model, with no permission boxes selected, and return the source to inheritance.
+    await sui('document.querySelector(".defaults-copy summary").click()')
+    await selectOption(`.defaults-copy option[value="${project.id}"]`)
+    assert.equal(await sui('document.querySelectorAll(".defaults-copy input:checked").length'), 7)
+    assert.equal(await sui(`[...document.querySelectorAll('.defaults-copy label')].some(label =>
+      label.querySelector('input:checked') && /permission|approval|sandbox|remote|export/i.test(label.textContent))`), false)
+    await clickButton('Copy and let this workspace follow')
+    await clickButton('Preview changes')
+    await suntil('document.querySelector(".defaults-preview")?.textContent.includes("Remove overrides")', 'copy preview')
+    await clickButton('Save Desktop defaults')
+    await suntil('!document.querySelector(".defaults-preview")', 'copy saved')
+    const copied = await readDesktopConfig(configPath)
+    assert.equal(copied.workspaceDefaults.launch.model, 'local-test-model')
+    assert.ok(!copied.profiles[0].overriddenFields.includes('launch.model'))
+    await clickButton('Collapse')
+    console.log('OK: Desktop defaults preview, explicit equal pin, reset and inherited refresh')
+
     const providerRevision = await sui('window.copilotDesktopSettings.get().then(settings => settings.copilotModelCatalogRevision)')
     await setInput('input[placeholder="Model or deployment identifier"]', 'replacement-test-model')
     await clickButton('Save provider')
@@ -333,7 +377,7 @@ if (!process.versions.electron) {
     assert.equal(autoLaunch.model, 'auto-deployment')
     assert.equal(autoLaunch.reasoningEffort, 'high', 'correcting the model preserves the effort')
     assert.equal(await fixtureUi(`document.querySelector(${JSON.stringify(agentInput)}).value`), 'draft-agent', 'the concurrent agent edit stays in the draft')
-    const displayedEffort = await fixtureUi(`[...document.querySelectorAll(${JSON.stringify(copilotGrid + ' > label')})]
+    const displayedEffort = await fixtureUi(`[...document.querySelectorAll(${JSON.stringify(copilotGrid + ' label')})]
       .find(label => label.firstChild.textContent.trim() === 'Reasoning effort').querySelector('select').value`)
     assert.equal(displayedEffort, 'high', 'the saved effort is reflected despite the unrelated edit')
     await setInput(customInput, 'auto-deployment', fixtureUi)

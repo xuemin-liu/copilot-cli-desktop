@@ -1,5 +1,6 @@
+import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
@@ -13,15 +14,45 @@ const PACKAGE_SMOKE_READY_MARKER = '[package-smoke] renderer-ready'
 const STARTUP_TIMEOUT_MS = 15_000
 
 async function main(): Promise<void> {
-  if (process.platform !== 'win32') {
-    console.log('[package-smoke] Windows-only packaged launch check skipped.')
-    return
-  }
-
-  const executable = resolve(process.argv[2] ?? 'release/win-unpacked/Copilot CLI Desktop.exe')
+  const defaultExecutable = process.platform === 'win32' ? 'release/win-unpacked/Copilot CLI Desktop.exe'
+    : process.platform === 'darwin' ? `release/mac${process.arch === 'arm64' ? '-arm64' : ''}/Copilot CLI Desktop.app/Contents/MacOS/Copilot CLI Desktop`
+    : 'release/linux-unpacked/copilot-cli-desktop'
+  const executable = resolve(process.argv[2] ?? defaultExecutable)
   const isolatedUserData = await mkdtemp(join(tmpdir(), 'copilot-desktop-package-smoke-'))
   const isolatedCopilotHome = join(isolatedUserData, 'copilot')
-  seedSourceStore(isolatedCopilotHome, 'package-smoke')
+  try {
+    seedSourceStore(isolatedCopilotHome, 'package-smoke')
+    const file = join(isolatedUserData, 'desktop.json')
+    const legacy = JSON.stringify({
+      trayEnabled: false, automaticUpdateChecks: false, notifications: false,
+      profiles: [
+        { name: 'Offline', path: join(isolatedUserData, 'offline'), permissionPreset: 'read-only',
+          otherCli: { codex: { model: 'fixture' } }, manualSessionStart: true },
+        { name: 'General', path: join(isolatedUserData, 'general'), general: true, manualSessionStart: true },
+      ],
+    })
+    await writeFile(file, legacy)
+    for (let run = 1; run <= 2; run++) {
+      await checkLaunch(executable, isolatedUserData, isolatedCopilotHome)
+      const saved = JSON.parse(await readFile(file, 'utf8'))
+      assert.equal(saved.workspaceDefaultsVersion, 1)
+      assert.equal(saved.workspaceDefaults.permissionPreset, 'default')
+      assert.equal(saved.profiles[0].permissionPreset, 'read-only')
+      assert.equal(saved.profiles[0].otherCli.codex.model, 'fixture')
+      assert.deepEqual(saved.profiles[0].overriddenFields, ['permissionPreset', 'otherCli.codex.model'])
+      assert.deepEqual(saved.profiles[1].overriddenFields, [])
+      assert.equal(saved.profiles[1].general, true)
+      const backups = (await readdir(isolatedUserData)).filter(name => name.startsWith('desktop.json.pre-defaults-'))
+      assert.equal(backups.length, 1)
+      assert.equal(await readFile(join(isolatedUserData, backups[0]!), 'utf8'), legacy)
+    }
+    console.log('[package-smoke] Verified the installed workspace upgrade, backup and second launch.')
+  } finally {
+    await rm(isolatedUserData, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 })
+  }
+}
+
+async function checkLaunch(executable: string, isolatedUserData: string, isolatedCopilotHome: string): Promise<void> {
   let stopped = false
   let stderr = ''
   let signalRendererReady!: () => void
@@ -95,7 +126,12 @@ async function main(): Promise<void> {
       // The smoke-only app path exits itself after reporting renderer readiness.
       await Promise.race([termination, new Promise((resolveWait) => setTimeout(resolveWait, 3_000))])
     }
-    if (!stopped && child.pid) {
+    if (!stopped && child.pid && process.platform !== 'win32') {
+      child.kill('SIGTERM')
+      await Promise.race([termination, new Promise(resolveWait => setTimeout(resolveWait, 5_000))])
+      if (!stopped) { child.kill('SIGKILL'); await termination }
+    }
+    if (!stopped && child.pid && process.platform === 'win32') {
       // Let Electron close its sandboxed children and release the profile before
       // falling back to forced termination. Killing the browser first can leave
       // a restricted child alive long enough to lock the temporary profile.
@@ -112,12 +148,6 @@ async function main(): Promise<void> {
         await Promise.race([termination, new Promise((resolveWait) => setTimeout(resolveWait, 5_000))])
       }
     }
-    await rm(isolatedUserData, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 250,
-    })
   }
 }
 

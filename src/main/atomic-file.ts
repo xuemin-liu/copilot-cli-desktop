@@ -32,7 +32,7 @@ export async function renameFileWithRetry(from: string, to: string): Promise<voi
 }
 
 /** Atomically replace a UTF-8 file, retrying transient Windows rename locks. */
-export async function writeFileAtomic(filename: string, contents: string | Buffer, mode = 0o600): Promise<void> {
+export async function writeFileAtomic(filename: string, contents: string | Buffer, mode = 0o600, beforePublish?: () => Promise<void>): Promise<void> {
   await mkdir(dirname(filename), { recursive: true, mode: 0o700 })
   const temporary = `${filename}.${process.pid}.${randomUUID()}.tmp`
   try {
@@ -47,6 +47,7 @@ export async function writeFileAtomic(filename: string, contents: string | Buffe
     } finally {
       await handle.close()
     }
+    await beforePublish?.()
     await renameFileWithRetry(temporary, filename)
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined)

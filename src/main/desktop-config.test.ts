@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import {
   DEFAULT_DESKTOP_CONFIG,
@@ -12,6 +12,9 @@ import {
   preferenceRollback,
   queueConfigWrite,
   readDesktopConfig,
+  readDesktopConfigSnapshot,
+  backupWorkspaceSettings,
+  WorkspaceSourceChangedError,
   readRestoredTabs,
   removeWorkspaceProfile,
   restoreWorkspaceProfile,
@@ -365,7 +368,8 @@ test('readDesktopConfig reports and sanitizes legacy provider URL credentials', 
     const migrations: string[] = []
     const config = await readDesktopConfig(filename, (message) => migrations.push(message))
     assert.equal(config.provider.baseUrl, 'https://example.test/v1')
-    assert.equal(migrations.length, 1)
+    assert.equal(migrations.length, 2)
+    assert.ok(migrations.some(message => message.includes('workspace launch settings')))
   })
 })
 
@@ -755,5 +759,78 @@ test('automatic Desktop updates default on and preserve an existing opt-out', as
   await withTempFile(async filename => {
     await writeDesktopConfig(filename, { ...DEFAULT_DESKTOP_CONFIG, automaticUpdateChecks: false })
     assert.equal((await readDesktopConfig(filename)).automaticUpdateChecks, false)
+  })
+})
+
+test('upgrade preserves installed settings, verifies a private backup, and is idempotent after interruptions and downgrade', async () => {
+  await withTempFile(async file => {
+    const tab = {
+      title: 'Side', lastSessionId: null, cli: 'claude', sideChat: true, withholdAutoStart: true,
+      sideParentBrowserProfileId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherCliConfig: { model: 'saved' },
+    }
+    const original = {
+      lastRunVersion: '0.1.204', rollbackVersion: '0.1.203', activeProfileId: 'abcdef1234567890',
+      profiles: [
+        { id: 'abcdef1234567890', path: 'offline', permissionPreset: 'read-only', launch: { mode: 'plan' }, tabs: [tab], manualSessionStart: true,
+          reviewerOverride: false, inactiveReviewerEntries: [{ id: 'local', cli: 'claude' }] },
+        { path: 'general', general: true, otherCli: {} },
+      ],
+      sessionArchive: { future: true },
+    }
+    const bytes = Buffer.from('\uFEFF' + JSON.stringify(original, null, 4))
+    await writeFile(file, bytes)
+    const first = await readDesktopConfigSnapshot(file)
+    assert.equal(first.upgradeWorkspaceDefaults, true)
+    assert.equal(first.readOnlyReason, undefined)
+    const [project, general] = first.config.profiles
+    assert.deepEqual(project!.overriddenFields, ['permissionPreset', 'launch.mode'])
+    assert.deepEqual(general!.overriddenFields, [])
+    assert.deepEqual(project!.tabs, [tab])
+    assert.equal(project!.manualSessionStart, true)
+    assert.equal(project!.id, original.activeProfileId)
+    assert.deepEqual(project!.inactiveReviewerEntries, original.profiles[0]!.inactiveReviewerEntries)
+    assert.equal(general!.general, true)
+    assert.deepEqual(first.config.sessionArchive, original.sessionArchive)
+    assert.deepEqual(await readFile(file), bytes)
+    assert.deepEqual(await readdir(dirname(file)), ['desktop.json'], 'preview alone never writes')
+    const backup = await backupWorkspaceSettings(file, bytes)
+    await writeFile(backup, 'partial')
+    const recovered = await backupWorkspaceSettings(file, bytes)
+    assert.notEqual(recovered, backup)
+    await writeDesktopConfig(file, first.config, bytes)
+    assert.deepEqual(await readFile(recovered), bytes)
+    const next = await readDesktopConfigSnapshot(file)
+    assert.equal(next.upgradeWorkspaceDefaults, undefined)
+    assert.equal(next.readOnlyReason, undefined)
+    assert.deepEqual(next.config, first.config)
+    assert.equal((await readdir(dirname(file))).length, 3, 'retry reused exact matching backup')
+    const downgraded = Buffer.from(JSON.stringify({ ...original, notifications: false }))
+    await writeFile(file, downgraded)
+    await assert.rejects(writeDesktopConfig(file, first.config, bytes), WorkspaceSourceChangedError)
+    assert.deepEqual(await readFile(file), downgraded)
+    const upgradeAgain = await readDesktopConfigSnapshot(file)
+    await writeDesktopConfig(file, upgradeAgain.config, downgraded)
+    assert.equal((await readDesktopConfig(file)).notifications, false)
+    assert.deepEqual(await readFile(recovered), bytes)
+    assert.equal((await readdir(dirname(file))).length, 4)
+  })
+})
+
+test('an unknown or inconsistent schema keeps concrete permissions without recomputing or scheduling an upgrade', async () => {
+  await withTempFile(async file => {
+    const config = normalizeDesktopConfig({ profiles: [{ path: 'test', permissionPreset: 'read-only' }] })
+    config.workspaceDefaults.permissionPreset = 'full-access'
+    for (const damaged of [
+      { ...config, workspaceDefaultsVersion: 2 }, { ...config, workspaceDefaults: null },
+      ...[undefined, false, [], ['unknown'], ['permissionPreset', 'permissionPreset']].map(overriddenFields =>
+        ({ ...config, profiles: [{ ...config.profiles[0], overriddenFields }] })),
+      null, [],
+    ]) {
+      await writeFile(file, JSON.stringify(damaged))
+      const snapshot = await readDesktopConfigSnapshot(file)
+      assert.ok(snapshot.readOnlyReason)
+      assert.ok(!snapshot.upgradeWorkspaceDefaults)
+      if (snapshot.config.profiles.length) assert.equal(snapshot.config.profiles[0]!.permissionPreset, 'read-only')
+    }
   })
 })

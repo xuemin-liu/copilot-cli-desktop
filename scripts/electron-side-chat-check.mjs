@@ -116,6 +116,7 @@ if (process.versions.electron) {
       git('commit', '-q', '-m', 'init')
       profile.tabs = []
       profile.defaultResumeMode = 'new'
+      profile.overriddenFields.push('defaultResumeMode', 'launch.worktree')
       profile.launch = { ...profile.launch, worktree: true }
       // Copilot asks to trust the worktree folder; it lives beside the workspace, inside the disposable directory.
       await writeFile(join(copilotHome, 'config.json'), JSON.stringify({ trustedFolders: [workspace, directory] }))
@@ -157,8 +158,8 @@ if (process.versions.electron) {
       env.GIT_CONFIG_GLOBAL = join(directory, 'gitconfig')
       // Any free port for the meeting tools, so the check never meets an app already serving them on the fixed one.
       env.COPILOT_DESKTOP_MEETING_MCP_PORT = '0'
-      Object.assign(profile, createWorkspaceProfile(workspace, 'full-auto'), { name: 'Meeting host', tabs: [], defaultResumeMode: 'new' })
-      profiles.push(Object.assign(createWorkspaceProfile(reviewerFolder, 'read-only'), { name: 'Meeting reviewer', tabs: [], defaultResumeMode: 'new' }))
+      Object.assign(profile, createWorkspaceProfile(workspace, 'full-auto', 'new'), { name: 'Meeting host', tabs: [] })
+      profiles.push(Object.assign(createWorkspaceProfile(reviewerFolder, 'read-only', 'new'), { name: 'Meeting reviewer', tabs: [] }))
     }
     await writeDesktopConfig(join(appData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles, activeProfileId: profile.id, closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false, provider: { type: 'openai', baseUrl, model: 'ui-check-model', offline: true } })
     const electronPath = (await import('electron')).default

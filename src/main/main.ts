@@ -80,6 +80,8 @@ import {
   preferenceRollback,
   queueConfigWrite,
   readDesktopConfigSnapshot,
+  WorkspaceSourceChangedError,
+  type DesktopConfigReadSnapshot,
   removeWorkspaceProfile,
   restoreWorkspaceProfile,
   recordDesktopVersion,
@@ -90,6 +92,11 @@ import {
   type DesktopPreferences,
   type RemovedWorkspaceProfile,
 } from './desktop-config.js'
+import {
+  assertWorkspaceChanges, changedWorkspaceFields, replaceLaunchSettings, resolveWorkspace, workspaceValue,
+  type DefaultsEdit, type WorkspaceChanges, type WorkspaceDefaults,
+} from './workspace-defaults.js'
+import { launchChecks, prepareDefaultsEdit, workspaceRevision } from './workspace-settings-save.js'
 import { formatDesktopDiagnostics, redactDiagnosticText } from './desktop-diagnostics.js'
 import { attentionTitle,workflowAttention,type AttentionItem } from './workflow-attention.js'
 import { WorkflowResources } from './workflow-resources.js'
@@ -167,7 +174,7 @@ import { readCopilotModelCatalog, readOtherCliModelCatalog, type CliModelOption 
 import { configureAntigravityMeetingMcp } from './antigravity-mcp.js'
 import { cliHasExplicitEnvOverride, provisionExistingCliPrWorkflowSkills, provisionPrWorkflowSkillsForCli } from './pr-workflow-skills.js'
 import {
-  desktopReviewerWorkspaces, needsProfileCatalog, profileModelEffortError, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
+  desktopReviewerWorkspaces, resolveReviewerEntries, reviewerCatalogClis, reviewerWorkspaceModels, saveWithReviewerCatalogs,
   validateDesktopReviewerModels, validateReviewerEntries, validateReviewerModelOverrides,
   emptyReviewerOverrideError, setWorkspaceReviewers, validateWorkspaceReviewerEntries, workspaceOwnReviewers, workspaceReviewerList,
   reviewersCheckedOnSave,
@@ -896,6 +903,15 @@ let desktopConfig: DesktopConfig = { ...DEFAULT_DESKTOP_CONFIG }
 let configWriteQueue: Promise<void> = Promise.resolve()
 /** Set when an unreadable desktop.json could not be preserved: never replace the only copy. */
 let configWritesBlocked = false
+let workspaceUpgradeSource: Buffer | undefined
+let settingsWarning: string | undefined
+
+function useSettingsSnapshot(snapshot: DesktopConfigReadSnapshot, writesBlocked: boolean): void {
+  desktopConfig = snapshot.config
+  configWritesBlocked = writesBlocked || !!snapshot.readOnlyReason
+  settingsWarning = snapshot.readOnlyReason ?? (writesBlocked ? 'Settings are read-only until recovery is complete.' : undefined)
+  workspaceUpgradeSource = snapshot.upgradeWorkspaceDefaults ? snapshot.rawBytes ?? undefined : undefined
+}
 let pendingFallbackExclusiveCreate = false
 class FallbackDestinationChangedError extends Error {}
 let appLogWriteQueue: Promise<void> = Promise.resolve()
@@ -2342,18 +2358,34 @@ function dockSessionTab(tabId: string): DesktopState {
  * `onFailure` undoes it before the next queued write copies the config: a change that fails to save
  * is never written by another write.
  */
-async function persistConfig(change?: () => void, onFailure?: () => void): Promise<void> {
+async function persistConfig(change?: () => void, onFailure?: () => void, whenBlocked: 'reject' | 'memory' = 'reject'): Promise<void> {
+  let started = false
   const { operation, queue } = queueConfigWrite(
     configWriteQueue,
     async () => {
       if (configWritesBlocked) {
-        change?.()
+        if (whenBlocked === 'memory') change?.()
+        else if (change) throw new Error(settingsWarning ?? 'Desktop settings are read-only until recovery is complete.')
         return
       }
+      started = true
       change?.()
       const nextConfig = structuredClone(desktopConfig)
       if (!pendingFallbackExclusiveCreate) {
-        await writeDesktopConfig(configPath(), nextConfig)
+        // Every writer passes this gate until a verified upgrade actually reaches disk.
+        try {
+          await writeDesktopConfig(configPath(), nextConfig, workspaceUpgradeSource)
+          workspaceUpgradeSource = undefined
+          settingsWarning = undefined
+        } catch (error) {
+          if (error instanceof WorkspaceSourceChangedError) {
+            configWritesBlocked = true
+            settingsWarning = 'Desktop settings changed on disk. Restart to load the restored settings.'
+          } else if (workspaceUpgradeSource) {
+            settingsWarning = 'Could not back up and upgrade workspace settings. Desktop will retry on the next save.'
+          }
+          throw error
+        }
         legacyTabSanitizationUnflushed = false
         return
       }
@@ -2370,7 +2402,7 @@ async function persistConfig(change?: () => void, onFailure?: () => void): Promi
         throw error
       }
     },
-    onFailure,
+    () => { if (started) onFailure?.() },
   )
   configWriteQueue = queue
   await operation
@@ -2629,7 +2661,7 @@ function activeAccessLabel(): string {
   if (activeTab?.cli) return `Set in ${sessionCliLabel(activeTab.cli)}`
   const preset = activeTab?.sessionPermissionPreset
     ?? activeWorkspaceProfile(desktopConfig)?.permissionPreset
-    ?? 'default'
+    ?? desktopConfig.workspaceDefaults.permissionPreset
   return describeSessionPermission(preset, activeTab?.sessionPermissionMode ?? null).label
 }
 
@@ -10686,6 +10718,7 @@ async function saveClosedSessionPreview(row: ClosedDesktopSession, request: Clos
   })
 }
 
+// Closing a live process must still remove the tab in memory during recovery.
 async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string): Promise<void> {
   await persistConfig(() => {
     const archive = editDesktopSessionArchive()
@@ -10693,7 +10726,7 @@ async function saveClosedSessionArchive(row: ClosedDesktopSession, tabId: string
     desktopConfig.sessionArchive = archive
     tabsState = closeTab(tabsState, tabId)
     writeProfileTabsIntoConfig()
-  })
+  }, undefined, 'memory')
 }
 
 let cachedSessionArchive: { source: unknown; archive: DesktopSessionArchive } | null = null
@@ -11377,6 +11410,7 @@ async function updateWorkspaceProfile(
   otherCli: unknown,
   reviewerEntries?: unknown,
   reviewerOverride?: unknown,
+  changes?: unknown,
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
@@ -11389,30 +11423,24 @@ async function updateWorkspaceProfile(
   if (reviewerOverride !== undefined && typeof reviewerOverride !== 'boolean') throw new Error('Invalid workspace reviewers')
   if (typeof reviewerOverride === 'boolean' && reviewerEntries === null) throw new Error('Invalid workspace reviewers')
   // Check the submitted settings before changing anything, so a malformed value fails the save instead of being dropped.
-  const validatedOtherCli = validateOtherCliConfig(otherCli, profile.otherCli)
-  const validatedLaunch = normalizeSessionLaunchConfig(launch)
+  if (changes !== undefined) assertWorkspaceChanges(changes, true)
+  // Accept pre-inheritance callers, pinning only the values they actually changed.
+  const edits: WorkspaceChanges = changes ?? {}
+  if (changes === undefined) {
+    const submitted = { permissionPreset, defaultResumeMode, launch: normalizeSessionLaunchConfig(launch), otherCli: validateOtherCliConfig(otherCli, profile.otherCli) }
+    for (const field of changedWorkspaceFields(profile, submitted)) edits[field] = { value: workspaceValue(submitted, field) }
+  }
   const submittedReviewers = reviewerEntries == null ? undefined
     : reviewerOverride === undefined ? validateReviewerEntries(reviewerEntries) : validateWorkspaceReviewerEntries(reviewerEntries)
-  const workspaceModels = reviewerWorkspaceModels(validatedLaunch, validatedOtherCli)
   // Read when this save's turn comes, so a field it leaves out keeps what earlier saves wrote.
   const nextReviewers = (): { override: boolean; own: ReviewerEntry[] | undefined } | 'clear' | null => {
     if (reviewerOverride === undefined) return reviewerEntries === undefined ? null : reviewerEntries === null ? 'clear' : { override: true, own: submittedReviewers }
     return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
   }
   const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
-  // Re-evaluate saved exceptions inside the write queue, including after a catalog refresh.
-  const draft = (cli: SessionCli) => cli === 'copilot' ? validatedLaunch : validatedOtherCli[cli]
-  const saved = (cli: SessionCli) => cli === 'copilot' ? profile.launch : profile.otherCli?.[cli]
-  const requiredClis = () => {
-    const required = new Set(reviewerCatalogClis(usedReviewers().entries, [workspaceModels]))
-    for (const cli of SESSION_CLIS) if (needsProfileCatalog(draft(cli), saved(cli))) required.add(cli)
-    return [...required]
-  }
-  // Taken when this save's turn comes, right before the change, so undoing a failed save keeps what earlier saves wrote.
-  let before: Pick<WorkspaceProfile, 'name' | 'permissionPreset' | 'defaultResumeMode' | 'launch'> & {
-    otherCli: WorkspaceProfile['otherCli'] | undefined
-    reviewers: SavedWorkspaceReviewers
-  } | null = null
+  const draft = () => resolveWorkspace(desktopConfig.workspaceDefaults, profile, edits)
+  const requiredClis = () => launchChecks(profile, draft(), usedReviewers()).required
+  let before: { profile: WorkspaceProfile; reviewers: SavedWorkspaceReviewers } | null = null
   const restoreReviewers = (saved: Partial<SavedWorkspaceReviewers>): void => {
     for (const key of ['reviewerOverride', 'reviewerEntries', 'inactiveReviewerEntries'] as const) {
       if (saved[key] === undefined) delete profile[key]
@@ -11421,27 +11449,15 @@ async function updateWorkspaceProfile(
   }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
-    for (const cli of SESSION_CLIS) {
-      const error = profileModelEffortError(sessionCliLabel(cli), catalogs[cli], draft(cli), saved(cli))
-      if (error) throw new Error(error)
-    }
-    const used = usedReviewers()
-    validateReviewerModelOverrides(used.entries, catalogs, workspaceModels, used.label)
+    const settings = draft()
+    launchChecks(profile, settings, usedReviewers()).validate(catalogs)
     const next = nextReviewers()
     before = {
-      name: profile.name,
-      permissionPreset: profile.permissionPreset,
-      defaultResumeMode: profile.defaultResumeMode,
-      launch: profile.launch,
-      otherCli: profile.otherCli,
+      profile: { ...profile },
       reviewers: { reviewerOverride: profile.reviewerOverride, reviewerEntries: profile.reviewerEntries, inactiveReviewerEntries: profile.inactiveReviewerEntries },
     }
     profile.name = normalizedName
-    profile.permissionPreset = permissionPreset
-    profile.defaultResumeMode = defaultResumeMode
-    profile.launch = validatedLaunch
-    if (Object.keys(validatedOtherCli).length > 0) profile.otherCli = validatedOtherCli
-    else delete profile.otherCli
+    replaceLaunchSettings(profile, settings)
     if (next === 'clear') restoreReviewers({})
     else if (next) setWorkspaceReviewers(profile, next.override, next.own)
     syncWorkspaceState()
@@ -11449,12 +11465,8 @@ async function updateWorkspaceProfile(
     // The settings were not saved: they must neither stay in effect nor be written by the next save.
     const saved = before
     if (!saved) return
-    profile.name = saved.name
-    profile.permissionPreset = saved.permissionPreset
-    profile.defaultResumeMode = saved.defaultResumeMode
-    profile.launch = saved.launch
-    if (saved.otherCli !== undefined) profile.otherCli = saved.otherCli
-    else delete profile.otherCli
+    profile.name = saved.profile.name
+    replaceLaunchSettings(profile, saved.profile)
     restoreReviewers(saved.reviewers)
     syncWorkspaceState()
     // A window sent state while the write was pending holds the unsaved profile until told again.
@@ -11593,18 +11605,18 @@ async function saveSettingsAtStartup(migrated: boolean): Promise<boolean> {
     await persistConfig()
     return true
   } catch (error) {
-    if (error instanceof FallbackDestinationChangedError) {
+    if (error instanceof FallbackDestinationChangedError || error instanceof WorkspaceSourceChangedError) {
       // A restore created or replaced desktop.json after recovery's last read and before fallback defaults
       // were published. Retain `configRecoveryHold`, and if the new file is valid JSON, reload and sanitize
       // it into memory; otherwise keep `configWritesBlocked = true` so the in-progress restore stays untouched.
       const lateSnapshot = await readDesktopConfigSnapshot(configPath()).catch(() => null)
       if (lateSnapshot && lateSnapshot.rawBytes !== null && !lateSnapshot.unparseable) {
         for (const message of lateSnapshot.migrations) void writeAppLog(message)
-        desktopConfig = lateSnapshot.config
+        useSettingsSnapshot(lateSnapshot, false)
         const reSanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
         legacyTabSanitizationUnflushed = reSanitized
-        configWritesBlocked = false
         syncWorkspaceState()
+        if (configWritesBlocked) return false
         const versionChanged = recordDesktopVersion(desktopConfig, app.getVersion())
         if (!versionChanged && !reSanitized && lateSnapshot.migrations.length === 0) {
           return true
@@ -11682,9 +11694,8 @@ async function loadDesktopConfigWithRecovery(
   }
   pendingFallbackExclusiveCreate = fallbackCanCreateExclusively && !recovery.writesBlocked
   for (const message of snapshot.migrations) onMigrated?.(message)
-  desktopConfig = snapshot.config
+  useSettingsSnapshot(snapshot, recovery.writesBlocked)
   configRecoveryHold = Boolean(recovery.hold)
-  configWritesBlocked = recovery.writesBlocked
   return { migrated: snapshot.migrations.length > 0, recovery }
 }
 
@@ -12155,6 +12166,10 @@ async function showSettingsWindow(): Promise<void> {
 }
 
 interface DesktopSettingsSnapshot extends DesktopPreferences {
+  workspaceDefaults: WorkspaceDefaults
+  workspaceRevision: string
+  settingsWarning?: string
+  settingsReadOnly: boolean
   tieredReview: TieredReviewSettings
   launchAtLogin: boolean
   launchAtLoginAvailable: boolean
@@ -12224,11 +12239,15 @@ async function settingsSnapshot(): Promise<DesktopSettingsSnapshot> {
   const activeProfile = activeWorkspaceProfile(desktopConfig)
   const [credentials, access, cliAutoUpdate] = await Promise.all([
     credentialStore ? credentialStore.status() : Promise.resolve(null),
-    readAccessStatus(activeProfile?.permissionPreset ?? 'default', copilotCapabilities),
+    readAccessStatus(activeProfile?.permissionPreset ?? desktopConfig.workspaceDefaults.permissionPreset, copilotCapabilities),
     readCopilotAutoUpdate(copilotUserSettingsPath()),
   ])
   return {
     ...settingsPreferences(),
+    workspaceDefaults: structuredClone(desktopConfig.workspaceDefaults),
+    workspaceRevision: workspaceRevision(desktopConfig),
+    settingsReadOnly: configWritesBlocked,
+    ...(settingsWarning ? { settingsWarning } : {}),
     tieredReview: desktopConfig.tieredReview,
     launchAtLogin: launchAtLoginEnabled(),
     launchAtLoginAvailable: launchAtLoginAvailable(),
@@ -14275,12 +14294,15 @@ async function updateDesktopPreferences(values: Record<string, unknown>): Promis
   const requiredClis = validatedReviewerEntries
     ? () => reviewerCatalogClis(
         validatedReviewerEntries,
-        desktopReviewerWorkspaces(desktopConfig.profiles).map(({ models }) => models),
+        [reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli),
+          ...desktopReviewerWorkspaces(desktopConfig.profiles).map(({ models }) => models)],
       )
     : null
   await persistReviewerSettings(requiredClis, (catalogs) => {
     if (validatedReviewerEntries) {
       validateDesktopReviewerModels(validatedReviewerEntries, desktopConfig.profiles, catalogs)
+      validateReviewerModelOverrides(validatedReviewerEntries, catalogs,
+        reviewerWorkspaceModels(desktopConfig.workspaceDefaults.launch, desktopConfig.workspaceDefaults.otherCli), 'Desktop defaults')
     }
     before = settingsPreferences()
     updateChecksChanged = typeof values.automaticUpdateChecks === 'boolean'
@@ -14401,6 +14423,21 @@ ipcMain.handle('desktop-settings:set-launch-at-login', (event, enabled: unknown)
   setLaunchAtLogin(enabled)
   return settingsSnapshot()
 })
+ipcMain.handle('desktop-settings:update-workspace-defaults', async (event, edit: DefaultsEdit) => {
+  assertTrustedSettingsSender(event)
+  let undo: (() => void) | undefined
+  await persistReviewerSettings(() => prepareDefaultsEdit(desktopConfig, edit).required, catalogs => {
+    undo = prepareDefaultsEdit(desktopConfig, edit).apply(catalogs)
+    syncWorkspaceState()
+  }, () => {
+    if (!undo) return
+    undo()
+    syncWorkspaceState()
+    broadcastState()
+  })
+  broadcastState()
+  return settingsSnapshot()
+})
 ipcMain.handle('desktop-settings:update-workspace-profile', async (
   event,
   profileId: unknown,
@@ -14411,6 +14448,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
   otherCli: unknown,
   reviewerEntries?: unknown,
   reviewerOverride?: unknown,
+  changes?: unknown,
 ) => {
   assertTrustedSettingsSender(event)
   if (
@@ -14436,6 +14474,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
     otherCli,
     reviewerEntries,
     reviewerOverride,
+    changes,
   )
   return settingsSnapshot()
 })
@@ -14985,6 +15024,7 @@ ipcMain.handle('desktop-settings:migration-delete-backup', (event, id: unknown, 
 })
 
 function checkMigrationIdle(): void {
+  if (configWritesBlocked || workspaceUpgradeSource) throw new Error(settingsWarning ?? 'Finish settings recovery before importing.')
   if (managedTabs.size || tabTransitionQueue.size || pendingSessionCreations) throw new Error('Close every Desktop session before importing or recovering migration data. Tray sessions also count.')
   if (installInProgress || copilotMaintenance.status === 'running' || copilotResources.status === 'loading') throw new Error('Wait for updates and resource operations to finish')
 }
@@ -15048,11 +15088,10 @@ if (!app.requestSingleInstanceLock()) {
         if (settingsWindow && !settingsWindow.isDestroyed() && isLauncherShellUrl(settingsWindow.webContents.getURL(), settingsUrl())) settingsWindow.webContents.send('desktop-settings:migration-progress', progress)
       },
       reloaded: async () => {
-        await loadDesktopConfigWithRecovery((message) => void writeAppLog(message))
-        if (sanitizeLegacyReviewerTabsInConfig(desktopConfig)) {
-          legacyTabSanitizationUnflushed = true
-          await persistConfig().catch(() => {})
-        }
+        const { migrated } = await loadDesktopConfigWithRecovery((message) => void writeAppLog(message))
+        const sanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
+        if (sanitized) legacyTabSanitizationUnflushed = true
+        if (migrated || sanitized) await saveSettingsAtStartup(true)
         profilesWithSessionTabs.clear()
         unrestoredProfileTabs.clear()
         syncWorkspaceState(); broadcastState(); broadcastSettingsPreferences(); updateTrayVisibility()
@@ -15098,6 +15137,10 @@ if (!app.requestSingleInstanceLock()) {
     const legacyTabsSanitized = sanitizeLegacyReviewerTabsInConfig(desktopConfig)
     if (legacyTabsSanitized) legacyTabSanitizationUnflushed = true
     await saveSettingsAtStartup(desktopConfigMigrated || legacyTabsSanitized)
+    if (settingsWarning && !configRecovery.writesBlocked) {
+      void writeAppLog(settingsWarning)
+      showNotification('Copilot CLI Desktop settings', settingsWarning)
+    }
     const packageSmokeTest = app.isPackaged && process.env[PACKAGE_SMOKE_ENVIRONMENT] === '1'
     // Publish the gate before startup opens the launcher, quota service, or restored sessions.
     if (!packageSmokeTest) startCodexStartupUpdate()

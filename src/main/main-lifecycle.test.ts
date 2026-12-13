@@ -449,14 +449,14 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         export * from ${JSON.stringify(join(dirname(mainPath), 'desktop-config.js'))};
         let gate = null;
         export function holdDesktopConfigWrite(predicate, work, started) { gate = { predicate, work, started }; }
-        export async function writeDesktopConfig(filePath, config) {
+        export async function writeDesktopConfig(filePath, config, upgradeSource) {
           if (gate && gate.predicate(config)) {
             const current = gate;
             gate = null;
             current.started?.();
             await current.work();
           }
-          return real.writeDesktopConfig(filePath, config);
+          return real.writeDesktopConfig(filePath, config, upgradeSource);
         }
       `,
       './workflow-github.js': `
@@ -10240,4 +10240,73 @@ test('the meeting strip removes a closed meeting with its runs in one request, r
   assert.equal(hidden.tempReviewerGroups?.some((g) => g.id === run.groupId), false, 'and so does its run')
   // Display only: the run's record is still there, so the existing delete action still finds it.
   await h.request('desktop:temp-reviewer-action', run.groupId, 'dismiss-ended')
+}))
+
+test('Desktop defaults IPC updates only inherited launches, rejects stale edits, and rolls back on failure', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  const get = async () => h.requestSettings('desktop-settings:get') as Promise<import('../renderer/global.js').DesktopSettingsSnapshot>
+  const initial = await get()
+  const edit = { revision: initial.workspaceRevision, changes: { 'launch.agent': { value: 'shared' }, permissionPreset: { value: 'read-only' } } }
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', edit), /disk full/)
+  assert.equal((await get()).workspaceRevision, initial.workspaceRevision)
+  assert.equal(profile.launch.agent, '')
+  await h.requestSettings('desktop-settings:update-workspace-defaults', edit)
+  assert.equal(profile.launch.agent, 'shared')
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', edit), /changed/)
+  const save = (changes: object) => h.requestSettings('desktop-settings:update-workspace-profile', profile.id,
+    'Name', 'default', 'auto-resume', initial.workspaceDefaults.launch, undefined, undefined, undefined, changes)
+  await save({})
+  assert.deepEqual(profile.overriddenFields, [])
+  assert.equal(profile.permissionPreset, 'read-only')
+  await save({ 'launch.agent': { value: '' } })
+  const changed = await get()
+  await h.requestSettings('desktop-settings:update-workspace-defaults', {
+    revision: changed.workspaceRevision, changes: { 'launch.agent': { value: 'new' } },
+  })
+  assert.equal(profile.launch.agent, '')
+  await save({ 'launch.agent': 'reset' })
+  assert.equal(profile.launch.agent, 'new')
+  assert.deepEqual(profile.overriddenFields, [])
+  await h.createMain()
+  assert.ok(h.spawns[0]!.args.includes('--available-tools=view,glob,grep,ask_user'))
+  assert.ok(h.spawns[0]!.args.includes('--agent=new') || h.spawns[0]!.args.includes('new'))
+  await h.flushConfig()
+  assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.launch.agent, 'new')
+}))
+
+test('installed upgrade respects late restores, retries failed publication and protects a newer file from all later saves', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const file = join(directory, 'desktop.json')
+  const legacy = (name: string) => JSON.stringify({ trayEnabled: false, profiles: [{ path: directory, name, launch: { agent: 'local' } }] })
+  await writeFile(file, legacy('first'))
+  await h.runStartupConfigAndSweepForTest({ betweenLoadAndStartupSave: () => writeFile(file, legacy('restored')) })
+  const restored = await readDesktopConfig(file)
+  assert.equal(restored.profiles[0]?.name, 'restored')
+  assert.deepEqual(restored.profiles[0]?.overriddenFields, ['launch.agent'])
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).workspaceDefaultsVersion, 1)
+  const backups = () => readdir(directory).then(files => files.filter(name => name.startsWith('desktop.json.pre-defaults-')))
+  const count = (await backups()).length
+  await h.runStartupConfigAndSweepForTest()
+  assert.equal((await backups()).length, count)
+  await writeFile(file, legacy('retry'))
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('ENOSPC') })
+  await h.runStartupConfigAndSweepForTest()
+  assert.equal(await readFile(file, 'utf8'), legacy('retry'))
+  const save = () => h.requestSettings('desktop-settings:update-preferences', { notifications: false })
+  await save()
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).workspaceDefaultsVersion, 1)
+  assert.equal((await backups()).length, count + 1)
+  const newer = JSON.stringify({ ...restored, workspaceDefaultsVersion: 42 })
+  await writeFile(file, newer)
+  assert.equal((await h.runStartupConfigAndSweepForTest()).writesBlocked, true)
+  const blocked = await h.requestSettings('desktop-settings:get') as import('../renderer/global.js').DesktopSettingsSnapshot
+  assert.equal(blocked.settingsReadOnly, true)
+  assert.equal(blocked.profiles[0]?.launch.agent, 'local')
+  await assert.rejects(save(), /newer version/)
+  await assert.rejects(h.requestSettings('desktop-settings:update-workspace-defaults', {
+    revision: blocked.workspaceRevision, changes: { permissionPreset: { value: 'full-access' } },
+  }), /newer version/)
+  await h.flushConfig()
+  assert.equal(await readFile(file, 'utf8'), newer)
 }))

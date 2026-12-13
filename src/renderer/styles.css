@@ -1503,6 +1503,51 @@ button:disabled {
   font-weight: 700;
 }
 
+.desktop-defaults fieldset {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+
+.defaults-copy,
+.defaults-preview {
+  padding: 12px;
+  margin: 12px 0;
+  border-radius: 8px;
+  background: #1a2230;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.defaults-copy summary { cursor: pointer; color: #b5ceff; }
+.defaults-copy[open] summary { margin-bottom: 10px; }
+.defaults-copy select { max-width: 100%; }
+.defaults-preview ul { padding-left: 18px; margin: 6px 0; }
+.defaults-preview li + li { margin-top: 4px; }
+.launch-field, .model-field { min-width: 0; }
+.launch-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  color: #9faab9;
+  font-size: 11px;
+}
+
+.settings-app .launch-source button {
+  color: #a4c4ff;
+  padding: 2px;
+  min-height: 0;
+  border: none;
+  background: transparent;
+  font-size: 11px;
+}
+
+.settings-app .launch-source button:hover { text-decoration: underline; }
+
 .settings-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
