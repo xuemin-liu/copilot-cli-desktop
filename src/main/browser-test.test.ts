@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { reservedTestImages, validateBrowserTestPlan, type BrowserTestStep, type TestDelivery, type TestStop } from './browser-test-plan.js'
+import { canRunInBackground, reservedTestImages, validateBrowserTestPlan, type BrowserTestStep, type TestDelivery, type TestStop } from './browser-test-plan.js'
 import { assertionStep, discoverAfterInspectionStatus, inspectionStatus, redactTestEvidence, runBrowserTest, type TestObservation } from './browser-test-runner.js'
 
 const assertion = { action: 'assert', label: 'Result visible', selector: '#result', condition: 'visible' }
 const plan = (steps: unknown[] = [assertion], extra = {}) => validateBrowserTestPlan({ description: 'Test the app', expected: 'The result is visible', steps, ...extra })
+
+test('background eligibility covers the whole plan including reload and alternative conditions', () => {
+  const click = { action: 'click', selector: '#submit' }
+  assert.equal(canRunInBackground(plan([click, assertion])), true)
+  for (const extra of [{ point: { x: 1, y: 2 } }, { modifiers: ['Shift'] }, { discoverAfter: true }, { dialog: { accept: true } }]) {
+    assert.equal(canRunInBackground(plan([{ ...click, ...extra }, assertion])), false)
+  }
+  const canvas = { condition: 'canvasPainted', selector: 'canvas' }
+  for (const step of [{ action: 'reload', all: [canvas] }, { action: 'waitFor', any: [canvas, { condition: 'visible', selector: '#ready' }] },
+    { action: 'screenshot' }, { action: 'assert', ...canvas }]) {
+    assert.equal(canRunInBackground(plan([click, step, assertion])), false)
+  }
+})
 
 test('guarded clicks remain optional and a skip records no input delivery', async () => {
   const click = { action: 'click', selector: '#confirmation input', onlyIf: 'unchecked' }

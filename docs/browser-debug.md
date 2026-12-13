@@ -669,8 +669,21 @@ that a natural-language console question reports the live exception.
 ### Unattended testing contract
 
 Unattended means no manual application interaction after the user requests the
-described test; there is nothing to enable first. The desktop window and selected
-**Page** view must remain visible; minimized/background execution is unsupported. Origin restrictions
+described test. When `testing.backgroundReady` is true, a functional plan can start or continue
+with the pane hidden, another view open, or the window minimized. Show a new page once to give it
+a viewport. During an eligible run Chromium timers are unthrottled and JavaScript can see
+`document.visibilityState` as visible. Hidden pointer actions recheck the target and hit point
+after a short delay. Hidden runs suppress popups and new permission prompts.
+
+Functional plans support navigation, reload, discovery, scalar capture, simple left clicks and
+double-clicks, hover, fill, select, targeted key presses, scroll, DOM conditions, and console and
+network checks. For a plan with any other operation, including screenshots, canvas checks, timing,
+viewport changes, inspect, popupOpened, frameCommitted, discoverAfter, dialog expectations,
+coordinates, modifiers, page shortcuts, wheel or drags, keep the **Page** view shown and the window
+restored. Check `testing.enabled` for visible readiness. The runner checks the whole plan including
+nested conditions before starting. The running status and report evidence give `visibilityRequired`.
+Cancel the CLI request to stop a hidden test. Finish a run before moving its page between windows.
+Origin restrictions
 still apply. The runner never exposes arbitrary JavaScript, browser storage,
 credentials, request replay, request bodies or custom response scripts.
 
@@ -1403,12 +1416,12 @@ local CLI session starts; start a new CLI session after updating Desktop to load
 the new guidance. You provide the test description; the assistant prepares the
 structured plan. A user does not need to write selectors or JSON manually.
 
-Tests are ready automatically on the owning session's current visible HTTP(S) page. The user's
+Tests are ready automatically on the owning session's current HTTP(S) page. The user's
 request defines the test's scope; there is no enable toggle or confirmation per
 step. Progress and **Stop test** appear in the existing footer during a run.
 Stopping cancels that run; it never restarts automatically. Selecting, creating,
-or closing the active page, hiding the pane, or selecting another browser view
-also stops the run. A later requested test can start without enabling anything.
+or closing the active page also stops the run. Hiding the pane or changing browser views
+stops plans that require visibility. A later requested test can start without enabling anything.
 Each run binds navigation and input to its starting page and HTTP(S) origin;
 other destinations and cross-origin frame inputs fail. Main-page navigation and
 redirects outside that origin are blocked during a run; embedded third-party
@@ -1417,8 +1430,7 @@ open the intended site and start a separate test there.
 A popup that opens as a tab changes the selected page and stops the old run; a popup window
 leaves the selected page and the run alone.
 A run stops at its first failed step. Test actions may change the app's data; a
-failed or cancelled run does not undo completed steps. Keep the Page view visible
-for input and screenshots. A run acts only on its own session's pages.
+failed or cancelled run does not undo completed steps. A run acts only on its own session's pages.
 
 The runner supports navigation, click, double-click, hover, coordinate dragging, HTML5 drag-and-drop between elements, text entry and replacement,
 single-choice select elements, keyboard keys and page-level shortcuts, document/container scrolling, native wheel input, waits,

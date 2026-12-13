@@ -197,7 +197,7 @@ export function BrowserPanel({
   useLayoutEffect(() => {
     if (wasVisible.current && !surfaceVisible) {
       const current = latest.current
-      const stopped = [current.state.testing?.running ? 'Testing stopped' : '', current.picking ? 'Element picking stopped' : ''].filter(Boolean)
+      const stopped = [current.state.testing?.running && current.state.testing.visibilityRequired !== false ? 'Testing stopped' : '', current.picking ? 'Element picking stopped' : ''].filter(Boolean)
       if (stopped.length) setHiddenNotice(`${current.sessionTitle}: ${stopped.join('; ')} because the browser was hidden.`)
     }
     wasVisible.current = surfaceVisible
