@@ -7,6 +7,8 @@ import { Sidebar } from './components/Sidebar.js'
 import { SessionArrowIcon } from './components/Icons.js'
 import { SessionWorkspace } from './components/SessionWorkspace.js'
 import { ImportedSessions } from './components/ImportedContext.js'
+import { SessionTransferPanel } from './components/SessionTransferPanel.js'
+import type { SessionTransfer } from '../main/session-transfer-format.js'
 import { SessionWindow } from './components/SessionWindow.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
@@ -82,6 +84,8 @@ type InputDialog =
   | { kind: 'add-workspace'; general: boolean; value: string; pending: boolean; error: string | null }
   /** Names a session before it starts; `profileId` null means the active project. */
   | { kind: 'new-session'; profileId: string | null; attachments: boolean; value: string; pending: boolean; error: string | null
+      /** Keep the normal launch draft while reviewing a transfer for this workspace. */
+      importReview?: { data: SessionTransfer; profileId: string } | null
       /** Whether this session starts in its own worktree; null until changed, which means the project's setting. */
       worktree: boolean | null
       /** An existing worktree of the project to start in instead; null for the project folder or a new worktree. */
@@ -107,6 +111,8 @@ export function App(): JSX.Element {
     void window.copilotDesktop.refreshCliQuotas?.(cli).then((next) => { if (next) setCliQuotas(next) }).catch(() => {})
   }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
+  const pickingImport = useRef(false)
+  const [importNotice, setImportNotice] = useState<string | null>(null)
   const [switchSourceId, setSwitchSourceId] = useState<string | null>(null)
   const [agentSwitch, setAgentSwitch] = useState<(AgentSwitchResult & { sourceId: string }) | null>(null)
   const [history, setHistory] = useState<{ entries: SessionHistoryEntry[] | null; loadError: string | null; pendingSessionId: string | null; openError: string | null } | null>(null)
@@ -250,6 +256,12 @@ export function App(): JSX.Element {
   const updatePeekReviewerRef = useRef(updatePeekReviewer)
   // The dock's own takeover decision and session column, which the meeting strip's details stay inside.
   const [stripDock, setStripDock] = useState<StripDock>({ takeover: false, sessionColumn: null })
+  const revealImport = useCallback((tab: DesktopSessionTab) => {
+    if (!stripDock.takeover) return
+    void window.copilotDesktop.toolsAction(tab.workspaceProfileId, {
+      type: 'visible', visible: false, expectedOwnerId: tab.browserProfileId ?? null,
+    }).then(setTools).catch(error => setOperationError(errorMessage(error)))
+  }, [stripDock.takeover])
   const updateStripDock = useCallback((layout: StripDock): void => {
     setStripDock((previous) => previous.takeover === layout.takeover && previous.sessionColumn === layout.sessionColumn ? previous : layout)
   }, [])
@@ -477,9 +489,27 @@ export function App(): JSX.Element {
     setFanOutNotice(notes.join(' '))
   }
 
+  const importReview = inputDialog?.kind === 'new-session' ? inputDialog.importReview : null
+  const pickImport = async (): Promise<void> => {
+    if (inputDialog?.kind !== 'new-session' || inputDialog.attachments || !newSessionProfile
+      || inputDialog.pending || pickingImport.current || importReview) return
+    pickingImport.current = true
+    const picking = { ...inputDialog, pending: true, error: null }
+    setInputDialog(picking)
+    try {
+      const data = await window.copilotDesktop.importSessionTransfer()
+      const review = data && { data, profileId: newSessionProfile.id }
+      setInputDialog(current => current === picking ? { ...picking, pending: false, importReview: review } : current)
+    } catch (cause) {
+      setInputDialog(current => current === picking ? { ...picking, pending: false, error: errorMessage(cause) } : current)
+    } finally {
+      pickingImport.current = false
+    }
+  }
+
   const submitInputDialog = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
-    if (!inputDialog || inputDialog.pending) return
+    if (!inputDialog || inputDialog.pending || pickingImport.current || importReview) return
     const value = inputDialog.value.trim()
     const finish = (request: Promise<unknown>): void => {
       void request
@@ -575,17 +605,16 @@ export function App(): JSX.Element {
   }
   useEffect(() => window.copilotDesktop.onSessionHistoryRequest(openHistory), [openHistory])
 
-  // Escape closes the open dialog wherever the focus is, a click on the backdrop included, and goes no further: the
-  // terminal behind the dialog must not receive it.
-  const dialogOpen = inputDialog !== null
+  // Install the handler before the form is visible. The native import dialog handles Escape itself.
+  const dialogOpen = inputDialog !== null && !importReview
   const dialogPending = inputDialog?.pending === true
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!dialogOpen) return
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
       event.preventDefault()
       event.stopPropagation()
-      if (!dialogPending) setInputDialog(null)
+      if (!dialogPending && !pickingImport.current) setInputDialog(null)
     }
     document.addEventListener('keydown', handleKeyDown, true)
     return () => document.removeEventListener('keydown', handleKeyDown, true)
@@ -788,6 +817,7 @@ export function App(): JSX.Element {
         onOpenHistory={openHistory}
         onConnectRemote={() => setInputDialog({ kind: 'remote', value: '', pending: false, error: null })}
       />
+      <ImportedSessions desktop={state} reveal={revealImport}>
       <main className="main-content">
         {state.resolution?.version === null && state.tabs.length > 0 && (
           <DiagnosticsView
@@ -816,6 +846,10 @@ export function App(): JSX.Element {
         ) : (
           <>
           {operationError && <OperationError message={operationError} onDismiss={() => setOperationError(null)} />}
+          {importNotice && <div className="agent-switch-notice" role="status">
+            <span>{importNotice}</span>
+            <button type="button" className="icon-button" aria-label="Dismiss import notice" onClick={() => setImportNotice(null)}>×</button>
+          </div>}
           {agentSwitch && activeWorkspaceTabId === agentSwitch.tabId && <div className="agent-switch-notice" role="status">
             <span>{agentSwitch.copy === 'copied' ? 'Context copied. Paste at the new prompt and review before sending.'
               : agentSwitch.copy === 'stale' ? 'New session opened. Something changed during launch, so no text was copied.'
@@ -831,12 +865,6 @@ export function App(): JSX.Element {
             activeTabId={activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
             activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
             toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} dock={stripDock} />
-          <ImportedSessions desktop={state} reveal={tab => {
-            if (!stripDock.takeover) return
-            void window.copilotDesktop.toolsAction(tab.workspaceProfileId, {
-              type: 'visible', visible: false, expectedOwnerId: tab.browserProfileId ?? null,
-            }).then(setTools).catch(error => setOperationError(errorMessage(error)))
-          }}>
           <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen} onDockLayout={updateStripDock}
             chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
             obscured={anyModalOpen || sidebarProjectsOpen || fanOutNotice !== null}>
@@ -871,7 +899,6 @@ export function App(): JSX.Element {
             onCreate={() => openNewSession()}
             onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
           </ToolPanelWorkspace>
-          </ImportedSessions>
           </>
         )}
       </main>
@@ -912,9 +939,22 @@ export function App(): JSX.Element {
           />
         )
       })()}
-      {inputDialog && (
+      {importReview ? (
+        <SessionTransferPanel preview={{ mode: 'import', data: importReview.data }} desktop={state}
+          dialogProfileId={importReview.profileId} close={(notice, started) => {
+            setInputDialog(current => {
+              if (current?.kind !== 'new-session' || current.importReview !== importReview) return current
+              return notice ? null : { ...current, importReview: null }
+            })
+            if (notice) setImportNotice(started ? null : notice)
+          }} />
+      ) : inputDialog && (
         <div className="dialog-backdrop" role="presentation">
           <form className="input-dialog" role="dialog" aria-modal="true" aria-labelledby="input-dialog-title" onSubmit={submitInputDialog}>
+            {inputDialog.kind === 'new-session' && newSessionProfile && !inputDialog.attachments && (
+              <button type="button" className="import-session-button" disabled={inputDialog.pending}
+                onClick={() => void pickImport()}>Import session…</button>
+            )}
             <h2 id="input-dialog-title">
               {inputDialog.kind === 'add-workspace' ? 'Add workspace' : inputDialog.kind === 'remote' ? 'Connect to remote session' : inputDialog.kind === 'fork' ? 'Fork into side chat' : inputDialog.kind === 'fan-out' ? 'Fan out into several sessions' : inputDialog.kind === 'new-session' ? (inputDialog.attachments ? 'New session with attachments' : 'New session') : 'Rename session'}
             </h2>
@@ -1048,6 +1088,7 @@ export function App(): JSX.Element {
           </form>
         </div>
       )}
+      </ImportedSessions>
     </div>
   )
 }

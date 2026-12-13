@@ -258,9 +258,11 @@ Native session IDs, permissions, tools, attachments, worktrees and running proce
 2. Check the goal and latest replies. Edit the text, remove sensitive material and add what to do next.
    If Desktop cannot verify the conversation, write your own notes in the empty preview.
 3. Select **Save transfer…** and choose a new filename. Transfer the JSON file privately.
-4. On the destination computer, add your local project to Desktop. In **Sessions → Import session…**, open the file,
-   review the text, workspace, CLI and local permissions, then choose **Copy & start new session**.
-   You can switch CLIs or use **Copy only** for an existing conversation.
+4. On the destination computer, add your local project to Desktop. Click **+** beside the workspace and choose
+   **Import session…** in **New session**. You can do this with no sessions open. **Sessions → Import session…**
+   also works. Open the file, review the text, workspace, CLI and local permissions, then choose
+   **Copy & start new session**. This opens one fresh session in the workspace folder. To use an existing
+   conversation, choose **Copy only**.
 5. The new tab shows **Imported context** above the terminal. Wait until the empty CLI prompt appears, choose
    **Paste into prompt** and confirm. Add your request and review before sending. Desktop never submits it.
    If the CLI cannot take the paste, use **Copy again** and paste manually, in parts if needed.

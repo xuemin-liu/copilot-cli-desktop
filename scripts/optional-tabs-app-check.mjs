@@ -16,7 +16,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow, webContents, dialog, clipboard } = await import('electron')
+  const { app, BrowserWindow, webContents, dialog, clipboard, Menu } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -133,7 +133,123 @@ if (!process.versions.electron) {
       await until(`document.querySelector('${preview} pre')?.textContent === 'Updated context.'`, 'preview stays with imported session')
       await click(`${preview} button:last-child`)
       await until('!document.querySelector(".imported-context")', 'dismiss preview')
-      console.log('Sessions dock real app check passed.')
+
+      // Import straight from New session with no open terminal, without using the dock.
+      const desktop = () => ui('window.copilotDesktop.getState()')
+      for (const tab of (await desktop()).tabs) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`)
+      await until('document.querySelector(".empty-state")', 'no open sessions')
+      const press = (keyCode, modifiers = []) => {
+        win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers })
+        win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers })
+      }
+      const attachments = Menu.getApplicationMenu().items.flatMap(item => item.submenu?.items ?? [])
+        .find(item => item.label === 'New Session with Attachments…')
+      attachments.click()
+      await until('document.querySelector("#input-dialog-value")', 'attachments dialog')
+      assert.equal(await ui('!!document.querySelector(".import-session-button")'), false)
+      press('Escape')
+      await until('!document.querySelector(".input-dialog")', 'close attachments dialog')
+      await ui('document.querySelector(".workspace-row").focus()')
+      press('T', [process.platform === 'darwin' ? 'meta' : 'control'])
+      await until('document.querySelector(".import-session-button")', 'import offered from keyboard shortcut')
+      const openImport = async () => {
+        await click('.import-session-button')
+        await until('document.querySelector(".session-import-dialog:modal textarea")', 'modal import review')
+        assert.equal(await ui('!!document.querySelector("form.input-dialog")'), false)
+      }
+      await openImport()
+      assert.equal(await ui('document.querySelector(".session-import-dialog select").value'), p1.id)
+      await click('.session-import-dialog .transfer-confirm input')
+      await click('.session-import-dialog .transfer-actions button:nth-child(2)')
+      await until(`document.querySelector('[aria-label="Dismiss import notice"]')`, 'copy confirmation')
+      assert.match(copied, /Review the desktop fixtures\.$/)
+      assert.equal((await desktop()).tabs.length, 0)
+      await click('[aria-label="Dismiss import notice"]')
+
+      // The + on a different workspace must win over the active workspace.
+      await click(`[aria-label="New session in ${p2.name}"]`)
+      await until('document.querySelector("#input-dialog-value")', 'new session for inactive workspace')
+      await type('#input-dialog-value', 'Keep draft')
+      await ui(`(() => {
+        const run = document.querySelector('#new-session-cli')
+        run.value = 'claude'
+        run.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+      const draft = `document.querySelector("#input-dialog-value")?.value === "Keep draft"
+        && document.querySelector("#new-session-cli").value === "claude" && !document.querySelector(".import-session-button").disabled`
+      copied = ''
+      const chooseTransfer = dialog.showOpenDialog
+      const picker = Promise.withResolvers()
+      let picks = 0
+      dialog.showOpenDialog = () => { picks++; return picker.promise }
+      await ui(`(() => {
+        const pick = document.querySelector(".import-session-button")
+        pick.click()
+        pick.click()
+        document.querySelector("form.input-dialog").requestSubmit()
+      })()`)
+      await until('document.querySelector(".input-dialog button[type=submit]")?.disabled', 'picker blocks normal launch')
+      press('Escape')
+      assert.ok(await ui('document.querySelector(".import-session-button")?.disabled'))
+      picker.resolve({ canceled: true, filePaths: [] })
+      await until(draft, 'picker cancel keeps draft')
+      assert.equal(picks, 1)
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [join(workspace, 'a.txt')] })
+      await click('.import-session-button')
+      await until(`${draft} && document.querySelector(".input-dialog-error:last-of-type")?.textContent.includes("JSON")`, 'bad file keeps draft')
+      dialog.showOpenDialog = chooseTransfer
+      await openImport()
+      await click('.session-import-dialog .transfer-actions button:last-child')
+      await until(draft, 'review cancel restores draft')
+      await openImport()
+      press('Escape')
+      await until(draft, 'review Escape restores draft')
+      await openImport()
+      assert.equal((await desktop()).activeProfileId, p1.id)
+      assert.deepEqual(await ui('[...document.querySelectorAll(".session-import-dialog select")].map(select => select.value)'), [p2.id, 'copilot'])
+      await type('.session-import-dialog textarea', 'Imported from New session.')
+      assert.ok(await ui('document.querySelector(".session-import-dialog .primary-button").disabled'))
+      assert.equal(copied, '')
+      assert.equal((await desktop()).tabs.length, 0)
+      await click('.session-import-dialog .transfer-confirm input')
+      await until('document.querySelector(".session-import-dialog .primary-button:enabled")', 'can launch after review')
+      await writeFile(join(out, 'new-session-import.png'), (await win.webContents.capturePage()).toPNG())
+      await ui(`(() => {
+        const modal = document.querySelector(".session-import-dialog")
+        const start = modal.querySelector(".primary-button")
+        start.click()
+        start.click()
+        modal.requestClose()
+      })()`)
+      await until(`document.querySelector('${preview} pre')?.textContent === 'Imported from New session.' && document.querySelector('${preview}').offsetHeight > 0`, 'reviewed context above the only new terminal')
+      const launched = await desktop()
+      assert.equal(launched.tabs.length, 1)
+      assert.equal(launched.tabs[0].workspaceProfileId, p2.id)
+      assert.notEqual(launched.tabs[0].title, 'Keep draft')
+      assert.ok(!launched.tabs[0].worktree)
+      assert.match(copied, /Imported from New session\.$/)
+
+      // Hold the launch open across repeated Escape presses, then return a failure.
+      const { ipcMain } = await import('electron')
+      const launch = Promise.withResolvers()
+      ipcMain.removeHandler('desktop:start-session-transfer')
+      ipcMain.handle('desktop:start-session-transfer', () => launch.promise)
+      await click(`[aria-label="New session in ${p2.name}"]`)
+      await until('document.querySelector(".import-session-button")', 'another new session')
+      await openImport()
+      await click('.session-import-dialog .transfer-confirm input')
+      await until('document.querySelector(".session-import-dialog .primary-button:enabled")', 'ready for failed launch')
+      await click('.session-import-dialog .primary-button')
+      await until('document.querySelector(".session-import-dialog textarea:disabled")', 'launch in progress')
+      press('Escape')
+      press('Escape')
+      assert.ok(await ui('document.querySelector(".session-import-dialog:modal") !== null'), 'pending review stays open')
+      launch.resolve(null)
+      await until('document.querySelector(".session-import-dialog:modal [role=alert]")?.textContent.includes("no longer open")', 'failed launch stays visible')
+      press('Escape')
+      await until('document.querySelector(".import-session-button")', 'can return to draft after a failed launch')
+      assert.equal((await desktop()).tabs.length, 1)
+      console.log('Sessions dock and New session import real app checks passed.')
       server.close(); app.quit()
       return
     }
