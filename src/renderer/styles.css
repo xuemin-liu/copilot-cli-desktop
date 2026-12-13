@@ -880,6 +880,27 @@ button:disabled {
   font-size: 18px;
 }
 
+.import-session-button {
+  float: right;
+  padding: 6px 10px;
+}
+
+.session-import-dialog {
+  width: min(600px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid #3a404c;
+  border-radius: 12px;
+  background: #171b23;
+  color: inherit;
+}
+.session-import-dialog::backdrop { background: rgb(4 6 10 / 72%); }
+.session-import-dialog textarea { height: clamp(96px, 20vh, 240px); }
+.session-import-dialog p:not([role]) { color: #bac4d2; }
+.session-import-dialog p[role="status"] { color: #ffda9e; }
+.session-import-dialog .transfer-actions button { min-height: 36px; padding: 0 14px; }
+
 .input-dialog label {
   display: block;
   margin-bottom: 7px;
