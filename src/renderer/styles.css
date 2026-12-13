@@ -1643,6 +1643,20 @@ button:disabled {
   font-size: 12px;
 }
 
+.settings-form-grid .workspace-default-toggle label {
+  flex-direction: row;
+  align-items: center;
+  color: inherit;
+  font-size: 13px;
+}
+
+.workspace-default-toggle p {
+  margin: 5px 0 0 23px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #aeb6c4;
+}
+
 .settings-form-grid > label.settings-checkbox {
   flex-direction: row;
   align-items: flex-start;

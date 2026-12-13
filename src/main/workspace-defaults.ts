@@ -62,7 +62,8 @@ export const ACCESS_FIELDS: readonly WorkspaceField[] = [
 type FieldValue = string | number | boolean | null
 // A pinned null on an optional CLI field omits the flag even if Desktop sets it.
 export type WorkspaceChanges = Partial<Record<WorkspaceField, { value: FieldValue } | 'reset'>>
-export type LaunchSettings = WorkspaceDefaults & { overriddenFields?: WorkspaceField[] }
+export type WorkspacePins = Partial<Record<WorkspaceField, { value: FieldValue }>>
+export type LaunchSettings = WorkspaceDefaults & Pick<WorkspaceProfile, 'overriddenFields' | 'useDesktopDefaults' | 'inactiveLaunchPins'>
 export type ResolvedWorkspace = WorkspaceDefaults & { overriddenFields: WorkspaceField[] }
 export interface DefaultsEdit {
   changes: WorkspaceChanges
@@ -122,6 +123,38 @@ export function resolveWorkspace(defaults: WorkspaceDefaults, saved: LaunchSetti
   return { ...effective, overriddenFields }
 }
 
+export function usesDesktopDefaults(profile: LaunchSettings): boolean {
+  return profile.useDesktopDefaults ?? !profile.overriddenFields?.length
+}
+
+export function workspacePins(settings: LaunchSettings): WorkspacePins {
+  return Object.fromEntries((settings.overriddenFields ?? []).map(field => [field, { value: workspaceValue(settings, field) }]))
+}
+
+/** Settings preview and queued save use the same transition. Only saved pins move into inactive storage. */
+export function workspaceDraft(
+  defaults: WorkspaceDefaults, profile: LaunchSettings, changes: WorkspaceChanges, useDefaults?: boolean,
+) {
+  const wasFollowing = usesDesktopDefaults(profile)
+  // Older callers edit individual fields directly. Never silently reactivate hidden permissions.
+  if (useDefaults === undefined && Object.keys(changes).length) {
+    if (profile.inactiveLaunchPins) throw new Error('Restore workspace launch settings before editing them.')
+    return { ...resolveWorkspace(defaults, profile, changes), useDesktopDefaults: false }
+  }
+  if (useDefaults ?? wasFollowing) {
+    const pins = wasFollowing ? profile.inactiveLaunchPins : workspacePins(profile)
+    return {
+      ...resolveWorkspace(defaults, defaults), useDesktopDefaults: true,
+      ...(pins ? { inactiveLaunchPins: pins } : {}),
+    }
+  }
+  // Start with a private copy, including omitted CLI flags. Previously unpinned fields still follow Desktop.
+  const own = wasFollowing
+    ? profile.inactiveLaunchPins ?? workspacePins({ ...defaults, overriddenFields: WORKSPACE_FIELDS })
+    : workspacePins(profile)
+  return { ...resolveWorkspace(defaults, defaults, { ...own, ...changes }), useDesktopDefaults: false }
+}
+
 export function editDefaults(defaults: WorkspaceDefaults, changes: WorkspaceChanges): WorkspaceDefaults {
   const next = structuredClone(launchSettings(defaults))
   for (const field of WORKSPACE_FIELDS) {
@@ -132,6 +165,10 @@ export function editDefaults(defaults: WorkspaceDefaults, changes: WorkspaceChan
 }
 
 export function replaceLaunchSettings(profile: WorkspaceProfile, next: LaunchSettings): void {
+  if (next.useDesktopDefaults === undefined) delete profile.useDesktopDefaults
+  else profile.useDesktopDefaults = next.useDesktopDefaults
+  if (!next.inactiveLaunchPins) delete profile.inactiveLaunchPins
+  else profile.inactiveLaunchPins = next.inactiveLaunchPins
   if (!next.otherCli) delete profile.otherCli
   if (!next.overriddenFields) delete profile.overriddenFields
   Object.assign(profile, launchSettings(next), next.overriddenFields ? { overriddenFields: next.overriddenFields } : {})

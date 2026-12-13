@@ -342,6 +342,7 @@ export interface CopilotDesktopSettingsBridge {
     /** Whether the workspace uses its own list instead of the global one. */
     reviewerOverride?: boolean,
     changes?: WorkspaceChanges,
+    useDesktopDefaults?: boolean,
   ): Promise<DesktopSettingsSnapshot>
   removeWorkspaceProfile(profileId: string): Promise<DesktopSettingsSnapshot>
   updateProvider(provider: CopilotProviderConfig): Promise<DesktopSettingsSnapshot>
