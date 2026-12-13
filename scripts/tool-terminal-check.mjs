@@ -107,6 +107,17 @@ if (!process.versions.electron) {
           installing = false
           assert.equal((await action({ action: 'start', id })).status, 'running')
           assert.equal((await action({ action: 'read', id })).splitId, undefined)
+          const ended = await action({ action: 'split', id })
+          await ready()
+          await action({ action: 'write', id: ended.id, text: 'exit\r' })
+          await until(async () => (await action({ action: 'read', id: ended.id })).status === 'exited', 'split exited')
+          const parent = update.terminalsForUpdate()
+          assert.equal(parent.count, 1)
+          await parent.verify()
+          await parent.close(() => closed++)
+          assert.equal(closed, 3)
+          assert.equal(update.terminalBridges.size, 0)
+          assert.deepEqual((await action({ action: 'list' })).map(tab => tab.id), [id])
         } finally {
           if (previous === undefined) delete process.env.SHELL
           else process.env.SHELL = previous

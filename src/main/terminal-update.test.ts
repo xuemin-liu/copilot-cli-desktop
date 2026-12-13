@@ -19,10 +19,16 @@ test('only an uninterrupted primary Bash prompt with fresh readline evidence can
     '\x1b]133;B\x07$ ', frame.replaceAll(nonce, 'fake'), text + end, begin + '$ ' + end,
     frame + 'draft', frame + '\x1b[?2004l', frame.slice(0, -1),
   ].map(data => { const other = new BashPrompt(); other.output(data.replaceAll(nonce, other.command.match(/[0-9a-f-]{36}/)![0])); return other })
+  const wrapped = ['\x1b[K', '\x1b[0K'].map(clear => {
+    const other = new BashPrompt()
+    other.output(frame.replaceAll(nonce, other.command.match(/[0-9a-f-]{36}/)![0]) + clear)
+    return other
+  })
   assert.equal([...frame].map(c => prompt.output(c)).join(''), text)
   assert.equal(prompt.idle, false, 'allow queued PTY output to settle')
   await delay(550)
   assert.equal(prompt.idle, true)
+  for (const other of wrapped) assert.equal(other.idle, true)
   for (const other of trials) assert.equal(other.idle, false)
   for (const input of ['draft', '\x1b[A', '\t', '\x12', '\x1b[200~text\x1b[201~', '\x1b[I', '\x1b[2;4R', 'cmd\rdraft']) {
     prompt.input(input)
@@ -41,7 +47,8 @@ test('process evidence requires a sleeping foreground leader alone in its tty, g
   const root = `71 ${process.pid} 71 71 71 pts/3 S`
   const unrelated = '82 1 82 82 82 pts/4 S'
   assert.equal(idleShells(root + '\n' + unrelated, [shell]), true)
-  for (const row of ['', unrelated, 'bad', root.replace(' S', ' T'), root.replace(' S', ' R'), root.replace('pts/3', '?'),
+  assert.equal(idleShells(root + '\n' + unrelated.replace(' S', ' t'), [shell]), true)
+  for (const row of ['', unrelated, root.replace(' S', ' t'), 'bad', root.replace(' S', ' T'), root.replace(' S', ' R'), root.replace('pts/3', '?'),
     root.replace('71 pts', '82 pts'), '71 1 71 71 71 pts/3 S']) assert.equal(idleShells(row, [shell]), false, row)
   for (const row of ['bad', root, '82 71 82 82 -1 ? S', '82 1 71 82 -1 ? S', '82 1 82 71 -1 ? T', '82 1 82 82 82 pts/3 S']) {
     assert.equal(idleShells(root + '\n' + row, [shell]), false, row)
@@ -86,7 +93,7 @@ test('Linux Bash PTYs require an empty prompt, no jobs and unchanged consent acr
     assert.throws(() => manager.updateTargets(), /could not verify/)
     write('\x03')
     await ready()
-    write('echo done\r')
+    write('echo ' + 'x'.repeat(140) + '\r')
     const next = await ready()
     await next.verify()
     assert.throws(initial.check, /activity changed/)

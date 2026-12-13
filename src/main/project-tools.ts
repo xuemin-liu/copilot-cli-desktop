@@ -1338,6 +1338,8 @@ export class ProjectToolService {
             this.closeTerminal(profileId, id)
             closed()
           }
+          // Exited panes were outside the active batch but still own bridges.
+          for (const { profileId, id } of batch.targets) this.closeSplit(profileId, id)
         } finally { this.options.changed() }
         return Promise.all([...this.pendingShellExits, ...this.closingTerminalBridges])
       },

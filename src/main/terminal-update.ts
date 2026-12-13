@@ -43,7 +43,8 @@ export class BashPrompt {
     const end = frame.indexOf(this.end)
     if (end < 0 || frame.includes('\x1b[?2004l')) return false
     const body = frame.slice(0, end + this.end.length)
-    const tail = frame.slice(body.length)
+    // Readline clears the remainder of a wrapped command on the new line.
+    const tail = frame.slice(body.length).replace(/^(?:\x1b\[0?K)+/, '')
     // Readline repaints PS1 on SIGWINCH. Preserve an already empty line only
     // for exact repeats plus its cursor movement and line clearing sequences.
     return !tail || (this.resized && tail.includes(body) && /^(?:\r|\x08|\x1b\[[AK])+$/.test(tail.replaceAll(body, '')))
@@ -104,7 +105,7 @@ export async function shellIdentity(pid: number | undefined): Promise<ShellIdent
 export function idleShells(snapshot: string, shells: ShellIdentity[]): boolean {
   const rows = new Map<number, { parent: number; group: number; session: number; foreground: number; tty: string; state: string }>()
   for (const line of snapshot.trimEnd().split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+([A-Z])$/.exec(line)
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+([A-Zt])$/.exec(line)
     if (!match || rows.has(Number(match[1]))) return false
     rows.set(Number(match[1]), { parent: Number(match[2]), group: Number(match[3]), session: Number(match[4]),
       foreground: Number(match[5]), tty: match[6]!, state: match[7]! })
