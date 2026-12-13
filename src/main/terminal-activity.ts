@@ -11,6 +11,12 @@ const shortcuts = /\? for shortcuts/i
 const codexProgress = /^[•◦●○◉◌] .{1,120}\([^)]{0,100}esc to interrupt\)(?: · .{1,120})?$/i
 const codexReducedMotion = /^(?![└›»↳] ).{1,120} \((?:\d+h )?(?:\d+m )?\d+s [•·] esc to interrupt\)(?: · .{1,120})?$/i
 
+// A split redraw or narrow pane can cut off the interrupt hint. It is
+// neither an indented tool continuation nor evidence of an idle prompt.
+function hasCodexInterrupt(row: string): boolean {
+  return interrupt.test(row) || /\besc to i\w{0,7}(?:…|\.{3})?$/i.test(row)
+}
+
 /** Only inspect the controls adjacent to the last composer. In particular, Codex
  * keeps its idle footer visible while a separate row shows the active turn. */
 export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity | null {
@@ -60,11 +66,11 @@ export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity 
         header = i - 1
         break
       }
-      if (!/^ {2,}/.test(nonempty[i]!) || /^[•◦●○◉◌›↳]/.test(lines[i]!) || interrupt.test(lines[i]!)) break
+      if (!/^ {2,}/.test(nonempty[i]!) || /^[•◦●○◉◌›↳]/.test(lines[i]!) || hasCodexInterrupt(lines[i]!)) break
     }
     const progress = lines[header] ?? ''
     if (codexProgress.test(progress) || codexReducedMotion.test(progress)) return 'working'
-    if (interrupt.test(progress) || /\besc to i\w{0,7}(?:…|\.{3})?$/i.test(progress)) return null
+    if (hasCodexInterrupt(progress)) return null
     if (progressIndex !== statusIndex) return null
     if (menu.test(footer) || /^(?:loading|connecting|starting|reconnecting)\b/i.test(footer) || interrupt.test(footer)) return null
     return shortcuts.test(footer) || /\d+% (?:context )?left\b/i.test(footer)

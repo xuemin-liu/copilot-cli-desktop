@@ -136,6 +136,9 @@ test('Codex detail scans stop at transcript boundaries and ambiguous controls st
     [working, '└ Checking', '  • Ran ls'],
     [working, '└ Checking', '  two', '  three', '  four'],
   ]) assert.equal(classifyScreen('codex', [...rows, ...composer]), 'idle')
+  for (const suffix of ['inter', 'inter…', 'inter...']) {
+    assert.equal(classifyScreen('codex', ['• Ran ls', '  └ file.txt', '  Working (2s • esc to ' + suffix, ...composer]), null)
+  }
   for (const row of ['• Press (esc to interrupt) to stop', 'Inspecting (esc to interrupt)', '• Working (1m 03s • esc to inter…']) {
     assert.equal(classifyScreen('codex', [row, ...composer]), null)
     assert.equal(classifyScreen('codex', [row, '└ Checking', ...composer]), null)
