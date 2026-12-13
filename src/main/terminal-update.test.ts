@@ -105,15 +105,6 @@ test('Linux Bash PTYs require an empty prompt, no jobs and unchanged consent acr
       write('\x03')
       await ready()
     }
-    write('sleep 20 &\r')
-    await assert.rejects((await ready()).verify(), /could not verify/)
-    write('kill -STOP %1; sleep .1; jobs -s\r')
-    // Bash may report a job state change after the prompt. Either that
-    // extra output or the process snapshot must keep installation blocked.
-    await delay(800)
-    assert.match(manager.read('a', 'root').output, /Stopped/)
-    await assert.rejects(async () => manager.updateTargets().verify(), /could not verify/)
-    write('kill -KILL %1; wait\r')
     const clean = await ready()
     await clean.verify()
     const split = clean.targets.find(target => target.id === 'split')!
@@ -132,9 +123,26 @@ test('Linux Bash PTYs require an empty prompt, no jobs and unchanged consent acr
     assert.throws(replacement.check, /activity changed/, 'same tab with a new shell')
     const last = manager.updateTargets()
     write('exit\r')
-    for (let i = 0; i < 100 && manager.read('a', 'root').status === 'running'; i++) await delay(25)
+    await last.targets.find(target => target.id === 'root')!.exited
     assert.throws(last.check, /activity changed/)
     assert.equal(manager.updateTargets().targets.length, 1)
+    // Keep job notifications separate from checks for a clean prompt.
+    manager.close('a', 'root')
+    await start('a', 'root')
+    await ready()
+    write('sleep 20 &\r')
+    await assert.rejects((await ready()).verify(), /could not verify/)
+    write('kill -STOP %1; sleep .1; jobs -s\r')
+    // Bash may report a job state change after the prompt. Either that
+    // extra output or the process snapshot must keep installation blocked.
+    await delay(800)
+    assert.match(manager.read('a', 'root').output, /Stopped/)
+    await assert.rejects(async () => manager.updateTargets().verify(), /could not verify/)
+    // Bash can return early from wait for a stopped job. Confirm it sent
+    // the signal, then let normal fixture disposal close the shell.
+    write("kill -KILL %1 && printf 'job-%s' killed\r")
+    for (let i = 0; i < 100 && !manager.read('a', 'root').output.includes('job-killed'); i++) await delay(25)
+    assert.match(manager.read('a', 'root').output, /job-killed/)
   } finally {
     manager.dispose()
     if (previous === undefined) delete process.env.SHELL
