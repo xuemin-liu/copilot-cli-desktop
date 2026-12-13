@@ -21,15 +21,16 @@ class FakeUpdateAdapter extends EventEmitter implements UpdateAdapter {
   downloadCalls = 0
   installCalls: unknown[][] = []
   available = true
+  releaseVersion = version
   files = [appImage, deb].map(url => ({ url, sha512 }))
   path = ''
   async checkForUpdates() {
     this.checkCalls++
-    return { isUpdateAvailable: this.available, updateInfo: { version, files: this.files } }
+    return { isUpdateAvailable: this.available, updateInfo: { version: this.releaseVersion, files: this.files } }
   }
   async downloadUpdate() {
     this.downloadCalls++
-    this.emit('update-downloaded', { version, downloadedFile: this.path })
+    this.emit('update-downloaded', { version: this.releaseVersion, downloadedFile: this.path })
     return [this.path]
   }
   quitAndInstall(...args: unknown[]): void { this.installCalls.push(args) }
@@ -89,9 +90,10 @@ test('automatic downloads serialize, verify before ready and never invoke a deb 
   controller.on('state-changed', () => states.push(controller.snapshot.status))
   const auto = () => controller.check(() => true)
   await Promise.all([auto(), auto(), controller.download()])
-  await auto()
   assert.deepEqual(states, ['checking', 'available', 'downloading', 'downloaded'])
   assert.equal(adapter.checkCalls, 1)
+  assert.equal((await auto()).canInstall, true)
+  assert.equal(adapter.checkCalls, 2)
   assert.equal(adapter.downloadCalls, 1)
   const copy = await controller.prepareInstall(join(dir, 'Downloads'))
   assert.ok(copy && copy !== adapter.path)
@@ -99,6 +101,69 @@ test('automatic downloads serialize, verify before ready and never invoke a deb 
   assert.equal(await readFile(copy, 'utf8'), 'installer')
   assert.throws(() => controller.install())
   assert.deepEqual(adapter.installCalls, [])
+})
+
+function offerDeb(adapter: FakeUpdateAdapter, dir: string, next: string): void {
+  const url = deb.replace(version, next)
+  adapter.releaseVersion = next
+  adapter.files = [{ url, sha512 }]
+  adapter.path = join(dir, url)
+}
+
+test('automatic checks replace a verified download only with a newer version', async t => {
+  const { adapter, controller, dir } = await fixture(t)
+  const auto = () => controller.check(() => true)
+  await auto()
+  assert.equal(controller.snapshot.canCheck, true)
+  offerDeb(adapter, dir, '0.10.0')
+  await writeFile(adapter.path, 'installer')
+  const pending = auto()
+  assert.equal(controller.snapshot.canInstall, false)
+  assert.equal(controller.snapshot.canCheck, false)
+  await assert.rejects(controller.prepareInstall(dir), /No downloaded update/)
+  assert.equal((await pending).availableVersion, '0.10.0')
+  const ready = controller.snapshot
+  assert.equal(ready.canInstall, true)
+  adapter.files[0]!.sha512 = createHash('sha512').update('different').digest('base64')
+  assert.deepEqual(await auto(), ready)
+  offerDeb(adapter, dir, '0.9.0')
+  assert.deepEqual(await auto(), ready)
+  adapter.available = false
+  assert.deepEqual(await auto(), ready)
+  assert.equal(adapter.downloadCalls, 2)
+  assert.equal(basename((await controller.prepareInstall(dir))!), deb.replace(version, '0.10.0'))
+})
+
+test('failed refresh keeps the verified installer and reports the check failure', async t => {
+  const { adapter, controller, dir } = await fixture(t, 'exe')
+  await controller.check(() => true)
+  adapter.files = []
+  assert.match((await controller.check()).message, /Update check failed/)
+  adapter.checkForUpdates = async () => { throw new Error('ENOTFOUND') }
+  const state = await controller.check()
+  assert.match(state.message, /could not be reached/)
+  assert.equal(state.availableVersion, version)
+  assert.equal(state.canInstall, true)
+  assert.equal(adapter.downloadCalls, 1)
+  await controller.prepareInstall(dir)
+  controller.install()
+  assert.deepEqual(adapter.installCalls, [[false, true]])
+})
+
+test('manual refresh offers the newer download and a failed replacement cannot install the old one', async t => {
+  const { adapter, controller, dir } = await fixture(t)
+  await controller.check(() => true)
+  offerDeb(adapter, dir, '0.2.1')
+  const offer = await controller.check()
+  assert.equal(offer.canDownload, true)
+  assert.equal(offer.canInstall, false)
+  assert.equal(offer.availableVersion, '0.2.1')
+  assert.equal(adapter.downloadCalls, 1)
+  await writeFile(adapter.path, 'corrupt')
+  assert.equal((await controller.download()).status, 'error')
+  adapter.files = []
+  assert.equal((await controller.check()).canInstall, false)
+  await assert.rejects(controller.prepareInstall(dir), /No downloaded update/)
 })
 
 test('missing, ambiguous, wrong architecture or invalid digest refuses before download', async t => {

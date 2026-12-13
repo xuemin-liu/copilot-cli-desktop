@@ -1708,7 +1708,7 @@ export function SettingsApp(): JSX.Element | null {
         <div className="settings-actions">
           <button
             type="button"
-            disabled={!snapshot.update.canCheck}
+            disabled={installPending || !snapshot.update.canCheck}
             onClick={() => void window.copilotDesktopSettings.checkForUpdates()
               .then(refresh, (error: unknown) => notifyError(error, 'Could not check for updates'))}
           >

@@ -12106,10 +12106,13 @@ function recoverMainWindowPage(window: BrowserWindow): void {
   window.on('responsive', () => { void writeAppLog('Main window is responding again') })
 }
 
-async function showSettingsWindow(): Promise<void> {
+async function showSettingsWindow(platform = process.platform): Promise<void> {
   if (settingsWindow && !settingsWindow.isDestroyed()) {
-    settingsWindow.show()
-    settingsWindow.focus()
+    if (platform === 'linux') focusSessionWindow(settingsWindow)
+    else {
+      settingsWindow.show()
+      settingsWindow.focus()
+    }
     return
   }
   const window = new BrowserWindow({
@@ -12137,7 +12140,7 @@ async function showSettingsWindow(): Promise<void> {
   window.webContents.on('will-navigate', (event, targetUrl) => {
     if (targetUrl !== settingsUrl()) event.preventDefault()
   })
-  window.once('ready-to-show', () => window.show())
+  revealOnStartup(window, platform)
   window.on('closed', () => {
     if (settingsWindow === window) {
       migrationService?.cancel()
