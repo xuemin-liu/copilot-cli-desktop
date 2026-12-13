@@ -22,7 +22,7 @@ import { tieredProvider } from './tiered-review-provider.js'
 import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
 import { readTransfer } from './session-transfer.js'
 import { importTransfer, writeTransfer } from './session-transfer-file.js'
-import { validateTransfer, type SessionTransfer } from './session-transfer-format.js'
+import { transferPrompt, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
@@ -3221,6 +3221,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   })
   session.on('log', (chunk: string) => {
     sessionLastOutputAt.set(id, Date.now())
+    transferGrants.get(session)?.trust?.noteOutput(chunk)
     const otherInput = otherCliInput.get(id)
     if (otherInput?.session === session) otherInput.trust.noteOutput(chunk)
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
@@ -3234,6 +3235,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   session.on('session-id', (sessionId: string) => {
     if (managedTabs.get(id)?.session !== session) return
     const previous = tabsState.tabs.find(candidate => candidate.id === id)?.lastSessionId
+    if (previous !== sessionId) transferGrants.delete(session)
     if (previous && previous !== sessionId) {
       // The tab switched to another conversation: a turn of the earlier one never ends here.
       noteTurn((turns) => turns.tabClosed(id))
@@ -3261,6 +3263,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   })
   session.on('desktop-event', (event: DesktopEvent) => handleDesktopEvent(id, event))
   session.on('exit', (exit: PtySessionExit) => {
+    transferGrants.delete(session)
     if (managedTabs.get(id)?.session === session) {
       // Not for a session a restart already replaced: the tab's open turn would be the new session's.
       noteTurn((turns) => turns.tabClosed(id))
@@ -3417,7 +3420,7 @@ async function startSessionTab(
   sessionPermissionPresetOverride: PermissionPreset | null = null,
   sessionPermissionModeOverride: SessionPermissionMode | null = null,
   /** Called with the new tab's id the moment it is registered, before anything else can create a tab. */
-  onCreated: ((tabId: string) => void) | null = null,
+  onCreated: ((tabId: string, session: PtySession) => void) | null = null,
 ): Promise<DesktopState> {
   if (!profile) throw new Error('Select a workspace before starting a session')
   if (sideOptions.reviewer && (sideOptions.sideChat || sideOptions.cli || sideOptions.worktreePath || connectSessionId || attachmentPaths.length)) throw new Error('A review session takes no other session options')
@@ -3553,7 +3556,7 @@ async function startSessionTab(
       ...(existingWorktree ? { launchWorktreePath: existingWorktree.root } : {}),
       autoTitle,
     }, desktopConfig.maxSessionTabs)
-    onCreated?.(id)
+    onCreated?.(id, session)
   } catch (error) {
     await sessionTools?.bridge.dispose()
     throw error
@@ -4126,7 +4129,7 @@ async function startOtherCliTab(
   titleOverride: string | null,
   worktreeRoot: string | null,
   options: { privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart },
-  onCreated: ((tabId: string) => void) | null,
+  onCreated: ((tabId: string, session: PtySession) => void) | null,
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
   const side = options.side
@@ -4264,7 +4267,7 @@ async function startOtherCliTab(
   )
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
-  onCreated?.(id)
+  onCreated?.(id, session)
   desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
@@ -12065,6 +12068,8 @@ function createWindow(
     event.preventDefault()
     observe(promptForWindowClose(window), 'Could not show close confirmation')
   })
+  // A replacement renderer has no import previews.
+  window.webContents.on('did-start-loading', () => { transferGrants = new WeakMap() })
   recoverMainWindowPage(window)
   window.on('closed', () => {
     finishClosePrompt(window, closePromptAbort)
@@ -12874,6 +12879,70 @@ function transferWindow(event: IpcMainInvokeEvent): BrowserWindow {
 }
 
 const transferFilters = [{ name: 'Session transfer', extensions: ['json'] }]
+// Bound to the original process, never serialized with a tab. Only the main window
+// keeps the preview text. Other CLIs already have their own startup trust tracker.
+let transferGrants = new WeakMap<PtySession, {
+  digest: string
+  sessionId: string | null
+  trust: TrustScreenTracker | null
+}>()
+
+function transferDigest(prompt: string): string {
+  return createHash('sha256').update(prompt).digest('hex')
+}
+
+ipcMain.handle('desktop:start-session-transfer', async (event, profileId: unknown, cli: unknown, value: unknown) => {
+  transferWindow(event)
+  const profile = desktopConfig.profiles.find(item => item.id === profileId)
+  if (!profile || !SESSION_CLIS.some(choice => choice === cli)) throw new Error('Choose a workspace and CLI for the transfer.')
+  const choices = newSessionOptions({ cli, worktree: false })
+  const digest = transferDigest(transferPrompt(value))
+  const grants = transferGrants
+  let createdId: string | undefined
+  await createSessionTab(withSessionChoices(profile, choices), 'new', null, [], null, null, dialogChoices(choices),
+    null, null, (id, session) => {
+      createdId = id
+      grants.set(session, { digest, sessionId: session.lastSessionId, trust: choices.cli ? null : new TrustScreenTracker() })
+    })
+  transferWindow(event)
+  if (!createdId || !managedTabs.has(createdId)) throw new Error('The new session is no longer open.')
+  return createdId
+})
+ipcMain.handle('desktop:dismiss-session-transfer', (event, tabId: unknown) => {
+  transferWindow(event)
+  const session = typeof tabId === 'string' && managedTabs.get(tabId)?.session
+  if (session) transferGrants.delete(session)
+})
+ipcMain.handle('desktop:paste-session-transfer', (event, tabId: unknown, value: unknown, promptConfirmed: unknown) => {
+  transferWindow(event)
+  if (typeof tabId !== 'string' || !ownsSessionTerminal(event, tabId) || activeWorkspaceRegularTabId() !== tabId || activeFocusedPeekTabId()) {
+    throw new Error('Return to the imported session in the main window to paste.')
+  }
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const session = managedTabs.get(tabId)?.session
+  const grant = session && transferGrants.get(session)
+  const prompt = transferPrompt(value)
+  if (!tab || !session || !grant || grant.digest !== transferDigest(prompt) || !sameSessionRecipient(tabId, session, grant.sessionId)) {
+    throw new Error('The session or its context changed. Check the destination before pasting manually.')
+  }
+  const other = tab.cli ? otherCliInput.get(tabId) : undefined
+  const draft = tab.cli ? other?.draft : promptDrafts.get(tabId)
+  if (promptConfirmed !== true || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer
+    || tab.status !== 'running' || !session.acceptsInput || !session.bracketedPaste || session.activity === 'working'
+    || inputTransitionPending(tabId) || heldInput.has(tabId) || !draft?.empty || draft.beforeFirstEnter
+    || (tab.cli ? other?.session !== session || other.trust.blocked() || draft.panelMayBeOpen
+      : sessionDialogMayBeOpen(tabId) || grant.trust?.blocked())) {
+    throw new Error('Wait for an empty CLI prompt and close any dialogs first. You can also copy the context and paste manually.')
+  }
+  // A validated transfer can exceed the usual task limit. Paste it intact, without Enter.
+  const paste = taskPasteSequence(prompt, prompt.length)
+  transferGrants.delete(session)
+  if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, paste)
+  promptDrafts.get(tabId)?.note(paste, Date.now(), false)
+  noteOtherCliInput(tabId, paste)
+  session.write(paste)
+})
+
 ipcMain.handle('desktop:preview-session-transfer', (event, rawId: unknown) => {
   transferWindow(event)
   const id = normalizeCatalogId(rawId)
@@ -12956,6 +13025,7 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const idle = session?.activity === 'idle' || (session?.activity === null && session.recentOutputText.includes('open sidebar'))
+  if (session) transferGrants.get(session)?.trust?.noteInput(data)
   if (data === '\r' && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
     && !inputTransitionPending(tabId) && draft?.canAttachContext && tab?.status === 'running' && !tab.remote && !tab.tempReviewer && !tab.reviewer && session?.bracketedPaste && idle) {
     // This Enter belongs to the person. Append one bracketed excerpt to their existing draft, then submit once it has

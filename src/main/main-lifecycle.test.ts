@@ -24,6 +24,7 @@ import type { AgentCliResolution } from './agent-cli.js'
 import type { CodexUpdateState } from './codex-npm-update.js'
 import { MAX_MAX_SESSION_TABS } from './session-tab-limit.js'
 import type { ClosedDesktopSession, DesktopSessionsPage } from './desktop-session-catalog.js'
+import { MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from './session-transfer-format.js'
 
 /** Migration is Windows to Windows only; on other platforms the app does not offer it. */
 const migrationOnly = { skip: process.platform === 'win32' ? false : 'migration is Windows only' }
@@ -4975,6 +4976,95 @@ test('session transfer resolves only catalog entries in the main window and can 
   ].map(value => JSON.stringify(value)).join('\n'))
   assert.equal((await preview(entry.id)).text, 'User\nReview the goal')
   assert.equal((await harness.request<DesktopState>('desktop:get-state')).tabs.length, 0)
+}))
+
+test('session transfer targets the created tab despite focus changes and pastes a full reviewed prompt once without Enter', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: true, text: 'User\n' + 'a'.repeat(MAX_TRANSFER_CHARS - 10) + '\nDone' }
+  const start = () => h.request<string>('desktop:start-session-transfer', profile.id, 'copilot', data)
+  h.setNextSpawn(async () => { throw new Error('startup failed') })
+  await assert.rejects(start(), /startup failed/)
+  assert.equal((await h.request('desktop:get-state')).tabs.length, 0)
+  let release!: () => void, entered!: () => void
+  const started = new Promise<void>(resolve => { entered = resolve })
+  h.setNextSpawn(() => { entered(); return new Promise<void>(resolve => { release = resolve }) })
+  const opening = start()
+  await started
+  const other = await h.request('desktop:create-tab', 'new', profile.id)
+  release()
+  const id = await opening
+  const state = await h.request('desktop:get-state')
+  assert.equal(state.activeTabId, other.activeTabId)
+  assert.notEqual(id, state.activeTabId)
+  assert.ok(state.tabs.some(tab => tab.id === id))
+  assert.ok(!JSON.stringify(state).includes('a'.repeat(100)))
+  const spawn = h.spawns.at(-1)!
+  const paste = (confirmed = true) => h.request('desktop:paste-session-transfer', id, data, confirmed)
+  await assert.rejects(async () => paste(), /Return to the imported session/)
+  await assert.rejects(async () => h.request('desktop:paste-session-transfer', state.activeTabId, data, true), /changed/)
+  await h.request('desktop:activate-tab', id)
+  await assert.rejects(async () => paste(), /empty CLI prompt/)
+  spawn.emitData('\x1b[?2004h> \r\n <- open sidebar | / commands\r\n')
+  await assert.rejects(async () => paste(false), /empty CLI prompt/)
+  await assert.rejects(async () => h.request('desktop:paste-session-transfer', id, { ...data, text: 'different' }, true), /changed/)
+  await assert.rejects(async () => h.request('desktop:paste-session-transfer', id, { ...data, text: 'unsafe\x1b[201~' }, true), /Invalid/)
+  await h.request('desktop:pop-out-tab', id)
+  await assert.rejects(async () => paste(), /main window/)
+  await assert.rejects(async () => h.requestIn(id, 'desktop:paste-session-transfer', id, data, true), /main window/)
+  h.windowFor(id).close()
+  await h.request('desktop:activate-tab', id)
+  assert.deepEqual(h.spawns.map(item => item.written), [[], []])
+  await paste()
+  await assert.rejects(async () => paste(), /changed/)
+  assert.deepEqual(spawn.written, ['\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  assert.deepEqual(h.spawns[0]!.written, [])
+}))
+
+test('session transfer respects trust screens, drafts, approvals, dismissal and conversation changes across CLIs', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockOtherCliSideChat()
+  const data: SessionTransfer = { version: 1, cli: 'copilot', partial: false, text: 'Review this\nnext step' }
+  const start = async (cli: string) => {
+    const id = await h.request<string>('desktop:start-session-transfer', profile.id, cli, data)
+    const spawn = h.spawns.at(-1)!
+    spawn.emitData('\x1b[?2004h')
+    return { id, spawn, paste: async () => h.request('desktop:paste-session-transfer', id, data, true) }
+  }
+  for (const cli of ['copilot', 'codex']) {
+    const { id, spawn, paste } = await start(cli)
+    spawn.emitData('Do you trust this folder?')
+    await assert.rejects(paste(), /empty CLI prompt/)
+    await h.request('desktop:dismiss-session-transfer', id)
+    await assert.rejects(paste(), /changed/)
+    assert.deepEqual(spawn.written, [])
+  }
+  const claude = await start('claude')
+  await h.request('desktop:write-tab', claude.id, 'existing draft')
+  await assert.rejects(claude.paste(), /empty CLI prompt/)
+  await h.request('desktop:write-tab', claude.id, '\x03')
+  await claude.paste()
+  assert.deepEqual(claude.spawn.written, ['existing draft', '\x03', '\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
+  const changed = await start('copilot')
+  h.updateSession(changed.id, 'busy')
+  await assert.rejects(changed.paste(), /empty CLI prompt/)
+  h.updateSession(changed.id, 'idle')
+  h.updateSession(changed.id, 'approval')
+  await assert.rejects(changed.paste(), /empty CLI prompt/)
+  h.updateSessionId(changed.id, SOURCE)
+  await assert.rejects(changed.paste(), /changed/)
+  assert.deepEqual(changed.spawn.written, [])
+  const pending = await start('copilot')
+  h.updateSession(pending.id, 'pending')
+  await assert.rejects(pending.paste(), /changed/)
+  const reloaded = await start('antigravity')
+  h.windowFor().webContents.emit('did-start-loading')
+  await assert.rejects(reloaded.paste(), /changed/)
+  const restarted = await start('copilot')
+  await h.request('desktop:restart-tab', restarted.id)
+  h.spawns.at(-1)!.emitData('\x1b[?2004h')
+  await assert.rejects(restarted.paste(), /changed/)
 }))
 
 test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {

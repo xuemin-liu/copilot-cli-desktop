@@ -6,6 +6,7 @@ import { DiagnosticsView } from './components/DiagnosticsView.js'
 import { Sidebar } from './components/Sidebar.js'
 import { SessionArrowIcon } from './components/Icons.js'
 import { SessionWorkspace } from './components/SessionWorkspace.js'
+import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionWindow } from './components/SessionWindow.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
@@ -808,6 +809,12 @@ export function App(): JSX.Element {
             activeTabId={activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
             activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
             toolsUrl={state.meetingToolsUrl ?? null} toolsFallback={state.meetingToolsFallback === true} dock={stripDock} />
+          <ImportedSessions desktop={state} reveal={tab => {
+            if (!stripDock.takeover) return
+            void window.copilotDesktop.toolsAction(tab.workspaceProfileId, {
+              type: 'visible', visible: false, expectedOwnerId: tab.browserProfileId ?? null,
+            }).then(setTools).catch(error => setOperationError(errorMessage(error)))
+          }}>
           <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen} onDockLayout={updateStripDock}
             chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
             obscured={inputDialog !== null || history !== null || closeConfirm !== null || sidebarProjectsOpen || fanOutNotice !== null}>
@@ -842,6 +849,7 @@ export function App(): JSX.Element {
             onCreate={() => openNewSession()}
             onFork={(tab) => setInputDialog({ kind: 'fork', tabId: tab.id, ...(tab.cli ? { cli: tab.cli } : {}), value: `Side: ${tab.title}`.slice(0, 120), sourceSessionId: tab.lastSessionId ?? '', pending: false, error: null })} />
           </ToolPanelWorkspace>
+          </ImportedSessions>
           </>
         )}
       </main>

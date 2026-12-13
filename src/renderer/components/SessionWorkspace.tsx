@@ -5,6 +5,7 @@ import { visibleSessionTabs } from '../../main/session-tab-machine.js'
 import { sessionCliLabel } from '../../main/session-cli.js'
 import { isSideChatOtherCli } from '../../main/side-chat.js'
 import { SessionTerminal } from './SessionTerminal.js'
+import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
@@ -200,6 +201,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                 aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
                 title={sessionCloseButtonTitle(tab, tabs)}>×</button>
             </header>
+            <ImportedContext tab={tab} poppedOut={poppedOutTabIds.includes(tab.id)} />
             {tab.cli && tab.otherCliBlocked && tab.otherCliBlocked.length > 0 && (
               <div className="other-cli-blocked" role="alert">
                 <p>
