@@ -68,7 +68,7 @@ if (!process.versions.electron) {
         assert.equal(contents.getBackgroundThrottling(), true)
         assert.equal(window.isFocused(), false)
         assert.equal(browser.snapshot.testing.enabled, false)
-        window.restore()
+        if (window.isMinimized()) window.restore()
         window.showInactive()
         browser.setBounds(bounds)
         browser.action('view:page')
