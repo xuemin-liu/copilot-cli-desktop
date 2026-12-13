@@ -1,3 +1,4 @@
+import { compareCopilotVersions } from './copilot-version.js'
 import { releaseArtifact, stageDeb, verifyArtifact, type ReleaseInfo, type UpdateFormat } from './update-artifact.js'
 import { EventEmitter } from 'node:events'
 
@@ -100,7 +101,8 @@ export class DesktopUpdateController extends EventEmitter {
       availableVersion,
       downloadPercent,
       message,
-      canCheck: this.updater !== null && (status === 'idle' || status === 'up-to-date' || status === 'available' || status === 'error'),
+      canCheck: this.updater !== null && (status === 'idle' || status === 'up-to-date' || status === 'available'
+        || status === 'downloaded' || status === 'error'),
       canDownload: status === 'available',
       deb: this.format === 'deb',
       canInstall: status === 'downloaded',
@@ -113,25 +115,48 @@ export class DesktopUpdateController extends EventEmitter {
     availableVersion = this.stateValue.availableVersion,
     downloadPercent: number | null = null,
   ): void {
+    if (status === 'error' || status === 'available') this.downloadedFile = ''
     this.stateValue = this.createState(status, message, availableVersion, downloadPercent)
     this.emit('state-changed', this.snapshot)
   }
 
+  private markDownloaded(version: string, message?: string): void {
+    const ready = this.format === 'deb' ? 'Update verified. Open the package installer to continue.'
+      : 'Update verified. Restart to update.'
+    this.setState('downloaded', message ?? ready, version, 100)
+  }
+
   async check(autoDownload?: () => boolean): Promise<DesktopUpdateState> {
     if (!this.updater || !this.format || !this.stateValue.canCheck) return this.snapshot
-    this.setState('checking', 'Checking GitHub Releases…', null)
+    const ready = this.stateValue.canInstall ? this.artifact : undefined
+    this.setState('checking', 'Checking GitHub Releases…', ready?.version ?? null)
+    let candidate: ReturnType<typeof releaseArtifact> | null = null
     try {
       const result = await this.updater.checkForUpdates()
       if (!result) throw new Error('Update checks are unavailable in this build.')
-      if (!result.isUpdateAvailable) {
-        this.setState('up-to-date', 'You have the latest version.', null)
-      } else {
-        this.artifact = releaseArtifact(result.updateInfo, this.format)
-        this.setState('available', 'A new version is available.', this.artifact.version)
-        if (autoDownload?.()) return this.download()
+      if (result.isUpdateAvailable) {
+        candidate = releaseArtifact(result.updateInfo, this.format)
+        // electron-updater compares against the running app, even after a download.
+        if (ready) {
+          const order = compareCopilotVersions(candidate.version, ready.version)
+          if (order === null) throw new Error('Invalid release version.')
+          if (order <= 0) candidate = null
+        }
       }
     } catch (error) {
-      this.setState('error', `Update check failed: ${formatUpdateError(error)}`)
+      const message = `Update check failed: ${formatUpdateError(error)}`
+      if (ready) this.markDownloaded(ready.version, `${message} Version ${ready.version} is still ready to install.`)
+      else this.setState('error', message)
+      return this.snapshot
+    }
+
+    if (!candidate) {
+      if (ready) this.markDownloaded(ready.version)
+      else this.setState('up-to-date', 'You have the latest version.', null)
+    } else {
+      this.artifact = candidate
+      this.setState('available', 'A new version is available.', candidate.version)
+      if (autoDownload?.()) return this.download()
     }
     return this.snapshot
   }
@@ -144,8 +169,7 @@ export class DesktopUpdateController extends EventEmitter {
       if (!path || others.length) throw new Error('Expected one downloaded installer.')
       await verifyArtifact(path, this.artifact)
       this.downloadedFile = path
-      this.setState('downloaded', this.format === 'deb' ? 'Update verified. Open the package installer to continue.'
-        : 'Update verified. Restart to update.', this.artifact.version, 100)
+      this.markDownloaded(this.artifact.version)
     } catch (error) {
       this.setState('error', `Update download failed: ${formatUpdateError(error)}`)
     }
