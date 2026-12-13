@@ -678,15 +678,17 @@ Desktop checks the download against the release metadata's SHA-512 checksum and 
 again before handoff. This detects changed bytes. It cannot authenticate the publisher
 independently of GitHub or prevent a local process replacing the file after verification.
 With notifications enabled, click the ready notification to open Settings. Desktop never
-installs on ordinary quit. When you choose to install, Desktop puts running local CLI
-sessions to sleep across workspaces and keeps their tabs and saved conversations for Resume.
-If any session may be active, Desktop asks once before interrupting work and discarding
-unsent input. Cancel to leave sessions running. If preparation fails partway through,
-tabs already asleep stay available to resume.
+installs on ordinary quit. Choosing **Restart to update** or **Open installer and quit**
+in Settings puts running local CLI sessions and side chats to sleep across all workspaces.
+Desktop keeps the tabs and their saved conversation IDs. A tab without an identifiable
+saved conversation starts fresh. Check the CLI's own history for missing conversations.
+If Desktop cannot verify a side chat's fork, it stays asleep and you may need to fork it again.
 
-Finish reviews, meetings and chats, close tool terminals, remote sessions and side chats,
-and wait for session changes or maintenance to finish. Sessions without a saved conversation
-must be saved by the CLI or closed first. Sleeping tabs can stay open.
+Desktop asks once before interrupting possible work, discarding unsent input or disconnecting
+remote tabs. Remote tabs do not reopen after the update. Cancel to leave sessions running.
+If preparation fails partway through, tabs already asleep stay available to resume.
+Finish reviews, meetings, chats and automatic tasks, close tool terminals, and wait for
+session changes or maintenance to finish before updating.
 
 - **Windows and AppImage** users can choose **Restart to update**.
 - **Debian and Ubuntu** users can choose **Open installer and quit**. Desktop saves a

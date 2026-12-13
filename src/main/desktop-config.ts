@@ -354,6 +354,7 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
       ? tab.lastSessionId
       : null
     const browserProfileId = normalizeBrowserProfileId(tab.browserProfileId)
+    const sideParentBrowserProfileId = normalizeBrowserProfileId(tab.sideParentBrowserProfileId)
     const catalogId = normalizeCatalogId(tab.catalogId)
     const sideChat = tab.sideChat === true
     // A side chat of a CLI that cannot run one restricted is left out: restored as a regular tab it would get that
@@ -381,7 +382,7 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
         : {}),
       ...(typeof tab.autoTitle === 'boolean' ? { autoTitle: tab.autoTitle } : {}),
       ...(tab.renamePending === true ? { renamePending: true as const } : {}),
-      ...(!isOtherCli(tab.cli) && tab.withholdAutoStart === true ? { withholdAutoStart: true as const } : {}),
+      ...((!isOtherCli(tab.cli) || sideChat) && tab.withholdAutoStart === true ? { withholdAutoStart: true as const } : {}),
       ...(!isOtherCli(tab.cli) && tab.moveOnResume === true ? { moveOnResume: true as const } : {}),
       ...(typeof tab.launchWorktree === 'boolean' ? { launchWorktree: tab.launchWorktree } : {}),
       ...(typeof tab.launchWorktreePath === 'string' && tab.launchWorktreePath.length > 0 && tab.launchWorktreePath.length <= 4_096
@@ -392,6 +393,7 @@ export function readRestoredTabs(value: unknown): RestoredTab[] {
         sideChat: true as const,
         ...(typeof tab.sideParentSessionId === 'string' && tab.sideParentSessionId.length <= 128
           ? { sideParentSessionId: tab.sideParentSessionId } : {}),
+        ...(sideParentBrowserProfileId ? { sideParentBrowserProfileId } : {}),
         ...(typeof tab.sideForkSourceId === 'string' && tab.sideForkSourceId.length <= 128
           ? { sideForkSourceId: tab.sideForkSourceId } : {}),
       } : {}),

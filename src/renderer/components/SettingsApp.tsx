@@ -1697,9 +1697,9 @@ export function SettingsApp(): JSX.Element | null {
         <p>Desktop {snapshot.update.currentVersion}{snapshot.update.availableVersion ? ` · Available ${snapshot.update.availableVersion}` : ''}</p>
         <p role="status">{snapshot.update.message}</p>
         {snapshot.update.canInstall && <p className="settings-disclaimer">
-          Installing puts running local CLI sessions to sleep. You can resume saved conversations afterward.
-          Desktop will ask before interrupting sessions that may be active. Finish meetings, chats and reviews
-          and close tool terminals and sessions that cannot be resumed first.
+          Installing puts local CLI sessions and side chats to sleep across all workspaces.
+          Desktop asks before interrupting work or disconnecting remote tabs. Tabs without a saved
+          conversation may start fresh. Finish meetings, chats, reviews and automatic tasks, and close tool terminals first.
           {snapshot.update.deb && <> Desktop will save the .deb in a new Copilot-CLI-Desktop folder in Downloads.
             Wait for Desktop to quit before approving the installation, then reopen Desktop.
             If no installer opens, use your system package manager to install the saved file.</>}

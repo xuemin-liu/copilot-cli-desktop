@@ -222,7 +222,9 @@ interface Harness {
   beginQuit(): boolean
   waitForQuit(): Promise<void>
   configureUsageStop(stop: () => Promise<void>): void
-  updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'): void
+  updateSession(id: string, mode: 'idle' | 'busy' | 'fail' | 'stuck' | 'refuse' | 'blocked' | 'write'
+    | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
+  updateSessionId(id: string, sessionId: string | null, atStop?: boolean): void
   configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
   configureUsageUnavailable(phase: 'pause' | 'flush'): void
   updateError(): void
@@ -1189,8 +1191,31 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           waitForQuit: async () => { await quitCleanupForTest; },
           configureUsageStop(stop) { usageService = { stop, abort: async () => {} }; },
           configureBlockedConfig(work) { configWriteQueue = work; },
+          updateSessionId(id, sessionId, atStop = false) {
+            const { session } = managedTabs.get(id)
+            if (atStop) {
+              session.storeDiscovery?.cancel()
+              session.storeDiscovery = { cancel() {}, check: async () => sessionId }
+            } else {
+              session.lastKnownSessionId = sessionId
+              session.emit('session-id', sessionId)
+            }
+          },
           updateSession(id, mode) {
             const { session } = managedTabs.get(id)
+            if (mode === 'retained') session.bindingState = { kind: 'bound', sessionId: session.lastSessionId, deliveryReady: false, retained: true }
+            if (mode === 'pending') session.pendingSessionId = session.lastSessionId
+            if (mode === 'picker') promptDrafts.set(id, new PromptDraft({ awaitingFirstEnter: true }))
+            if (mode === 'approval') session.setStatus('approval-needed')
+            if (mode === 'omit') {
+              const save = writeProfileTabsIntoConfig
+              writeProfileTabsIntoConfig = () => {
+                save()
+                const tab = tabsState.tabs.find(t => t.id === id)
+                const profile = desktopConfig.profiles.find(p => p.id === tab.workspaceProfileId)
+                profile.tabs = profile.tabs.filter(t => t.browserProfileId !== tab.browserProfileId)
+              }
+            }
             if (mode === 'blocked') configWritesBlocked = true
             if (mode === 'write') persistConfig = async () => { throw new Error('ENOSPC') }
             if (mode === 'refuse') projectTools().releaseSession = async () => null
@@ -1215,7 +1240,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           configureClosePrompt() { closePromptWindow = { isDestroyed: () => false }; closePromptAbort = new AbortController(); },
           closePromptDismissed: () => closePromptWindow === null,
           promptClose(window, result) { dialog.showMessageBox = () => result; return promptForWindowClose(window); },
-          answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (_window, options) => { asked.push(options); await beforeAnswer?.(); return { response }; }; return asked; },
+          answerMessageBoxes(response, beforeAnswer) { const asked = []; dialog.showMessageBox = async (owner, options) => { asked.push(options ?? owner); await beforeAnswer?.(); return { response }; }; return asked; },
           worktreeCleanups: () => worktreeCleanupQueue,
           dismissClosePrompt: dismissClosePromptForUpdate,
           quitPendingOnPrompt: () => quitAfterClosePrompt,
@@ -2896,16 +2921,265 @@ test('Desktop update stops at a failed unload and leaves earlier tabs asleep', a
   assert.deepEqual(h.spawns.map(spawn => spawn.stopped), [true, false])
 }))
 
-test('an update refuses to interrupt an unsaved session or a guest meeting', async () => {
-  await fixture(async (harness, directory) => {
-    const { profile, capabilities } = configure(harness, directory)
-    harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, capabilities)
-    await harness.createMain()
-    harness.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
-    await assert.rejects(harness.requestSettings('desktop-settings:install-update'), /Close running CLI sessions/)
-    assert.equal(harness.updateBusy(), false)
-    assert.ok(!harness.spawns.at(-1)!.stopped)
+test('Desktop update rechecks the saved conversation just before a silent stop', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'idle')
+  await h.flushConfig()
+  h.holdDesktopConfigWrite(() => true, () => rm(join(directory, 'session-state', tab.lastSessionId!, 'events.jsonl')))
+  const asked = h.answerMessageBoxes(1)
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /saved conversation changed/)
+  assert.equal(asked.length, 0)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.equal(h.updateBusy(), false)
+}))
+
+test('Desktop update offers one cancellation-safe sleep for a new unsaved Copilot tab', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = (await h.createMain()).tabs[0]!
+  assert.ok(tab.lastSessionId)
+  h.updateSession(tab.id, 'idle')
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const cancel = h.answerMessageBoxes(0)
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(cancel.length, 1)
+  assert.equal(cancel[0]!.defaultId, 0)
+  assert.equal(cancel[0]!.cancelId, 0)
+  assert.match(cancel[0]!.detail, /start fresh/)
+  assert.equal(h.updateBusy(), false)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.equal(installed, false)
+  const accept = h.answerMessageBoxes(1)
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(accept.length, 1)
+  assert.equal(installed, true)
+  assert.equal(h.spawns[0]!.stopped, true)
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.equal(saved.profiles[0]!.tabs[0]!.lastSessionId, tab.lastSessionId)
+  h.updateError()
+  const resumed = await h.request('desktop:restart-tab', tab.id)
+  assert.equal(resumed.tabs[0]!.status, 'running')
+  assert.ok(h.spawns.at(-1)!.args.includes(`--session-id=${tab.lastSessionId}`))
+  assert.ok(!h.spawns.at(-1)!.args.some(arg => arg.startsWith('--resume=')))
+}))
+
+test('Desktop update asks about retained bindings, pickers and approvals even with an idle activity signal', async () => {
+  for (const mode of ['retained', 'picker', 'approval'] as const) await fixture(async (h, directory) => {
+    configure(h, directory)
+    const tab = await savedUpdateTab(h, directory)
+    h.updateSession(tab.id, 'idle')
+    h.updateSession(tab.id, mode)
+    const asked = h.answerMessageBoxes(1)
+    let installed = false
+    h.configureUpdate(async () => {}, () => { installed = true })
+    await h.requestSettings('desktop-settings:install-update')
+    assert.equal(asked.length, 1, mode)
+    assert.equal(installed, true)
+    assert.equal(h.spawns[0]!.stopped, true)
+    assert.equal((await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs[0]!.lastSessionId, tab.lastSessionId)
   })
+})
+
+test('Desktop update waits for pending bindings, changed conversations and reviewers', async () => {
+  for (const mode of ['pending', 'switch', 'reviewer'] as const) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    const tab = await savedUpdateTab(h, directory)
+    if (mode === 'pending') h.updateSession(tab.id, 'pending')
+    if (mode === 'reviewer') await h.addBackgroundReviewer(profile.id, null)
+    h.answerMessageBoxes(1, () => h.updateSessionId(tab.id, SOURCE))
+    h.configureUpdate(async () => assert.fail('must not flush'), () => assert.fail('must not install'))
+    await assert.rejects(h.requestSettings('desktop-settings:install-update'),
+      mode === 'pending' ? /switching conversations/ : mode === 'switch' ? /conversation changed/ : /reviewer sessions/)
+    assert.equal(h.updateBusy(), false)
+    assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  })
+})
+
+test('Desktop update sleeps mixed CLIs and side chats in multiple workspaces, including many fresh tabs', async () => fixture(async (h, directory) => {
+  const { profile, capabilities } = configure(h, directory)
+  const second = createWorkspaceProfile(join(directory, 'second'))
+  await mkdir(second.path)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile, second], activeProfileId: profile.id }, capabilities)
+  h.mockOtherCliSideChat()
+  const parent = await savedUpdateTab(h, directory)
+  await h.createSide(profile, parent.id)
+  for (const cli of ['claude', 'codex', 'antigravity'] as const) {
+    await h.request('desktop:create-tab', 'new', second.id, undefined, { cli })
+  }
+  for (let i = 0; i < 8; i++) await h.request('desktop:create-tab', 'new', profile.id)
+  const before = (await h.request('desktop:get-state')).tabs
+  assert.equal(before.length, 13)
+  const asked = h.answerMessageBoxes(1)
+  let installed = false
+  h.configureUpdate(async () => {}, () => {
+    assert.ok(h.spawns.every(spawn => spawn.stopped))
+    installed = true
+  })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.match(asked[0]!.detail, /unsent input/)
+  assert.equal(installed, true)
+  assert.ok((await h.request('desktop:get-state')).tabs.every(tab => tab.status === 'dormant'))
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.deepEqual(saved.profiles.map(p => p.tabs.length), [10, 3])
+  for (const tab of before) {
+    const entry = saved.profiles.find(p => p.id === tab.workspaceProfileId)!.tabs.find(t => t.browserProfileId === tab.browserProfileId)!
+    assert.equal(entry.cli, tab.cli)
+    assert.equal(entry.lastSessionId, tab.lastSessionId)
+    assert.equal(entry.sideChat, tab.sideChat)
+  }
+  assert.equal(saved.profiles[0]!.tabs.find(tab => tab.sideChat)?.sideParentSessionId, parent.lastSessionId)
+}))
+
+test('Desktop update persists first conversation IDs found in the warning or during stop', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockOtherCliSideChat()
+  const codex = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })).tabs[0]!
+  const agy = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'antigravity' })).tabs[1]!
+  assert.equal(codex.lastSessionId, null)
+  assert.equal(agy.lastSessionId, null)
+  h.updateSessionId(agy.id, FORK, true)
+  const asked = h.answerMessageBoxes(1, () => h.updateSessionId(codex.id, SOURCE))
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.equal(installed, true)
+  const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+  assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [SOURCE, FORK])
+}))
+
+test('Desktop update never pairs an overlapping fresh CLI with another tab’s late discovery or saved entry', async () => {
+  for (const omit of [false, true]) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat()
+    const create = () => h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })
+    await create()
+    const [first, second] = (await create()).tabs
+    assert.ok(first && second)
+    if (omit) h.updateSession(second.id, 'omit')
+    else h.updateSessionId(first.id, SOURCE, true)
+    h.answerMessageBoxes(1)
+    let installed = false
+    h.configureUpdate(async () => {}, () => { installed = true })
+    const installation = h.requestSettings('desktop-settings:install-update')
+    if (omit) {
+      await assert.rejects(installation, /Could not save sleeping sessions/)
+      assert.ok(h.spawns.every(spawn => !spawn.stopped))
+      assert.equal(installed, false)
+    } else {
+      await installation
+      const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+      assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [null, null])
+      assert.equal(installed, true)
+    }
+  })
+})
+
+test('Desktop update keeps restricted Codex side chats paired with unbound parents through cold restore', async () => {
+  let tabs: RestoredTab[] = []
+  await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    const { folders } = h.mockOtherCliSideChat()
+    const parent = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })).tabs[0]!
+    assert.equal(parent.lastSessionId, null)
+    folders.set(`codex:${SOURCE}`, directory)
+    const state = await h.request('desktop:fork-side-chat', parent.id, SOURCE, 'Side')
+    const side = state.tabs.find(tab => tab.sideChat)!
+    folders.set(`codex:${side.lastSessionId}`, directory)
+    h.answerMessageBoxes(1)
+    h.configureUpdate(async () => {}, () => {})
+    await h.requestSettings('desktop-settings:install-update')
+    tabs = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs
+    assert.equal(tabs[1]!.sideParentBrowserProfileId, parent.browserProfileId)
+    assert.equal(tabs[1]!.lastSessionId, side.lastSessionId)
+    assert.equal(tabs[1]!.withholdAutoStart, undefined)
+  })
+  await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat()
+    profile.tabs = tabs.reverse()
+    await h.restore()
+    const state = await h.request('desktop:get-state')
+    const parent = state.tabs.find(tab => !tab.sideChat)!
+    const side = state.tabs.find(tab => tab.sideChat)!
+    assert.equal(side.sideParentTabId, parent.id)
+    assert.match(side.permissionWarning ?? '', /Read-only sandbox/)
+    assert.ok(h.spawns.some(spawn => spawn.args.includes('read-only') && spawn.args.includes(side.lastSessionId!)))
+  })
+})
+
+test('Desktop update keeps side chats with missing sources or IDs dormant and restricted', async () => {
+  for (const cli of ['claude', 'codex'] as const) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    const { folders } = h.mockOtherCliSideChat()
+    const main = (await h.request('desktop:create-tab', 'new', profile.id, undefined, { cli })).tabs[0]!
+    const source = main.lastSessionId ?? SOURCE
+    folders.set(`${cli}:${source}`, directory)
+    const side = (await h.request('desktop:fork-side-chat', main.id, source, 'Side')).tabs.find(tab => tab.sideChat)!
+    if (cli === 'codex') h.updateSessionId(side.id, null)
+    else folders.delete(`claude:${source}`)
+    const asked = h.answerMessageBoxes(1)
+    h.configureUpdate(async () => {}, () => {})
+    await h.requestSettings('desktop-settings:install-update')
+    assert.match(asked[0]!.detail, /fork them again/)
+    const saved = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!.tabs.find(tab => tab.sideChat)!
+    assert.equal(saved.withholdAutoStart, true)
+    assert.equal(saved.lastSessionId, cli === 'claude' ? side.lastSessionId : null)
+    if (cli === 'claude') assert.equal(saved.sideForkSourceId, source)
+    assert.equal((await h.request('desktop:get-state')).tabs.find(tab => tab.sideChat)!.status, 'dormant')
+  })
+})
+
+test('Desktop update with only a remote tab offers to disconnect and verifies that the local client exits', async () => fixture(async (h, directory) => {
+  const { capabilities } = configure(h, directory)
+  capabilities.remoteSessions = true
+  const tab = (await h.request('desktop:connect-remote-session', 'remote-session-1')).tabs[0]!
+  await assert.rejects(h.request('desktop:unload-tab', tab.id), /remote session cannot be unloaded/i)
+  h.updateSession(tab.id, 'stuck')
+  const asked = h.answerMessageBoxes(1)
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /has not exited/)
+  assert.deepEqual(asked[0]!.buttons, ['Cancel', 'Disconnect and update'])
+  assert.doesNotMatch(asked[0]!.detail, /start fresh/)
+  assert.equal(h.updateBusy(), false)
+}))
+
+test('Desktop update disconnects remote clients last, with consent, and never saves them as local sessions', async () => {
+  for (const failure of ['none', 'local', 'installer'] as const) await fixture(async (h, directory) => {
+    const { capabilities } = configure(h, directory)
+    capabilities.remoteSessions = true
+    const remote = (await h.request('desktop:connect-remote-session', 'remote-session-1')).tabs[0]!
+    const local = await savedUpdateTab(h, directory)
+    h.configureUpdate(async () => { if (failure === 'installer') throw new Error('flush failed') },
+      () => assert.equal(failure, 'none'))
+    const cancelled = h.answerMessageBoxes(0)
+    await h.requestSettings('desktop-settings:install-update')
+    assert.match(cancelled[0]!.detail, /Remote tabs will disconnect and will not reopen/)
+    assert.ok(h.spawns.every(spawn => !spawn.stopped))
+    if (failure === 'local') h.updateSession(local.id, 'fail')
+    const accepted = h.answerMessageBoxes(1)
+    const install = h.requestSettings('desktop-settings:install-update')
+    if (failure === 'local') {
+      await assert.rejects(install, /stop failed/)
+      assert.equal(h.spawns[0]!.stopped, false)
+      return
+    }
+    if (failure === 'installer') await assert.rejects(install, /flush failed.*Sleeping tabs:.*Disconnected tabs: Remote/)
+    else await install
+    assert.equal(accepted.length, 1)
+    assert.ok(h.spawns.every(spawn => spawn.stopped))
+    const state = await h.request('desktop:get-state')
+    assert.equal(state.tabs.find(tab => tab.id === remote.id)?.status, 'completed')
+    assert.equal(state.tabs.find(tab => tab.id === local.id)?.status, 'dormant')
+    const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+    assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [local.lastSessionId])
+  })
+})
+
+test('an update refuses to interrupt a guest meeting', async () => {
   await fixture(async (harness, directory) => {
     const guest = harness.guestMeetingForTest()
     const host = guest.startHost('Guest', directory, false, 'Update test', 'Review')

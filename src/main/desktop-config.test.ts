@@ -12,6 +12,7 @@ import {
   preferenceRollback,
   queueConfigWrite,
   readDesktopConfig,
+  readRestoredTabs,
   removeWorkspaceProfile,
   restoreWorkspaceProfile,
   recordDesktopVersion,
@@ -299,6 +300,20 @@ test('side-chat restrictions and parent session survive config persistence witho
       { title: 'Side', lastSessionId: 'fork', sessionPermissionPreset: 'read-only', sideChat: true, sideParentSessionId: 'source' },
     ])
   })
+})
+
+test('only side chats keep a valid browser profile link to an unbound parent', () => {
+  const valid = '11111111-1111-4111-8111-111111111111'
+  const side = { title: 'Child', lastSessionId: null, cli: 'codex', sideChat: true, withholdAutoStart: true }
+  assert.deepEqual(readRestoredTabs([
+    { ...side, sideParentBrowserProfileId: valid },
+    { ...side, sideParentBrowserProfileId: 'invalid' },
+    { ...side, sideChat: false, sideParentBrowserProfileId: valid },
+  ]), [
+    { ...side, sideParentBrowserProfileId: valid },
+    side,
+    { title: 'Child', lastSessionId: null, cli: 'codex' },
+  ])
 })
 
 test('readDesktopConfig tolerates a corrupt file by falling back to defaults', async () => {

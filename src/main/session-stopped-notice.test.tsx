@@ -29,6 +29,16 @@ test('a session without a process says why its terminal is empty and how to star
   for (const markup of [dormant, crashed, completed]) assert.doesNotMatch(markup, /saved|conversation|continue/i)
 })
 
+test('a dormant tab distinguishes a fresh start from an unverified restricted side chat', () => {
+  const fresh = { status: 'dormant' as const, remote: false, lastSessionId: null }
+  assert.equal(stoppedNoticeContent(fresh)?.action, 'Start session')
+  assert.match(stoppedNoticeContent(fresh)!.text!, /new conversation/)
+  const side = stoppedNoticeContent({ ...fresh, sideChat: true, withholdAutoStart: true })!
+  assert.match(side.text!, /fork a new side chat/)
+  assert.doesNotMatch(side.text!, /start a new conversation/i)
+  assert.equal(stoppedNoticeContent({ ...fresh, lastSessionId: 'saved' })?.action, 'Resume session')
+})
+
 test('a session that runs or needs approval has no notice, local or remote', () => {
   for (const status of ['running', 'approval-needed', 'stopping'] as const) {
     for (const remote of [false, true]) {

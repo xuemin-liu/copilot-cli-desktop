@@ -813,6 +813,29 @@ test('stop runs a final discovery check so a fast restart still captures a newly
   assert.deepEqual(announced, [id])
 })
 
+test('stopping an ambiguous fresh tab discards in-flight and final folder-based discovery', async () => {
+  const pty = new FakePty()
+  pty.pid = 0
+  let resolveFind!: (id: string) => void
+  let checked = false
+  const session = new PtySession({
+    file: 'codex', args: [], cwd: tmpdir(), spawnPty: fakeSpawnPty(pty),
+    sessionIdDiscovery: {
+      ready: async () => {},
+      find: () => new Promise<string>(resolve => { resolveFind = resolve }),
+      check: async () => { checked = true; return 'unrelated' },
+      cancel: () => resolveFind('unrelated'),
+    },
+  })
+  const announced: string[] = []
+  session.on('session-id', (id: string) => announced.push(id))
+  await session.start()
+  await session.stop({ skipDiscovery: true })
+  assert.equal(checked, false)
+  assert.equal(session.lastSessionId, null)
+  assert.deepEqual(announced, [])
+})
+
 test('fresh Copilot prompt affects display only and cannot return after submission or loss of evidence', async () => {
   const footer = '\x1b[?2004h← open sidebar · Interactive · Manual Approval · \x1b[1m/\x1b[m commands · ? help · tab next tab'
   for (const reason of ['submit', 'activity', 'session-record-reset', 'session-id', 'dialog', 'exit']) {
