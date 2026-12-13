@@ -34,6 +34,12 @@ can exist at once, including split panes. Managed SSH uses MyTerminal's bounded 
 its tab/panel is hidden or another project is active. This includes SSH split panes. The five-attempt policy resets after a successful connection;
 Cancel or closing the tab stops a pending retry. Native shells reconnect explicitly. Terminal bells use MyTerminal's five-second notification cooldown while the app is unfocused, including hidden tabs and other projects. Split panes close with their parent and are not restored on restart.
 
+During a [Desktop update](../README.md#desktop-updates), Desktop asks before closing verified idle shells.
+On Linux, Desktop uses a temporary Bash prompt hook for `/bin/bash` or `/usr/bin/bash` if the environment
+doesn't already set `PROMPT_COMMAND`. It leaves startup files untouched. If a startup file replaces the hook,
+Readline has bracketed paste disabled, or Desktop cannot check the shell and its jobs, the terminal stays open
+and blocks installation. Finish any work and close that terminal manually when you're ready.
+
 The terminal toolbar includes **Snippets**, **Split pane**, **Start/stop logging**, **Export terminal output**,
 and **Settings & backup**. Settings and snippets are project-scoped. Logging runs in the main process, including
 while the panel is hidden, and stops when the process exits. The default log folder is inside that project's

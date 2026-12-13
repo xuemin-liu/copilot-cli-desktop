@@ -232,6 +232,10 @@ interface Harness {
     | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
   updateSessionId(id: string, sessionId: string | null, atStop?: boolean): void
   configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
+  updateTerminals(): {
+    probes: number; blockProbe: number; changed: boolean; closed: string[]; splitOpen(): boolean
+    transition(mode: 'starting' | 'retry' | 'none'): void
+  }
   configureUsageUnavailable(phase: 'pause' | 'flush'): void
   updateError(): void
   updateBusy(): boolean
@@ -1260,6 +1264,26 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               session.activityValue = mode === 'idle' ? 'idle' : 'working'
               sessionLastOutputAt.delete(id)
             }
+          },
+          updateTerminals() {
+            const tools = projectTools(), profileId = desktopConfig.activeProfileId
+            const state = { probes: 0, blockProbe: 0, changed: false, closed: [], splitOpen: () => tools.splits.has('split'),
+              transition(mode) {
+                tools.terminalStarts.delete('pending')
+                tools.terminalLifecycles.delete('retry')
+                if (mode === 'starting') tools.terminalStarts.set('pending', Promise.resolve())
+                if (mode === 'retry') tools.terminalLifecycles.set('retry', { retry: { remaining: 3 } })
+              },
+            }
+            tools.splits.set('split', { profileId, parentId: 'root', tab: { id: 'split', kind: 'local' } })
+            tools.terminals.hasActive = () => state.closed.length < 2
+            tools.terminals.updateTargets = () => ({
+              targets: ['root', 'split'].map(id => ({ profileId, id, exited: Promise.resolve() })),
+              check() { if (state.changed) throw new Error('Terminal activity changed') },
+              async verify() { if (++state.probes === state.blockProbe) throw new Error('Terminal job running') },
+            })
+            tools.terminals.close = (_, id) => state.closed.push(id)
+            return state
           },
           configureUpdate(flush, install, deb = null, openError = '', duringStage) {
             shell.openPath = async target => { shell.calls.push({ action: 'installer', target }); return openError; };
@@ -2912,6 +2936,77 @@ async function savedUpdateTab(h: Harness, directory: string, profileId?: string)
   await writeFile(join(folder, 'events.jsonl'), '{"type":"session.start"}\n')
   return tab
 }
+
+test('terminal-only update requires explicit consent, checks the batch again and cleans up splits', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const terminals = h.updateTerminals()
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const asked = h.answerMessageBoxes(0)
+  for (const mode of ['starting', 'retry'] as const) {
+    terminals.transition(mode)
+    await assert.rejects(install(), /could not verify/)
+    assert.equal(h.updateBusy(), false)
+  }
+  terminals.transition('none')
+  terminals.blockProbe = 1
+  await assert.rejects(install(), /job running/)
+  assert.equal(asked.length, 0)
+  await install()
+  assert.equal(asked.length, 1)
+  assert.match(asked[0]!.message, /Close 2 idle terminals/)
+  assert.match(asked[0]!.detail, /split panes/)
+  assert.equal(asked[0]!.defaultId, 0)
+  assert.equal(asked[0]!.cancelId, 0)
+  assert.equal(h.updateBusy(), false)
+  h.answerMessageBoxes(1, () => { terminals.changed = true })
+  await assert.rejects(install(), /activity changed/)
+  terminals.changed = false
+  h.answerMessageBoxes(1)
+  terminals.blockProbe = terminals.probes + 2
+  await assert.rejects(install(), /job running/)
+  assert.equal(installed, false)
+  assert.deepEqual(terminals.closed, [])
+  assert.equal(terminals.splitOpen(), true)
+  await install()
+  assert.deepEqual(terminals.closed, ['root', 'split'])
+  assert.equal(terminals.splitOpen(), false)
+  assert.equal(installed, true)
+}))
+
+test('idle terminals require one combined prompt even with quiet sessions and close before session sleep', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'idle')
+  const terminals = h.updateTerminals()
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  const asked = h.answerMessageBoxes(0)
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.match(asked[0]!.detail, /sessions will go to sleep/)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.deepEqual(terminals.closed, [])
+  h.updateSession(tab.id, 'busy')
+  h.updateSession(tab.id, 'fail')
+  const combined = h.answerMessageBoxes(1)
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /stop failed.*Closed terminals: 2/)
+  assert.equal(combined.length, 1)
+  assert.deepEqual(terminals.closed, ['root', 'split'])
+  assert.equal(h.updateBusy(), false)
+}))
+
+test('failed session persistence preserves all consented shells', async () => fixture(async (h, directory) => {
+  configure(h, directory)
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'write')
+  const terminals = h.updateTerminals()
+  h.configureUpdate(async () => {}, () => assert.fail('must not install'))
+  h.answerMessageBoxes(1)
+  await assert.rejects(h.requestSettings('desktop-settings:install-update'), /ENOSPC/)
+  assert.equal(h.spawns[0]!.stopped, false)
+  assert.deepEqual(terminals.closed, [])
+}))
 
 test('Desktop update sleeps a quiet session without prompting and persists its resume ID', async () => fixture(async (h, directory) => {
   configure(h, directory)
