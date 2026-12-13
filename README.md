@@ -718,8 +718,16 @@ If Desktop cannot verify a side chat's fork, it stays asleep and you may need to
 Desktop asks once before interrupting possible work, discarding unsent input or disconnecting
 remote tabs. Remote tabs do not reopen after the update. Cancel to leave sessions running.
 If preparation fails partway through, tabs already asleep stay available to resume.
-Finish reviews, meetings, chats and automatic tasks, close tool terminals, and wait for
-session changes or maintenance to finish before updating.
+Finish reviews, meetings, chats and automatic tasks, and wait for session changes or
+maintenance to finish before updating.
+
+On Linux, Desktop can offer to close idle local Bash terminals as part of the same
+confirmation. It checks for an empty prompt and no running or stopped jobs, then
+checks again after you agree. Terminal tabs can reconnect, but split panes, shell
+state and unsaved command history are lost when the shells close. Save unfinished
+input and finish any jobs first. If Desktop cannot verify a prompt (including custom
+prompt hooks, other shells, Windows, WSL and SSH), close the terminal yourself
+when it is safe to do so.
 
 - **Windows and AppImage** users can choose **Restart to update**.
 - **Debian and Ubuntu** users can choose **Open installer and quit**. Desktop saves a

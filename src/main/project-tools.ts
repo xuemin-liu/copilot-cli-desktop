@@ -20,6 +20,7 @@ import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OW
 import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
 import { isWorkspaceFolderRoot } from './workspace-folder.js'
+import { terminalUpdateBlocked } from './terminal-update.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
 import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
@@ -134,6 +135,7 @@ export class ProjectToolService {
     },
   })
   private readonly terminalBridges = new Map<string, Promise<{ server: Server; directory: string; env: NodeJS.ProcessEnv }>>()
+  private readonly pendingShellExits = new Set<Promise<void>>()
   private readonly closingTerminalBridges = new Set<Promise<void>>()
   private readonly releasing = new Set<string>()
   private readonly suspendingPages = new Set<string>()
@@ -968,6 +970,7 @@ export class ProjectToolService {
       return this.state()
     }
     if (action.type === 'add') {
+      if (isTerminalKind(action.kind) && this.options.shuttingDown?.()) throw new Error('Desktop is closing.')
       if (!['new', 'browser', 'git', 'folder', 'sessions'].includes(action.kind) && !isTerminalKind(action.kind)) throw new Error('Unknown tool type')
       if (action.kind === 'git' && !this.options.project(profileId)?.path) throw new Error('Git requires a project folder')
       if (action.kind === 'folder' && !isWorkspaceFolderRoot(this.options.project(profileId)?.path)) throw new Error('Workspace Folder requires a local workspace folder')
@@ -1304,9 +1307,43 @@ export class ProjectToolService {
     try { const bridge = await pending; bridge.server.closeAllConnections(); bridge.server.close(); await rm(bridge.directory, { recursive: true, force: true }) }
     catch (error) { this.options.error(error) }
   }
-  hasActiveTerminals(): boolean {
-    return this.terminalStarts.size > 0 || this.terminals.hasActive()
+  private terminalTransitionPending(): boolean {
+    return this.terminalStarts.size > 0 || this.pendingShellExits.size > 0
       || [...this.terminalLifecycles.values()].some(lifecycle => lifecycle.retry.remaining !== null)
+  }
+
+  hasActiveTerminals(): boolean {
+    return this.terminalTransitionPending() || this.terminals.hasActive()
+  }
+
+  terminalsForUpdate() {
+    const batch = this.terminals.updateTargets()
+    const check = (): void => {
+      if (this.stopping || this.terminalTransitionPending()) throw new Error(terminalUpdateBlocked)
+      batch.check()
+    }
+    check()
+    return {
+      count: batch.targets.length, check, verify: batch.verify,
+      close: (closed: () => void) => {
+        // No event-loop turn between validating the entire set and closing it.
+        check()
+        try {
+          for (const { profileId, id, exited } of batch.targets) {
+            // PTY disconnect can swallow a signal failure. Require the exit
+            // event, including on a retry after the cleanup deadline.
+            this.pendingShellExits.add(exited)
+            void exited.then(() => this.pendingShellExits.delete(exited))
+            this.splits.delete(id)
+            this.closeTerminal(profileId, id)
+            closed()
+          }
+          // Exited panes were outside the active batch but still own bridges.
+          for (const { profileId, id } of batch.targets) this.closeSplit(profileId, id)
+        } finally { this.options.changed() }
+        return Promise.all([...this.pendingShellExits, ...this.closingTerminalBridges])
+      },
+    }
   }
 
   private async startTerminal(profileId: string, id: string): Promise<unknown> {
@@ -1399,6 +1436,7 @@ export class ProjectToolService {
       writeToBroadcastTargets(targets, value.text, { local: { write }, ssh: { write } })
       return { delivered: targets.map(target => target.channelId) }
     }
+    if ((value.action === 'split' || value.action === 'restart') && this.options.shuttingDown?.()) throw new Error('Desktop is closing.')
     if (value.action === 'split') {
       if (this.splits.has(tab.id)) throw new Error('This pane is already a split')
       const existing = [...this.splits.values()].find(child => child.parentId === tab.id)

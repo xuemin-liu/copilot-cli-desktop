@@ -34,8 +34,10 @@ test('background lifecycle distinguishes transport failure from explicit close a
   spawn = async () => pty
   await manager.start('p', 't', 'ssh', config, '/work', {})
   assert.equal(manager.hasActive(), true)
+  assert.throws(() => manager.updateTargets(), /could not verify/, 'managed SSH cannot establish remote idleness')
   pty.exit(); assert.equal(ended.at(-1), true)
   assert.equal(manager.hasActive(), false)
+  assert.deepEqual(manager.updateTargets().targets, [])
   manager.close('p', 't'); pty.exit(); assert.equal(ended.at(-1), false, 'late exit cannot schedule retry')
   let release!: (pty: PtyLike) => void
   spawn = () => new Promise(resolve => { release = resolve })
@@ -58,6 +60,17 @@ test('terminal output cursors, project ownership, exit, and close are independen
   pty.exit(); assert.equal(manager.read('p1', 't1').exitCode, 7); assert.throws(() => manager.write('p1', 't1', 'bad'), /not running/)
   manager.close('p1', 't1'); assert.throws(() => manager.read('p1', 't1'), /not connected/)
 })
+test('unverified processes and SSH clients cannot authorize an update with prompt-looking output', async () => {
+  for (const kind of ['ssh', 'local'] as const) {
+    const pty = mockPty(), manager = new ToolTerminals(() => pty)
+    await manager.start('p', 't', kind, { host: 'example' }, '/work', {})
+    pty.data('\x1b]133;B\x07\x1b[?2004h$ ')
+    assert.throws(() => manager.updateTargets(), /could not verify/)
+    assert.equal(pty.kills, 0)
+    manager.dispose()
+  }
+})
+
 test('closing a tab during asynchronous spawn cannot leak the eventual process', async () => {
   let resolve!: (pty: PtyLike) => void
   const pty = mockPty(), manager = new ToolTerminals(() => new Promise<PtyLike>(done => { resolve = done }))

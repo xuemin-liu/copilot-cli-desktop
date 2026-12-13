@@ -331,6 +331,7 @@ import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopS
 import { discardUnopenedDeb, updateFormat } from './update-artifact.js'
 import { DesktopUpdateController, type DesktopUpdateState } from './update-controller.js'
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
+import { terminalUpdateBlocked } from './terminal-update.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
@@ -14895,8 +14896,8 @@ function assertUpdateReady(owned?: Promise<unknown>): void {
   }
   if ([...tabTransitionQueue.values()].some(entry => entry !== owned) || pendingSessionCreations
     || pendingProfileRestores.size || pendingRestarts.size || pendingForks.size || pendingAutomaticLaunches.size
-    || automaticTurns.size || desktopSendTurns.size || desktopSendsStarting.size || projectToolService?.hasActiveTerminals()) {
-    throw new Error('Finish session changes and automatic tasks and close tool terminals before updating Desktop.')
+    || automaticTurns.size || desktopSendTurns.size || desktopSendsStarting.size) {
+    throw new Error('Finish session changes and automatic tasks before updating Desktop.')
   }
   if (migrationService?.exclusive || copilotMaintenance.status === 'running' || codexUpdateState.status === 'updating'
     || (closePromptWindow && !closePromptWindow.isDestroyed())) {
@@ -14907,6 +14908,7 @@ function assertUpdateReady(owned?: Promise<unknown>): void {
 
 function assertUpdateIdle(): void {
   assertUpdateReady()
+  if (projectToolService?.hasActiveTerminals()) throw new Error(terminalUpdateBlocked)
   if ([...managedTabs.values()].some(({ session }) => !['completed', 'crashed', 'dormant'].includes(session.status))) {
     throw new Error('A CLI session is still running. Try the update again.')
   }
@@ -14984,11 +14986,15 @@ function verifyUpdateTabSaved(target: UpdateSleepTarget): void {
   }
 }
 
-async function prepareUpdateSessions(slept: string[], disconnected: string[]): Promise<boolean> {
+async function prepareUpdateSessions(slept: string[], disconnected: string[], terminalClosed: () => void): Promise<boolean> {
   const pending = updateSleepTargets()
+  let terminals = projectToolService?.terminalsForUpdate()
+  const shellCount = terminals?.count ?? 0
   let expired = false
   function check(owned?: Promise<unknown>): void {
     if (expired) throw new Error('Update preparation expired.')
+    if (terminals) terminals.check()
+    else if (projectToolService?.hasActiveTerminals()) throw new Error(terminalUpdateBlocked)
     const live = updateSleepTargets(owned)
     if (live.length !== pending.length || live.some((tab, index) => {
       const expected = pending[index]!
@@ -15005,14 +15011,21 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[]): P
     if (tab.sideChat && tab.cli) tab.holdSideChat = await holdUpdateSideChat(tab)
     check()
   }
-  if (pending.some(tab => !tab.quiet)) {
+  if (terminals && shellCount) {
+    await terminals.verify()
+    check()
+  }
+  if (shellCount || pending.some(tab => !tab.quiet)) {
     const parent = [settingsWindow, mainWindow].find(window => window && !window.isDestroyed())
     const local = pending.some(tab => !tab.remote)
     const confirmation: Electron.MessageBoxOptions = {
-      type: 'warning', buttons: ['Cancel', local ? 'Sleep sessions and update' : 'Disconnect and update'], defaultId: 0, cancelId: 0,
-      message: local ? 'Put running sessions to sleep and update Desktop?' : 'Disconnect remote sessions and update Desktop?',
+      type: 'warning', buttons: ['Cancel', shellCount ? 'Close idle terminals and update' : local ? 'Sleep sessions and update' : 'Disconnect and update'], defaultId: 0, cancelId: 0,
+      message: shellCount ? `Close ${shellCount} idle terminal${shellCount === 1 ? '' : 's'} and update Desktop?`
+        : local ? 'Put running sessions to sleep and update Desktop?' : 'Disconnect remote sessions and update Desktop?',
       detail: [
-        'Updating interrupts work and discards unsent input.',
+        shellCount && 'Desktop will close idle shells across all workspaces, including split panes. Terminal tabs can reconnect, but split layouts, shell state and unsaved command history will be lost.',
+        shellCount && local && 'Running local sessions will go to sleep.',
+        pending.length > 0 && 'Updating interrupts work and discards unsent input.',
         local && 'Desktop keeps local tabs and saved conversations across all workspaces. If Desktop cannot identify a saved conversation, the tab will start fresh. Check your CLI history for missing conversations.',
         pending.some(tab => tab.holdSideChat) && 'Some side chats will stay asleep. You may need to fork them again.',
         pending.some(tab => tab.remote) && 'Remote tabs will disconnect and will not reopen after the update.',
@@ -15028,7 +15041,7 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[]): P
     await codexStartupUpdate
     check()
   }
-  if (!pending.length) return true
+  if (!pending.length && !shellCount) return true
   try {
     // Detect an unwritable or incomplete profile before interrupting the first session.
     await withShutdownDeadline(persistConfig(() => {
@@ -15036,6 +15049,17 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[]): P
       writeProfileTabsIntoConfig()
       pending.forEach(verifyUpdateTabSaved)
     }))
+    // Session unload also releases its tools. Close only the exact consented
+    // batch before the first unload, then require zero active terminals.
+    if (terminals && shellCount) {
+      check()
+      await terminals.verify()
+      check()
+      const cleanup = terminals.close(terminalClosed)
+      terminals = undefined
+      await withShutdownDeadline(cleanup)
+      check()
+    }
     // Give each process its own bounded cleanup time, even in a workspace with many tabs.
     while (pending.length) {
       check()
@@ -15071,12 +15095,13 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
   installInProgress = true
   const slept: string[] = []
   const disconnected: string[] = []
+  let closedTerminals = 0
   preparingUpdate = true
   updatePreparationFailed = false
   let staged: string | null = null
   refreshMenus()
   try {
-    if (!await prepareUpdateSessions(slept, disconnected)) {
+    if (!await prepareUpdateSessions(slept, disconnected, () => { closedTerminals++ })) {
       preparingUpdate = false
       installInProgress = false
       refreshMenus()
@@ -15126,9 +15151,10 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     preparingUpdate = false
     recoverUpdateAttempt()
     if (quittingAllSessions) return
-    if (slept.length || disconnected.length) {
+    if (slept.length || disconnected.length || closedTerminals) {
       throw new Error([
         error instanceof Error ? error.message : String(error),
+        closedTerminals && `Closed terminals: ${closedTerminals}.`,
         slept.length && `Sleeping tabs: ${slept.join(', ')}.`,
         disconnected.length && `Disconnected tabs: ${disconnected.join(', ')}.`,
       ].filter(Boolean).join(' '))
