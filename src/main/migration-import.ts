@@ -1,9 +1,10 @@
+import { ACCESS_FIELDS, WORKSPACE_FIELDS, changedWorkspaceFields } from './workspace-defaults.js'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { writeFileAtomic } from './atomic-file.js'
-import { MAX_PROFILES, newWorkspaceProfileId, normalizeDesktopConfig, profilePathKey } from './desktop-config.js'
+import { MAX_PROFILES, newWorkspaceProfileId, normalizeDesktopConfig, workspaceConfigProblem, profilePathKey } from './desktop-config.js'
 import { normalizeSessionLaunchConfig } from './session-launch.js'
 import { normalizeOtherCliConfig, otherCliModelsOnly } from './agent-cli-settings.js'
 import { assertNoLinks, digest, executableSetting, isCliSettingsPath, isToolConfigPath, isToolJsonPath, jsonBytes, jsonObject, migrationAssetGroup, optionalRead, permissionSetting, portableSettings, PROJECT_FILES, safeRelative, sanitize, transformToolJson } from './migration-inventory.js'
@@ -138,7 +139,10 @@ export async function planMigrationImport(archive: MigrationArchive, roots: Migr
       const changeStart = plan.preview.changes.length
       const rawIncoming = jsonObject(file.data)
       const incoming = normalizeDesktopConfig(rawIncoming)
-      const current = normalizeDesktopConfig(before ? jsonObject(before) : null)
+      const previous = before ? jsonObject(before) : null
+      const current = normalizeDesktopConfig(previous)
+      const problem = before && workspaceConfigProblem(previous, current)
+      if (problem) throw new Error(problem)
       const merged = { ...current }
       for (const key of ['closeBehavior', 'trayEnabled', 'notifications', 'automaticUpdateChecks', 'worktreeTimeoutMinutes', 'worktreeCleanup'] as const) {
         if (!(key in rawIncoming)) continue
@@ -169,6 +173,12 @@ export async function planMigrationImport(archive: MigrationArchive, roots: Migr
         const otherCli = normalizeOtherCliConfig(profile.otherCli)
         const next = normalizeDesktopConfig({ profiles: [{ id, name: profile.name, path: mapped,permissionPreset: choices.allowPermissions ? profile.permissionPreset : 'default', defaultResumeMode: 'new', launch,
           otherCli: choices.allowPermissions ? otherCli : otherCliModelsOnly(otherCli), tabs: [], general: profile.general }] }).profiles[0]!
+        // Portable profiles carry effective values only. A withheld permission must
+        // remain withheld even after the destination changes its Desktop defaults.
+        const differences = changedWorkspaceFields(next, current.workspaceDefaults)
+        next.overriddenFields = WORKSPACE_FIELDS.filter(field => differences.includes(field)
+          || field === 'defaultResumeMode' || (!choices.allowPermissions && ACCESS_FIELDS.includes(field))
+          || (field === 'otherCli.codex.approval' && next.otherCli?.codex?.approval === 'allow-all' && differences.includes('otherCli.codex.sandbox')))
         if (addChange(`${file.path}#profile:${project!.id}`, mapped, 'desktop', index < 0 ? null : jsonBytes(profiles[index]), jsonBytes(next), `Incoming profile: ${JSON.stringify(next)}. History is unavailable; tabs are not restored.`, true)) {
           if (index < 0) { if (profiles.length >= MAX_PROFILES) throw new Error('Destination already has 20 workspace profiles'); profiles.push(next) } else profiles[index] = next
         }

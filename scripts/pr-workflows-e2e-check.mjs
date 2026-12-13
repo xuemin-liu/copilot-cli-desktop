@@ -420,11 +420,10 @@ class AgyStub {
     giteaHead = head1Sha
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo)
+    const project = createWorkspaceProfile(repo, 'default', 'new')
     // A second workspace with its own override, which nothing below may change.
     const otherWorkspace = createWorkspaceProfile(join(directory, 'other-workspace'))
     Object.assign(otherWorkspace, { reviewerOverride: true, reviewerEntries: [{ id: 'other-only', cli: 'antigravity', model: 'other-model' }] })
-    project.defaultResumeMode = 'new'
     project.reviewerEntries = [
       { id: 'pr-first', cli: 'antigravity', model: 'review-model-one' },
       { id: 'pr-second', cli: 'antigravity', model: 'review-model-two' },

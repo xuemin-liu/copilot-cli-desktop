@@ -804,6 +804,11 @@ new session tab, open Settings, or quit. Native notifications fire on
 approval-needed, session-completed, and session-crashed (also toggleable);
 clicking one focuses the window and the relevant tab.
 
+Set launch options for all projects in **Settings → Workspace profiles →
+Desktop defaults**. Edit or pin individual settings in a workspace to override
+them. On upgrade, Desktop backs up the existing settings and keeps customized
+values as workspace overrides. See [Desktop defaults, overrides and recovery](docs/workspace-defaults-plan.md).
+
 Workspace profiles are keyed by normalized folder path and remember a name,
 startup permission, default resume mode, launch profile, and the last set of
 open tabs (title + deterministic session id + session-owned permission on

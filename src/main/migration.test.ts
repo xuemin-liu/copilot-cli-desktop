@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test as nodeTest } from 'node:test'
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { createWriteStream, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1118,4 +1118,37 @@ test('planMigrationImport rejects two archive asset groups mapped to the same de
     planMigrationImport(collidingArchive, target, { [p1]: sharedDest, [p2]: sharedDest }, { ...choices, categories: ['projects'], replace: [`projects/${p1}/.github/skills/deploy`, `projects/${p2}/.github/skills/deploy`] }),
     /Multiple archive entries map to the same destination/,
   )
+})
+
+nodeTest('portable workspace import pins withheld access against permissive Desktop defaults and protects newer files', async t => {
+  const { root, target } = await fixture(t)
+  // macOS may spell its temporary directory through /var, a symlink the importer correctly refuses.
+  const workspace = join(await realpath(root), 'repo')
+  target.desktop = await realpath(target.desktop)
+  await mkdir(workspace)
+  const config = structuredClone(DEFAULT_DESKTOP_CONFIG)
+  config.workspaceDefaults.permissionPreset = 'full-access'
+  config.workspaceDefaults.launch.remoteControl = 'enable'
+  config.workspaceDefaults.otherCli = { codex: { approval: 'allow-all' } }
+  const file = join(target.desktop, 'desktop.json')
+  await writeDesktopConfig(file, config)
+  const id = 'aaaaaaaaaaaaaaaa'
+  const sourcePath = 'old'
+  const data = archive(fileEntry('desktop/preferences.json', 'desktop', jsonBytes({ profiles: [
+    { path: sourcePath, permissionPreset: 'full-access', otherCli: { codex: { approval: 'allow-all', model: 'shared' } } },
+  ] })))
+  data.manifest.projects = [{ id, sourcePath, name: 'repo' }]
+  const preview = () => planMigrationImport(data, target, { [id]: workspace }, choices)
+  const plan = await preview()
+  const imported = normalizeDesktopConfig(jsonObject(plan.writes.find(write => write.target === file)!.data!))
+  const { resolveWorkspace, ACCESS_FIELDS } = await import('./workspace-defaults.js')
+  const next = resolveWorkspace(imported.workspaceDefaults, imported.profiles[0]!)
+  assert.deepEqual(imported.workspaceDefaults, config.workspaceDefaults)
+  assert.equal(next.permissionPreset, 'default')
+  assert.equal(next.launch.remoteControl, 'inherit')
+  assert.equal(next.defaultResumeMode, 'new')
+  assert.deepEqual(next.otherCli, { codex: { model: 'shared' } })
+  assert.ok(ACCESS_FIELDS.every(field => next.overriddenFields.includes(field)))
+  await writeFile(file, JSON.stringify({ ...config, workspaceDefaultsVersion: 2 }))
+  await assert.rejects(preview(), /newer version/)
 })

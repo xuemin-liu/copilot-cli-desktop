@@ -89,8 +89,7 @@ if (!process.versions.electron) {
     }
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo)
-    project.defaultResumeMode = 'new'
+    const project = createWorkspaceProfile(repo, 'default', 'new')
     await writeDesktopConfig(join(userData, 'desktop.json'), { ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
     await import('../dist/src/main/main.js')

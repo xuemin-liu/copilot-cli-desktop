@@ -105,6 +105,7 @@ export function portableSettings(data: Buffer, warnings: string[], includeTools 
 }
 export async function portableDesktop(path: string): Promise<Buffer> {
   await optionalRead(path) // Apply the same link, type and size checks as other sources.
+  // Export the concrete launch values. Desktop defaults and override metadata stay on this machine.
   const config = await readDesktopConfig(path)
   return jsonBytes({ closeBehavior: config.closeBehavior, trayEnabled: config.trayEnabled, notifications: config.notifications,
     automaticUpdateChecks: config.automaticUpdateChecks, globalShortcutEnabled: config.globalShortcutEnabled,

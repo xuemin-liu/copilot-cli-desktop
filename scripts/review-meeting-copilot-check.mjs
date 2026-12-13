@@ -127,8 +127,7 @@ if (!process.versions.electron) {
     await writeFile(join(repo, 'service.ts'), 'export const version = 2 // not committed\n')
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo, 'read-only')
-    project.defaultResumeMode = 'new'
+    const project = createWorkspaceProfile(repo, 'read-only', 'new')
     await writeDesktopConfig(join(userData, 'desktop.json'), {
       ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id, reviewerAllowAll: true, reviewerStartPrompt: true,
       reviewerEntries: [{ id: 'copilot-high', cli: 'copilot', reasoningEffort: 'high' }],
