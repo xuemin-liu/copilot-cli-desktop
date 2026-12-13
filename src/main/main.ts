@@ -22,7 +22,8 @@ import { tieredProvider } from './tiered-review-provider.js'
 import { generateCloseSummary, type CloseSummaryPreview } from './session-close-summary.js'
 import { readTransfer } from './session-transfer.js'
 import { importTransfer, writeTransfer } from './session-transfer-file.js'
-import { transferPrompt, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
+import { cleanTransferText, transferPrompt, validateTransfer, type SessionTransfer } from './session-transfer-format.js'
+import { agentSwitchChoice, agentSwitchFolder, type AgentSwitchPreview, type AgentSwitchResult, type SwitchFolder } from './session-agent-switch.js'
 import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
@@ -3413,6 +3414,8 @@ async function startSessionTab(
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
   sideOptions: { sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+    /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
+    checkSwitch?: (cwd: string) => Promise<void>
     /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
     expectedActiveProfileId?: string | null
     /** A review loop's session: sandboxed, in the desktop's own clone of the PR, with its own Copilot home (pr-review-launch.ts). */
@@ -3493,6 +3496,7 @@ async function startSessionTab(
       if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(id, sessionPermissionPreset, Boolean(sideOptions.sideChat), plan.env)
       if (desktopEnvironment) plan.env = desktopEnvironment
     }
+    if (sideOptions.checkSwitch) await sideOptions.checkSwitch(plan.cwd)
   } catch (error) {
     await sessionTools?.bridge.dispose()
     throw error
@@ -3581,7 +3585,7 @@ async function startSessionTab(
       if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
       sessionTools?.bridge.activate()
       if (desktopEnvironment) await desktopControl!.register(id)
-      await session.start()
+      await session.start(sideOptions.checkSwitch)
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating')
@@ -4128,7 +4132,7 @@ async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart },
+  options: { privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
@@ -4183,6 +4187,7 @@ async function startOtherCliTab(
     if (!side) sessionTools = await prepareSessionTools(id, profile.id, {
       cli, ...(otherCliConfig ? { otherCliConfig } : {}),
     }).catch(sessionToolSetupFailed)
+    if (options.checkSwitch) await options.checkSwitch(cwd)
   } catch (error) {
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
@@ -4281,7 +4286,7 @@ async function startOtherCliTab(
       if (shuttingDown()) throw new Error('The app is shutting down or updating')
       if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
       sessionTools?.bridge.activate()
-      await session.start()
+      await session.start(options.checkSwitch)
       if (shuttingDown()) {
         await session.stop()
         throw new Error('The app is shutting down or updating')
@@ -10822,7 +10827,7 @@ function catalogWorkspace(row: ClosedDesktopSession): WorkspaceProfile | undefin
 }
 
 // Resolve a catalog entry again here. The renderer never supplies a native ID, store path or working directory.
-async function previewSessionTransfer(id: string): Promise<SessionTransfer> {
+async function previewSessionTransfer(id: string, verifiedFolder?: string): Promise<SessionTransfer> {
   const entry = openCatalogSessions().find(item => item.id === id)
   const closed = entry ? undefined : desktopSessionArchive().closed.find(item => item.id === id)
   const tab = entry?.tab ?? closed?.tab
@@ -10837,7 +10842,7 @@ async function previewSessionTransfer(id: string): Promise<SessionTransfer> {
   const live = entry?.kind === 'live' ? entry.tab : null
   const session = live && managedTabs.get(live.id)?.session
   const sessionId = tab.lastSessionId
-  const cwd = closed ? closed.cwd : live?.sessionCwd ?? live?.worktree?.path ?? tab.launchWorktreePath
+  const cwd = closed ? closed.cwd : verifiedFolder ?? live?.sessionCwd ?? live?.worktree?.path ?? tab.launchWorktreePath
     ?? (tab.launchWorktree ? null : session?.closeSummaryLaunch?.cwd ?? workspace)
   const nativeKey = catalogNativeKey(tab)
   if (!isForkSessionId(sessionId) || !cwd || !nativeKey || (live && !session && live.status !== 'dormant')) return manual
@@ -10858,6 +10863,158 @@ async function previewSessionTransfer(id: string): Promise<SessionTransfer> {
   } catch {
     // A missing, stale or unsupported store may still be handed off with user-written notes.
     return manual
+  }
+}
+
+// The main window has one switch dialog. Keep only its launch constraints here, never the conversation
+// or a strong reference to a process that could be closed while the dialog is open.
+interface AgentSwitchReview {
+  token: string
+  request: number
+  tabId: string
+  source: string
+  folder: SwitchFolder
+  destinations: Map<SessionCli, string>
+  hasHistory: boolean
+  retry?: { cli: SessionCli; tabId: string; process: string; digest: string }
+}
+
+let agentSwitchReview: AgentSwitchReview | undefined
+let latestSwitchRequest = 0
+const switchProcessIds = new WeakMap<PtySession, string>()
+const staleSwitch = 'The session, folder or agent settings changed. Review the switch again.'
+
+function switchProcessId(session: PtySession): string {
+  const id = switchProcessIds.get(session) ?? randomUUID()
+  switchProcessIds.set(session, id)
+  return id
+}
+
+function switchSource(tabId: string) {
+  const tab = tabsState.tabs.find(item => item.id === tabId)
+  const profile = desktopConfig.profiles.find(item => item.id === tab?.workspaceProfileId)
+  const session = managedTabs.get(tabId)?.session
+  if (!tab || !profile || !isCatalogTab(tab, knownReviewerSessionIds) || inputTransitionPending(tabId)
+    || tab.status === 'starting' || tab.status === 'stopping' || tab.folderMissing || tab.moveOnResume || tab.otherCliBlocked
+    || (session?.lastSessionId && knownReviewerSessionIds.has(session.lastSessionId))) {
+    throw new Error('This session is unavailable for an agent switch. Check its folder and wait for any restart to finish.')
+  }
+  const catalogId = desktopCatalogId(tab)
+  const source = JSON.stringify([tab.id, catalogId, tab.title, tab.cli, tab.lastSessionId, session?.lastSessionId,
+    session && switchProcessId(session), tab.status, profile.id, profile.path, tab.launchWorktree, tab.launchWorktreePath,
+    session?.sessionCwd ?? tab.sessionCwd ?? (tab.cli ? session?.closeSummaryLaunch?.cwd : null)])
+  return { tab, profile, session, source, catalogId }
+}
+
+function switchSettings(profile: WorkspaceProfile, cli: SessionCli): string {
+  return JSON.stringify(cli === 'copilot'
+    ? [profile.permissionPreset, { ...profile.launch, worktree: false }, desktopConfig.provider]
+    : profile.otherCli?.[cli] ?? {})
+}
+
+async function switchFolder({ tab, profile, session }: ReturnType<typeof switchSource>): Promise<SwitchFolder> {
+  // A dormant Copilot session can have a more recent cwd in workspace.yaml than its initial event.
+  const recorded = !tab.cli && isForkSessionId(tab.lastSessionId)
+    ? await storedSessionCwd(copilotSessionRoot(session?.closeSummaryLaunch?.env ?? process.env), tab.lastSessionId) : null
+  const reported = session?.sessionCwd ?? (tab.cli ? session?.closeSummaryLaunch?.cwd : null)
+  if (recorded && reported && recorded !== reported
+    && (!isAbsolute(recorded) || !isLocalFilesystemPath(recorded) || !isLocalFilesystemPath(reported)
+      || !await sameFolderOnDisk(recorded, reported))) throw new Error(staleSwitch)
+  return agentSwitchFolder(profile.path, tab, recorded ?? reported ?? null)
+}
+
+async function previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview> {
+  const request = ++latestSwitchRequest
+  agentSwitchReview = undefined
+  const initial = switchSource(tabId)
+  if (initial.session?.lastSessionId === null && (initial.tab.cli === 'codex' || initial.tab.cli === 'antigravity')) {
+    await initial.session.refreshDiscoveredSessionId(AbortSignal.timeout(5_000)).catch(() => {})
+  }
+  const current = switchSource(tabId)
+  if (current.session !== initial.session) throw new Error(staleSwitch)
+  const folder = await switchFolder(current)
+  const [transfer, available] = await Promise.all([previewSessionTransfer(current.catalogId, folder.cwd), listSessionClis()])
+  const { tab, profile, source } = switchSource(tabId)
+  if (request !== latestSwitchRequest || source !== current.source || transfer.cli !== (tab.cli ?? 'copilot')) throw new Error(staleSwitch)
+  const providerModel = desktopConfig.provider.type === 'github' ? '' : desktopConfig.provider.model
+  const choices = available.filter(choice => choice.cli !== transfer.cli)
+    .map(choice => agentSwitchChoice(profile, choice, process.env.COPILOT_MODEL || providerModel))
+  const token = randomUUID()
+  agentSwitchReview = {
+    token, request, tabId, source, folder, hasHistory: !!transfer.text,
+    destinations: new Map(choices.filter(choice => !choice.error).map(choice => [choice.cli, switchSettings(profile, choice.cli)])),
+  }
+  return { token, title: tab.title, folder: folder.cwd, transfer, choices }
+}
+
+function switchLaunchCheck(event: IpcMainInvokeEvent, review: AgentSwitchReview, cli: SessionCli, copying: boolean) {
+  const { tabId, folder } = review
+  const assertCurrent = () => {
+    transferWindow(event)
+    const current = switchSource(tabId)
+    if (review.request !== latestSwitchRequest || current.source !== review.source
+      || review.destinations.get(cli) !== switchSettings(current.profile, cli)
+      || (cli === 'copilot' && copilotBeingReplaced)) throw new Error(staleSwitch)
+    return current
+  }
+  const checkSwitch = async (cwd: string): Promise<void> => {
+    const current = assertCurrent()
+    if (copying && review.hasHistory && current.session) {
+      const nativeKey = catalogNativeKey(current.tab)
+      const sessionId = current.tab.lastSessionId
+      if (!nativeKey || !sessionId || !await matchesCloseSummarySession({
+        tabId, catalogId: current.catalogId, nativeKey, sessionId, session: current.session,
+      })) throw new Error(staleSwitch)
+    }
+    // Ownership probes can take time. Recheck the actual launch folder after they finish.
+    const fresh = await switchFolder(current)
+    if (cwd !== folder.cwd || fresh.cwd !== folder.cwd || fresh.identity !== folder.identity) throw new Error(staleSwitch)
+    assertCurrent()
+    if (copying && review.hasHistory && current.session && (ambiguousCloseSummarySessions.has(current.session)
+      || (!current.tab.cli && current.session.acceptsInput && !current.session.sessionBindingReady))) throw new Error(staleSwitch)
+  }
+  return checkSwitch
+}
+
+async function switchSessionAgent(event: IpcMainInvokeEvent, review: AgentSwitchReview, cli: SessionCli,
+  title: string, transfer: SessionTransfer | null): Promise<AgentSwitchResult> {
+  const { folder } = review
+  const { tab, profile } = switchSource(review.tabId)
+  if (transfer && transfer.cli !== (tab.cli ?? 'copilot')) throw new Error('Invalid source agent.')
+  const prompt = transfer ? transferPrompt(transfer) : null
+  const checkSwitch = switchLaunchCheck(event, review, cli, !!prompt)
+  await checkSwitch(folder.cwd)
+  let destination = ''
+  let processId = ''
+  await createSessionTab(withSessionChoices(profile, { worktree: false }), 'new', null, [], null, title, {
+    checkSwitch,
+    ...(cli === 'copilot' ? {} : { cli }),
+    ...(folder.worktreePath ? { worktreePath: folder.worktreePath } : {}),
+  }, null, null, (id, session) => {
+    destination = id
+    processId = switchProcessId(session)
+  })
+  if (!prompt) return { tabId: destination, copy: 'none' }
+  return copyAgentSwitch(event, review, { cli, tabId: destination, process: processId, digest: transferDigest(prompt) }, prompt)
+}
+
+// Retain only a fingerprint on failure. Retry the exact same copy for the same two processes,
+// without authorizing another launch or keeping conversation text in the main process.
+async function copyAgentSwitch(event: IpcMainInvokeEvent, review: AgentSwitchReview,
+  target: NonNullable<AgentSwitchReview['retry']>, prompt: string): Promise<AgentSwitchResult> {
+  const { tabId } = target
+  try {
+    await switchLaunchCheck(event, review, target.cli, true)(review.folder.cwd)
+    const session = managedTabs.get(tabId)?.session
+    if (review.request !== latestSwitchRequest || tabsState.activeTabId !== tabId || inputTransitionPending(tabId)
+      || !session?.acceptsInput || switchProcessId(session) !== target.process) throw new Error(staleSwitch)
+  } catch { return { tabId, copy: 'stale' } }
+  try {
+    clipboard.writeText(prompt)
+    return { tabId, copy: 'copied' }
+  } catch {
+    agentSwitchReview = { ...review, retry: target }
+    return { tabId, copy: 'failed' }
   }
 }
 
@@ -12070,7 +12227,7 @@ function createWindow(
   })
   // A replacement renderer has no import previews. Loading a file viewer's
   // embedded frame (for example, an email body) keeps the current renderer.
-  window.webContents.on('did-navigate', () => { transferGrants = new WeakMap() })
+  window.webContents.on('did-navigate', resetSessionTransfers)
   recoverMainWindowPage(window)
   window.on('closed', () => {
     finishClosePrompt(window, closePromptAbort)
@@ -12093,7 +12250,7 @@ function recoverMainWindowPage(window: BrowserWindow): void {
   let reloads = new ReloadBudget()
   const reload = (): void => observe(window.loadFile(rendererPath('index.html')), 'Could not reload application window')
   window.webContents.on('render-process-gone', (_event, details) => {
-    transferGrants = new WeakMap()
+    resetSessionTransfers()
     const exit = describeProcessExit(details)
     if (window.isDestroyed() || shuttingDown() || details?.reason === 'clean-exit') {
       void writeAppLog(`Main window page process ended: ${exit}`)
@@ -12880,6 +13037,41 @@ function transferWindow(event: IpcMainInvokeEvent): BrowserWindow {
   return mainWindow
 }
 
+ipcMain.handle('desktop:preview-agent-switch', (event, tabId: unknown) => {
+  transferWindow(event)
+  if (!isSessionTabId(tabId)) throw new Error('Invalid session tab')
+  return previewAgentSwitch(tabId)
+})
+ipcMain.handle('desktop:cancel-agent-switch', (event, token: unknown) => {
+  transferWindow(event)
+  if (agentSwitchReview?.token === token) agentSwitchReview = undefined
+})
+ipcMain.handle('desktop:switch-session-agent', (event, token: unknown, cli: unknown, title: unknown, transfer: unknown) => {
+  transferWindow(event)
+  const review = agentSwitchReview
+  if (!review || review.token !== token || review.retry) throw new Error(staleSwitch)
+  agentSwitchReview = undefined
+  const destination = SESSION_CLIS.find(candidate => candidate === cli)
+  if (!destination || !review.destinations.has(destination)) throw new Error('Choose a different available CLI.')
+  if (typeof title !== 'string' || !title || newSessionTitle(title) !== title || cleanTransferText(title) !== title
+    || /[\n\t]/.test(title)) throw new Error('Enter a single-line session name.')
+  const context = transfer === null ? null : validateTransfer(transfer)
+  // Join the cleanup queue *before* any await. Earlier removals finish before we validate the
+  // folder. A concurrent source close invalidates the review and its cleanup waits for rollback.
+  const launch = worktreeCleanupQueue.then(() => switchSessionAgent(event, review, destination, title, context))
+  worktreeCleanupQueue = launch.then(() => {}, () => {})
+  return launch
+})
+ipcMain.handle('desktop:retry-agent-switch-copy', (event, token: unknown, transfer: unknown) => {
+  transferWindow(event)
+  const review = agentSwitchReview
+  if (!review?.retry || review.token !== token) throw new Error(staleSwitch)
+  const prompt = transferPrompt(transfer)
+  if (transferDigest(prompt) !== review.retry.digest) throw new Error(staleSwitch)
+  agentSwitchReview = undefined
+  return copyAgentSwitch(event, review, review.retry, prompt)
+})
+
 const transferFilters = [{ name: 'Session transfer', extensions: ['json'] }]
 // Bound to the original process, never serialized with a tab. Only the main window
 // keeps the preview text. Other CLIs already have their own startup trust tracker.
@@ -12888,6 +13080,12 @@ let transferGrants = new WeakMap<PtySession, {
   sessionId: string | null
   trust: TrustScreenTracker | null
 }>()
+
+function resetSessionTransfers(): void {
+  transferGrants = new WeakMap()
+  agentSwitchReview = undefined
+  latestSwitchRequest++
+}
 
 function transferDigest(prompt: string): string {
   return createHash('sha256').update(prompt).digest('hex')

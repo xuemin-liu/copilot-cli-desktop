@@ -10,6 +10,8 @@ import { ImportedSessions } from './components/ImportedContext.js'
 import { SessionWindow } from './components/SessionWindow.js'
 import { SessionHistoryDialog } from './components/SessionHistoryDialog.js'
 import { CloseSessionDialog } from './components/CloseSessionDialog.js'
+import { SwitchAgentDialog } from './components/SwitchAgentDialog.js'
+import type { AgentSwitchResult } from '../main/session-agent-switch.js'
 import { DetachedSessionChatDock, SessionChatPanel, SESSION_CHAT_TOOL_ID } from './components/SessionChatPanel.js'
 import { ToolPanelWorkspace } from './components/ToolPanelWorkspace.js'
 import { panelTabs, panelButtonLabel, type ToolsAction, type ToolsState } from '../main/tool-tabs.js'
@@ -105,6 +107,8 @@ export function App(): JSX.Element {
     void window.copilotDesktop.refreshCliQuotas?.(cli).then((next) => { if (next) setCliQuotas(next) }).catch(() => {})
   }, [])
   const [inputDialog, setInputDialog] = useState<InputDialog | null>(null)
+  const [switchSourceId, setSwitchSourceId] = useState<string | null>(null)
+  const [agentSwitch, setAgentSwitch] = useState<(AgentSwitchResult & { sourceId: string }) | null>(null)
   const [history, setHistory] = useState<{ entries: SessionHistoryEntry[] | null; loadError: string | null; pendingSessionId: string | null; openError: string | null } | null>(null)
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmDialogState | null>(null)
   const closeConfirmRef = useRef<CloseConfirmDialogState | null>(null)
@@ -173,7 +177,8 @@ export function App(): JSX.Element {
     setChatTab(current => current?.ownerId === chatOwnerId ? current : null)
   }, [chatOwnerId])
   const anyModalOpenRef = useRef(false)
-  anyModalOpenRef.current = inputDialog !== null || history !== null || closeConfirm !== null
+  const anyModalOpen = inputDialog !== null || history !== null || closeConfirm !== null || switchSourceId !== null
+  anyModalOpenRef.current = anyModalOpen
   /** A main-window dialog is open: the session and Settings shortcuts wait until it closes. The close dialog's ref is set
    * as it opens, before the render that updates `anyModalOpenRef`. */
   const shortcutsBlocked = useCallback(() => anyModalOpenRef.current || closeConfirmRef.current !== null, [])
@@ -212,6 +217,11 @@ export function App(): JSX.Element {
   const { peekKey, hostTabId: peekHostTabId, peekTabId: activePeekTabId } = resolvePeekHostAndTab(state, peekReviewerByHost, state.activeProfileId)
   const effectiveFocusedPeekTabId = focusedPeekTabId && focusedPeekTabId === activePeekTabId ? focusedPeekTabId : null
   const activeWorkspaceTabId = activeWorkspaceRegularTab(state.tabs, state.activeTabId, state.activeProfileId)?.id ?? null
+  const returnTab = agentSwitch && state.tabs.find(tab => tab.id === agentSwitch.sourceId)
+  useEffect(() => {
+    // Don't show an old clipboard notice when the user later comes back to this tab.
+    setAgentSwitch(current => current?.tabId === activeWorkspaceTabId ? current : null)
+  }, [activeWorkspaceTabId])
   useEffect(() => {
     if (focusedPeekTabId !== null && focusedPeekTabId !== activePeekTabId) {
       setFocusedPeekTabId(null)
@@ -769,6 +779,7 @@ export function App(): JSX.Element {
         onCloseTab={requestCloseTab}
         onRestartTab={(tabId) => handleOperation(window.copilotDesktop.restartTab(tabId))}
         onUnloadTab={(tabId) => handleOperation(window.copilotDesktop.unloadTab(tabId))}
+        onSwitchAgent={tabId => { if (!shortcutsBlocked()) setSwitchSourceId(tabId) }}
         onCreateTab={(profileId) => openNewSession(profileId)}
         onCreateTabWithAttachments={() => openNewSession(null, true)}
         onFanOut={() => setInputDialog({ kind: 'fan-out', value: '', count: 3, pending: false, error: null })}
@@ -805,6 +816,17 @@ export function App(): JSX.Element {
         ) : (
           <>
           {operationError && <OperationError message={operationError} onDismiss={() => setOperationError(null)} />}
+          {agentSwitch && activeWorkspaceTabId === agentSwitch.tabId && <div className="agent-switch-notice" role="status">
+            <span>{agentSwitch.copy === 'copied' ? 'Context copied. Paste at the new prompt and review before sending.'
+              : agentSwitch.copy === 'stale' ? 'New session opened. Something changed during launch, so no text was copied.'
+              : agentSwitch.copy === 'failed' ? 'New session opened. Desktop couldn’t copy the context to the clipboard.'
+              : 'Started a fresh session without copying text.'}</span>
+            {returnTab && <button type="button" title={returnTab.title} onClick={() => {
+              handleActivateTab(returnTab.id)
+              setAgentSwitch(null)
+            }}>Back to {sessionCliLabel(returnTab.cli)}</button>}
+            <button type="button" className="icon-button" aria-label="Dismiss agent switch" onClick={() => setAgentSwitch(null)}>×</button>
+          </div>}
           <MeetingStrip meetings={state.meetings ?? []} groups={state.tempReviewerGroups ?? []} tabs={state.tabs}
             activeTabId={activeWorkspaceTabId} focusedPeekTabId={effectiveFocusedPeekTabId} peekHostTabId={peekHostTabId} peekTabId={activePeekTabId}
             activeProfileId={state.activeProfileId} onPeek={updatePeekReviewer}
@@ -817,7 +839,7 @@ export function App(): JSX.Element {
           }}>
           <ToolPanelWorkspace desktop={state} tools={tools} act={actOnTools} reportError={setOperationError} open={dockOpen} onDockLayout={updateStripDock}
             chatTab={chatPanel ? { active: chatSelected, content: chatPanel, select: showChat, close: closeChat } : null}
-            obscured={inputDialog !== null || history !== null || closeConfirm !== null || sidebarProjectsOpen || fanOutNotice !== null}>
+            obscured={anyModalOpen || sidebarProjectsOpen || fanOutNotice !== null}>
           <SessionWorkspace tabs={state.tabs} activeTabId={state.activeTabId} activeProfileId={state.activeProfileId} canOpenTab={canOpenTab}
             peekTabId={activePeekTabId}
             focusedPeekTabId={effectiveFocusedPeekTabId}
@@ -859,6 +881,17 @@ export function App(): JSX.Element {
           <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setFanOutNotice(null)}>×</button>
         </div>
       )}
+      {switchSourceId && <SwitchAgentDialog key={switchSourceId} tabId={switchSourceId}
+        atLimit={openRegularTabCount >= state.maxSessionTabs} onClose={result => {
+          setSwitchSourceId(null)
+          if (!result) {
+            restoreCloseDialogFocus({ tabId: switchSourceId, source: 'sidebar' })
+            return
+          }
+          setFocusedPeekTabId(null)
+          setAgentSwitch({ ...result, sourceId: switchSourceId })
+          requestAnimationFrame(() => document.querySelector<HTMLElement>('.session-pane-focused .xterm-helper-textarea')?.focus())
+        }} />}
       {history && (
         <SessionHistoryDialog entries={history.entries} loadError={history.loadError} pendingSessionId={history.pendingSessionId}
           openError={history.openError} onOpen={openFromHistory} onClose={() => setHistory(null)} />

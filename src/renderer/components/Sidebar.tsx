@@ -125,6 +125,7 @@ export interface SidebarProps {
   onCloseTab: (tabId: string, options?: SessionCloseOptions) => void
   onRestartTab: (tabId: string) => void
   onUnloadTab: (tabId: string) => void
+  onSwitchAgent?: (tabId: string) => void
   onCreateTab: (profileId: string) => void
   onCreateTabWithAttachments: () => void
   onFanOut: () => void
@@ -164,6 +165,7 @@ export function Sidebar({
   onCloseTab,
   onRestartTab,
   onUnloadTab,
+  onSwitchAgent,
   onCreateTab,
   onCreateTabWithAttachments,
   onFanOut,
@@ -464,6 +466,12 @@ export function Sidebar({
     const isCurrent = tab.tempReviewer ? tab.id === peekTabId : tab.id === activeTabId
     const actionsButtons = (
       <div className="sidebar-session-actions" role="group" aria-label={`Actions for ${tab.title}`}>
+        {onSwitchAgent && !tab.remote && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
+          <button type="button" className="session-switch-agent" aria-haspopup="dialog"
+            disabled={busy || !!tab.folderMissing || !!tab.otherCliBlocked || tab.moveOnResume}
+            title={`Switch AI agent for ${tab.title}`}
+            onClick={() => { setOpenActionsTabId(null); onSwitchAgent(tab.id) }}>Switch AI agent…</button>
+        )}
         {!tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button" aria-label={`Open ${tab.title} in new window`} title="Open in new window"
           onClick={() => { setOpenActionsTabId(null); onPopOutTab(tab.id) }}>↗</button>}
         {!tab.remote && !tab.tempReviewer && !tab.reviewer && <button type="button" className="icon-button session-restart" disabled={busy}

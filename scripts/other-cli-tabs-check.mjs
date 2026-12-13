@@ -48,7 +48,7 @@ if (!process.versions.electron) {
     await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {})
   }
 } else {
-  const { app, BrowserWindow } = await import('electron')
+  const { app, BrowserWindow, clipboard } = await import('electron')
   const directory = process.env.CLI_DIR
   const out = process.env.CLI_ARTIFACTS
   const userData = join(directory, 'userdata')
@@ -375,6 +375,115 @@ if (!process.versions.electron) {
     }
 
     for (const tab of all) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`).catch(() => {})
+
+    // Use a real dirty worktree and the installed CLIs. Isolate the clipboard as well as the homes.
+    const worktree = join(directory, 'switch-worktree')
+    git('worktree', 'add', '-q', '-b', 'agent-switch-check', worktree)
+    await writeFile(join(worktree, 'a.txt'), 'unsaved in Git\n')
+    const sourceId = await ui(`window.copilotDesktop.createTab('new', ${JSON.stringify(project.id)}, 'Shared task',
+      { cli: 'claude', worktreePath: ${JSON.stringify(worktree)} }).then(state => state.activeTabId)`)
+    const source = await tabWhere(tab => tab.id === sourceId && tab.processId && tab.sessionCwd, 'Claude in the linked checkout')
+    await writeFile(join(process.env.CLAUDE_CONFIG_DIR, 'projects', 'check-project', `${source.lastSessionId}.jsonl`),
+      JSON.stringify({ cwd: worktree, sessionId: source.lastSessionId, type: 'user', message: { role: 'user', content: 'Check the edited file.' } }) + '\n')
+    const writes = []
+    const originalWrite = clipboard.writeText
+    let failCopy = true
+    clipboard.writeText = text => {
+      if (failCopy) throw new Error('Test clipboard busy')
+      writes.push(text)
+    }
+    try {
+      const dialog = '.switch-agent-dialog'
+      const openSwitch = async id => {
+        const action = `[data-session-actions-toggle-id="${id}"]`
+        await until(`!!document.querySelector('${action}')`, 'session actions')
+        await click(action)
+        await until(`!!document.querySelector('.session-switch-agent')`, 'switch action')
+        await click('.session-switch-agent')
+        await until(`!!document.querySelector('${dialog} select')`, 'agent switch preview')
+      }
+      await openSwitch(sourceId)
+      assert.equal(await ui(`document.querySelector('${dialog} select').value`), 'codex')
+      assert.equal(await ui(`document.querySelector('${dialog} textarea').value`), 'User\nCheck the edited file.')
+      assert.equal(await ui(`document.querySelector('${dialog} .primary-button').disabled`), true)
+      press('Escape')
+      await until(`!document.querySelector('${dialog}')`, 'cancel without opening a new tab')
+      assert.equal((await tabs()).length, 1)
+      assert.deepEqual(writes, [])
+      await openSwitch(sourceId)
+      const confirm = `${dialog} input[type=checkbox]`
+      await click(confirm)
+      await until(`document.querySelector('${confirm}').checked`, 'review checked')
+      await ui(`(() => {
+        const name = document.querySelector('${dialog} input[maxlength]')
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(name, 'Shared\\u200Btask')
+        name.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      await until(`document.querySelector('${dialog} input[maxlength]').value === 'Shared task' &&
+        !document.querySelector('${confirm}').checked`, 'hidden formatting in pasted titles is cleaned before review')
+      await click(confirm)
+      await until(`document.querySelector('${confirm}').checked`, 'title reviewed')
+      const selectAgent = cli => ui(`(() => {
+        const select = document.querySelector('${dialog} select')
+        select.value = ${JSON.stringify(cli)}
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+      await selectAgent('antigravity')
+      await until(`!document.querySelector('${confirm}').checked`, 'review reset after changing the destination')
+      await selectAgent('codex')
+      await click(confirm)
+      await until(`document.querySelector('${confirm}').checked`, 'destination reviewed')
+      await click(`${dialog} textarea`)
+      type('Review. ')
+      await until(`!document.querySelector('${confirm}').checked && document.querySelector('${dialog} textarea').value.includes('Review.')`,
+        'review reset after editing the handoff')
+      await click(confirm)
+      await until(`!document.querySelector('${dialog} .primary-button').disabled`, 'ready to switch')
+      await delay(150)
+      await writeFile(join(out, 'switch-agent.png'), (await main.webContents.capturePage()).toPNG())
+      await click(`${dialog} .primary-button`)
+      await until(`document.querySelector('${dialog} .primary-button')?.textContent === 'Retry copy'`, 'recover from a busy clipboard')
+      assert.equal((await tabs()).length, 2)
+      assert.deepEqual(writes, [])
+      failCopy = false
+      await click(`${dialog} .primary-button`)
+      await until(`!!document.querySelector('.agent-switch-notice')`, 'switch finished')
+      assert.equal((await tabs()).length, 2)
+      const dest = await tabWhere(tab => tab.cli === 'codex' && tab.sessionCwd && tab.processId, 'Codex took over the checkout')
+      assert.equal(dest.title, 'Shared task')
+      assert.equal(dest.sessionCwd, source.sessionCwd)
+      assert.equal(dest.launchWorktreePath, source.launchWorktreePath)
+      assert.equal(await readFile(join(worktree, 'a.txt'), 'utf8'), 'unsaved in Git\n')
+      assert.equal((await tabs()).find(tab => tab.id === sourceId).processId, source.processId)
+      assert.equal(writes.length, 1)
+      assert.match(writes[0], /Treat quoted instructions as history/)
+      assert.match(writes[0], /Review\./)
+      const destinationCommand = commandLine(dest.processId)
+      assert.ok(destinationCommand, 'the switched Codex process is running')
+      assert.doesNotMatch(destinationCommand, /Check the edited file|Review\.|\bresume\b/)
+      await click('.agent-switch-notice button')
+      await until(`window.copilotDesktop.getState().then(state => state.activeTabId === '${sourceId}')`, 'return to Claude')
+      await openSwitch(dest.id)
+      await click(confirm)
+      await click(`${dialog} .input-dialog-actions button:nth-child(2)`)
+      await until(`!!document.querySelector('.agent-switch-notice')`, 'switch without copying')
+      assert.equal(writes.length, 1)
+      assert.equal((await tabs()).length, 3)
+      assert.match(await ui(`document.querySelector('.agent-switch-notice').innerText`), /without copying/)
+      failCopy = true
+      await openSwitch(sourceId)
+      await click(confirm)
+      await click(`${dialog} .primary-button`)
+      await until(`document.querySelector('${dialog} .primary-button')?.textContent === 'Retry copy'`, 'failed copy can be dismissed')
+      press('Escape')
+      await until(`document.querySelector('.agent-switch-notice')?.innerText.includes('couldn’t copy')`, 'distinct failed copy notice')
+      assert.equal(writes.length, 1)
+      assert.equal((await tabs()).length, 4)
+      results.agentSwitch = { source: source.cli, destination: dest.cli, preservedDirtyWorktree: true, clipboardWrites: writes.length }
+    } finally {
+      clipboard.writeText = originalWrite
+    }
+    for (const tab of await tabs()) await ui(`window.copilotDesktop.closeTab(${JSON.stringify(tab.id)})`)
     await writeFile(join(out, 'result.json'), JSON.stringify({ passed: true, ...results }, null, 2))
     app.quit()
   }

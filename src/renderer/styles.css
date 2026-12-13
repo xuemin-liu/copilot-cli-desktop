@@ -353,6 +353,8 @@ button:disabled {
 .sidebar-session-actions-toggle[aria-expanded="true"] { opacity: 1; }
 @media (hover: none) { .sidebar-session-actions-toggle { opacity: 1; } }
 .sidebar-session-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; }
+.session-switch-agent { margin-right: auto; padding: 2px 7px; font-size: 12px; }
+.sidebar-session-actions:has(.session-switch-agent) { flex-wrap: wrap; }
 .sidebar-collapsed .sidebar-session-actions { flex-direction: column; align-items: center; }
 .workspace-row[aria-current="true"] { background: #2b2e35; }
 .workspace-heading { display: grid; grid-template-columns: minmax(0, 1fr) 28px 28px; align-items: center; }
@@ -922,6 +924,63 @@ button:disabled {
   margin: 9px 0 0;
   color: #ff858d;
 }
+
+.switch-agent-dialog {
+  width: min(590px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: inherit;
+  line-height: 1.45;
+}
+.switch-agent-dialog::backdrop { background: rgb(4 6 10 / 72%); }
+.switch-agent-dialog h2 { margin-bottom: 6px; }
+.switch-agent-dialog p { color: #bac4d2; margin: 6px 0; }
+.switch-agent-dialog p[role="alert"] { color: #ff9898; }
+.switch-agent-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
+  gap: 0 12px;
+  margin-top: 14px;
+}
+.switch-agent-fields :is(input, select) { margin: 4px 0 0; }
+.switch-agent-details {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 14px;
+  padding: 10px 12px;
+  background: #101520;
+  border-radius: 8px;
+}
+.switch-agent-details > :nth-child(odd), .switch-agent-context small { color: #a6b4ca; }
+.switch-agent-dialog .switch-agent-context { margin: 16px 0 6px; color: #eef2fa; }
+.switch-agent-context small { float: right; font-size: 12px; }
+.switch-agent-context textarea {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  padding: 10px;
+  min-height: 90px;
+  resize: vertical;
+  border: 1px solid #414957;
+  border-radius: 7px;
+  background: #0d1118;
+  color: #f2f5fa;
+  font: inherit;
+}
+.switch-agent-dialog .input-dialog-actions { flex-wrap: wrap; margin-top: 16px; }
+.agent-switch-notice {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 12px;
+  background: #192843;
+  color: #deebff;
+}
+.agent-switch-notice span { flex: 1 1 200px; }
+.agent-switch-notice button { min-height: 28px; }
 
 .session-chat-panel {
   display: flex;
