@@ -53,6 +53,7 @@ const STUB = String.raw`
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const args = process.argv.slice(2)
+if (args[0] === 'models') process.exit(0)
 if (args.includes('--version')) { console.log('agy 2.0.99-e2e'); process.exit(0) }
 if (args.includes('--help')) {
   console.log('Usage: agy [options]\n  --dangerously-skip-permissions\n  --add-dir <dir>\n  --prompt-interactive <prompt>\n  --print <prompt>\n  --conversation <id>\n  --mode <mode>\n  --model <model>')
@@ -705,6 +706,8 @@ class AgyStub {
     assert.match(digest, /Stub review: the plan holds\./)
     assert.match(digest, /Outside review: fine\./)
     assert.match((await host('meeting_status')).text, /- Antigravity CLI \(workspace-model\): in the meeting/)
+    assert.equal((await host('meeting_retry_reviewer', { seat_id: 'antigravity' })).isError, true, 'only Desktop can retry a live seat')
+    assert.equal((await outsider('meeting_retry_reviewer', { seat_id: 'antigravity' })).isError, true)
 
     // 2. A hidden voter whose session ends during the vote: the others cannot agree for it.
     await writeFile(behaviorFile, JSON.stringify({ mode: 'exit-on-vote' }))
@@ -759,8 +762,21 @@ class AgyStub {
     const none = await until('the seat to fail', async () => { const group = await groupOf(meetingC); return group?.seats[0].verdict === 'failed' && group.stage === 'active' ? group : null }, 30_000)
     assert.match(none.seats[0].error, /before it joined the meeting/)
     assert.match(none.notice, new RegExp(`No hidden reviewer joined meeting ${meetingC}`))
-    assert.match((await hostC('meeting_status')).text, /No hidden reviewer joined/)
+    const failedStatus = (await hostC('meeting_status')).text
+    assert.match(failedStatus, /No hidden reviewer joined/)
+    const seat_id = /failed .*\[seat_id: ([\w-]+)\]/.exec(failedStatus)?.[1]
+    assert.equal(seat_id, 'antigravity')
+    assert.equal((await hostC('meeting_retry_reviewer', { seat_id: 'unknown' })).isError, true)
+    await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
+    const retries = await Promise.all([hostC('meeting_retry_reviewer', { seat_id }), hostC('meeting_retry_reviewer', { seat_id })])
+    assert.equal(retries.filter(result => !result.isError).length, 1, JSON.stringify(retries))
+    await until('a single replacement to join the waiting meeting', async () => (await groupOf(meetingC))?.seats[0].verdict === 'reviewing')
+    const recovered = (await hostC('meeting_status')).text
+    assert.match(recovered, /in the meeting \[seat_id: antigravity\]/)
+    assert.doesNotMatch(recovered, /No hidden reviewer joined/)
+    assert.equal(worktrees(), 2)
     await hostC('meeting_end')
+    assert.equal((await hostC('meeting_retry_reviewer', { seat_id })).isError, true)
     await until('run C to end and leave nothing', async () => (await groupOf(meetingC))?.stage === 'ended' && !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0)
 
     // 6. The person declines: no session starts, and the meeting is open for manual joins at once.
@@ -812,8 +828,10 @@ class AgyStub {
     assert.match((await hostH('meeting_status')).text, /- Antigravity CLI \(workspace-model\): left/)
     assert.match(await nextMessage(hostH), /Stub review: looks fine\./, 'its one review reached the host')
     await writeFile(behaviorFile, JSON.stringify({ mode: 'review' }))
-    await ui(`window.copilotDesktop.tempReviewerAction(${JSON.stringify(gone.id)}, 'retry', 'antigravity')`)
+    assert.equal((await hostH('meeting_retry_reviewer', { seat_id: gone.seats[0].id })).isError, false)
     await until('the retried seat to be in the meeting', async () => (await groupOf(meetingH))?.seats[0].verdict === 'reviewing')
+    assert.match((await hostH('meeting_round', { post: 'Plan H, revised.' })).text, /Sent round 2 to 1 reviewer/)
+    assert.match(await nextMessage(hostH), /Stub review:/)
     await hostH('meeting_end')
     await until('everything to be closed', async () => !(await getState()).tabs.some((tab) => tab.tempReviewer) && worktrees() === 1 && await leftovers() === 0, 30_000)
 
@@ -851,14 +869,14 @@ class AgyStub {
     await until('reviewer settings to render', () => sui(`Boolean(document.querySelector('${list}'))`))
     await clickSetting('Add reviewer', `document.querySelector('${list}').parentElement`)
     await choose(`${list} li:nth-child(2) select`, 'antigravity')
-    await choose(`${list} li:nth-child(2) label:nth-of-type(2) select`, '--custom-model')
+    await choose(`${list} li:nth-child(2) .model-field select`, '--custom-model')
     await sui(`(() => {
       const input = document.querySelector('${list} li:nth-child(2) input')
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'custom-reviewer-model')
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
     await clickSetting('Add reviewer', `document.querySelector('${list}').parentElement`)
-    await choose(`${list} li:nth-child(3) label:nth-of-type(3) select`, 'high')
+    await choose(`${list} li:nth-child(3) .model-field + .model-field select`, 'high')
     await clickSetting('Save reviewers')
     await until('the reasoning override to persist', async () => (await readDesktopConfig(configPath)).reviewerEntries[2]?.reasoningEffort === 'high')
     await until('reviewer save to finish', () => sui(`![...document.querySelectorAll('button')].some((button) => button.textContent === 'Save reviewers')`))
@@ -891,7 +909,7 @@ class AgyStub {
     await clickSetting('Remove reviewer', `document.querySelector('${own} li:nth-child(2)')`)
     await clickSetting('Add reviewer', `document.querySelector('${own}').parentElement`)
     await choose(`${own} li:nth-child(2) select`, 'antigravity')
-    await choose(`${own} li:nth-child(2) label:nth-of-type(2) select`, '--custom-model')
+    await choose(`${own} li:nth-child(2) .model-field select`, '--custom-model')
     await sui(`(() => {
       const input = document.querySelector('${own} li:nth-child(2) input')
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'workspace-own-model')

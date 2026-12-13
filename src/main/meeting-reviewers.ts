@@ -129,7 +129,8 @@ export class MeetingReviewerRegistry {
     if (!group || group.stage === 'ended' || seat.generation !== generation || seat.lifecycle !== 'starting') return false
     seat.lifecycle = 'joined'
     seat.error = null
-    if (group.chat) group.notice = null
+    // A replacement may be the first seat to join after the empty-roster notice.
+    group.notice = null
     return true
   }
 
@@ -166,17 +167,21 @@ export class MeetingReviewerRegistry {
   }
 
   /** A fresh launch of a seat. The earlier one is returned for the caller to clean up first. */
-  replace(groupId: string, seatId: string): { previous: MeetingReviewerSeat; next: MeetingReviewerSeat } {
+  replace(groupId: string, seatId: string, caller: 'ui' | 'host' = 'ui'): { previous: MeetingReviewerSeat; next: MeetingReviewerSeat } {
     const group = this.groups.get(groupId)
     const previous = group?.seats.get(seatId)
     if (!group || !previous) throw new MeetingReviewerError('That reviewer seat is not in this run.')
     if (group.stage === 'ended') throw new MeetingReviewerError('This run is over.')
     // Nothing starts before the person has answered: a Retry is no way round the question.
     if (group.stage === 'consent') throw new MeetingReviewerError(group.ask ? 'Answer the question about hidden reviewers first.' : 'Wait until the hidden reviewers have started.')
+    // Reserve the seat before teardown can yield to another Retry, including a stale click in Desktop.
+    if (previous.lifecycle === 'starting') throw new MeetingReviewerError('This reviewer is already starting.')
+    if (previous.lifecycle === 'stopped') throw new MeetingReviewerError('This reviewer has been stopped.')
+    if (caller === 'host' && previous.lifecycle === 'joined') throw new MeetingReviewerError('The host can retry only a reviewer that failed or left.')
     const next = newSeat(groupId, previous, true)
     next.guestName = previous.guestName
     group.seats.set(seatId, next)
-    previous.lifecycle = previous.lifecycle === 'starting' || previous.lifecycle === 'joined' ? 'stopped' : previous.lifecycle
+    if (previous.lifecycle === 'joined') previous.lifecycle = 'stopped'
     return { previous, next }
   }
 
@@ -274,7 +279,8 @@ export class MeetingReviewerRegistry {
   statusText(meetingId: string): string {
     const group = this.list().filter((candidate) => candidate.meetingId === meetingId).at(-1)
     if (!group) return ''
-    const seats = [...group.seats.values()].map((seat) => `${seat.label}: ${SEAT_STATUS[seat.lifecycle]}${seat.error ? ` (${seat.error})` : ''}`)
+    const seats = [...group.seats.values()].map((seat) =>
+      `${seat.label}: ${SEAT_STATUS[seat.lifecycle]}${seat.error ? ` (${seat.error})` : ''}${group.chat ? '' : ` [seat_id: ${seat.id}]`}`)
     if (group.chat) {
       const head = group.stage === 'ended' ? 'Background sessions (closed):'
         : group.stage === 'consent' && group.ask ? 'Background sessions are waiting for the person to allow them.'

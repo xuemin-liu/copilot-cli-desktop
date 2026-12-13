@@ -246,6 +246,15 @@ test('the helper sends the file and the uncommitted changes, and prints the desk
     assert.equal(misplaced.code, 1)
     assert.match(misplaced.stderr, /Use -Reviewers only with start/)
     assert.equal(calls.length, 4, 'a misplaced -Reviewers sends nothing')
+    const retry = await run('retry-reviewer', '-SeatId', 'cli_2-a')
+    assert.equal(retry.code, 0, retry.stderr)
+    assert.deepEqual(calls.at(-1), {
+      tabId: 'tab-host', command: 'retry-reviewer', request: { topic: '', text: '', changes: null, sessionId: env.COPILOT_AGENT_SESSION_ID, seatId: 'cli_2-a' },
+    })
+    assert.equal((await run('retry-reviewer')).code, 1)
+    assert.equal((await run('retry-reviewer', '-SeatId', 'bad id')).code, 1)
+    assert.equal((await run('status', '-SeatId', 'cli_2-a')).code, 1)
+    assert.equal(calls.length, 5, 'invalid retry arguments do not reach Desktop')
   } finally {
     await server.close()
     await rm(directory, { recursive: true, force: true })
