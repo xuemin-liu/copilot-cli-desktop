@@ -47,7 +47,8 @@ interface Harness {
   watchedFile(id: string): string | null
   /** Make the next Settings page loads fail, or succeed again. */
   failSettingsLoad(fail: boolean): void
-  settingsWindow(): { destroyed: boolean } | null
+  openSettings(platform: NodeJS.Platform): Promise<void>
+  settingsWindow(): ReturnType<Harness['windowFor']> | null
   /** Which window the system reports as focused: the main one, or none. */
   focusMainWindow(focused: boolean): void
   quitCalls(): number
@@ -576,6 +577,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
           async flushToolPersistence() { await projectToolService?.writing; return projectToolService?.profileRecoveryRequired; },
           refreshAppMenu: installApplicationMenu,
           failSettingsLoad(fail) { BrowserWindow.failLoad = fail ? path => path.endsWith('settings.html') : null; },
+          openSettings: showSettingsWindow,
           settingsWindow: () => settingsWindow,
           focusMainWindow(focused) { BrowserWindow.focusedWindow = focused ? mainWindow : null; },
           quitCalls: () => app.quitCalls,
@@ -3813,6 +3815,42 @@ test('local harnesses receive a process-owned browser helper and rotate it on re
   } finally {
     if (previous === undefined) delete process.env[inherited]
     else process.env[inherited] = previous
+  }
+}))
+
+test('Linux Settings reveals once on load or paint and restores on reuse', async () => fixture(async harness => {
+  for (const mode of ['load', 'paint', 'reopen', 'close']) {
+    await harness.openSettings('linux')
+    const window = harness.settingsWindow()!
+    const calls = trackStartup(window)
+    if (mode === 'reopen') await harness.openSettings('linux')
+    if (mode === 'close') window.close()
+    if (mode === 'paint') window.emit('ready-to-show')
+    else window.webContents.emit('did-finish-load')
+    const expected = mode === 'close' ? [] : ['restore', 'show', 'focus']
+    assert.deepEqual(calls, expected)
+    window.emit('ready-to-show')
+    window.webContents.emit('did-finish-load')
+    assert.deepEqual(calls, expected)
+    if (mode !== 'close') {
+      await harness.openSettings('linux')
+      assert.equal(harness.settingsWindow(), window)
+      assert.deepEqual(calls, [...expected, ...expected])
+      window.close()
+    }
+  }
+}))
+
+test('Settings on Windows and macOS still waits for paint without forcing focus', async () => fixture(async harness => {
+  for (const platform of ['win32', 'darwin'] as const) {
+    await harness.openSettings(platform)
+    const window = harness.settingsWindow()!
+    const calls = trackStartup(window)
+    window.webContents.emit('did-finish-load')
+    assert.deepEqual(calls, [])
+    window.emit('ready-to-show')
+    assert.deepEqual(calls, ['show'])
+    window.close()
   }
 }))
 
