@@ -1,5 +1,6 @@
 import type { DefaultsEdit, WorkspaceChanges, WorkspaceDefaults } from '../main/workspace-defaults.js'
 import type { SessionTransfer } from '../main/session-transfer-format.js'
+import type { AgentSwitchPreview, AgentSwitchResult } from '../main/session-agent-switch.js'
 import type { DesktopState, RevealPathResult, FanOutResult, SessionHistoryEntry, SessionWorktreeInfo, SidebarView } from '../main/types.js'
 import type { BrowserBounds, BrowserCaptureSetting, BrowserDebugState, BrowserViewMode } from '../main/browser-debug-types.js'
 import type { PermissionPreset } from '../main/permission-presets.js'
@@ -138,6 +139,10 @@ export interface CopilotDesktopBridge {
   listSessionHistory(): Promise<SessionHistoryEntry[]>
   openSessionHistory(sessionId: string): Promise<DesktopState>
   previewSessionTransfer(id: string): Promise<SessionTransfer>
+  previewAgentSwitch(tabId: string): Promise<AgentSwitchPreview>
+  cancelAgentSwitch(token: string): Promise<void>
+  switchSessionAgent(token: string, cli: SessionCli, title: string, transfer: SessionTransfer | null): Promise<AgentSwitchResult>
+  retryAgentSwitchCopy(token: string, transfer: SessionTransfer): Promise<AgentSwitchResult>
   saveSessionTransfer(data: SessionTransfer): Promise<boolean>
   importSessionTransfer(): Promise<SessionTransfer | null>
   startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>

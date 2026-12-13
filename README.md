@@ -225,6 +225,29 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 `pnpm other-cli:check` checks how the desktop launches and restarts these tabs. It uses Claude Code and Codex CLI
 with isolated homes, and a local executable fixture for `agy`.
 
+## Switch AI agent
+
+To continue a task with another CLI, choose **⋯ → Switch AI agent…** on a local session in the sidebar.
+For example, choose **Codex CLI** on a Claude Code session. Check the folder, session name, model and permissions.
+The new tab starts a fresh conversation in the same folder with the destination agent's own settings.
+Your uncommitted changes are already there. Let the original agent finish editing before asking the new one to work.
+
+- **Copy & switch** copies the reviewed conversation and notes to the clipboard after the new tab starts.
+  Paste at the CLI prompt, add your next request and review before sending. Clipboard history may sync across devices.
+  Check for secrets, unsafe instructions and missing turns, especially after using a CLI's own `/resume` or `/clear`.
+  Desktop uses the [session transfer](#transfer-a-session) text limits and verification. If it cannot verify the history,
+  you can write notes yourself. Switching creates no transfer file.
+- **Switch without copying** leaves the clipboard alone. If your Codex version offers [`/import`](https://learn.chatgpt.com/docs/import),
+  you can separately import Claude Code history and use `/resume` to choose a chat. Check the selection carefully.
+  Codex can include other recent chats, setup and project configuration.
+- **Back to** returns to the original tab. You can also select it in the sidebar. Both tabs count toward the session
+  limit. Their histories, tools and approvals remain independent. The original process keeps running if it was active.
+
+Switching works from running, stopped and unloaded local main sessions when Desktop can verify the workspace folder
+or an existing linked worktree root. If the folder is missing, awaiting repair or a subfolder the launcher cannot
+open exactly, Desktop refuses the switch. Closing the original tab first can leave a Desktop-created worktree and
+its branch for manual cleanup because the new tab uses it as an existing checkout.
+
 ## Transfer a session
 
 Use this when the original computer will be offline. Move your code and any uncommitted changes separately.

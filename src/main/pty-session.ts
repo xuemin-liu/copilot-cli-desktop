@@ -490,7 +490,7 @@ export class PtySession extends EventEmitter {
       : Promise.resolve()
   }
 
-  async start(): Promise<void> {
+  async start(beforeSpawn?: (cwd: string) => Promise<void>): Promise<void> {
     if (this.pty) throw new Error('This session has already started')
     this.startupAbort.signal.throwIfAborted()
     this.setStatus('starting')
@@ -504,6 +504,8 @@ export class PtySession extends EventEmitter {
     const spawnRows = this.options.rows
     let pty: PtyLike
     try {
+      // Store discovery can outlive the folder or the source of a reviewed agent switch.
+      if (beforeSpawn) await beforeSpawn(this.options.cwd)
       this.bindingStartedAt = Date.now()
       pty = await this.options.spawnPty(this.options.file, this.options.args, {
         cwd: this.options.cwd,

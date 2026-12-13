@@ -127,12 +127,14 @@ const LEVEL_ID = /^[A-Za-z][A-Za-z0-9._-]{0,63}$/
 
 /** Describe only permission selectors that apply at launch, including stale saved values that block it. */
 export function describeOtherCliPermissions(cli: OtherCli, config: PerCliConfig | undefined): string {
-  return AGENT_CLI_SETTINGS[cli].selectors
+  const labels = AGENT_CLI_SETTINGS[cli].selectors
     .filter(selector => !(cli === 'codex' && config?.approval === 'allow-all' && selector.key === 'sandbox'))
     .map(selector => {
       const value = config?.[selector.key]
       return value ? knownLevel(selector, value)?.label ?? `${value} (unsupported)` : selector.inheritLabel
-    }).join(' · ')
+    })
+  // Codex inherits approval and sandbox separately. When both use the CLI default, say it once.
+  return [...new Set(labels)].join(' · ')
 }
 
 function knownLevel(selector: PermissionSelector, value: string): PermissionLevel | undefined {

@@ -186,6 +186,7 @@ test('permission previews show unsupported settings and omit bypassed Codex sand
   assert.match(bypass, /Allow all/)
   assert.doesNotMatch(bypass, /Read only/)
   assert.match(describeOtherCliPermissions('codex', { sandbox: 'read-only' }), /Read only/)
+  assert.equal(describeOtherCliPermissions('codex', undefined), 'Use CLI settings')
   assert.equal(describeOtherCliPermissions('claude', { approval: 'future' }), 'future (unsupported)')
   assert.equal(describeOtherCliPermissions('antigravity', undefined), 'Use CLI settings')
 })
