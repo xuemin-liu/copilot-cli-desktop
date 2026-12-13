@@ -184,7 +184,8 @@ interface Harness {
   corruptHandoff(tabId:string,corrupt?:boolean):void
   followupReadyFor(tabId:string):boolean
   meetingCommand(tabId: string, command: MeetingCommand, sessionId?: string, text?: string,
-    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+    options?: Partial<Pick<MeetingRequest, 'topic' | 'changes' | 'reviewers' | 'coWork' | 'seatId'>> & { signal?: AbortSignal; startReceipt?: MeetingStartReceipt }): Promise<MeetingResponse>
+  seedFailedReviewer(tabId: string, profileId: string, projectPath: string): void
   guestMeetingForTest(): {
     tagTab(tabId: string, tag: string): void
     startHost(name: string, folder: string | null, coWork: boolean, topic: string, post: string): { seatId: string; meetingId: string }
@@ -1026,6 +1027,15 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             if(corrupt)deliveryJournal.db.prepare('UPDATE deliveries SET body=? WHERE id=?').run('token=fixture-secret',d.id);
           },
           followupReadyFor: tabId=>{app.isReady=()=>true;const tab=tabsState.tabs.find(t=>t.id===tabId),task=workflows().submitted(tab.lastSessionId,tab.workspaceProfileId,'Readiness fixture');return followupReady({taskId:task.id,sessionId:task.sessionId,projectId:task.projectId})},
+          seedFailedReviewer: (tabId, profileId, projectPath) => {
+            const group = meetingReviewers.create({
+              meetingId: meetingHub.meetingOf(tabId).id, hostTabId: tabId, profileId, projectPath,
+              reviewers: [{ id: 'seat-a', name: 'Claude', label: 'Claude Code', cli: 'claude', config: {} }], allowAll: false,
+            });
+            group.stage = 'active';
+            const seat = group.seats.get('seat-a');
+            meetingReviewers.failSeat(seat, seat.generation, 'Did not join.');
+          },
           meetingCommand: (tabId, command, sessionId, text = 'Test proposal body', options = {}) => {
             const { signal, startReceipt, ...details } = options;
             return handleMeetingCommand(tabId, command, { topic: 'Test proposal', text, changes: null, ...details,
@@ -1502,6 +1512,35 @@ test('meeting start reads pending explicit requests after resume and repeated re
   assert.doesNotMatch(desktop.message, /PRIVATE/)
 }))
 
+test('only the bound native host can retry a hidden seat and see a background launch failure', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.defaultResumeMode = 'new'
+  const host = await h.createMain()
+  const tabId = host.activeTabId!
+  const sessionId = host.tabs.find(tab => tab.id === tabId)!.lastSessionId!
+  const path = join(directory, 'session-state', sessionId, 'events.jsonl')
+  const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
+  await mkdir(dirname(path), { recursive: true })
+  await writeFile(path, line('session.start', { sessionId, startTime: new Date().toISOString() })
+    + line('user.message', { content: 'Start a review meeting', interactionId: 'host' }))
+  await writeFile(join(dirname(path), 'inuse.11.lock'), '')
+  h.configureBinding(tabId, 10, [10, 11])
+  const start = await h.meetingCommand(tabId, 'start', sessionId)
+  assert.equal(start.ok, true, start.message)
+  h.seedFailedReviewer(tabId, profile.id, directory)
+  const retry = (id: string) => h.meetingCommand(tabId, 'retry-reviewer', id, '', { seatId: 'seat-a' })
+  assert.equal((await retry(FORK)).ok, false, 'a different conversation cannot borrow the host seat')
+  assert.match((await h.meetingCommand(tabId, 'status', sessionId)).message, /failed \(Did not join\.\) \[seat_id: seat-a\]/)
+  const [accepted, duplicate] = await Promise.all([retry(sessionId), retry(sessionId)])
+  assert.equal(accepted.ok, true, accepted.message)
+  assert.equal(duplicate.ok, false, 'a concurrent helper retry cannot replace even a fast-failing launch')
+  // The harness has no MCP server listening, so launching the replacement fails before any CLI is started.
+  await waitFor(() => h.meetingCommand(tabId, 'status', sessionId),
+    answer => /failed \(The meeting tools are not served/.test(answer.message), 'the retry failure to reach host status')
+  await h.meetingCommand(tabId, 'end', sessionId)
+  assert.equal((await retry(sessionId)).ok, false)
+}))
+
 test('native co-work start requires the person’s request and uses manual invitations', async () => fixture(async (harness, directory) => {
   const { profile, capabilities } = configure(harness, directory)
   const line = (type: string, data: object) => JSON.stringify({ type, data }) + '\n'
@@ -1528,6 +1567,7 @@ test('native co-work start requires the person’s request and uses manual invit
   assert.match(started.message, /^Co-work meeting/)
   assert.match(started.message, /each session that should work on it/)
   assert.match((await harness.meetingCommand(tabId, 'status')).message, /Co-work meeting/)
+  assert.equal((await harness.meetingCommand(tabId, 'retry-reviewer', undefined, '', { seatId: 'seat-a' })).ok, false)
 }))
 
 test('co-work native join, Add session, and Desktop-tab MCP folder resolution follow own-workspace rules without changing review meetings', async () => fixture(async (harness, directory) => {

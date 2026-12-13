@@ -484,6 +484,10 @@ Each row follows that workspace's model and reasoning settings unless you choose
 - **The meeting's details** (its chip in the strip above the terminal) show each seat: joining, in the meeting, failed or
   left, with **Peek** to look at its terminal, **Retry** to start it again (it joins from the next round), **Dismiss**, and **Stop** for all of them. A
   seat that fails says why.
+- **The meeting host** can retry a failed or departed hidden reviewer. Find its `seat_id` in `meeting_status` and call
+  `meeting_retry_reviewer({ seat_id: "…" })`. With the Desktop helper, use `status` and `retry-reviewer -SeatId <id>`.
+  Check status again for the result. The replacement keeps the seat ID, approved settings and checkout revision.
+  It joins the next eligible round and cannot vote on a proposal already in progress.
 - **What a reviewer works in.** A detached checkout of the project's last commit, in a folder of its own. Your
   uncommitted changes are not in it; attach them to a round and reviewers read them as a patch. In a folder without a
   Git commit, reviewers start in an empty folder and see only what the meeting shares.

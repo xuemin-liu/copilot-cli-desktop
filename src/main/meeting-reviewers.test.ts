@@ -101,6 +101,36 @@ test('events of an earlier launch of a seat do not touch the launch that replace
   assert.equal(next.lifecycle, 'failed')
 })
 
+test('a host retries only the selected failed or departed seat, once per launch, even with identical CLI labels', () => {
+  const registry = new MeetingReviewerRegistry()
+  const reviewers = resolvedReviewers(['claude', 'claude']).map((reviewer, i) => ({ ...reviewer, id: `entry-${i}` }))
+  const group = registry.create({ meetingId: 'K7QF', hostTabId: null, profileId: 'p1', projectPath: '/repo', reviewers, allowAll: false })
+  const [other, initial] = [group.seats.get('entry-0')!, group.seats.get('entry-1')!]
+  assert.throws(() => registry.replace(group.id, initial.id, 'host'), /question/)
+  group.stage = 'active'
+  registry.failSeat(initial, initial.generation, 'CLI exited')
+  registry.failSeat(other, other.generation, 'No join')
+  group.notice = 'No hidden reviewer joined'
+  assert.match(registry.statusText('K7QF'), /Claude Code: failed \(CLI exited\) \[seat_id: entry-1\]/)
+  assert.throws(() => registry.replace(group.id, 'unknown', 'host'), /not in this run/)
+  const { next } = registry.replace(group.id, initial.id, 'host')
+  assert.equal(next.id, initial.id)
+  assert.equal(next.replacement, true)
+  assert.equal(group.seats.get(other.id), other)
+  assert.match(registry.statusText('K7QF'), /starting \[seat_id: entry-1\]/)
+  for (const caller of ['host', 'ui'] as const) assert.throws(() => registry.replace(group.id, next.id, caller), /already starting/)
+  assert.equal(group.seats.get(next.id), next)
+  registry.markJoined(next, next.generation)
+  assert.equal(group.notice, null)
+  assert.throws(() => registry.replace(group.id, next.id, 'host'), /failed or left/)
+  registry.seatExited(next, next.generation, 'Left')
+  const retry = registry.replace(group.id, next.id, 'host').next
+  registry.markJoined(retry, retry.generation)
+  assert.equal(registry.replace(group.id, retry.id, 'ui').previous, retry, 'manual retry still works on a joined seat')
+  registry.end(group.id, 'stopped')
+  assert.throws(() => registry.replace(group.id, other.id, 'host'), /over/)
+})
+
 test('a retried chat seat clears the empty roster message when it joins', () => {
   const registry = new MeetingReviewerRegistry()
   const group = registry.create({

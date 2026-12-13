@@ -257,7 +257,7 @@ test('initialize opens a session and agrees a protocol version; everything else 
   const tools = ((await rpc(init.sessionId, 'tools/list')).body as { result: { tools: Array<{ name: string }> } }).result.tools
   assert.deepEqual(tools.map((entry) => entry.name), [
     'meeting_join', 'meeting_next', 'meeting_reply', 'meeting_show', 'meeting_leave',
-    'meeting_start', 'meeting_round', 'meeting_propose_close', 'meeting_end', 'meeting_status',
+    'meeting_start', 'meeting_round', 'meeting_propose_close', 'meeting_end', 'meeting_status', 'meeting_retry_reviewer',
     'pr_reviewers_start', 'pr_reviewers_wait', 'pr_reviewers_round', 'pr_reviewers_finish',
   ])
   assert.deepEqual(((await rpc(init.sessionId, 'ping')).body as { result: unknown }).result, {})
@@ -735,6 +735,31 @@ test('a round sent too early tells an outside host to wait with meeting_next, no
   const answer = `The reviewers have not all answered yet. Call meeting_next to wait for their replies; ${STAY}.`
   assert.deepEqual(await tool(host, 'meeting_round', { post: 'Plan v2' }), { text: answer, isError: true })
   assert.deepEqual(await tool(host, 'meeting_propose_close', { items: 'Agreed.' }), { text: answer, isError: true })
+})
+
+test('reviewer retry uses the authenticated host seat and leaves the closing message for meeting_next', async () => {
+  const { rpc, tool, deps, mailbox } = meeting()
+  const host = (await rpc(undefined, 'initialize')).sessionId!
+  const reviewer = (await rpc(undefined, 'initialize')).sessionId!
+  const retry = (session: string, seat_id: unknown) => tool(session, 'meeting_retry_reviewer', { seat_id })
+  const { seat, token } = mailbox.invite('', 'Host', null, { kind: 'host' })
+  const attempts: string[] = []
+  deps.retryReviewer = (party, id) => {
+    assert.equal(party, seat)
+    attempts.push(id)
+    return { ok: true, message: 'Retry accepted' }
+  }
+  assert.equal((await retry(host, 'first')).isError, true)
+  await tool(host, 'meeting_start', { invitation: token, topic: 'Test', post: 'Review this.' })
+  await tool(reviewer, 'meeting_join', { meeting: 'K7QF' })
+  assert.match((await retry(reviewer, 'first')).text, /invitation is for reviewing/)
+  for (const id of [null, 1, '', 'bad id', 'a'.repeat(81)]) assert.equal((await retry(host, id)).isError, true)
+  assert.deepEqual(await retry(host, 'seat_2'), { text: 'Retry accepted', isError: false })
+  await tool(host, 'meeting_end')
+  seat.farewell = 'The final vote result'
+  assert.equal((await retry(host, 'first')).isError, true)
+  assert.equal((await tool(host, 'meeting_next')).text, 'The final vote result')
+  assert.deepEqual(attempts, ['seat_2'])
 })
 
 test('a reviewer can ask where the meeting stands, but still cannot act as the host', async () => {
