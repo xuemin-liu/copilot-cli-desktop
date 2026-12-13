@@ -2309,6 +2309,13 @@ button.git-log-subject:hover, .git-commit-file:hover { text-decoration: underlin
 .desktop-sessions-filters button { justify-self:start; }
 .desktop-session-edit + .desktop-session-edit { margin-left:6px; }
 .transfer-notice { padding:0 10px; }
+.imported-context { max-height:35%; overflow:auto; padding:10px 12px; border-bottom:1px solid #364b70; background:#141e30; }
+.imported-context-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.imported-context-actions strong { margin-right:auto; }
+.imported-context-actions button { padding:5px 9px; font-size:12px; }
+.imported-context p { margin:6px 0; color:#c6d4eb; }
+.imported-context pre { max-height:5.6em; overflow:auto; margin:0; padding:6px 8px; border-radius:5px; background:#0d1118; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.4; user-select:text; }
+.imported-context [role="alert"] { color:#ffb1ac; }
 .session-transfer { padding:12px; overflow:auto; overflow-wrap:anywhere; }
 .session-transfer h3, .session-transfer p { margin:0 0 10px; }
 .session-transfer label { display:grid; gap:5px; margin:10px 0 4px; }

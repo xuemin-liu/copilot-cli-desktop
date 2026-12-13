@@ -140,6 +140,9 @@ export interface CopilotDesktopBridge {
   previewSessionTransfer(id: string): Promise<SessionTransfer>
   saveSessionTransfer(data: SessionTransfer): Promise<boolean>
   importSessionTransfer(): Promise<SessionTransfer | null>
+  startSessionTransfer(profileId: string, cli: SessionCli, data: SessionTransfer): Promise<string>
+  pasteSessionTransfer(tabId: string, data: SessionTransfer, promptConfirmed: boolean): Promise<void>
+  dismissSessionTransfer(tabId: string): Promise<void>
   listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
   openDesktopSession(id: string): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>

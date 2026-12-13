@@ -5,6 +5,7 @@ import { SESSION_CLIS, sessionCliLabel, type SessionCli, type SessionCliChoice }
 import { cleanTransferText, MAX_TRANSFER_CHARS, transferPrompt, type SessionTransfer } from '../../main/session-transfer-format.js'
 import type { DesktopState, WorkspaceProfile } from '../../main/types.js'
 import { errorMessage } from '../errors.js'
+import { useShowImport } from './ImportedContext.js'
 
 export interface TransferPreview {
   mode: 'import' | 'export'
@@ -22,6 +23,7 @@ export function SessionTransferPanel({ preview, desktop, close }: {
   close: (notice?: string) => void
 }): JSX.Element {
   const importing = preview.mode === 'import'
+  const showImport = useShowImport()
   const { data } = preview
   const [text, setText] = useState(data.text)
   const [normalized, setNormalized] = useState(false)
@@ -55,7 +57,11 @@ export function SessionTransferPanel({ preview, desktop, close }: {
       await window.copilotDesktop.copyText(transferPrompt(edited))
       copied = true
       if (start) {
-        await window.copilotDesktop.createTab('new', destination, null, cli === 'copilot' ? { worktree: false } : { cli })
+        const tabId = await window.copilotDesktop.startSessionTransfer(destination, cli, edited)
+        if (!tabId) throw new Error('The new session is no longer open.')
+        showImport?.(tabId, edited)
+        close('Context copied. Choose Paste into prompt in the new session when the CLI is ready.')
+        return
       }
       close('Context copied. Paste it at the CLI prompt, add your next request and review before sending.')
     } catch (cause) {
@@ -101,7 +107,7 @@ export function SessionTransferPanel({ preview, desktop, close }: {
         </select>
       </label>
       {profile ? <p>Start in {profile.path}<br />Permissions · {access}</p> : <p>Add or select a workspace to start a session.</p>}
-      <p>Paste at the new CLI prompt when ready. Desktop sends nothing. Bring your code separately.</p>
+      <p>The new session will show a preview. Choose Paste into prompt when the CLI is ready. Desktop sends nothing. Bring your code separately.</p>
     </> : <p>Transfers conversation text only. The other computer starts a fresh session. Files, tools and permissions stay here.</p>}
     <label className="transfer-confirm">
       <input type="checkbox" checked={confirmed === review} disabled={pending}

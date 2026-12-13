@@ -238,8 +238,10 @@ Native session IDs, permissions, tools, attachments, worktrees and running proce
 4. On the destination computer, add your local project to Desktop. In **Sessions → Import session…**, open the file,
    review the text, workspace, CLI and local permissions, then choose **Copy & start new session**.
    You can switch CLIs or use **Copy only** for an existing conversation.
-5. Wait for the CLI prompt, paste the context, add your request and review before sending. Desktop never submits it.
-   If the CLI has a smaller input limit, shorten the text or paste it in parts.
+5. The new tab shows **Imported context** above the terminal. Wait until the empty CLI prompt appears, choose
+   **Paste into prompt** and confirm. Add your request and review before sending. Desktop never submits it.
+   If the CLI cannot take the paste, use **Copy again** and paste manually, in parts if needed.
+   **Dismiss** clears the preview. It also disappears after a successful button paste, on tab close or on reload.
 
 **Privacy.** The file is plain text. Store it in a private folder (owner-only mode on Unix, inherited folder permissions
 on Windows). Cloud folders and clipboard history can sync the contents. Automatic redaction of saved messages is best
