@@ -5,7 +5,7 @@ import { activateWorkspaceProfile, normalizeDesktopConfig, workspaceConfigProble
 import { prepareDefaultsEdit, workspaceRevision } from './workspace-settings-save.js'
 import {
   LEGACY_WORKSPACE_DEFAULTS, WORKSPACE_FIELDS, changedWorkspaceFields, editDefaults,
-  resolveWorkspace, validateLaunchSettings, workspaceValue, type WorkspaceChanges, type WorkspaceDefaults,
+  replaceLaunchSettings, resolveWorkspace, usesDesktopDefaults, workspaceDraft, validateLaunchSettings, workspaceValue, type WorkspaceChanges, type WorkspaceDefaults,
 } from './workspace-defaults.js'
 
 const custom: WorkspaceDefaults = {
@@ -146,4 +146,61 @@ test('rollback removes provisional defaults from a workspace created during a pe
   undo()
   assert.equal(added.permissionPreset, 'default')
   assert.equal(workspaceConfigProblem(config, normalizeDesktopConfig(config)), undefined)
+})
+
+test('following Desktop keeps only saved pins and restores them against current defaults', () => {
+  const config = normalizeDesktopConfig({ profiles: [
+    { path: 'one', permissionPreset: 'read-only', launch: { agent: 'mine' } }, { path: 'two' },
+  ] })
+  const profile = config.profiles[0]!
+  assert.equal(usesDesktopDefaults(profile), false)
+  const saved = structuredClone(profile)
+  replaceLaunchSettings(profile, workspaceDraft(config.workspaceDefaults, profile, { 'launch.agent': { value: 'draft' } }, true))
+  assert.deepEqual(profile.inactiveLaunchPins, { permissionPreset: { value: 'read-only' }, 'launch.agent': { value: 'mine' } })
+  assert.deepEqual(profile.overriddenFields, [])
+  const before = structuredClone(config)
+  const edit = { revision: workspaceRevision(config), changes: {
+    permissionPreset: { value: 'full-access' }, 'launch.agent': { value: 'common' }, 'launch.worktree': { value: true },
+  } }
+  const undo = prepareDefaultsEdit(config, edit).apply({})
+  assert.equal(profile.permissionPreset, 'full-access')
+  assert.equal(profile.launch.agent, 'common')
+  const reloaded = normalizeDesktopConfig(JSON.parse(JSON.stringify(config)))
+  assert.equal(workspaceConfigProblem(config, reloaded), undefined)
+  assert.deepEqual(reloaded.profiles[0]!.inactiveLaunchPins, before.profiles[0]!.inactiveLaunchPins)
+  const restored = workspaceDraft(reloaded.workspaceDefaults, reloaded.profiles[0]!, {}, false)
+  assert.deepEqual(restored.overriddenFields, saved.overriddenFields)
+  assert.equal(restored.permissionPreset, 'read-only')
+  assert.equal(restored.launch.agent, 'mine')
+  assert.equal(restored.launch.worktree, true)
+  assert.equal(reloaded.profiles[1]!.launch.agent, 'common')
+  undo()
+  assert.deepEqual(config, before)
+})
+
+test('first individual save snapshots even null and false, while an intentionally empty set of pins stays empty', () => {
+  const config = normalizeDesktopConfig({ profiles: [{ path: 'fresh' }] })
+  const profile = config.profiles[0]!
+  const defaults = config.workspaceDefaults
+  assert.ok(usesDesktopDefaults(profile))
+  const first = workspaceDraft(defaults, profile, {}, false)
+  assert.deepEqual(first.overriddenFields, WORKSPACE_FIELDS)
+  assert.notEqual(first.launch, defaults.launch)
+  assert.equal(profile.inactiveLaunchPins, undefined)
+  const hidden = workspaceDraft(defaults, first, {}, true)
+  const restored = workspaceDraft(custom, hidden, {}, false)
+  assert.deepEqual(changedWorkspaceFields(restored, defaults), [])
+  const reset = workspaceDraft(custom, restored, Object.fromEntries(WORKSPACE_FIELDS.map(field => [field, 'reset'])), false)
+  assert.equal(usesDesktopDefaults(reset), false)
+  const empty = workspaceDraft(custom, reset, {}, true)
+  assert.deepEqual(empty.inactiveLaunchPins, {})
+  assert.deepEqual(workspaceDraft(defaults, empty, {}, false).overriddenFields, [])
+})
+
+test('restoring a saved sandbox cannot bypass a newly inherited Codex allow-all', () => {
+  const profile = normalizeDesktopConfig({ profiles: [{ path: 'local', otherCli: { codex: { sandbox: 'read-only' } } }] }).profiles[0]!
+  const hidden = workspaceDraft(LEGACY_WORKSPACE_DEFAULTS, profile, {}, true)
+  const wide = editDefaults(LEGACY_WORKSPACE_DEFAULTS, { 'otherCli.codex.approval': { value: 'allow-all' } })
+  assert.throws(() => validateLaunchSettings(workspaceDraft(wide, hidden, {}, false), wide), /bypass/)
+  validateLaunchSettings(workspaceDraft(wide, hidden, { 'otherCli.codex.sandbox': 'reset' }, false), wide)
 })

@@ -10814,3 +10814,38 @@ test('installed upgrade respects late restores, retries failed publication and p
   await h.flushConfig()
   assert.equal(await readFile(file, 'utf8'), newer)
 }))
+
+test('workspace launch switch rolls back both directions and retains future selectors across a legacy rename', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.otherCli = { claude: { approval: 'future-level' } }
+  profile.launch.agent = 'mine'
+  profile.overriddenFields = ['launch.agent', 'otherCli.claude.approval']
+  const own = structuredClone(profile)
+  const save = (follow: boolean, changes = {}, shown = follow ? DEFAULT_DESKTOP_CONFIG.workspaceDefaults : own) =>
+    h.requestSettings('desktop-settings:update-workspace-profile',
+      profile.id, 'Project', shown.permissionPreset, shown.defaultResumeMode, shown.launch, shown.otherCli,
+      undefined, undefined, changes, follow)
+  await assert.rejects(save(true, {}, own), /Launch settings changed/)
+  const fail = () => h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  fail()
+  await assert.rejects(save(true), /disk full/)
+  assert.equal(profile.launch.agent, 'mine')
+  assert.equal(profile.useDesktopDefaults, undefined)
+  assert.equal(profile.inactiveLaunchPins, undefined)
+  await save(true)
+  assert.equal(profile.launch.agent, '')
+  assert.equal(profile.otherCli, undefined)
+  const hidden = structuredClone(profile)
+  await h.requestSettings('desktop-settings:update-workspace-profile', profile.id, 'Renamed',
+    profile.permissionPreset, profile.defaultResumeMode, profile.launch, profile.otherCli)
+  assert.deepEqual(profile.inactiveLaunchPins, hidden.inactiveLaunchPins)
+  fail()
+  await assert.rejects(save(false), /disk full/)
+  assert.deepEqual(profile, { ...hidden, name: 'Renamed' })
+  await assert.rejects(save(false, { 'otherCli.claude.approval': { value: 'unknown' } }), /does not support/)
+  await save(false)
+  const restored = (await readDesktopConfig(join(directory, 'desktop.json'))).profiles[0]!
+  assert.equal(restored.otherCli?.claude?.approval, 'future-level')
+  assert.equal(restored.launch.agent, 'mine')
+  assert.equal(restored.inactiveLaunchPins, undefined)
+}))

@@ -7,7 +7,7 @@ import type { DesktopSettingsSnapshot } from '../global.js'
 import type { CopilotProviderConfig } from '../../main/provider-config.js'
 import {
   ACCESS_FIELDS, WORKSPACE_FIELDS, WORKSPACE_FIELD_LABELS, changedWorkspaceFields, editDefaults,
-  resolveWorkspace, workspaceValue, type DefaultsEdit, type LaunchSettings, type WorkspaceChanges,
+  usesDesktopDefaults, workspaceDraft, workspaceValue, type DefaultsEdit, type LaunchSettings, type WorkspaceChanges,
   type WorkspaceDefaults, type WorkspaceField,
 } from '../../main/workspace-defaults.js'
 import type { WorkspaceProfile } from '../../main/types.js'
@@ -280,11 +280,10 @@ function TieredReviewEditor({ snapshot, catalogs, save }: { snapshot: DesktopSet
   </fieldset>
 }
 
-function LaunchFields({ settings, modelCatalogs, update, nameField }: {
+function LaunchFields({ settings, modelCatalogs, update }: {
   settings: LaunchSettings
   modelCatalogs: ModelCatalogs
   update: (changes: WorkspaceChanges) => void
-  nameField?: JSX.Element
 }): JSX.Element {
   const { permissionPreset, defaultResumeMode, launch, otherCli = {}, overriddenFields } = settings
   const [activeCli, setActiveCli] = useState<OtherCli>(OTHER_CLIS[0])
@@ -305,7 +304,6 @@ function LaunchFields({ settings, modelCatalogs, update, nameField }: {
   const activeConfig = otherCli[activeCli] ?? {}
   return <>
     <div className="settings-form-grid">
-      {nameField}
       <div className="launch-field">
         <label>
           Startup permission
@@ -586,7 +584,8 @@ function DesktopDefaultsEditor({ snapshot, modelCatalogs, onSave, refresh }: {
   const [preview, setPreview] = useState<DesktopSettingsSnapshot | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const source = snapshot.profiles.find(profile => profile.id === sourceId)
+  const sources = snapshot.profiles.filter(profile => !usesDesktopDefaults(profile))
+  const source = sources.find(profile => profile.id === sourceId)
   const defaults = editDefaults(snapshot.workspaceDefaults, changes)
   const update = (patch: WorkspaceChanges): void => {
     setChanges(current => ({ ...current, ...patch }))
@@ -626,14 +625,14 @@ function DesktopDefaultsEditor({ snapshot, modelCatalogs, onSave, refresh }: {
     </div>
     <p className="settings-disclaimer">New workspaces use these settings. Existing workspaces follow each field unless you pin it there.</p>
     {open && <fieldset disabled={saving}>
-      {snapshot.profiles.length > 0 && <details className="defaults-copy">
+      {sources.length > 0 && <details className="defaults-copy">
         <summary>Copy from workspace</summary>
         <label>Copy saved settings from <select value={sourceId} onChange={event => {
           setSourceId(event.target.value)
           setSelected(WORKSPACE_FIELDS.filter(field => field.endsWith('.model') || field.endsWith('.reasoningEffort')))
         }}>
           <option value="">Select workspace…</option>
-          {snapshot.profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.path}</option>)}
+          {sources.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.path}</option>)}
         </select></label>
         {source && <>
           <div className="settings-form-grid">
@@ -683,7 +682,12 @@ function WorkspaceProfileEditor({
   const [saving, setSaving] = useState(false)
   const [name, setName] = useState(profile.name)
   const [changes, setChanges] = useState<WorkspaceChanges>({})
-  const settings = resolveWorkspace(defaults, profile, changes)
+  const [modeDraft, setModeDraft] = useState<boolean>()
+  const follow = modeDraft ?? usesDesktopDefaults(profile)
+  const settings = workspaceDraft(defaults, profile, changes, follow)
+  const switching = follow !== usesDesktopDefaults(profile)
+  const changed = switching ? changedWorkspaceFields(profile, settings) : []
+  const firstUse = usesDesktopDefaults(profile) && !profile.inactiveLaunchPins
   const { permissionPreset, defaultResumeMode, launch, otherCli = {}, overriddenFields } = settings
   // The switch and the workspace's own list are separate: turning the override off keeps the list for later, and null
   // means the workspace never had one. Then the override shows a copy of the global list, which becomes the workspace's
@@ -706,22 +710,38 @@ function WorkspaceProfileEditor({
         <span>{active ? 'Active' : 'Recent'}</span>
       </div>
       <div className="profile-path">{profile.path}</div>
-      <div className="settings-actions">
-        <span>{overriddenFields.length ? `${overriddenFields.length} launch overrides` : 'All launch settings follow Desktop defaults'}</span>
-        <button type="button" disabled={!overriddenFields.length} onClick={() => {
-          const preview = overriddenFields.map(field => describeField(field, settings, defaults)).join('\n')
-          if (window.confirm(`Reset launch overrides for ${profile.name}? Review the values, then save the profile.\n\n${preview}`)) {
-            // Already reset fields no longer appear in overriddenFields. Keep those draft resets too.
-            const resets = Object.fromEntries(overriddenFields.map(field => [field, 'reset' as const]))
-            setChanges(current => ({ ...current, ...resets }))
-          }
-        }}>Reset all launch overrides</button>
-      </div>
-      <LaunchFields settings={settings} modelCatalogs={modelCatalogs}
-        update={patch => setChanges(current => ({ ...current, ...patch }))}
-        nameField={<label>Profile name
+      <div className="settings-form-grid">
+        <label>Profile name
           <input type="text" maxLength={100} value={name} onChange={(event) => setName(event.target.value)} />
-        </label>} />
+        </label>
+        <div className="workspace-default-toggle">
+          <label>
+            <input type="checkbox" checked={follow} disabled={saving}
+              aria-describedby={`launch-help-${profile.id}`}
+              onChange={event => setModeDraft(event.target.checked)} />
+            Override default — use Desktop defaults for this workspace
+          </label>
+          <p id={`launch-help-${profile.id}`}>
+            {firstUse
+              ? follow
+                ? 'Uncheck to customize a copy of the current defaults.'
+                : 'Saving pins all fields, including permissions, unless you choose “Use Desktop default” for a field.'
+              : follow
+                ? 'Your saved launch settings are kept. Uncheck to restore them.'
+                : 'Check to use Desktop defaults without replacing your saved launch settings.'}
+            {follow && Object.keys(changes).length > 0 && ' Unsaved launch edits will be discarded on save.'}
+          </p>
+        </div>
+      </div>
+      {changed.length > 0 && <div className="defaults-preview" role="status">
+        <strong>Launch changes on save</strong>
+        <ul>{changed.map(field => <li key={field}>{describeField(field, profile, settings)}</li>)}</ul>
+        {changed.some(field => ACCESS_FIELDS.includes(field)) && <p className="settings-warning">
+          Review access before saving. These changes can grant broader permissions or enable unattended or remote access.
+        </p>}
+      </div>}
+      {!follow && <LaunchFields settings={settings} modelCatalogs={modelCatalogs}
+        update={patch => setChanges(current => ({ ...current, ...patch }))} />}
       <div className="other-cli-settings">
         <div className="other-cli-heading">
           <strong>Reviewers</strong>
@@ -784,11 +804,14 @@ function WorkspaceProfileEditor({
                 // General has no reviewer controls, so its saved reviewer fields are left as they are.
                 profile.general ? undefined : savedOwnReviewers ?? undefined,
                 profile.general ? undefined : reviewerOverride,
-                changes,
+                follow ? {} : changes,
+                follow,
               ).then((next) => {
                 // Do not discard a draft edit made while the previous save was pending.
                 const saved = next.profiles.find(item => item.id === profile.id)
+                if (saved) setModeDraft(undefined)
                 if (saved) setChanges(current => {
+                  if (follow) return {}
                   const remaining = { ...current }
                   for (const field of WORKSPACE_FIELDS) {
                     if (changes[field] && changes[field] === current[field] && workspaceValue(saved, field) === workspaceValue(settings, field)

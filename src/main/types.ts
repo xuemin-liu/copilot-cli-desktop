@@ -1,4 +1,4 @@
-import type { WorkspaceField } from './workspace-defaults.js'
+import type { WorkspaceField, WorkspacePins } from './workspace-defaults.js'
 import type { PermissionPreset } from './permission-presets.js'
 import type { SessionPermissionMode } from './permission-modes.js'
 import type { ResumeMode } from './resume-args.js'
@@ -71,6 +71,10 @@ export interface RestoredTab {
 export interface WorkspaceProfile {
   /** Concrete launch values remain readable by older clients. Only these fields override Desktop. */
   overriddenFields?: WorkspaceField[]
+  /** Older profiles infer this from the absence of pins. An individual profile can also have zero pins. */
+  useDesktopDefaults?: boolean
+  /** Only saved pins, never read by launch consumers. An empty map differs from never having customized. */
+  inactiveLaunchPins?: WorkspacePins
   id: string
   name: string
   path: string

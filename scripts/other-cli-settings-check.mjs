@@ -68,7 +68,9 @@ if (!process.versions.electron) {
     project.overriddenFields.push('otherCli.antigravity.model')
     project.otherCli = { antigravity: { model: 'model-x' } }
     project.tabs = [{ title: 'Saved Antigravity', lastSessionId: null, cli: 'antigravity', otherCliConfig: { model: 'model-x' }, active: true }]
-    await writeDesktopConfig(configPath, { ...DEFAULT_DESKTOP_CONFIG, profiles: [project], activeProfileId: project.id,
+    const fresh = createWorkspaceProfile(join(directory, 'fresh'))
+    await mkdir(fresh.path)
+    await writeDesktopConfig(configPath, { ...DEFAULT_DESKTOP_CONFIG, profiles: [project, fresh], activeProfileId: project.id,
       provider: { type: 'openai', baseUrl: 'http://127.0.0.1:1', model: 'local-test-model', offline: true },
       closeBehavior: 'quit', trayEnabled: false, notifications: false, automaticUpdateChecks: false })
 
@@ -182,12 +184,14 @@ if (!process.versions.electron) {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)})
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })()`)
+    const profileReady = `[...document.querySelector('.settings-card input[maxlength="100"]').closest('.settings-card').querySelectorAll('button')]
+      .some(button => button.textContent === 'Save profile' && !button.disabled)`
     const saveLaunch = async (model, effort) => {
       await clickButton('Save profile')
       for (let attempt = 0; attempt < 50; attempt++) {
         const launch = (await readDesktopConfig(configPath)).profiles[0].launch
         if (launch.model === model && launch.reasoningEffort === effort) {
-          await suntil('[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)', 'save finished')
+          await suntil(profileReady, 'save finished')
           return
         }
         await delay(100)
@@ -216,13 +220,13 @@ if (!process.versions.electron) {
     }
     await sui(`document.querySelector('[aria-label="Pin Custom agent"]').click()`)
     await clickButton('Save profile')
-    await suntil('[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)', 'pin saved')
+    await suntil(profileReady, 'pin saved')
     await clickButton('Edit defaults')
     await saveGlobalAgent('first-agent')
     assert.equal(await sui(`document.querySelector(${JSON.stringify(workspaceAgent)}).value`), '')
     await sui(`document.querySelector('[aria-label="Use Desktop default for Custom agent"]').click()`)
     await clickButton('Save profile')
-    await suntil('[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)', 'reset saved')
+    await suntil(profileReady, 'reset saved')
     await saveGlobalAgent('second-agent')
     assert.equal(await sui(`document.querySelector(${JSON.stringify(workspaceAgent)}).value`), 'second-agent')
     const inherited = (await readDesktopConfig(configPath)).profiles[0]
@@ -274,31 +278,61 @@ if (!process.versions.electron) {
 
     // Exercise the built renderer with a fixed Auto catalog independent of any installed account's model policies.
     const fixtureState = await sui('window.copilotDesktopSettings.get()')
-    // Reset one saved pin first. Reset all must retain that draft reset when it clears the remaining pins.
-    await sui(`document.querySelector('[aria-label="Pin Custom agent"]').click()`)
-    await sui(`document.querySelector('[aria-label="Pin Git worktree"]').click()`)
-    await clickButton('Save profile')
-    const profileReady = '[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)'
-    await suntil(profileReady, 'pins saved')
-    const pins = (await readDesktopConfig(configPath)).profiles[0].overriddenFields
-    assert.ok(pins.includes('launch.agent') && pins.includes('launch.worktree'))
-    await sui(`document.querySelector('[aria-label="Use Desktop default for Custom agent"]').click()`)
-    await sui(`(() => {
-      const confirm = window.confirm
-      const resetAll = [...document.querySelectorAll('button')].find(button => button.textContent === 'Reset all launch overrides')
-      try {
-        window.confirm = () => true
-        resetAll.click()
-      } finally { window.confirm = confirm }
-    })()`)
-    await clickButton('Save profile')
-    await suntil(profileReady, 'all resets saved')
-    assert.deepEqual((await readDesktopConfig(configPath)).profiles[0].overriddenFields, [])
-    console.log('OK: reset all preserves individually reset fields in the same draft')
+    const toggles = `document.querySelectorAll('.workspace-default-toggle input')`
+    const toggle = `${toggles}[0]`
+    const toggleDefaults = () => sui(`${toggle}.click()`)
+    const saveProfile = async () => {
+      await clickButton('Save profile')
+      await suntil(profileReady, 'profile saved')
+      return (await readDesktopConfig(configPath)).profiles[0]
+    }
+    assert.equal(await sui(`${toggle}.checked`), false)
+    await setInput(workspaceAgent, 'saved-agent')
+    const individual = await saveProfile()
+    await setInput(workspaceAgent, 'draft-agent')
+    await toggleDefaults()
+    assert.equal(await sui(`document.querySelector('.settings-card .launch-field') === null`), true)
+    assert.equal(await sui(`!!document.querySelector('.settings-card input[maxlength="100"]')`), true)
+    assert.match(await sui(`document.querySelector('.settings-card .settings-warning').textContent`), /Review access/)
+    await toggleDefaults()
+    assert.equal(await sui(`document.querySelector('${workspaceAgent}').value`), 'draft-agent')
+    await toggleDefaults()
+    const following = await saveProfile()
+    assert.deepEqual(following.overriddenFields, [])
+    assert.equal(following.inactiveLaunchPins['launch.agent'].value, 'saved-agent')
+    assert.equal(following.launch.agent, '')
+    await clickButton('Edit defaults')
+    await saveGlobalAgent('live-default')
+    await clickButton('Collapse')
+    assert.equal(await sui(`${toggle}.checked`), true)
+    await sui(`${toggle}.closest('.settings-card').scrollIntoView({ block: 'center' })`)
+    await delay(150)
+    await writeFile(join(out, 'workspace-defaults.png'), (await settings.webContents.capturePage()).toPNG())
+    await toggleDefaults()
+    assert.equal(await sui(`document.querySelector('${workspaceAgent}').value`), 'saved-agent')
+    const restored = await saveProfile()
+    assert.deepEqual(restored.overriddenFields, individual.overriddenFields)
+    assert.deepEqual(restored.otherCli, individual.otherCli)
+    assert.equal(restored.inactiveLaunchPins, undefined)
+    console.log('OK: Desktop defaults hide launch inputs, keep saved pins and restore individual settings')
+
+    const second = `${toggles}[1]`
+    assert.equal(await sui(`${second}.checked`), true)
+    await sui(`${second}.click()`)
+    const secondCard = `${second}.closest('.settings-card')`
+    assert.equal(await sui(`${secondCard}.querySelector('input[placeholder="Default agent"]').value`), 'live-default')
+    await sui(`[...${secondCard}.querySelectorAll('button')].find(button => button.textContent === 'Save profile').click()`)
+    await suntil(`[...${secondCard}.querySelectorAll('button')].some(button => button.textContent === 'Save profile' && !button.disabled)`, 'individual copy saved')
+    const { WORKSPACE_FIELDS } = await import('../dist/src/main/workspace-defaults.js')
+    assert.deepEqual((await readDesktopConfig(configPath)).profiles[1].overriddenFields, WORKSPACE_FIELDS)
+    await clickButton('Edit defaults')
+    await saveGlobalAgent('later-default')
+    assert.equal((await readDesktopConfig(configPath)).profiles[1].launch.agent, 'live-default')
+    console.log('OK: first individual save copies Desktop defaults independently')
 
     fixtureState.reviewerEntries = [{ id: 'fixture-reviewer', cli: 'copilot', reasoningEffort: 'high' }]
     // A General workspace card after the project one: it cannot start hidden reviewers, so it offers no reviewer list.
-    fixtureState.profiles = [...fixtureState.profiles, { ...fixtureState.profiles[0], id: 'general-fixture', name: 'General', general: true }]
+    fixtureState.profiles = [fixtureState.profiles[0], { ...fixtureState.profiles[0], id: 'general-fixture', name: 'General', general: true }]
     const fixturePreload = join(directory, 'fixture-settings-preload.cjs')
     await writeFile(fixturePreload, `
       const { contextBridge } = require('electron')
@@ -392,9 +426,8 @@ if (!process.versions.electron) {
     const agentInput = 'input[placeholder="Default agent"]'
     await setInput(agentInput, 'draft-agent', fixtureUi)
     await fixtureUi('window.copilotDesktopSettings.finishSave()')
-    const saveIsReady = '[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)'
-    for (let attempt = 0; attempt < 100 && !await fixtureUi(saveIsReady); attempt++) await delay(50)
-    assert.ok(await fixtureUi(saveIsReady), 'delayed save completed')
+    for (let attempt = 0; attempt < 100 && !await fixtureUi(profileReady); attempt++) await delay(50)
+    assert.ok(await fixtureUi(profileReady), 'delayed save completed')
     const autoLaunch = await fixtureUi('window.copilotDesktopSettings.lastSavedLaunch()')
     assert.equal(autoLaunch.model, 'auto-deployment')
     assert.equal(autoLaunch.reasoningEffort, 'high', 'correcting the model preserves the effort')

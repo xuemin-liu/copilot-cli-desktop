@@ -915,3 +915,23 @@ test('an unknown or inconsistent schema keeps concrete permissions without recom
     }
   })
 })
+
+test('invalid inactive launch settings block writes instead of silently losing permissions', async () => {
+  await withTempFile(async file => {
+    const config = normalizeDesktopConfig({ profiles: [{ path: 'project' }] })
+    const base = { ...config.profiles[0], useDesktopDefaults: true }
+    for (const invalid of [
+      { useDesktopDefaults: 'yes' }, { useDesktopDefaults: false, inactiveLaunchPins: {} },
+      { overriddenFields: ['permissionPreset'] }, { inactiveLaunchPins: null },
+      { inactiveLaunchPins: { unknown: { value: 'bad' } } },
+      { inactiveLaunchPins: { permissionPreset: 'reset' } },
+      { inactiveLaunchPins: { permissionPreset: { value: 'bad' } } },
+      { inactiveLaunchPins: { 'launch.worktree': { value: 1 } } },
+    ]) {
+      await writeFile(file, JSON.stringify({ ...config, profiles: [{ ...base, ...invalid }] }))
+      assert.ok((await readDesktopConfigSnapshot(file)).readOnlyReason, JSON.stringify(invalid))
+    }
+    await writeFile(file, JSON.stringify({ profiles: [{ path: 'legacy', useDesktopDefaults: true }] }))
+    assert.ok((await readDesktopConfigSnapshot(file)).readOnlyReason)
+  })
+})

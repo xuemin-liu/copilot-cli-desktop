@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import {
-  LEGACY_WORKSPACE_DEFAULTS, changedWorkspaceFields, launchSettings, normalizeWorkspaceDefaults,
-  resolveWorkspace, validWorkspaceFields, type WorkspaceDefaults,
+  LEGACY_WORKSPACE_DEFAULTS, assertWorkspaceChanges, changedWorkspaceFields, launchSettings, normalizeWorkspaceDefaults,
+  resolveWorkspace, validWorkspaceFields, workspacePins, type WorkspaceDefaults, type WorkspacePins,
 } from './workspace-defaults.js'
 import { lstat, readFile } from 'node:fs/promises'
 import { normalizeBrowserProfileId } from './browser-profile.js'
@@ -461,6 +461,15 @@ export async function readDesktopConfig(
   return snapshot.config
 }
 
+function readInactivePins(raw: unknown): WorkspacePins | undefined {
+  if (raw === undefined) return undefined
+  try { assertWorkspaceChanges(raw, false) }
+  catch { return undefined }
+  const saved = resolveWorkspace(LEGACY_WORKSPACE_DEFAULTS, LEGACY_WORKSPACE_DEFAULTS, raw)
+  const canonical = workspacePins({ ...normalizeWorkspaceDefaults(saved), overriddenFields: saved.overriddenFields })
+  return isDeepStrictEqual(raw, canonical) ? canonical : undefined
+}
+
 /** Shared, side-effect-free normalization for startup and migration previews. */
 export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (message: string) => void): DesktopConfig {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
@@ -493,8 +502,11 @@ export function normalizeDesktopConfig(parsed: unknown, reportMigration?: (messa
         else catalogIds.add(tab.catalogId)
       }
       const concrete = normalizeWorkspaceDefaults(profile)
+      const inactive = readInactivePins(profile.inactiveLaunchPins)
       profiles.push({
         ...concrete,
+        ...(typeof profile.useDesktopDefaults === 'boolean' ? { useDesktopDefaults: profile.useDesktopDefaults } : {}),
+        ...(inactive ? { inactiveLaunchPins: inactive } : {}),
         overriddenFields: value.workspaceDefaultsVersion === undefined
           ? changedWorkspaceFields(concrete, LEGACY_WORKSPACE_DEFAULTS)
           : validWorkspaceFields(profile.overriddenFields) ? [...profile.overriddenFields] : [],
@@ -577,12 +589,15 @@ export function workspaceConfigProblem(raw: unknown, config: DesktopConfig): str
     // Old versions ignored blank, duplicate and excess profiles. Preserve those repairs and
     // check only the retained, normalized settings below. A partial versioned file is unsafe.
     if (Object.hasOwn(data, 'workspaceDefaults') || originals.some(entry =>
-      entry && typeof entry === 'object' && Object.hasOwn(entry, 'overriddenFields'))) return invalid
+      entry && typeof entry === 'object' && ['overriddenFields', 'useDesktopDefaults', 'inactiveLaunchPins'].some(key => Object.hasOwn(entry, key)))) return invalid
   } else {
     if (!isDeepStrictEqual(data.workspaceDefaults, config.workspaceDefaults) || originals.length !== config.profiles.length) return invalid
     for (const [index, profile] of config.profiles.entries()) {
       // Equal lengths mean normalization kept every entry in order.
       const original = originals[index] as WorkspaceProfile
+      if (original.useDesktopDefaults !== profile.useDesktopDefaults
+        || (profile.useDesktopDefaults && profile.overriddenFields?.length)
+        || (original.inactiveLaunchPins !== undefined && (!profile.useDesktopDefaults || !profile.inactiveLaunchPins))) return invalid
       if (!validWorkspaceFields(original.overriddenFields) || !isDeepStrictEqual(launchSettings(original), launchSettings(profile))) return invalid
     }
   }

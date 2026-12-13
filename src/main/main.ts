@@ -94,7 +94,8 @@ import {
   type RemovedWorkspaceProfile,
 } from './desktop-config.js'
 import {
-  assertWorkspaceChanges, changedWorkspaceFields, replaceLaunchSettings, resolveWorkspace, workspaceValue,
+  assertWorkspaceChanges, changedWorkspaceFields, normalizeWorkspaceDefaults, replaceLaunchSettings,
+  usesDesktopDefaults, workspaceDraft, workspaceValue,
   type DefaultsEdit, type WorkspaceChanges, type WorkspaceDefaults,
 } from './workspace-defaults.js'
 import { launchChecks, prepareDefaultsEdit, workspaceRevision } from './workspace-settings-save.js'
@@ -11624,6 +11625,7 @@ async function updateWorkspaceProfile(
   reviewerEntries?: unknown,
   reviewerOverride?: unknown,
   changes?: unknown,
+  useDesktopDefaults?: unknown,
 ): Promise<void> {
   const profile = desktopConfig.profiles.find((candidate) => candidate.id === profileId)
   if (!profile) throw new Error('The selected workspace profile no longer exists')
@@ -11637,6 +11639,7 @@ async function updateWorkspaceProfile(
   if (typeof reviewerOverride === 'boolean' && reviewerEntries === null) throw new Error('Invalid workspace reviewers')
   // Check the submitted settings before changing anything, so a malformed value fails the save instead of being dropped.
   if (changes !== undefined) assertWorkspaceChanges(changes, true)
+  if (useDesktopDefaults !== undefined && typeof useDesktopDefaults !== 'boolean') throw new Error('Invalid launch mode')
   // Accept pre-inheritance callers, pinning only the values they actually changed.
   const edits: WorkspaceChanges = changes ?? {}
   if (changes === undefined) {
@@ -11651,8 +11654,20 @@ async function updateWorkspaceProfile(
     return { override: reviewerOverride as boolean, own: reviewerEntries === undefined ? workspaceOwnReviewers(profile) : submittedReviewers }
   }
   const usedReviewers = () => reviewersCheckedOnSave(profile, nextReviewers(), desktopConfig.reviewerEntries)
-  const draft = () => resolveWorkspace(desktopConfig.workspaceDefaults, profile, edits)
-  const requiredClis = () => launchChecks(profile, draft(), usedReviewers()).required
+  const draft = () => {
+    const defaults = desktopConfig.workspaceDefaults
+    const settings = workspaceDraft(defaults, profile, edits, useDesktopDefaults)
+    // Preserve already saved future CLI selectors on restore, without trusting new values from the renderer.
+    const savedSelectors = workspaceDraft(defaults, profile, {}, useDesktopDefaults)
+    const checks = launchChecks(profile, settings, usedReviewers(), savedSelectors)
+    if (useDesktopDefaults !== undefined && useDesktopDefaults !== usesDesktopDefaults(profile)) {
+      // Defaults may have changed while this switch waited for a catalog or an earlier write.
+      const shown = normalizeWorkspaceDefaults({ permissionPreset, defaultResumeMode, launch, otherCli })
+      if (changedWorkspaceFields(settings, shown).length) throw new Error('Launch settings changed. Review the workspace settings again before saving.')
+    }
+    return { settings, checks }
+  }
+  const requiredClis = () => draft().checks.required
   let before: { profile: WorkspaceProfile; reviewers: SavedWorkspaceReviewers } | null = null
   const restoreReviewers = (saved: Partial<SavedWorkspaceReviewers>): void => {
     for (const key of ['reviewerOverride', 'reviewerEntries', 'inactiveReviewerEntries'] as const) {
@@ -11662,8 +11677,8 @@ async function updateWorkspaceProfile(
   }
   await persistReviewerSettings(requiredClis, (catalogs) => {
     assertWorkspaceListed(profile)
-    const settings = draft()
-    launchChecks(profile, settings, usedReviewers()).validate(catalogs)
+    const { settings, checks } = draft()
+    checks.validate(catalogs)
     const next = nextReviewers()
     before = {
       profile: { ...profile },
@@ -14778,6 +14793,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
   reviewerEntries?: unknown,
   reviewerOverride?: unknown,
   changes?: unknown,
+  useDesktopDefaults?: unknown,
 ) => {
   assertTrustedSettingsSender(event)
   if (
@@ -14804,6 +14820,7 @@ ipcMain.handle('desktop-settings:update-workspace-profile', async (
     reviewerEntries,
     reviewerOverride,
     changes,
+    useDesktopDefaults,
   )
   return settingsSnapshot()
 })
