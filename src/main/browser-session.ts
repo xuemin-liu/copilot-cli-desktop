@@ -275,7 +275,7 @@ try {
 
 const WINDOWS_BROWSER_INSTRUCTIONS = `# This session's desktop debug browser
 
-Browser control automatically follows the current CLI session in its project. No browser is required. Activating this session or selecting a Browser tab targets the currently selected browser page. Your CLI select command can choose another page without changing the visible tab; unrelated state updates preserve that cursor. A page the user moved into its own window stays your target; screenshots and test interactions need that window shown, not minimized, while text snapshots still work.
+Browser control automatically follows the current CLI session in its project. No browser is required. Activating this session or selecting a Browser tab targets the currently selected browser page. Your CLI select command can choose another page without changing the visible tab; unrelated state updates preserve that cursor. A page the user moved into its own window stays your target; functional plans and text snapshots can work while minimized. Screenshots require the window shown.
 When asked to read the browser console, find exceptions, or inspect network activity,
 use the existing shell tool to run these read-only commands BEFORE claiming browser
 access is unavailable or asking the user to paste/export logs:
@@ -304,7 +304,7 @@ For exception requests, examine console entries with level "error" and messages
 containing Error, Exception, Uncaught, or unhandled rejection. Report the actual
 message, source, and line, with any applicable capture limitations. For network requests,
 report failed HTTP statuses and error fields. Do not fabricate browser observations.
-Your session can use its own pages while another session is active. To use a shared workspace page, ask the user to activate your session. Open a Browser tab if none exists. Resume reconnects automatically. After a CLI-selected page closes, run tabs and select a page explicitly; user page selection or reopening a Browser tab updates the target automatically. Hidden interaction targets must be shown by the user; never change the panel selection implicitly. Permissions still apply: do not bypass a disabled shell tool;
+Your session can use its own pages while another session is active. To use a shared workspace page, ask the user to activate your session. Open a Browser tab if none exists. Resume reconnects automatically. After a CLI-selected page closes, run tabs and select a page explicitly; user page selection or reopening a Browser tab updates the target automatically. Use eligible background test plans directly. Ask the user to show the target for visible-only operations. Never change the panel selection implicitly. Permissions still apply: do not bypass a disabled shell tool;
 restricted read/search-only sessions cannot run these commands. A remote connected
 session may run tools on a different computer and cannot use this local endpoint.
 No browser automation extension, third-party MCP, Node installation, or globally
@@ -371,9 +371,13 @@ temporarily interrupt capture; report unavailable bodies and retry page reading.
 
 ## General web-app automation tests
 
-Unattended tests require the selected Page view and desktop window to remain
-visible; minimized/background input is unsupported. No manual application
-interaction or enable toggle is needed to start the described test.
+When testing.backgroundReady is true, run functional plans directly even while hidden or minimized.
+Eligible steps include navigate, reload, discover, capture, simple click/doubleClick, hover, fill, select,
+targeted press, scroll, DOM waits/assertions and console/network checks. Retain outcome assertions.
+A plan with visual, canvas, timing, viewport, inspect, popupOpened, frameCommitted, discoverAfter, dialog,
+coordinate, modifier, page shortcut, wheel or drag operations requires testing.enabled and the Page view
+shown throughout. Hidden tests suppress popups and new permission prompts. Cancel the CLI request to stop.
+Selecting another browser page can stop a run. No enable toggle is needed.
 
 Use test-targets [FRAME_ID] or a discover plan step for fresh controls after
 hover, menu expansion, or application changes. Discovery includes ref, selector,
@@ -552,7 +556,7 @@ and cannot establish what happened after a desktop process crash.
 
 When the user asks to test the web app, follow their described steps and expected
 results in this connection's CURRENT selected browser page. This is general testing, not a
-domain-specific workflow. Testing is available automatically on the current visible
+domain-specific workflow. Testing is available automatically on the current
 HTTP(S) page. Use the user's requested steps and expected results as the scope;
 do not ask them to enable a mode or request approval per step.
 Use the test command for test interactions, rather than activate and its dialog.

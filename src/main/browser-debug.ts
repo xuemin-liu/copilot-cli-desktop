@@ -299,6 +299,12 @@ export class BrowserDebug {
       opener: id => this.pages.get(id)?.opener ?? null,
       active: () => this.activePageId, select: id => { this.selectPage(id) }, owner: id => this.pages.get(id)?.window ?? this.owner,
       recording: () => this.state.recordingNetwork, visible: id => this.pageVisible(id),
+      backgroundReady: id => {
+        const page = this.pages.get(id)
+        if (!page || page.certificateWarning || (!page.window && !page.attached)) return false
+        const { width, height } = page.view.getBounds()
+        return width > 0 && height > 0
+      },
       evidence: (pageId, startedAt, after) => {
         const slice = after === undefined ? null : this.consoleBuffer.slice(pageId, after)
         return { console: slice ? slice.entries : this.state.console.filter(entry => entry.pageId === pageId && entry.timestamp >= startedAt).slice(-100),
@@ -357,7 +363,8 @@ export class BrowserDebug {
       const closed = new AbortController()
       const abort = (): void => closed.abort()
       contents.once('destroyed', abort)
-      void browser.sitePermissions.request(target.origin, target.permission, closed.signal, browser.askPermission)
+      void browser.sitePermissions.request(target.origin, target.permission, closed.signal,
+        (...args) => browser.reader.testingHidden(contents.id) ? Promise.resolve(null) : browser.askPermission(...args))
         .finally(() => { contents.off('destroyed', abort) }).then(callback, () => callback(false))
     })
     session.on('will-download', event => event.preventDefault())
@@ -495,7 +502,7 @@ export class BrowserDebug {
     }
     if (window) this.showInWindow(page, window)
     contents.setWindowOpenHandler(details => {
-      if (this.disposed) return { action: 'deny' }
+      if (this.disposed || this.reader.testingHidden(page.contents.id)) return { action: 'deny' }
       try { if (details.url && details.url !== 'about:blank') parseSafeHttpUrl(details.url) }
       catch {
         page.error = 'This browser opens HTTP and HTTPS links only.'
@@ -610,6 +617,7 @@ export class BrowserDebug {
       page.error = page.loadFailure = sanitizedText(description)
       if (page.certificateFailure) {
         page.certificateWarning = page.certificateFailure
+        if (this.reader.testingPage(contents.id)) this.reader.stopTest({ reason: 'page-hidden' })
         page.certificateFailure = null
         this.layout()
       }
@@ -1841,7 +1849,7 @@ export class BrowserDebug {
   }
 
   private showView(view: BrowserViewMode): void {
-    if (view !== 'page') { this.reader.stopTest({ reason: 'page-hidden' }); this.reader.cancelPick() }
+    if (view !== 'page') { this.reader.pageHidden(); this.reader.cancelPick() }
     this.state.view = view
     const page = this.activePage
     page.viewMode = view
@@ -1897,7 +1905,7 @@ export class BrowserDebug {
   }
 
   setBounds(bounds: BrowserBounds | null): void {
-    if (!bounds) { this.reader.stopTest({ reason: 'page-hidden' }); this.reader.cancelPick() }
+    if (!bounds) { this.reader.pageHidden(); this.reader.cancelPick() }
     this.bounds = bounds
     this.layout()
   }
@@ -1905,6 +1913,7 @@ export class BrowserDebug {
   /** Move the same page and DevTools when its terminal is popped out or docked. */
   setOwner(owner: BrowserWindow): void {
     if (this.owner === owner || this.disposed) return
+    this.reader.stopTest({ reason: 'page-hidden' })
     this.setBounds(null)
     for (const page of this.pages.values()) this.detach(page)
     this.owner = owner

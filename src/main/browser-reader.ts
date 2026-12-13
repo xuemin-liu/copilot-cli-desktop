@@ -12,7 +12,7 @@ import { MAX_RESPONSE_BYTES, capturableBody, readableResponse, readableUrl, reda
 import { bodyScrollportLayout, browserTestScript, measureBodyScrollport } from './browser-test-script.js'
 import { browserPickScript } from './browser-pick-script.js'
 import { formatPickedElement } from './browser-pick-format.js'
-import { testStopMessage, validateBrowserTestPlan } from './browser-test-plan.js'
+import { canRunInBackground, testStopMessage, validateBrowserTestPlan } from './browser-test-plan.js'
 import type { BrowserTestCondition, BrowserTestState, BrowserTestStep, BrowserTestStepResult, TestDelivery, TestStop } from './browser-test-plan.js'
 import { defaultPopupSince, PopupAlternatives, TestPopups } from './browser-test-popups.js'
 import { BrowserTestNetwork } from './browser-test-network.js'
@@ -117,6 +117,7 @@ export interface BrowserReaderOptions {
   owner: (pageId: number) => BaseWindow
   recording: () => boolean
   visible: (id: number) => boolean
+  backgroundReady?: (id: number) => boolean
   panelAllowsPage?: ((pageId: number) => boolean) | undefined
   /** Main-process dependency used by isolated fixtures. Never accepted from HTTP. */
   approve?: (description: string) => Promise<boolean>
@@ -263,9 +264,28 @@ export class BrowserReader {
   private selectId(id: number): void { const cursor = this.cursor.getStore(); if (cursor) { cursor.validate(); cursor.select(id) } else this.options.select(id) }
   constructor(private readonly options: BrowserReaderOptions) {}
 
+  private shown(id: number): boolean {
+    if (!this.options.visible(id)) return false
+    const owner = this.options.owner(id)
+    return !owner.isDestroyed() && !owner.isMinimized() && owner.isVisible()
+  }
+
+  testingPage(id: number): boolean { return this.testPageId === id }
+  testingHidden(id: number): boolean { return this.testingPage(id) && !this.shown(id) }
+
+  pageHidden(): void {
+    if (this.testProgress.visibilityRequired !== false) this.stopTest({ reason: 'page-hidden' })
+  }
+
+  private ready(id: number, visibilityRequired: boolean): boolean {
+    if (this.options.backgroundReady?.(id) === false) return false
+    return !visibilityRequired || this.shown(id)
+  }
+
   get testState(): BrowserTestState {
     const id = this.activeId(), page = this.readers.get(id)
-    const enabled = Boolean(page && !page.contents.isDestroyed() && this.options.visible(id) && this.httpOrigin(page.contents.getURL()))
+    const backgroundReady = Boolean(page && !page.contents.isDestroyed() && this.httpOrigin(page.contents.getURL()) && this.ready(id, false))
+    const enabled = backgroundReady && this.shown(id)
     if (this.progressPageId !== null && this.progressPageId !== id) {
       // A run that stopped on a popup or another page stays readable: a session's status reads it wherever the session's
       // page went, and the panel shows it on the page the run handed over to, never on an unrelated page.
@@ -274,10 +294,10 @@ export class BrowserReader {
       const handed = report && (report.stop || report.continuation) && (cursor
         ? cursor.allowsPage?.(this.progressPageId) !== false
         : this.options.panelAllowsPage?.(this.progressPageId) !== false && (report.continuation?.pageId === id || report.stop?.pageId === id))
-      if (!handed) return { enabled, running: false, step: 0, total: 0, label: '', report: null }
-      return structuredClone({ enabled, ...this.testProgress, running: false, step: 0, total: 0, label: '', currentAction: null })
+      if (!handed) return { enabled, backgroundReady, running: false, step: 0, total: 0, label: '', report: null }
+      return structuredClone({ enabled, backgroundReady, ...this.testProgress, running: false, step: 0, total: 0, label: '', currentAction: null })
     }
-    return structuredClone({ enabled, ...this.testProgress })
+    return structuredClone({ enabled, backgroundReady, ...this.testProgress })
   }
 
   /** A page is closing: a run on it stops as closed. */
@@ -323,7 +343,10 @@ export class BrowserReader {
     if (this.recorder?.recording(page.contents.id)) throw new Error(RECORDING_REFUSAL)
     const origin = this.httpOrigin(page.contents.getURL())
     if (!origin) throw new Error('Open an HTTP or HTTPS page before starting a test.')
-    if (!this.options.visible(page.contents.id)) throw new Error(`Show browser page ${page.contents.id} before starting a test.`)
+    const visibilityRequired = !canRunInBackground(plan)
+    if (!this.ready(page.contents.id, visibilityRequired)) throw new Error(`Show browser page ${page.contents.id} before starting a test.`)
+    const owner = this.options.owner(page.contents.id)
+    const throttled = page.contents.getBackgroundThrottling()
     if (this.busy) throw new Error('Another browser inspection or test is in progress.')
     if (this.progressPageId !== page.contents.id) this.testProgress = { running: false, step: 0, total: 0, label: '', report: null }
     this.progressPageId = page.contents.id
@@ -338,13 +361,22 @@ export class BrowserReader {
     this.testAbort = new AbortController()
     // Keep the last completed report so polling cannot resize the viewport when
     // a new run starts. The running-step indicator describes the current test.
-    this.testProgress = { running: true, step: 0, total: plan.steps.length, label: '', report: this.testProgress.report, lastCompletedAction: this.testProgress.lastCompletedAction ?? null }
-    const active = (): boolean => !this.disposed && !page.contents.isDestroyed() && this.activeId() === page.contents.id && this.testPageId === page.contents.id
-    // Failure rules are checked from debugger events, outside this request's async context: use the session page read now.
-    const sessionPage = capturedActivePage(this.cursor.getStore(), () => this.options.active())
-    const networkActive = (): boolean => !this.disposed && !page.contents.isDestroyed() && sessionPage() === page.contents.id && this.testPageId === page.contents.id
+    this.testProgress = { running: true, visibilityRequired, step: 0, total: plan.steps.length, label: '', report: this.testProgress.report, lastCompletedAction: this.testProgress.lastCompletedAction ?? null }
+    const hidden = (): void => this.pageHidden()
+    // Debugger events can run outside the request's async context. A revoked cursor returns null.
+    const cursor = this.cursor.getStore()
+    const sessionPage = capturedActivePage(cursor, () => this.options.active())
+    const active = (): boolean => !this.disposed && !page.contents.isDestroyed() && this.testPageId === page.contents.id
+      && sessionPage() === page.contents.id && cursor?.allowsPage?.(page.contents.id) !== false
     let executionStarted = false
     try {
+      if (visibilityRequired) {
+        owner.on('minimize', hidden)
+        owner.on('hide', hidden)
+      } else if (throttled) {
+        // Keep Chromium's two-frame settle and application timers running without focusing the view.
+        page.contents.setBackgroundThrottling(false)
+      }
       const frames = await this.frames(page, this.testAbort.signal)
       if (plan.viewport || plan.steps.some(step => step.action === 'resizeViewport')) {
         if (page.contents.getZoomFactor() !== 1) throw new Error('Viewport tests require browser zoom 100%.')
@@ -357,7 +389,7 @@ export class BrowserReader {
       }
       page.testNetwork = new BrowserTestNetwork(plan.networkFailures ?? [], origin,
         new Set(frames.filter(frame => this.httpOrigin(frame.url) === origin).map(frame => frame.id)),
-        (method, params, session) => this.command(page, method, params, session, 3000), () => networkActive() && !signal.aborted && !this.testAbort?.signal.aborted,
+        (method, params, session) => this.command(page, method, params, session, 3000), () => active() && !signal.aborted && !this.testAbort?.signal.aborted,
         plan.networkConditions)
       await page.testNetwork.start()
       executionStarted = true
@@ -375,7 +407,9 @@ export class BrowserReader {
           // No stop was recorded: read which of the run's conditions no longer holds.
           if (this.disposed) return { reason: 'disposed' }
           if (page.contents.isDestroyed()) return { reason: 'page-closed' }
-          try { const selected = this.activeId(); if (selected !== pageId) return { reason: 'page-selected', pageId: selected } } catch { /* The session's cursor is gone. */ }
+          const selected = sessionPage()
+          if (selected === null || cursor?.allowsPage?.(pageId) === false) return { reason: 'client-disconnected' }
+          if (selected !== pageId) return { reason: 'page-selected', pageId: selected }
           return { reason: 'unknown' }
         },
         popupBranch: (step, stepNumber, deadline) => this.popupBranch(pageId, step, stepNumber, deadline, signal),
@@ -395,7 +429,7 @@ export class BrowserReader {
       }, AbortSignal.any([signal, this.testAbort.signal]))
       report.origin = origin
       if (this.testBlocked && report.status === 'failed' && !report.stop) report.stop = { reason: 'navigation-blocked' }
-      report.testingEnabled = this.testState.enabled
+      report.testingEnabled = active() && this.testState.enabled
       await this.testViewport?.stop()
       if (this.testViewport?.evidence().cleanupFailed) report.status = 'failed'
       await page.testNetwork.stop()
@@ -406,7 +440,7 @@ export class BrowserReader {
         ...(this.testViewport ? { viewport: this.testViewport.evidence() } : {}),
         ...(plan.failOnConsoleError ? { consoleErrors: { failOnConsoleError: true, ignorePatterns: plan.consoleErrorIgnore?.length ?? 0,
           observed: 'every console message of the test page, including same-origin frames, while the run is open, recorded or not. Messages arrive asynchronously and are attributed to the step during which they arrive; workers and messages after the last step are not observed.' } } : {}),
-        visibilityRequired: true, screenshotComparison: 'compareScreenshot steps compare pixels with a reference PNG; other screenshots require separate visual inspection' }) as Params
+        visibilityRequired, screenshotComparison: 'compareScreenshot steps compare pixels with a reference PNG; other screenshots require separate visual inspection' }) as Params
       const { screenshots: _screenshots, ...summary } = report
       this.testProgress.report = summary
       this.testProgress.journal = summary
@@ -419,6 +453,9 @@ export class BrowserReader {
       }
       throw error
     } finally {
+      owner.off('minimize', hidden)
+      owner.off('hide', hidden)
+      if (!visibilityRequired && throttled && !page.contents.isDestroyed()) page.contents.setBackgroundThrottling(true)
       await this.testViewport?.stop(); this.testViewport = null
       for (const [frameId] of page.contexts) {
         if (!page.contents.isDestroyed()) await this.evaluate(page, frameId, 'clearCaptures', {}, true).catch(() => {})
@@ -431,6 +468,7 @@ export class BrowserReader {
       page.testNetwork = null
       this.testConsole?.dispose(); this.testConsole = null; this.visualSamples = null; this.stepTimes.clear(); this.stepMetrics.clear()
       this.busy = false; this.testProgress.running = false; this.testProgress.currentAction = null; this.testAbort = null
+      delete this.testProgress.visibilityRequired
       this.testPageId = null; this.testOrigin = null
     }
   }
@@ -1200,8 +1238,7 @@ export class BrowserReader {
     const ensure = (): void => {
       if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
       if (signal.aborted || this.disposed || page.contents.isDestroyed() || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) throw new Error('Test stopped or the selected page changed.')
-      if (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isDestroyed() || this.options.owner(page.contents.id).isMinimized()
-        || !this.options.owner(page.contents.id).isVisible()) throw new Error('Show the selected page to run test interactions.')
+      if (!this.shown(page.contents.id)) throw new Error('Show the selected page to run test interactions.')
       if (this.testBlocked) throw new Error('Test navigation outside the enabled origin was blocked.')
       this.checkTestOrigin(page.contents.getURL())
     }
@@ -1291,7 +1328,7 @@ export class BrowserReader {
     try {
       // A canvas region is resolved and checked before any input, modifier keys included.
       if (step.canvasRegion !== undefined && step.action !== 'inspect') await this.canvasRegionPreflight(page, step, signal)
-      if (step.modifiers?.length && (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isMinimized() || !this.options.owner(page.contents.id).isVisible())) throw new Error('Show the selected page to run test interactions.')
+      if (step.modifiers?.length && !this.shown(page.contents.id)) throw new Error('Show the selected page to run test interactions.')
       for (const modifier of step.modifiers ?? []) {
         const key = modifiers[modifier]; held.push(key)
         await this.command(page, 'Input.dispatchKeyEvent', { type: 'keyDown', key: key.key, windowsVirtualKeyCode: key.code, modifiers: held.reduce((mask, key) => mask | key.bit, 0) }, undefined, 10000, signal)
@@ -1770,8 +1807,7 @@ export class BrowserReader {
     const check = (): void => {
       if (this.testUnexpectedDialog) throw new Error(this.testUnexpectedDialog)
       if (signal.aborted || this.disposed || page.contents.isDestroyed() || this.activeId() !== page.contents.id || this.testPageId !== page.contents.id) throw new Error('Test stopped or the selected page changed.')
-      if (!['assert', 'waitFor', 'discover', 'inspect'].includes(step.action) && (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isDestroyed()
-        || this.options.owner(page.contents.id).isMinimized() || !this.options.owner(page.contents.id).isVisible())) throw new Error('Show the selected page to run test interactions.')
+      if (!this.ready(page.contents.id, this.testProgress.visibilityRequired !== false)) throw new Error('Show the selected page to run test interactions.')
       if (this.testBlocked) throw new Error('Test navigation outside the enabled origin was blocked.')
       this.checkTestOrigin(page.contents.getURL())
     }
@@ -2061,7 +2097,7 @@ export class BrowserReader {
       try { const result = await evaluate('probe', stableArgs); return { passed: Boolean(result.passed), ...(result.reason ? { reason: String(result.reason) } : {}) } }
       catch (error) { check(); if (page.contents.isLoading()) return { passed: false, reason: 'Page is still loading.' }; throw error }
     }
-    if (!this.options.visible(page.contents.id) || this.options.owner(page.contents.id).isMinimized() || !this.options.owner(page.contents.id).isVisible()) throw new Error('Show the selected page to run test interactions.')
+    check()
     reference = randomBytes(16).toString('hex')
     let prepared = false
     const regionRun = this.regionRun
@@ -2435,7 +2471,12 @@ export class BrowserReader {
         await this.command(page, 'Input.dispatchMouseEvent', { type: 'mouseMoved', modifiers, x: point.x, y: point.y }, undefined, 10000, signal)
         lastMoved = point
         if (regionRun && step.action === 'hover') lastHoverPointer = this.testDiagnostics.pointer
-        if (!(await evaluate('settle')).painted) notPainting()
+        // Hidden widgets can stop producing frames even with unthrottled timers.
+        // Sample again after hover handlers run, with the same identity and hit tests.
+        if (this.testingHidden(page.contents.id) && this.testProgress.visibilityRequired === false) {
+          await this.pause(50, signal)
+          check()
+        } else if (!(await evaluate('settle')).painted) notPainting()
         const fresh = await targetPoint(false, step.point, false); samples++
         if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
         if (Date.now() >= stableUntil) {

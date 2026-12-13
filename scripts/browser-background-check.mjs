@@ -1,0 +1,108 @@
+import './check-electron-output.mjs'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
+import { resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+if (!process.versions.electron) {
+  const env = { ...process.env }
+  delete env.ELECTRON_RUN_AS_NODE
+  const child = spawnSync((await import('electron')).default, [fileURLToPath(import.meta.url)],
+    { env, windowsHide: true, stdio: 'inherit', timeout: 90000 })
+  assert.equal(child.status, 0)
+} else {
+  const { app, BrowserWindow } = await import('electron')
+  const root = resolve('test-results/browser-background', String(Date.now()))
+  app.setPath('userData', root)
+  // Use default Chromium occlusion and timer behavior.
+  void app.whenReady().then(async () => {
+    const { BrowserDebug } = await import('../dist/src/main/browser-debug.js')
+    const site = createServer((_, response) => {
+      response.setHeader('content-type', 'text/html')
+      response.end(`<!doctype html><button id="single" onclick="this.textContent=event.isTrusted">single</button>
+        <button id="twice" ondblclick="this.textContent=event.isTrusted">double</button>
+        <input id="field" value="old" oninput="this.dataset.changed='yes'" onkeydown="this.dataset.key=event.key">
+        <select id="choice" onchange="this.dataset.changed=this.value"><option>a</option><option>b</option></select>
+        <div id="box" style="height:50px;overflow:auto"><div style="height:300px">scroll</div></div>
+        <button id="over" onmouseover="this.textContent='entered'">hover</button>`)
+    })
+    await new Promise(done => site.listen(0, '127.0.0.1', done))
+    const window = new BrowserWindow({ show: false })
+    await window.loadURL('data:text/html,host')
+    const browser = new BrowserDebug(window, resolve(root, 'settings.json'), {})
+    const bounds = { x: 0, y: 0, width: 640, height: 400 }
+    const run = steps => browser.reader.test({ description: 'Background input', expected: 'DOM events delivered', steps }, new AbortController().signal)
+    const visible = { action: 'assert', selector: '#single', condition: 'visible' }
+    const click = { action: 'click', selector: '#single' }
+    const wait = { action: 'waitFor', selector: '#ready', condition: 'visible' }
+    try {
+      browser.setBounds(bounds)
+      window.showInactive()
+      await browser.open()
+      await browser.navigate('http://127.0.0.1:' + site.address().port)
+      const contents = browser.view.webContents
+      const js = expression => contents.executeJavaScript(expression)
+      for (const mode of ['pane', 'console', 'hide', 'minimize']) {
+        if (mode === 'pane') browser.setBounds(null)
+        else if (mode === 'console') browser.action('view:console')
+        else window[mode]()
+        await delay(400)
+        assert.equal(browser.snapshot.testing.enabled, false, mode)
+        assert.equal(browser.snapshot.testing.backgroundReady, true)
+        await assert.rejects(run([click, visible, { action: 'screenshot' }]), /Show browser page/)
+        assert.equal(await js('single.textContent'), 'single')
+        const report = await run([
+          { action: 'discover' }, click, { action: 'doubleClick', selector: '#twice' },
+          { action: 'fill', selector: '#field', value: 'new' },
+          { action: 'press', selector: '#field', key: 'Enter' },
+          { action: 'select', selector: '#choice', value: 'b' },
+          { action: 'scroll', selector: '#box', pixels: 40 },
+          { action: 'hover', selector: '#over' }, visible,
+        ])
+        assert.equal(report.status, 'passed', JSON.stringify(report.steps.filter(step => step.status !== 'passed')))
+        assert.equal(report.evidence.visibilityRequired, false)
+        assert.deepEqual(await js('[single.textContent,twice.textContent,field.value,field.dataset.changed,field.dataset.key,choice.dataset.changed,box.scrollTop,over.textContent]'),
+          ['true', 'true', 'new', 'yes', 'Enter', 'b', 40, 'entered'], mode)
+        assert.equal(contents.getBackgroundThrottling(), true)
+        assert.equal(window.isFocused(), false)
+        assert.equal(browser.snapshot.testing.enabled, false)
+        window.restore()
+        window.showInactive()
+        browser.setBounds(bounds)
+        browser.action('view:page')
+        await delay(300)
+        await browser.navigate('http://127.0.0.1:' + site.address().port)
+        console.log(mode, 'passed')
+      }
+      const pending = run([wait, click, visible])
+      await delay(150)
+      browser.setBounds(null)
+      await js('document.body.id="ready"')
+      assert.equal((await pending).status, 'passed')
+      const stopped = run([{ ...wait, selector: '#never' }, visible])
+      await delay(150)
+      browser.action('testing:off')
+      assert.equal((await stopped).stop.reason, 'user-stopped')
+      assert.equal(contents.getBackgroundThrottling(), true)
+      let revoked = false
+      const cursor = {
+        active: () => contents.id,
+        validate: () => { if (revoked) throw new Error('Session switched') },
+      }
+      const interrupted = browser.reader.withCursor(cursor, () => run([{ ...wait, selector: '#never' }, click, visible]))
+      await delay(300)
+      revoked = true
+      assert.equal((await interrupted).stop.reason, 'client-disconnected')
+      assert.equal(contents.getBackgroundThrottling(), true)
+      assert.equal((await run([{ action: 'reload' }, visible])).status, 'passed')
+    } finally {
+      await browser.dispose()
+      window.destroy()
+      site.closeAllConnections()
+      site.close()
+    }
+    app.quit()
+  }).catch(error => { console.error(error); app.exit(1) })
+}

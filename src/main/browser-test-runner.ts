@@ -134,13 +134,16 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
     return slice.total || !slice.complete ? { console: clean(slice) } : {}
   }
   /** A wait or assertion is checked within its step's deadline: a check still running then fails the step, not the run. */
-  const bounded = async (step: BrowserTestStep, end: number): Promise<TestObservation> => {
+  const bounded = async (step: BrowserTestStep, end: number, lastReason?: string): Promise<TestObservation> => {
     if (step.action !== 'waitFor' && step.action !== 'assert') return executor.execute(step, signal)
     const deadline = new AbortController()
     const timer = setTimeout(() => deadline.abort(), Math.max(0, end - Date.now()))
     try { return await executor.execute(step, AbortSignal.any([signal, deadline.signal])) }
     catch (error) {
-      if (deadline.signal.aborted && !signal.aborted) return { passed: false, reason: 'The condition could not be checked before the step timeout.' }
+      if (deadline.signal.aborted && !signal.aborted) {
+        // A final poll can race the deadline. Preserve the last completed probe's diagnosis.
+        return { passed: false, reason: lastReason ?? 'The condition could not be checked before the step timeout.' }
+      }
       throw error
     } finally { clearTimeout(timer) }
   }
@@ -207,7 +210,7 @@ export async function runBrowserTest(plan: BrowserTestPlan, pageId: number, exec
           })
           check()
           if (Date.now() >= end) break
-          result = await bounded(step, end)
+          result = await bounded(step, end, result.reason)
         }
         check()
         if (latch() && latched) {

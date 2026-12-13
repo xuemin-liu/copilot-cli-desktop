@@ -165,6 +165,21 @@ export interface BrowserTestPlan {
   failOnConsoleError?: boolean
   consoleErrorIgnore?: string[]
 }
+/** Check the entire validated plan before any action can change the application. */
+export function canRunInBackground(plan: BrowserTestPlan): boolean {
+  const functional = ({ condition }: BrowserTestCondition): boolean => condition === undefined || [
+    'visible', 'hidden', 'enabled', 'text', 'count', 'checked', 'value', 'numericValue', 'attribute',
+    'imageLoaded', 'url', 'requestComplete', 'stable', 'consoleMessage',
+  ].includes(condition)
+  return !plan.viewport && plan.steps.every(step =>
+    ['navigate', 'reload', 'discover', 'capture', 'click', 'doubleClick', 'hover', 'fill', 'select',
+      'press', 'scroll', 'waitFor', 'assert', 'networkSummary'].includes(step.action)
+    && !step.discoverAfter && !step.dialog && !step.modifiers?.length && !step.scope
+    && !step.canvasRegion && !step.regionBounds && !step.point && !step.relativePoint && !step.viewportPoint
+    && !step.inputSelector && !step.inputRef && (!step.button || step.button === 'left')
+    && functional(step) && (step.all ?? []).every(functional) && (step.any ?? []).every(functional))
+}
+
 export const CONSOLE_LEVELS = ['debug', 'info', 'warning', 'error'] as const
 export type ConsoleLevel = typeof CONSOLE_LEVELS[number]
 /** Console messages logged by the test page during one step. */
@@ -224,6 +239,8 @@ export interface BrowserTestReport {
   measurements?: Record<string, unknown>[]
 }
 export interface BrowserTestState {
+  backgroundReady?: boolean
+  visibilityRequired?: boolean
   /** Compatibility field: the current HTTP(S) page is visible and ready for a new test; no opt-in is required. */
   enabled: boolean; running: boolean; step: number; total: number; label: string; report: Omit<BrowserTestReport, 'screenshots'> | null
   runId?: string
