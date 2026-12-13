@@ -9507,7 +9507,10 @@ async function unloadSessionTab(tabId: string, update?: {
           let exited = false
           const onExit = (): void => { exited = true }
           managed.session.once('exit', onExit)
-          try { await managed.session.stop({ skipDiscovery: update.target.skipDiscovery }) }
+          // An ID published while the dialog was open already belongs to the live tab.
+          // Only suppress the last folder scan for overlapping tabs that are still unbound.
+          const skipDiscovery = managed.session.lastSessionId === null && ambiguousCloseSummarySessions.has(managed.session)
+          try { await managed.session.stop({ skipDiscovery }) }
           finally { managed.session.off('exit', onExit) }
           if (!exited || managed.session.processId !== null) throw new Error('The CLI process has not exited.')
         } else await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
@@ -9517,8 +9520,7 @@ async function unloadSessionTab(tabId: string, update?: {
         managed.session.removeAllListeners()
         managedTabs.delete(tabId)
         if (!tab.remote && !tab.tempReviewer && !tab.reviewer) cliQuotaService?.noteRegularTabExited(tab.cli ?? 'copilot', tabId)
-        if (update?.target.skipDiscovery) tabsState = setTabSessionId(tabsState, tabId, null)
-        else if (managed.session.lastSessionId) tabsState = setTabSessionId(tabsState, tabId, managed.session.lastSessionId)
+        if (managed.session.lastSessionId) tabsState = setTabSessionId(tabsState, tabId, managed.session.lastSessionId)
       }
       forgetSessionName(tabId)
       // An unloaded session cannot answer: it leaves its meeting (closing it, for a host).
@@ -14555,7 +14557,6 @@ function updateSleepTargets(owned?: Promise<unknown>) {
       id, session, sessionId, profileId: tab.workspaceProfileId, browserProfileId: tab.browserProfileId,
       cli: tab.cli, title: tab.title, remote: tab.remote, sideChat: tab.sideChat, sideParentTabId: tab.sideParentTabId,
       sideForkSourceId: tab.sideForkSourceId, quiet, holdSideChat: false,
-      skipDiscovery: sessionId === null && ambiguousCloseSummarySessions.has(session),
     })
   }
   // A remote connection cannot be restored. Leave it alone if any local sleep fails.
@@ -14665,7 +14666,6 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[]): P
         pending.shift()
         check()
         if (target.remote) return
-        if (target.skipDiscovery) target.sessionId = null
         reconcileUpdateId(target, tab.lastSessionId)
         // persistProfileTabs and the queue tail absorb write failures. Await the actual write here.
         await persistConfig(writeProfileTabsIntoConfig)

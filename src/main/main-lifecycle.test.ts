@@ -3051,6 +3051,27 @@ test('Desktop update persists first conversation IDs found in the warning or dur
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [SOURCE, FORK])
 }))
 
+test('Desktop update keeps IDs assigned to overlapping tabs during consent and skips ambiguous stop-time discovery', async () => {
+  for (const cli of ['codex', 'antigravity'] as const) await fixture(async (h, directory) => {
+    const { profile } = configure(h, directory)
+    h.mockOtherCliSideChat()
+    const create = () => h.request('desktop:create-tab', 'new', profile.id, undefined, { cli })
+    await create()
+    const [first, second] = (await create()).tabs
+    assert.ok(first && second)
+    h.updateSessionId(second.id, FORK, true)
+    const asked = h.answerMessageBoxes(1, () => h.updateSessionId(first.id, SOURCE))
+    let installed = false
+    h.configureUpdate(async () => {}, () => { installed = true })
+    await h.requestSettings('desktop-settings:install-update')
+    assert.equal(asked.length, 1)
+    assert.equal(installed, true)
+    const saved = await readDesktopConfig(join(directory, 'desktop.json'))
+    assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.lastSessionId), [SOURCE, null])
+    assert.deepEqual((await h.request('desktop:get-state')).tabs.map(tab => tab.lastSessionId), [SOURCE, null])
+  })
+})
+
 test('Desktop update never pairs an overlapping fresh CLI with another tab’s late discovery or saved entry', async () => {
   for (const omit of [false, true]) await fixture(async (h, directory) => {
     const { profile } = configure(h, directory)
