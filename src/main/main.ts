@@ -3496,6 +3496,7 @@ async function startSessionTab(
       if (sessionTools) desktopEnvironment = await prepareDesktopControlEnvironment(id, sessionPermissionPreset, Boolean(sideOptions.sideChat), plan.env)
       if (desktopEnvironment) plan.env = desktopEnvironment
     }
+    if (sideOptions.checkSwitch) await sideOptions.checkSwitch(plan.cwd)
   } catch (error) {
     await sessionTools?.bridge.dispose()
     throw error
@@ -3513,7 +3514,6 @@ async function startSessionTab(
   let session: PtySession
   let nextTabs: typeof tabsState
   try {
-    if (sideOptions.checkSwitch) await sideOptions.checkSwitch(plan.cwd)
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     if(sideOptions.authorizeAutomatic&&!sideOptions.authorizeAutomatic())throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)
@@ -4187,6 +4187,7 @@ async function startOtherCliTab(
     if (!side) sessionTools = await prepareSessionTools(id, profile.id, {
       cli, ...(otherCliConfig ? { otherCliConfig } : {}),
     }).catch(sessionToolSetupFailed)
+    if (options.checkSwitch) await options.checkSwitch(cwd)
   } catch (error) {
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
@@ -4198,7 +4199,6 @@ async function startOtherCliTab(
   } finally { pendingSessionCreations-- }
   // Recheck synchronously after ALL awaits: another creation or a shutdown may have completed during setup.
   try {
-    if (options.checkSwitch) await options.checkSwitch(cwd)
     if (shuttingDown()) throw new Error('The app is shutting down or updating')
     if (options.authorizeAutomatic && !options.authorizeAutomatic()) throw new Error('Automatic work was paused')
     if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`No more than ${desktopConfig.maxSessionTabs} session tabs can be open`)

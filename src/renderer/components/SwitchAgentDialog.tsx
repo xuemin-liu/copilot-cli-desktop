@@ -5,6 +5,10 @@ import { MAX_SESSION_TITLE_CHARS } from '../../main/session-name.js'
 import { cleanTransferText, MAX_TRANSFER_CHARS } from '../../main/session-transfer-format.js'
 import { errorMessage } from '../errors.js'
 
+function cleanTitle(value: string): string {
+  return cleanTransferText(value.slice(0, MAX_SESSION_TITLE_CHARS)).replace(/[\n\t]/g, ' ')
+}
+
 export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
   tabId: string
   atLimit: boolean
@@ -44,9 +48,10 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
       const available = data.choices.filter(item => !item.error)
       const preferred = data.transfer.cli === 'claude' ? 'codex' : 'claude'
       setCli(available.find(item => item.cli === preferred)?.cli ?? available[0]?.cli ?? '')
-      setTitle(cleanTransferText(data.title.slice(0, MAX_SESSION_TITLE_CHARS)).replace(/[\n\t]/g, ' '))
+      const name = cleanTitle(data.title)
+      setTitle(name)
       setText(data.transfer.text)
-      setNormalized(false)
+      setNormalized(name !== data.title)
       setPreview(data)
     }, cause => { if (!closed) setError(errorMessage(cause)) })
     return () => { closed = true; if (token) cancel(token) }
@@ -100,7 +105,12 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
         </label>
         <label>Session name
           <input disabled={pending || !!launched} maxLength={MAX_SESSION_TITLE_CHARS} value={title}
-            onChange={event => { setTitle(event.target.value); setReviewed(false) }} />
+            onChange={event => {
+              const name = cleanTitle(event.target.value)
+              if (name !== event.target.value) setNormalized(true)
+              setTitle(name)
+              setReviewed(false)
+            }} />
         </label>
       </div>
       <div className="switch-agent-details">

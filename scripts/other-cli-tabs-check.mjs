@@ -414,6 +414,15 @@ if (!process.versions.electron) {
       const confirm = `${dialog} input[type=checkbox]`
       await click(confirm)
       await until(`document.querySelector('${confirm}').checked`, 'review checked')
+      await ui(`(() => {
+        const name = document.querySelector('${dialog} input[maxlength]')
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(name, 'Shared\\u200Btask')
+        name.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      await until(`document.querySelector('${dialog} input[maxlength]').value === 'Shared task' &&
+        !document.querySelector('${confirm}').checked`, 'hidden formatting in pasted titles is cleaned before review')
+      await click(confirm)
+      await until(`document.querySelector('${confirm}').checked`, 'title reviewed')
       const selectAgent = cli => ui(`(() => {
         const select = document.querySelector('${dialog} select')
         select.value = ${JSON.stringify(cli)}
@@ -460,6 +469,16 @@ if (!process.versions.electron) {
       await until(`!!document.querySelector('.agent-switch-notice')`, 'switch without copying')
       assert.equal(writes.length, 1)
       assert.equal((await tabs()).length, 3)
+      assert.match(await ui(`document.querySelector('.agent-switch-notice').innerText`), /without copying/)
+      failCopy = true
+      await openSwitch(sourceId)
+      await click(confirm)
+      await click(`${dialog} .primary-button`)
+      await until(`document.querySelector('${dialog} .primary-button')?.textContent === 'Retry copy'`, 'failed copy can be dismissed')
+      press('Escape')
+      await until(`document.querySelector('.agent-switch-notice')?.innerText.includes('couldn’t copy')`, 'distinct failed copy notice')
+      assert.equal(writes.length, 1)
+      assert.equal((await tabs()).length, 4)
       results.agentSwitch = { source: source.cli, destination: dest.cli, preservedDirtyWorktree: true, clipboardWrites: writes.length }
     } finally {
       clipboard.writeText = originalWrite

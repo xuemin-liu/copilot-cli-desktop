@@ -103,8 +103,8 @@ interface Harness {
   blockSpawnPlanWhen(accept: (profile: WorkspaceProfile) => boolean, work: Promise<void>): void
   /** Dormant tabs' reads of their saved session's folder wait for `work`. */
   blockDormantFolderReads(work: Promise<void>): void
-  /** Linked-worktree lookups finish, call `started`, then wait for `work` before returning. */
-  blockWorktreeLookups(work: Promise<void>, started: () => void): void
+  /** Hold the linked-worktree lookup or the first verification after the launcher has resolved it. */
+  blockWorktreeLookups(work: Promise<void>, started: () => void, holdRecheck?: boolean): void
   setNextSpawn(work: () => Promise<void>): void
   failNextSessionToolPreparation(): void
   flushConfig(): Promise<void>
@@ -429,11 +429,16 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         import * as real from ${JSON.stringify(join(dirname(mainPath), 'git-discovery.js'))};
         export * from ${JSON.stringify(join(dirname(mainPath), 'git-discovery.js'))};
         let gate = null;
-        export function blockWorktreeLookups(work, started) { gate = { work, started }; }
+        export function blockWorktreeLookups(work, started, holdRecheck = false) { gate = { work, started, holdRecheck }; }
         export async function resolveLinkedWorktree(...args) {
           const result = await real.resolveLinkedWorktree(...args);
-          if (gate) { gate.started(); await gate.work; }
+          if (gate?.holdRecheck) gate.resolved = true;
+          else if (gate) { gate.started(); await gate.work; }
           return result;
+        }
+        export async function resolveProjectWorktree(...args) {
+          if (gate?.resolved) { gate.started(); await gate.work; }
+          return real.resolveProjectWorktree(...args);
         }
       `,
       './meeting-session.js': `
@@ -5118,11 +5123,11 @@ const previewSwitch = (h: Harness, tabId: string) => h.request<AgentSwitchPrevie
 const startSwitch = async (h: Harness, preview: AgentSwitchPreview, cli: SessionCli, copy = false) =>
   h.request<AgentSwitchResult>('desktop:switch-session-agent', preview.token, cli, preview.title, copy ? preview.transfer : null)
 
-function pauseSwitchLookup(h: Harness) {
+function pauseSwitchLookup(h: Harness, holdRecheck = false) {
   let entered!: () => void
   let release!: () => void
   const started = new Promise<void>(resolve => { entered = resolve })
-  h.blockWorktreeLookups(new Promise<void>(resolve => { release = resolve }), entered)
+  h.blockWorktreeLookups(new Promise<void>(resolve => { release = resolve }), entered, holdRecheck)
   return { started, release }
 }
 
@@ -5301,17 +5306,22 @@ test('agent switch checks the linked checkout again after asynchronous setup for
     for (const cli of ['copilot', 'codex'] as const) {
       const linked = await linkedWorktree(root, cli, 'topic')
       const created = await h.request('desktop:create-tab', 'new', profile.id, 'Task', { cli: 'claude', worktreePath: linked })
+      await h.request('desktop:unload-tab', created.activeTabId!)
+      h.checkMigrationIdle()
       const review = await previewSwitch(h, created.activeTabId!)
       review.transfer.text = 'Do not copy this'
-      const hold = pauseSwitchLookup(h)
+      const hold = pauseSwitchLookup(h, true)
       const switching = startSwitch(h, review, cli, true)
       await hold.started
       try {
+        // With a dormant source the pending launch is the only thing keeping migration out.
+        assert.throws(() => h.checkMigrationIdle(), /Close every Desktop session/)
         // Even valid Git pointers at exactly the reviewed path cannot stand in for the original folder.
         await rename(linked, linked + '-old')
         await linkedWorktree(root, cli, 'topic')
       } finally { hold.release() }
       await assert.rejects(switching, /Review the switch/)
+      h.checkMigrationIdle()
       assert.equal((await h.request('desktop:get-state')).activeTabId, created.activeTabId)
     }
     assert.equal(h.spawns.length, 2)
