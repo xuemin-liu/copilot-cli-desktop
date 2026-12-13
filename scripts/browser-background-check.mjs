@@ -97,6 +97,32 @@ if (!process.versions.electron) {
       assert.equal((await interrupted).stop.reason, 'client-disconnected')
       assert.equal(contents.getBackgroundThrottling(), true)
       assert.equal((await run([{ action: 'reload' }, visible])).status, 'passed')
+      browser.setBounds(bounds)
+      // Reproduce a hide between the pointer move and the frame timeout deterministically.
+      const evaluate = browser.reader.evaluate
+      browser.reader.evaluate = async function (page, frame, operation, ...args) {
+        if (operation !== 'settle') return evaluate.call(this, page, frame, operation, ...args)
+        browser.setBounds(null)
+        return { painted: false }
+      }
+      try {
+        assert.equal((await run([click, visible])).status, 'passed')
+        assert.equal(browser.view.getVisible(), false)
+        assert.equal(await js('single.textContent'), 'true')
+      } finally {
+        browser.reader.evaluate = evaluate
+        browser.setBounds(bounds)
+      }
+      for (const move of ['popOutPage', 'returnPage']) {
+        const moving = run([{ ...wait, selector: '#never' }, visible])
+        await delay(200)
+        assert.equal(browser.snapshot.testing.running, true)
+        browser[move](contents.id)
+        const report = await moving
+        assert.equal(report.status, 'cancelled')
+        assert.equal(report.stop.reason, 'page-hidden')
+        browser.setBounds(null)
+      }
     } finally {
       await browser.dispose()
       window.destroy()

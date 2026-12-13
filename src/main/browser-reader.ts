@@ -2465,6 +2465,7 @@ export class BrowserReader {
     let lastHoverPointer: Params | undefined
     const settlingGeometry = step.viewportPoint || step.relativePoint ? geometry : ['x', 'y']
     const stableUntil = Date.now() + 2000
+    const backgroundPointer = (): boolean => this.testProgress.visibilityRequired === false && this.testingHidden(page.contents.id)
     try {
       while (true) {
         check()
@@ -2473,10 +2474,10 @@ export class BrowserReader {
         if (regionRun && step.action === 'hover') lastHoverPointer = this.testDiagnostics.pointer
         // Hidden widgets can stop producing frames even with unthrottled timers.
         // Sample again after hover handlers run, with the same identity and hit tests.
-        if (this.testingHidden(page.contents.id) && this.testProgress.visibilityRequired === false) {
-          await this.pause(50, signal)
-          check()
-        } else if (!(await evaluate('settle')).painted) notPainting()
+        if (backgroundPointer()) await this.pause(50, signal)
+        else if (!(await evaluate('settle')).painted && !backgroundPointer()) notPainting()
+        // A page hidden while settling has already waited for the frame timeout.
+        check()
         const fresh = await targetPoint(false, step.point, false); samples++
         if (!changed(point, fresh, settlingGeometry).length) { point = fresh; break }
         if (Date.now() >= stableUntil) {

@@ -446,6 +446,7 @@ export class BrowserDebug {
       page.window.show(); page.window.focus(); return
     }
     // The panel's DevTools for this page closes with it, as Return leaves it: the window opens its own on request.
+    if (this.reader.testingPage(id)) this.reader.stopTest({ reason: 'page-hidden' })
     this.leavePanelTools(page)
     this.detach(page)
     page.window = new BaseWindow({ width: 1000, height: 750, minWidth: 280, minHeight: 180, backgroundColor: '#171b22', title: page.contents.getTitle() || 'Browser' })
@@ -456,6 +457,7 @@ export class BrowserDebug {
   }
   returnPage(id: number): void {
     const page = this.pages.get(id); if (!page?.window) return
+    if (this.reader.testingPage(id)) this.reader.stopTest({ reason: 'page-hidden' })
     const window = page.window
     this.mountTools(page, null)
     page.chrome?.dispose()
