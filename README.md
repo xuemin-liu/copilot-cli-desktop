@@ -214,7 +214,7 @@ See [Google's Antigravity installation guide](https://antigravity.google/docs/ge
 - Codex CLI versions that support inline mode use it in new and restarted workspace tabs. The terminal's right-edge
   scrollbar appears when the conversation has scrollback.
 - The Git panel, the debug browser pane, renaming, pop-out windows and unloading work as for any tab.
-- Features built on Copilot's event log and flags are for Copilot tabs only: activity and approval badges, new
+- Features built on Copilot's event log and flags are for Copilot tabs only, including new
   worktrees made by the desktop, attachments, side chats, tasks and follow-ups, desktop control, History, usage and
   fan-out. In a meeting, such a tab takes part as an [outside agent](#outside-agents-start-or-join-by-meeting-id):
   ask it to join by the meeting id.
@@ -608,13 +608,22 @@ The sidebar, session window and session list show **Working** during a main
 Copilot turn and **Idle** after a final response or cancellation. A fresh
 local Copilot prompt can also show **Idle** before the first submission.
 **Unknown** means the process is running but Desktop lacks reliable activity
-information. This includes other CLIs, remote sessions and inconclusive turn
-endings. Copilot event updates can lag by a few seconds. Quiet output alone
+information, for example after an inconclusive turn. Copilot event updates can lag by a few seconds. Quiet output alone
 does not mark a session idle, and background subagent completion does not mark
 the main task finished. Dropped oversized events clear activity evidence and
 report a diagnostic; later complete turns can establish activity again.
 
-While a session is working, its sidebar row shows what it is doing and for how long:
+For interactive **Codex, Claude Code, Antigravity and remote Copilot** tabs,
+Desktop reads the current terminal layout, including in background tabs.
+Recognized progress controls, ready prompts and permission menus can show
+**Working**, **Idle** or **Needs approval**. These hints can miss short turns
+or unfamiliar layouts. After submission an unchanged prompt can stay **Unknown**
+until Desktop sees a turn in progress. Silence never proves completion.
+Screen hints only affect labels and dots. They do not send input, trigger
+automation, raise notifications or add Needs You items. Existing process
+states, including remote Copilot's approval detection, take precedence.
+
+While a local Copilot session is working, its sidebar row shows what it is doing and for how long:
 **Thinking** during a model call, or the tools running right now (**Running command**,
 **Viewing** or **Editing** a file, **Searching**, **Fetching**, **Asking you**, or
 **Running tool** for anything else, including MCP tools) with an elapsed clock. File tools

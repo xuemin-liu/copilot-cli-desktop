@@ -83,6 +83,7 @@
     "@xterm/addon-search": "0.16.0",
     "@xterm/addon-serialize": "0.14.0",
     "@xterm/addon-web-links": "0.12.0",
+    "@xterm/headless": "6.0.0",
     "electron-store": "8.2.0",
     "electron-updater": "6.8.11",
     "jsonc-parser": "3.3.1",

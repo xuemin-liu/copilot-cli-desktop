@@ -857,3 +857,29 @@ test('no startup idle inference for other CLIs, picker, trust screens or partial
     pty.emit('exit', { exitCode: 0 })
   }
 })
+
+test('screen hints in a background PTY never produce native activity or approval events', async () => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'claude', args: [], cwd: '.', screenCli: 'claude', detectApprovals: false,
+    spawnPty: fakeSpawnPty(pty) })
+  session.on('activity', () => assert.fail('native activity event'))
+  const notifications: string[] = []
+  session.on('desktop-event', event => notifications.push(event.type))
+  await session.start()
+  for (const [frame, expected] of [['────────\r\n❯ Try a task\r\n────────\r\n? for shortcuts', 'idle'],
+    ['Do you want to proceed?\r\n❯ 1. Yes\r\n2. No\r\nEsc to cancel', 'approval-needed']]) {
+    const changed = once(session, 'screen-activity', { signal: AbortSignal.timeout(3000) })
+    pty.emit('data', '\x1b[2J\x1b[H' + frame)
+    await changed
+    assert.equal(session.screenActivity, expected)
+    assert.equal(session.activity, null)
+    assert.equal(session.status, 'running')
+    assert.deepEqual(pty.written, [])
+  }
+  assert.deepEqual(notifications, [])
+  const exited = once(session, 'exit')
+  pty.emit('exit', { exitCode: 0 })
+  await exited
+  assert.deepEqual(notifications, ['session-completed'])
+  assert.equal(session.screenActivity, null)
+})

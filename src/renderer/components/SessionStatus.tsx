@@ -6,10 +6,10 @@ const labels = {
   'approval-needed': 'Needs approval', stopping: 'Stopping', completed: 'Completed', crashed: 'Crashed', closed: 'Closed',
 }
 
-type StatusSource = Pick<DesktopSessionTab, 'activity' | 'displayReady' | 'activityDetail'> & { status: DesktopSessionRow['status'] }
+type StatusSource = Pick<DesktopSessionTab, 'activity' | 'screenActivity' | 'displayReady' | 'activityDetail'> & { status: DesktopSessionRow['status'] }
 
 export function sessionStatus(tab: StatusSource) {
-  const kind = tab.status === 'running' ? tab.activity ?? (tab.displayReady ? 'idle' : 'running') : tab.status
+  const kind = tab.status === 'running' ? tab.activity ?? (tab.displayReady ? 'idle' : tab.screenActivity ?? 'running') : tab.status
   return { kind, label: labels[kind], detail: kind === 'working' ? tab.activityDetail : null }
 }
 

@@ -1,0 +1,197 @@
+import headless from '@xterm/headless'
+import type { SessionCli } from './session-cli.js'
+import type { ScreenActivity } from './types.js'
+import { startupTrustPromptOnScreen } from './bundled-skills.js'
+import { isPassiveTerminalInput } from './session-task.js'
+
+const divider = /^[─━]{4,}$/
+const interrupt = /\b(?:esc|ctrl\+c) (?:to )?(?:interrupt|stop)\b/i
+const menu = /\b(?:enter (?:to )?(?:select|confirm)|esc (?:to )?(?:cancel|back|close)|navigate · enter)\b/i
+const shortcuts = /\? for shortcuts/i
+
+/** Only inspect the controls adjacent to the last composer. In particular, Codex
+ * keeps its idle footer visible while a separate row shows the active turn. */
+export function classifyScreen(cli: SessionCli, rows: string[]): ScreenActivity | null {
+  const lines = rows.map(line => line.trim().replace(/\s+/g, ' ')).filter(Boolean)
+  const prompt = { codex: /^›(?: |$)/, claude: /^❯(?: |$)/, antigravity: /^>(?: |$)/, copilot: /^❯(?: |$)/ }[cli]
+  // A draft can span several lines, including lines resembling UI hints.
+  const bottom = lines.findLastIndex(line => divider.test(line))
+  const top = bottom > 0 ? lines.slice(0, bottom).findLastIndex(line => divider.test(line)) : -1
+  const boxed = top >= 0 && bottom > top + 1 && prompt.test(lines[top + 1]!)
+    && bottom >= lines.length - 4 && !lines.slice(bottom + 1).some(line => prompt.test(line))
+  const index = boxed ? top + 1 : lines.findLastIndex(line => prompt.test(line))
+  const tail = lines.slice(-10)
+  const last = lines.at(-1) ?? ''
+  if (tail.some(line => /^is this a project you trust/i.test(line)
+    || (/^(?:do you trust|trust )/i.test(line) && startupTrustPromptOnScreen(line)))) return null
+
+  // A permission menu needs a question and actual choices. A standalone
+  // question in the conversation, or in a draft, is not an approval.
+  const question = tail.findLastIndex(line => /^(?:would you like to (?:run|allow)|do you want to (?:proceed|allow|make|run|create)|allow |approve |permission (?:request|required))/i.test(line))
+  if (question >= 0) {
+    const options = tail.slice(question + 1)
+    const choice = /^(?:[❯›>] )?(?:\d+[.)] )?(?:yes|allow|approve)\b/i
+    const decline = /^(?:[❯›>] )?(?:\d+[.)] )?(?:no|deny|reject)\b/i
+    if (options.some(line => choice.test(line)) && options.some(line => decline.test(line))
+      && (menu.test(last) || decline.test(last))) return 'approval-needed'
+  }
+
+  if (index < 0 || (!boxed && index < lines.length - 5)) return null
+  const statusIndex = (boxed ? top : index) - 1
+  const status = lines[statusIndex] ?? ''
+  const footer = lines.slice((boxed ? bottom : index) + 1).join(' ')
+  if (cli === 'codex') {
+    // The queued-input panel sits between the progress row and the composer.
+    const queueRow = /^(?:↳ |(?:• )?(?:Queued follow-up inputs|Messages to be submitted at end of turn)|.{0,32}edit last queued message$)/i
+    let progressIndex = statusIndex
+    while (progressIndex >= 0 && queueRow.test(lines[progressIndex]!)) progressIndex--
+    const progress = lines[progressIndex] ?? ''
+    if (/^[•◦●○◉◌] [^(]{1,120}\([^)]{0,100}esc to interrupt\)$/i.test(progress)) return 'working'
+    if (progressIndex !== statusIndex) return null
+    if (menu.test(footer) || /^(?:loading|connecting|starting|reconnecting)\b/i.test(footer) || interrupt.test(footer) || /esc to interrupt/i.test(status)) return null
+    return shortcuts.test(footer) || /\d+% (?:context )?left\b/i.test(footer)
+      || /^(?:gpt-|o\d|codex)[^·]+ · /i.test(footer) ? 'idle' : null
+  }
+  if (!boxed) return null
+  if (interrupt.test(footer)) return 'working'
+  if (cli === 'antigravity' && !/enter.*(?:confirm|select)/i.test(footer)
+    && (/esc to cancel/i.test(footer) || /^[⠁-⣿✦●◉] (?:thinking|working|generating)\b.{0,80}esc to (?:cancel|interrupt|stop)\)?$/i.test(status))) return 'working'
+  if (menu.test(footer) || /\b(?:loading|connecting|starting|reconnecting)\b/i.test(footer)) return null
+  switch (cli) {
+    case 'claude':
+      return shortcuts.test(footer) || /shift\+tab to cycle|← for agents/i.test(footer) ? 'idle' : null
+    case 'antigravity':
+      return shortcuts.test(footer) || /^(?:auto|accept edits|plan) · .+/i.test(footer) ? 'idle' : null
+    case 'copilot':
+      return /^(?:← )?open sidebar · .*\/ commands · \? help/i.test(footer) ? 'idle' : null
+  }
+}
+
+type Size = { cols: number; rows: number }
+const validSize = ({ cols, rows }: Size) => cols >= 2 && rows >= 1 && cols <= 512 && rows <= 256
+
+/** A passive copy of a single PTY. No scrollback, terminal replies or renderer
+ * dependency. Writes are asynchronous, so resizes must join the same queue. */
+export class TerminalActivity {
+  private readonly term: headless.Terminal
+  private readonly queue: (string | Size)[] = []
+  private pending = 0
+  private writing = false
+  private disposed = false
+  private timer: NodeJS.Timeout | undefined
+  private pasting = false
+  private submitted = false
+  private draft = false
+  private value: ScreenActivity | null = null
+
+  constructor(private readonly cli: SessionCli, size: Size, private readonly changed: () => void) {
+    this.term = new headless.Terminal({ ...(validSize(size) ? size : { cols: 80, rows: 24 }),
+      allowProposedApi: true, scrollback: 0, convertEol: false, logLevel: 'off' })
+    if (!validSize(size)) this.dispose()
+  }
+
+  get activity(): ScreenActivity | null { return this.value }
+
+  private publish(value: ScreenActivity | null): void {
+    if (this.value === value) return
+    this.value = value
+    this.changed()
+  }
+
+  input(data: string): void {
+    if (this.disposed || isPassiveTerminalInput(data)) return
+    for (const [key] of data.matchAll(/\x1b\[20[01]~|\x1b\r|\x1b\[[0-?]*[ -/]*[@-~]|\r|[^\x1b\r]+/g)) {
+      if (key === '\x1b[200~') this.pasting = true
+      else if (key === '\x1b[201~') this.pasting = false
+      else if (key === '\x1b\r') continue
+      else if (this.pasting) this.draft = true
+      else if (key !== '\r' && key !== '\x1b[13u' && key !== '\x1b[13;1u') {
+        if (!key.startsWith('\x1b') && /[^\x00-\x1f\x7f]/.test(key)) this.draft = true
+      } else {
+        // The old prompt can be echoed or repainted after Enter. Wait for
+        // actual turn controls before trusting that same idle layout again.
+        if (this.value === 'idle' || (this.value === null && this.draft)) {
+          this.submitted = true
+          this.publish(null)
+        }
+        this.draft = false
+      }
+    }
+  }
+
+  output(chunk: string): void {
+    if (!chunk || this.disposed) return
+    this.pending += chunk.length
+    // Dropping bytes would make subsequent differential repaints unreliable.
+    if (this.pending > 512 * 1024) return this.dispose()
+    const last = this.queue.at(-1)
+    if (typeof last === 'string') this.queue[this.queue.length - 1] = last + chunk
+    else this.queue.push(chunk)
+    this.drain()
+  }
+
+  resize(size: Size): void {
+    if (this.disposed) return
+    if (!validSize(size) || this.queue.length >= 128) return this.dispose()
+    this.queue.push(size)
+    this.drain()
+  }
+
+  private drain(): void {
+    if (this.writing || this.disposed) return
+    try {
+      while (this.queue.length) {
+        const next = this.queue.shift()!
+        if (typeof next !== 'string') {
+          this.term.resize(next.cols, next.rows)
+          continue
+        }
+        this.writing = true
+        this.term.write(next, () => {
+          if (this.disposed) return
+          this.pending -= next.length
+          this.writing = false
+          this.schedule()
+          this.drain()
+        })
+        return
+      }
+      this.schedule()
+    } catch { this.dispose() }
+  }
+
+  private schedule(): void {
+    if (this.timer) return
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      if (this.disposed) return
+      try {
+        if (this.term.modes.synchronizedOutputMode) return this.publish(null)
+        const screen = this.term.buffer.active
+        const rows: string[] = []
+        for (let i = screen.baseY + this.term.rows - 1; i >= screen.baseY && rows.length < 15; i--) {
+          const line = screen.getLine(i)
+          if (!line) break
+          let text = line.translateToString(true)
+          while (i > screen.baseY && screen.getLine(i)?.isWrapped) {
+            text = (screen.getLine(--i)?.translateToString(false) ?? '') + text
+          }
+          if (text.trim()) rows.unshift(text)
+        }
+        const result = classifyScreen(this.cli, rows)
+        if (result === 'working' || result === 'approval-needed') this.submitted = false
+        this.publish(this.submitted && result === 'idle' ? null : result)
+      } catch { this.dispose() }
+    }, 80)
+    this.timer.unref()
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    clearTimeout(this.timer)
+    this.queue.length = 0
+    this.term.dispose()
+    this.publish(null)
+  }
+}
