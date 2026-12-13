@@ -571,12 +571,22 @@ export function workspaceConfigProblem(raw: unknown, config: DesktopConfig): str
   const data = raw as Record<string, unknown>
   const legacy = !Object.hasOwn(data, 'workspaceDefaultsVersion')
   if (!legacy && data.workspaceDefaultsVersion !== 1) return 'These settings require a newer version of Desktop.'
-  if (legacy ? Object.hasOwn(data, 'workspaceDefaults') : !isDeepStrictEqual(data.workspaceDefaults, config.workspaceDefaults)) return invalid
-  if (data.profiles !== undefined && (!Array.isArray(data.profiles) || data.profiles.length !== config.profiles.length)) return invalid
-  for (const [index, profile] of config.profiles.entries()) {
-    const original = (data.profiles as WorkspaceProfile[])[index]!
-    if (legacy ? Object.hasOwn(original, 'overriddenFields') : !validWorkspaceFields(original.overriddenFields)) return invalid
-    if (!legacy && !isDeepStrictEqual(launchSettings(original), launchSettings(profile))) return invalid
+  if (data.profiles !== undefined && !Array.isArray(data.profiles)) return invalid
+  const originals = data.profiles ?? []
+  if (legacy) {
+    // Old versions ignored blank, duplicate and excess profiles. Preserve those repairs and
+    // check only the retained, normalized settings below. A partial versioned file is unsafe.
+    if (Object.hasOwn(data, 'workspaceDefaults') || originals.some(entry =>
+      entry && typeof entry === 'object' && Object.hasOwn(entry, 'overriddenFields'))) return invalid
+  } else {
+    if (!isDeepStrictEqual(data.workspaceDefaults, config.workspaceDefaults) || originals.length !== config.profiles.length) return invalid
+    for (const [index, profile] of config.profiles.entries()) {
+      // Equal lengths mean normalization kept every entry in order.
+      const original = originals[index] as WorkspaceProfile
+      if (!validWorkspaceFields(original.overriddenFields) || !isDeepStrictEqual(launchSettings(original), launchSettings(profile))) return invalid
+    }
+  }
+  for (const profile of config.profiles) {
     const effective = resolveWorkspace(config.workspaceDefaults, profile)
     if (changedWorkspaceFields(profile, effective).length) return invalid
   }

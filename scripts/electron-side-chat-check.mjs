@@ -48,6 +48,7 @@ if (process.versions.electron) {
   if (recordingPath) await writeFile(recordingPath, '')
   const activityMode = mode?.flag === '--activity'
   const meetingMode = mode?.flag === '--meeting'
+  const freshWorktrees = mode?.flag === '--worktree' || mode?.flag === '--fan-out'
   const checkpointsMode = mode?.flag === '--turn-checkpoints'
   // The activity check makes the model read one workspace file so the real CLI writes a tool record to its event log.
   // The meeting check scripts the model: it runs the meeting helper as the host, and reviews and votes as the reviewer.
@@ -85,8 +86,8 @@ if (process.versions.electron) {
     const sessionId = randomUUID()
     const historyPath = join(copilotHome, 'session-state', sessionId, 'events.jsonl')
     let originalHistory
-    // The meeting check opens both of its sessions in the app and resumes them in its second launch.
-    if (!meetingMode) {
+    // Worktree and meeting checks start fresh sessions in the app. No saved conversation is restored.
+    if (!meetingMode && !freshWorktrees) {
       rpc = new CopilotRpc(resolution, workspace, env)
       const provider = { type: 'openai', baseUrl, apiKey: 'local-ui-check-only', wireApi: 'completions' }
       await rpc.request('session.create', { sessionId, workingDirectory: workspace, availableTools: [], model: 'ui-check-model', provider })
@@ -104,7 +105,7 @@ if (process.versions.electron) {
     const profile = createWorkspaceProfile(workspace, 'read-only')
     profile.name = 'Isolated Electron test'
     profile.tabs = [{ title: 'Main UI test', lastSessionId: sessionId }]
-    if (mode?.flag === '--worktree' || mode?.flag === '--fan-out') {
+    if (freshWorktrees) {
       // A fresh worktree session needs a repository to branch from; the tab is created by the check itself.
       const { execFileSync } = await import('node:child_process')
       const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(directory, 'gitconfig') }
@@ -184,7 +185,7 @@ if (process.versions.electron) {
     if (mode) {
       const result = JSON.parse(await readFile(join(artifacts, 'result.json'), 'utf8'))
       assert.equal(result.passed, true, result.error || `${mode.label} regression failed (see ${artifacts})`)
-      if (mode.flag !== '--worktree' && mode.flag !== '--fan-out' && mode.flag !== '--meeting') assert.equal(result.sourceSessionId, sessionId, 'UI result must belong to this run')
+      if (!freshWorktrees && !meetingMode) assert.equal(result.sourceSessionId, sessionId, 'UI result must belong to this run')
     }
     if (originalHistory !== undefined) {
       const remainingHistory = await readFile(historyPath, 'utf8')

@@ -274,6 +274,28 @@ if (!process.versions.electron) {
 
     // Exercise the built renderer with a fixed Auto catalog independent of any installed account's model policies.
     const fixtureState = await sui('window.copilotDesktopSettings.get()')
+    // Reset one saved pin first. Reset all must retain that draft reset when it clears the remaining pins.
+    await sui(`document.querySelector('[aria-label="Pin Custom agent"]').click()`)
+    await sui(`document.querySelector('[aria-label="Pin Git worktree"]').click()`)
+    await clickButton('Save profile')
+    const profileReady = '[...document.querySelectorAll("button")].some(button => button.textContent === "Save profile" && !button.disabled)'
+    await suntil(profileReady, 'pins saved')
+    const pins = (await readDesktopConfig(configPath)).profiles[0].overriddenFields
+    assert.ok(pins.includes('launch.agent') && pins.includes('launch.worktree'))
+    await sui(`document.querySelector('[aria-label="Use Desktop default for Custom agent"]').click()`)
+    await sui(`(() => {
+      const confirm = window.confirm
+      const resetAll = [...document.querySelectorAll('button')].find(button => button.textContent === 'Reset all launch overrides')
+      try {
+        window.confirm = () => true
+        resetAll.click()
+      } finally { window.confirm = confirm }
+    })()`)
+    await clickButton('Save profile')
+    await suntil(profileReady, 'all resets saved')
+    assert.deepEqual((await readDesktopConfig(configPath)).profiles[0].overriddenFields, [])
+    console.log('OK: reset all preserves individually reset fields in the same draft')
+
     fixtureState.reviewerEntries = [{ id: 'fixture-reviewer', cli: 'copilot', reasoningEffort: 'high' }]
     // A General workspace card after the project one: it cannot start hidden reviewers, so it offers no reviewer list.
     fixtureState.profiles = [...fixtureState.profiles, { ...fixtureState.profiles[0], id: 'general-fixture', name: 'General', general: true }]

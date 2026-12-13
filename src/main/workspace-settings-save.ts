@@ -22,6 +22,9 @@ export function workspaceRevision(config: DesktopConfig): string {
 }
 
 export function launchChecks(previous: WorkspaceDefaults, next: LaunchSettings, reviewers: ReturnType<typeof reviewersCheckedOnSave>) {
+  // Validate before inspecting model strings or asking a CLI for its catalog.
+  // The write queue calls this again with the latest effective settings.
+  validateLaunchSettings(next, previous)
   const draft = (cli: SessionCli) => cli === 'copilot' ? next.launch : next.otherCli?.[cli]
   const saved = (cli: SessionCli) => cli === 'copilot' ? previous.launch : previous.otherCli?.[cli]
   const models = reviewerWorkspaceModels(next.launch, next.otherCli)
@@ -30,13 +33,25 @@ export function launchChecks(previous: WorkspaceDefaults, next: LaunchSettings, 
   return {
     required: [...required],
     validate(catalogs: ReviewerModelCatalogs) {
-      validateLaunchSettings(next, previous)
       for (const cli of SESSION_CLIS) {
         const error = profileModelEffortError(sessionCliLabel(cli), catalogs[cli], draft(cli), saved(cli))
         if (error) throw new Error(error)
       }
       validateReviewerModelOverrides(reviewers.entries, catalogs, models, reviewers.label)
     },
+  }
+}
+
+/** Identify the affected workspace for errors both before and after fetching catalogs. */
+function scopedLaunchChecks(name: string, ...args: Parameters<typeof launchChecks>) {
+  function forScope<T>(run: () => T): T {
+    try { return run() }
+    catch (error) { throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`) }
+  }
+  const check = forScope(() => launchChecks(...args))
+  return {
+    required: check.required,
+    validate: (catalogs: ReviewerModelCatalogs) => forScope(() => check.validate(catalogs)),
   }
 }
 
@@ -63,18 +78,15 @@ export function prepareDefaultsEdit(config: DesktopConfig, edit: DefaultsEdit) {
 
   // The Desktop pair must work even before the first workspace is created.
   const checks = [
-    { name: 'Desktop defaults', check: launchChecks(previous, next, { entries: config.reviewerEntries }) },
-    ...updates.map(({ profile, after }) => ({
-      name: profile.name, check: launchChecks(profile, after, reviewersCheckedOnSave(profile, null, config.reviewerEntries)),
-    })),
+    scopedLaunchChecks('Desktop defaults', previous, next, { entries: config.reviewerEntries }),
+    ...updates.map(({ profile, after }) => scopedLaunchChecks(
+      profile.name, profile, after, reviewersCheckedOnSave(profile, null, config.reviewerEntries),
+    )),
   ]
   return {
-    required: [...new Set(checks.flatMap(({ check }) => check.required))],
+    required: [...new Set(checks.flatMap(check => check.required))],
     apply(catalogs: ReviewerModelCatalogs) {
-      for (const { name, check } of checks) {
-        try { check.validate(catalogs) }
-        catch (error) { throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`) }
-      }
+      for (const check of checks) check.validate(catalogs)
       config.workspaceDefaults = next
       for (const { profile, after } of updates) replaceLaunchSettings(profile, after)
       return () => {

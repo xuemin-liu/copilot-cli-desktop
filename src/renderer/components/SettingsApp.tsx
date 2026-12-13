@@ -711,7 +711,9 @@ function WorkspaceProfileEditor({
         <button type="button" disabled={!overriddenFields.length} onClick={() => {
           const preview = overriddenFields.map(field => describeField(field, settings, defaults)).join('\n')
           if (window.confirm(`Reset launch overrides for ${profile.name}? Review the values, then save the profile.\n\n${preview}`)) {
-            setChanges(Object.fromEntries(overriddenFields.map(field => [field, 'reset'])))
+            // Already reset fields no longer appear in overriddenFields. Keep those draft resets too.
+            const resets = Object.fromEntries(overriddenFields.map(field => [field, 'reset' as const]))
+            setChanges(current => ({ ...current, ...resets }))
           }
         }}>Reset all launch overrides</button>
       </div>

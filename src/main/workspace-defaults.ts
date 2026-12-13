@@ -15,6 +15,9 @@ export interface WorkspaceDefaults {
 
 // This is also the migration baseline. Changing the defaults for new installations
 // must never change how we interpret an unversioned installed profile.
+// Version 1 requires complete, canonical launch values. Before adding fields or changing
+// normalization, bump workspaceDefaultsVersion and migrate v1 before its consistency check.
+// Keep the original version 1 fixture in desktop-config.test.ts unchanged.
 export const LEGACY_WORKSPACE_DEFAULTS: WorkspaceDefaults = {
   permissionPreset: 'default',
   defaultResumeMode: 'auto-resume',

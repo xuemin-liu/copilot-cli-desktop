@@ -89,7 +89,7 @@ test('neither a global edit nor a workspace reset may bypass a pinned Codex sand
   const config = normalizeDesktopConfig({ profiles: [{ path: 'project', otherCli: { codex: { sandbox: 'read-only' } } }] })
   const profile = config.profiles[0]!
   const changes = { 'otherCli.codex.approval': { value: 'allow-all' } }
-  assert.throws(() => prepareDefaultsEdit(config, { revision: workspaceRevision(config), changes }).apply({}), /bypass/)
+  assert.throws(() => prepareDefaultsEdit(config, { revision: workspaceRevision(config), changes }), /project.*bypass/)
   const wide = editDefaults(config.workspaceDefaults, changes)
   for (const value of ['read-only', null]) {
     const pinned = resolveWorkspace(wide, profile, { 'otherCli.codex.approval': { value: 'on-request' }, 'otherCli.codex.sandbox': { value } })
@@ -98,13 +98,21 @@ test('neither a global edit nor a workspace reset may bypass a pinned Codex sand
   }
 })
 
+test('invalid model changes fail before requesting catalogs, with the setting identified', () => {
+  const config = normalizeDesktopConfig(null)
+  const prepare = (changes: WorkspaceChanges) => prepareDefaultsEdit(config, { changes, revision: workspaceRevision(config) })
+  assert.throws(() => prepare({ 'launch.model': { value: 123 } }), /Invalid setting for Copilot model/)
+  assert.throws(() => prepare({ 'otherCli.claude.model': { value: true } }), /Invalid claude model/)
+  assert.throws(() => prepare({ 'launch.model': { value: '--flag' } }), /Invalid setting for Copilot model/)
+  assert.equal(config.workspaceDefaults.launch.model, '')
+})
+
 test('unknown selectors survive migration, cannot be promoted, and can be removed', () => {
   const config = normalizeDesktopConfig({ profiles: [{ path: 'old', otherCli: { claude: { approval: 'future-level' } } }] })
   const profile = config.profiles[0]!
   const changes = { 'otherCli.claude.approval': { value: 'future-level' } }
   assert.deepEqual(profile.overriddenFields, ['otherCli.claude.approval'])
-  assert.throws(() => prepareDefaultsEdit(config, { revision: workspaceRevision(config), changes }).apply({}), /does not support/)
-  assert.throws(() => prepareDefaultsEdit(config, { revision: workspaceRevision(config), changes: { 'launch.model': { value: '--flag' } } }).apply({}), /Invalid/)
+  assert.throws(() => prepareDefaultsEdit(config, { revision: workspaceRevision(config), changes }), /does not support/)
   assert.throws(() => prepareDefaultsEdit(config, { revision: workspaceRevision(config), changes: JSON.parse('{"__proto__":{"value":true}}') }), /Invalid/)
   validateLaunchSettings(resolveWorkspace(config.workspaceDefaults, profile, { 'otherCli.claude.approval': 'reset' }), profile)
 })

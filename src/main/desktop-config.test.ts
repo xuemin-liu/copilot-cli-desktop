@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import fs, { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -816,11 +817,91 @@ test('upgrade preserves installed settings, verifies a private backup, and is id
   })
 })
 
+test('legacy upgrade keeps the old profile repairs, backs up discarded entries and stays writable', async () => {
+  await withTempFile(async file => {
+    const profiles = [
+      null, { path: '  ' }, { name: 'No path' },
+      { path: 'project', permissionPreset: 'read-only' },
+      { path: 'project/', permissionPreset: 'full-access' },
+      { path: 'second', launch: { worktree: true } },
+      ...Array.from({ length: MAX_PROFILES }, (_, i) => ({ path: `extra-${i}` })),
+    ]
+    const original = Buffer.from(JSON.stringify({ profiles }))
+    await writeFile(file, original)
+    const first = await readDesktopConfigSnapshot(file)
+    assert.equal(first.readOnlyReason, undefined)
+    assert.equal(first.upgradeWorkspaceDefaults, true)
+    assert.equal(first.config.profiles.length, MAX_PROFILES)
+    const [project, second] = first.config.profiles
+    assert.equal(project!.permissionPreset, 'read-only')
+    assert.deepEqual(project!.overriddenFields, ['permissionPreset'])
+    assert.deepEqual(second!.overriddenFields, ['launch.worktree'])
+    await writeDesktopConfig(file, first.config, original)
+    const backup = (await readdir(dirname(file))).find(name => name.startsWith('desktop.json.pre-defaults-'))
+    assert.ok(backup)
+    assert.deepEqual(await readFile(join(dirname(file), backup)), original)
+    const next = await readDesktopConfigSnapshot(file)
+    assert.equal(next.readOnlyReason, undefined)
+    assert.equal(next.upgradeWorkspaceDefaults, undefined)
+    assert.deepEqual(next.config.profiles, first.config.profiles)
+  })
+})
+
+test('the original version 1 launch shape stays writable when launch fields evolve', async () => {
+  // Keep this fixture independent of the current defaults, types and normalizers.
+  const settings = {
+    permissionPreset: 'default', defaultResumeMode: 'auto-resume',
+    launch: {
+      model: '', reasoningEffort: 'default', contextTier: 'default', mode: 'interactive',
+      maxAutopilotContinues: null, maxAiCredits: null, agent: '', worktree: false,
+      screenReader: false, remoteControl: 'inherit', remoteExport: 'inherit',
+    },
+  }
+  await withTempFile(async file => {
+    await writeFile(file, JSON.stringify({
+      workspaceDefaultsVersion: 1, workspaceDefaults: settings,
+      profiles: [{ path: 'project', ...settings, overriddenFields: [] }],
+    }))
+    const next = await readDesktopConfigSnapshot(file)
+    assert.equal(next.readOnlyReason, undefined, 'migrate earlier settings before enforcing a new schema')
+    assert.equal(next.config.profiles.length, 1)
+    assert.deepEqual(next.config.profiles[0]!.overriddenFields, [])
+  })
+})
+
+test('a restore during a transient rename lock cancels the pending workspace upgrade', async t => {
+  await withTempFile(async file => {
+    const original = Buffer.from('{"profiles":[]}')
+    const restored = Buffer.from('{"profiles":[],"notifications":false}')
+    await writeFile(file, original)
+    const snapshot = await readDesktopConfigSnapshot(file)
+    const rename = fs.rename
+    let locked = false
+    try {
+      t.mock.method(fs, 'rename', async (...args: Parameters<typeof rename>) => {
+        if (args[1] !== file || locked) return rename(...args)
+        locked = true
+        await writeFile(file, restored)
+        throw Object.assign(new Error('file busy'), { code: 'EBUSY' })
+      })
+      syncBuiltinESMExports()
+      await assert.rejects(writeDesktopConfig(file, snapshot.config, original), WorkspaceSourceChangedError)
+      assert.ok(locked)
+      assert.deepEqual(await readFile(file), restored)
+    } finally {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    }
+  })
+})
+
 test('an unknown or inconsistent schema keeps concrete permissions without recomputing or scheduling an upgrade', async () => {
   await withTempFile(async file => {
     const config = normalizeDesktopConfig({ profiles: [{ path: 'test', permissionPreset: 'read-only' }] })
     config.workspaceDefaults.permissionPreset = 'full-access'
     for (const damaged of [
+      { profiles: config.profiles }, { workspaceDefaults: config.workspaceDefaults },
+      { ...config, profiles: [...config.profiles, null] },
       { ...config, workspaceDefaultsVersion: 2 }, { ...config, workspaceDefaults: null },
       ...[undefined, false, [], ['unknown'], ['permissionPreset', 'permissionPreset']].map(overriddenFields =>
         ({ ...config, profiles: [{ ...config.profiles[0], overriddenFields }] })),
