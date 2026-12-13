@@ -2405,7 +2405,7 @@ function writeProfileTabsIntoConfig(): void {
     profile.tabs = tabsState.tabs
       .filter((tab) => tab.workspaceProfileId === profile.id && !tab.remote && !tab.tempReviewer && !tab.reviewer && !(tab.lastSessionId && knownReviewerSessionIds.has(tab.lastSessionId)))
       .map((tab) => {
-        const parentSessionId = tabsState.tabs.find((parent) => parent.id === tab.sideParentTabId)?.lastSessionId
+        const parent = tabsState.tabs.find(candidate => candidate.id === tab.sideParentTabId)
         return {
           title: tab.title,
           lastSessionId: tab.lastSessionId,
@@ -2426,7 +2426,8 @@ function writeProfileTabsIntoConfig(): void {
             ? { sessionPermissionMode: tab.sessionPermissionMode }
             : {}),
           ...(tab.sideChat ? { sideChat: true as const } : {}),
-          ...(parentSessionId ? { sideParentSessionId: parentSessionId } : {}),
+          ...(parent?.lastSessionId ? { sideParentSessionId: parent.lastSessionId }
+            : parent?.browserProfileId ? { sideParentBrowserProfileId: parent.browserProfileId } : {}),
           ...(tab.sideChat && tab.sideForkSourceId ? { sideForkSourceId: tab.sideForkSourceId } : {}),
         }
       }).concat(unrestoredProfileTabs.get(profile.id) ?? [])
@@ -9469,39 +9470,47 @@ async function flushSessionName(tabId: string): Promise<void> {
 
 /** Stops a session's process and its browser to free their memory, but keeps the tab: it becomes Not running, keeping
  * its conversation, folder and browser data, and resumes when Resume (Restart) is chosen. */
-async function unloadSessionTab(tabId: string, checkUpdate?: (transition: Promise<unknown>) => void): Promise<DesktopState> {
-  const requested=tabsState.tabs.find(tab=>tab.id===tabId)
-  if(!checkUpdate&&requested&&!requested.remote&&!requested.tempReviewer&&!requested.reviewer&&requested.status!=='dormant')cancelHeldInput(tabId)
+async function unloadSessionTab(tabId: string, update?: {
+  check: (transition: Promise<unknown>) => void
+  target: UpdateSleepTarget
+}): Promise<DesktopState> {
+  const requested = tabsState.tabs.find(tab => tab.id === tabId)
+  if (!update && requested && !requested.remote && !requested.tempReviewer && !requested.reviewer && requested.status !== 'dormant') cancelHeldInput(tabId)
   const transition = queueTabTransition(tabId, async (): Promise<DesktopState> => {
-    checkUpdate?.(transition)
+    update?.check(transition)
     const tab = tabsState.tabs.find((candidate) => candidate.id === tabId)
     if (!tab) throw new Error('This session tab no longer exists')
-    if (tab.remote) throw new Error('A remote session cannot be unloaded')
+    if (tab.remote && !update) throw new Error('A remote session cannot be unloaded')
     if (tab.tempReviewer) throw new Error('Temporary PR reviewer sessions cannot be unloaded; use Stop reviewers or Dismiss instead')
     if (tab.reviewer) throw new Error('Sandboxed PR review sessions cannot be unloaded; close the tab to end the review')
     if (tab.status === 'dormant') return snapshot()
-    const finishTools = await projectTools().releaseSession(tabId, true)
+    const finishTools = await projectTools().releaseSession(tabId, !tab.remote)
     if (!finishTools) {
-      if (checkUpdate) throw new Error('A tool prevented the session from sleeping.')
+      if (update) throw new Error('A tool prevented the session from sleeping.')
       return snapshot()
     }
     try {
-      checkUpdate?.(transition)
-      if (!checkUpdate) cancelHeldInput(tabId)
+      update?.check(transition)
+      if (!update) cancelHeldInput(tabId)
       const managed = managedTabs.get(tabId)
       if (managed) {
         // A closing rename types into the PTY. Keep renamePending for Resume instead during updates.
-        if (!checkUpdate) await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
-        if (checkUpdate) {
-          checkUpdate(transition)
-          await requireSavedConversation(tab.cli, tab.lastSessionId!)
-          checkUpdate(transition)
+        if (!update) await flushSessionName(tabId).catch((error) => void writeAppLog(`Could not rename session ${tabId} before unloading: ${String(error)}`))
+        if (update) {
+          // Only a silent sleep relies on the conversation still being saved.
+          if (update.target.quiet && (!tab.lastSessionId || !await copilotSessionStored(tab.lastSessionId))) {
+            throw new Error('The saved conversation changed. Try the update again.')
+          }
+          update.check(transition)
           cancelHeldInput(tabId)
           // A force-kill timeout can resolve stop before exit, even on backends without a PID.
           let exited = false
           const onExit = (): void => { exited = true }
           managed.session.once('exit', onExit)
-          try { await managed.session.stop() }
+          // An ID published while the dialog was open already belongs to the live tab.
+          // Only suppress the last folder scan for overlapping tabs that are still unbound.
+          const skipDiscovery = managed.session.lastSessionId === null && ambiguousCloseSummarySessions.has(managed.session)
+          try { await managed.session.stop({ skipDiscovery }) }
           finally { managed.session.off('exit', onExit) }
           if (!exited || managed.session.processId !== null) throw new Error('The CLI process has not exited.')
         } else await managed.session.stop().catch((error) => void writeAppLog(`Failed to stop session ${tabId}: ${String(error)}`))
@@ -9515,12 +9524,14 @@ async function unloadSessionTab(tabId: string, checkUpdate?: (transition: Promis
       }
       forgetSessionName(tabId)
       // An unloaded session cannot answer: it leaves its meeting (closing it, for a host).
-      if (!checkUpdate || !meetingHub.views().some(meeting => meeting.stage !== 'closed')) forgetMeetingSession(tabId)
+      if (!update || !meetingHub.views().some(meeting => meeting.stage !== 'closed')) forgetMeetingSession(tabId)
       // Until the tab is marked as not running, a browser request finds it closing rather than creating a new browser.
       await projectToolService?.stopBridge(tabId)
-      // The session resumes where it ran, so its folder and worktree stay known and protected.
+      // Keep local folders and worktrees protected for Resume. An update only ends a remote connection.
+      const status = tab.remote ? 'completed' : 'dormant'
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => candidate.id === tabId
-        ? { ...candidate, status: 'dormant' as const, processId: null, activity: null, activityDetail: null }
+        ? { ...candidate, status, processId: null, activity: null, activityDetail: null,
+            ...(update?.target.holdSideChat ? { withholdAutoStart: true as const } : {}) }
         : candidate) }
       sessionWindows.get(tabId)?.close()
       syncTabState()
@@ -9947,7 +9958,7 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
       managedTabs.set(tabId, { session: replacement })
       tabsState = { ...tabsState, tabs: tabsState.tabs.map((candidate) => {
         if (candidate.id !== tabId) return candidate
-        const { folderMissing: _found, ...rest } = candidate
+        const { folderMissing: _found, withholdAutoStart: _resumed, ...rest } = candidate
         return { ...rest, activity: null, activityDetail: null, sessionCwd: null, worktree: null }
       }) }
       sessionWorktreeGitDirs.delete(tabId)
@@ -10235,15 +10246,19 @@ async function restartSessionTab(tabId: string, catalogResume?: { id: string; cw
   return restartPromise
 }
 
+function isSavedSideParent(parent: Pick<RestoredTab, 'sideChat' | 'lastSessionId' | 'browserProfileId'>, child: RestoredTab): boolean {
+  if (!child.sideChat || parent.sideChat) return false
+  return child.sideParentSessionId ? parent.lastSessionId === child.sideParentSessionId
+    : !!child.sideParentBrowserProfileId && parent.browserProfileId === child.sideParentBrowserProfileId
+}
+
 /** Lists a saved tab without starting it (bounded only by the hard tab limit: a caller opening a new tab checks the
  * configured one first), so a launch with many saved tabs starts one Copilot process instead of all of
  * them. Showing it does not start it: only Resume does, apart from the starts that call `startDormantTab`. */
 function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab, takeFocusWhenEmpty = true): string {
   assertWorkspaceListed(profile)
   const id = `tab-${nextTabSequence++}`
-  const parent = candidate.sideParentSessionId
-    ? tabsState.tabs.find((tab) => tab.workspaceProfileId === profile.id && !tab.sideChat && tab.lastSessionId === candidate.sideParentSessionId)
-    : undefined
+  const parent = tabsState.tabs.find(tab => tab.workspaceProfileId === profile.id && isSavedSideParent(tab, candidate))
   if (candidate.cli) {
     // Another CLI's tab: no Copilot permission or name to restore, and its folder is the one it started in. A side chat
     // keeps its restriction notice and its pairing; a saved side chat of a CLI that cannot run one was dropped on load.
@@ -10270,6 +10285,7 @@ function addDormantSessionTab(profile: WorkspaceProfile, candidate: RestoredTab,
       autoTitle: false,
       ...(sideCli ? {
         sideChat: true as const,
+        ...(candidate.withholdAutoStart ? { withholdAutoStart: true as const } : {}),
         ...(parent && !tabsState.tabs.some((tab) => tab.sideParentTabId === parent.id) ? { sideParentTabId: parent.id } : {}),
         ...(sideCli === 'claude' && candidate.sideForkSourceId ? { sideForkSourceId: candidate.sideForkSourceId } : {}),
       } : {}),
@@ -11088,9 +11104,9 @@ async function restoreTabsForProfile(
     // Move only a parent that follows its child; keep already adjacent pairs
     // and all other saved tabs in their existing order.
     for (let index = 0; index < restored.length; index++) {
-      const parentId = restored[index]!.sideParentSessionId
-      if (!parentId) continue
-      const parentIndex = restored.findIndex(tab => !tab.sideChat && tab.lastSessionId === parentId)
+      const child = restored[index]!
+      if (!child.sideChat) continue
+      const parentIndex = restored.findIndex(tab => isSavedSideParent(tab, child))
       if (parentIndex > index) restored.splice(index, 0, ...restored.splice(parentIndex, 1))
     }
     // A fresh tab for an empty workspace is not a saved session to retain.
@@ -14518,32 +14534,72 @@ function updateSleepTargets(owned?: Promise<unknown>) {
     if (['completed', 'crashed', 'dormant'].includes(session.status)) continue
     const tab = tabsState.tabs.find(candidate => candidate.id === id)
     const sessionId = session.lastSessionId
-    if (!tab || tab.remote || tab.sideChat || tab.tempReviewer || tab.reviewer || tab.withholdAutoStart
-      || !['running', 'approval-needed'].includes(session.status) || tab.status !== session.status
-      || !session.acceptsInput || !session.sessionBindingReady || !sessionId || tab.lastSessionId !== sessionId || knownReviewerSessionIds.has(sessionId)
-      || configWritesBlocked || !profilesWithSessionTabs.has(tab.workspaceProfileId)
-      || !desktopConfig.profiles.some(profile => profile.id === tab.workspaceProfileId)) {
-      throw new Error('Close running CLI sessions that cannot be saved and resumed before updating Desktop.')
+    if (tab?.tempReviewer || tab?.reviewer || (sessionId && knownReviewerSessionIds.has(sessionId))) {
+      throw new Error('Finish the review and dismiss its reviewer sessions before updating Desktop.')
     }
-    // The Copilot activity monitor can lag behind a submitted prompt by one poll.
+    if (!tab || !['running', 'approval-needed'].includes(session.status) || tab.status !== session.status
+      || !session.acceptsInput || session.sessionBindingPending || tab.lastSessionId !== sessionId) {
+      throw new Error('A session is starting, stopping or switching conversations. Wait for it to finish and try the update again.')
+    }
+    if (configWritesBlocked || (!tab.remote && (!tab.browserProfileId || !profilesWithSessionTabs.has(tab.workspaceProfileId)
+      || !desktopConfig.profiles.some(profile => profile.id === tab.workspaceProfileId)))) {
+      throw new Error('Session tabs cannot be saved. Check your workspace settings and try the update again.')
+    }
+    // A delivery binding is unnecessary for sleep, but a retained conversation's idle signal
+    // may describe another prompt. Only a saved, clearly idle local Copilot tab can skip consent.
     const draft = promptDrafts.get(id)
-    const quiet = !tab.cli && session.status === 'running' && session.activity === 'idle'
-      && draft?.empty && draft.quiet(Date.now(), 5_000) && !sessionDialogMayBeOpen(id)
+    const quiet = Boolean(!tab.remote && !tab.sideChat && !tab.cli && !tab.withholdAutoStart
+      && sessionId && isForkSessionId(sessionId) && session.sessionBindingReady && session.status === 'running' && session.activity === 'idle'
+      && draft?.empty && !draft.beforeFirstEnter && draft.quiet(Date.now(), 5_000) && !sessionDialogMayBeOpen(id)
       && Date.now() - (sessionLastOutputAt.get(id) ?? 0) >= 5_000
-      && !heldInput.has(id) && !keepGoingLoops.get(id)?.active
-    targets.push({ id, session, sessionId, profileId: tab.workspaceProfileId, cli: tab.cli, title: tab.title, quiet })
+      && !heldInput.has(id) && !keepGoingLoops.get(id)?.active)
+    targets.push({
+      id, session, sessionId, profileId: tab.workspaceProfileId, browserProfileId: tab.browserProfileId,
+      cli: tab.cli, title: tab.title, remote: tab.remote, sideChat: tab.sideChat, sideParentTabId: tab.sideParentTabId,
+      sideForkSourceId: tab.sideForkSourceId, quiet, holdSideChat: false,
+    })
   }
-  return targets
+  // A remote connection cannot be restored. Leave it alone if any local sleep fails.
+  return targets.sort((a, b) => Number(a.remote) - Number(b.remote))
 }
 
-async function requireSavedConversation(cli: DesktopSessionTab['cli'], id: string): Promise<void> {
-  // Codex IDs come from discovery in its store. Other CLIs can allocate an ID before the first prompt.
-  const stored = cli === 'codex' || (cli === 'claude' ? await claudeSessionStored(id)
-    : cli === 'antigravity' ? await antigravitySessionStored(id) : await copilotSessionStored(id))
-  if (!stored) throw new Error('Close running CLI sessions without a saved conversation before updating Desktop.')
+type UpdateSleepTarget = ReturnType<typeof updateSleepTargets>[number]
+
+/** A new CLI can announce its first ID even in stop(). Never follow a switch to a different conversation. */
+function reconcileUpdateId(target: UpdateSleepTarget, sessionId: string | null): void {
+  if (target.sessionId === sessionId) return
+  if (target.sessionId !== null || !sessionId || !isValidSessionId(sessionId) || knownReviewerSessionIds.has(sessionId)
+    || tabsState.tabs.some(tab => tab.id !== target.id && tab.lastSessionId === sessionId)) {
+    throw new Error('The session conversation changed. Review your tabs and try the update again.')
+  }
+  target.sessionId = sessionId
 }
 
-async function prepareUpdateSessions(slept: string[]): Promise<boolean> {
+/** Never auto-launch a restricted fork that needs a new source or has no usable fork ID. */
+async function holdUpdateSideChat(target: UpdateSleepTarget): Promise<boolean> {
+  const { cli, sessionId, sideForkSourceId } = target
+  if (!target.sideChat || !cli) return false
+  const cwd = target.session.closeSummaryLaunch?.cwd
+  if (!sessionId || !cwd || !isSideChatOtherCli(cli)) return true
+  try {
+    if (await otherCliSessionInFolder(cli, sessionId, cwd, 'this side chat')) return false
+    if (cli === 'codex') return true
+    // An unused Claude side chat can be started empty or forked again under its preallocated ID.
+    return !!sideForkSourceId && !await otherCliSessionInFolder(cli, sideForkSourceId, cwd, 'its source session')
+  } catch { return true }
+}
+
+function verifyUpdateTabSaved(target: UpdateSleepTarget): void {
+  if (target.remote) return
+  const profile = desktopConfig.profiles.find(candidate => candidate.id === target.profileId)
+  const saved = profile?.tabs.find(candidate => candidate.browserProfileId === target.browserProfileId)
+  if (configWritesBlocked || !saved || saved.lastSessionId !== target.sessionId
+    || saved.cli !== target.cli || saved.sideChat !== target.sideChat) {
+    throw new Error('Could not save sleeping sessions.')
+  }
+}
+
+async function prepareUpdateSessions(slept: string[], disconnected: string[]): Promise<boolean> {
   const pending = updateSleepTargets()
   let expired = false
   function check(owned?: Promise<unknown>): void {
@@ -14551,20 +14607,31 @@ async function prepareUpdateSessions(slept: string[]): Promise<boolean> {
     const live = updateSleepTargets(owned)
     if (live.length !== pending.length || live.some((tab, index) => {
       const expected = pending[index]!
-      return tab.id !== expected.id || tab.session !== expected.session || tab.sessionId !== expected.sessionId
-        || tab.profileId !== expected.profileId || tab.cli !== expected.cli || (expected.quiet && !tab.quiet)
+      if (tab.id !== expected.id || tab.session !== expected.session || tab.browserProfileId !== expected.browserProfileId
+        || tab.profileId !== expected.profileId || tab.cli !== expected.cli || tab.remote !== expected.remote
+        || tab.sideChat !== expected.sideChat || tab.sideParentTabId !== expected.sideParentTabId
+        || tab.sideForkSourceId !== expected.sideForkSourceId || (expected.quiet && !tab.quiet)) return true
+      reconcileUpdateId(expected, tab.sessionId)
+      return false
     })) throw new Error('Session activity changed. Review your tabs and try the update again.')
   }
   for (const tab of pending) {
-    await requireSavedConversation(tab.cli, tab.sessionId)
+    if (tab.quiet) tab.quiet = await copilotSessionStored(tab.sessionId!)
+    if (tab.sideChat && tab.cli) tab.holdSideChat = await holdUpdateSideChat(tab)
     check()
   }
   if (pending.some(tab => !tab.quiet)) {
     const parent = [settingsWindow, mainWindow].find(window => window && !window.isDestroyed())
+    const local = pending.some(tab => !tab.remote)
     const confirmation: Electron.MessageBoxOptions = {
-      type: 'warning', buttons: ['Cancel', 'Sleep sessions and update'], defaultId: 0, cancelId: 0,
-      message: 'Put running sessions to sleep and update Desktop?',
-      detail: 'Some sessions may still be working. Updating stops their processes and discards unsent input. Saved conversations can be resumed after the update.',
+      type: 'warning', buttons: ['Cancel', local ? 'Sleep sessions and update' : 'Disconnect and update'], defaultId: 0, cancelId: 0,
+      message: local ? 'Put running sessions to sleep and update Desktop?' : 'Disconnect remote sessions and update Desktop?',
+      detail: [
+        'Updating interrupts work and discards unsent input.',
+        local && 'Desktop keeps local tabs and saved conversations across all workspaces. If Desktop cannot identify a saved conversation, the tab will start fresh. Check your CLI history for missing conversations.',
+        pending.some(tab => tab.holdSideChat) && 'Some side chats will stay asleep. You may need to fork them again.',
+        pending.some(tab => tab.remote) && 'Remote tabs will disconnect and will not reopen after the update.',
+      ].filter(Boolean).join('\n\n'),
     }
     const answer = parent ? await dialog.showMessageBox(parent, confirmation) : await dialog.showMessageBox(confirmation)
     if (answer.response !== 1) return false
@@ -14577,32 +14644,35 @@ async function prepareUpdateSessions(slept: string[]): Promise<boolean> {
     check()
   }
   if (!pending.length) return true
-  // Bound sequential unloads. A late tool dialog or storage check must never start a stop after recovery.
   try {
-    await withShutdownDeadline((async () => {
-      // Detect an unwritable profile before interrupting the first session.
-      await persistConfig(writeProfileTabsIntoConfig)
-      while (pending.length) {
-        check()
-        const target = pending[0]!
-        await unloadSessionTab(target.id, check)
+    // Detect an unwritable or incomplete profile before interrupting the first session.
+    await withShutdownDeadline(persistConfig(() => {
+      check()
+      writeProfileTabsIntoConfig()
+      pending.forEach(verifyUpdateTabSaved)
+    }))
+    // Give each process its own bounded cleanup time, even in a workspace with many tabs.
+    while (pending.length) {
+      check()
+      const target = pending[0]!
+      await withShutdownDeadline((async () => {
+        await unloadSessionTab(target.id, { check, target })
         const tab = tabsState.tabs.find(candidate => candidate.id === target.id)
-        if (tab?.status !== 'dormant' || managedTabs.has(target.id)) throw new Error('A session did not go to sleep.')
-        slept.push(target.title)
+        if (!tab || tab.status !== (target.remote ? 'completed' : 'dormant') || managedTabs.has(target.id)) {
+          throw new Error('A CLI session did not stop.')
+        }
+        if (target.remote) disconnected.push(target.title)
+        else slept.push(target.title)
         pending.shift()
         check()
-        if (configWritesBlocked || tab.lastSessionId !== target.sessionId || tab.workspaceProfileId !== target.profileId) {
-          throw new Error('Could not preserve the saved conversation.')
-        }
+        if (target.remote) return
+        reconcileUpdateId(target, tab.lastSessionId)
         // persistProfileTabs and the queue tail absorb write failures. Await the actual write here.
         await persistConfig(writeProfileTabsIntoConfig)
         check()
-        const profile = desktopConfig.profiles.find(candidate => candidate.id === target.profileId)
-        if (configWritesBlocked || !profile?.tabs.some(saved => saved.lastSessionId === target.sessionId)) {
-          throw new Error('Could not save sleeping sessions.')
-        }
-      }
-    })())
+        verifyUpdateTabSaved(target)
+      })())
+    }
   } finally { expired = true }
   return true
 }
@@ -14615,12 +14685,13 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
   assertUpdateReady()
   installInProgress = true
   const slept: string[] = []
+  const disconnected: string[] = []
   preparingUpdate = true
   updatePreparationFailed = false
   let staged: string | null = null
   refreshMenus()
   try {
-    if (!await prepareUpdateSessions(slept)) {
+    if (!await prepareUpdateSessions(slept, disconnected)) {
       preparingUpdate = false
       installInProgress = false
       refreshMenus()
@@ -14670,7 +14741,13 @@ ipcMain.handle('desktop-settings:install-update', async (event) => {
     preparingUpdate = false
     recoverUpdateAttempt()
     if (quittingAllSessions) return
-    if (slept.length) throw new Error(`${error instanceof Error ? error.message : String(error)} Sleeping tabs: ${slept.join(', ')}.`)
+    if (slept.length || disconnected.length) {
+      throw new Error([
+        error instanceof Error ? error.message : String(error),
+        slept.length && `Sleeping tabs: ${slept.join(', ')}.`,
+        disconnected.length && `Disconnected tabs: ${disconnected.join(', ')}.`,
+      ].filter(Boolean).join(' '))
+    }
     throw error
   } finally {
     preparingUpdate = false

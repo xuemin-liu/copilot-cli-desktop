@@ -662,12 +662,15 @@ export class PtySession extends EventEmitter {
     this.pty?.resize(cols, rows)
   }
 
-  async stop(): Promise<void> {
+  async stop(options?: { skipDiscovery: boolean }): Promise<void> {
     this.stopping = true
     this.screen?.dispose()
     this.stopBindingWatch()
     this.startupAbort.abort()
     this.storeDiscovery?.cancel()
+    // Overlapping fresh tabs in one folder cannot attribute a last-minute discovery to this PTY.
+    // Detach the poll too, so a result already in flight is ignored by acceptDiscoveredSessionId.
+    if (options?.skipDiscovery) this.storeDiscovery = null
     const pty = this.pty
     if (!pty) {
       await this.exitCompletion

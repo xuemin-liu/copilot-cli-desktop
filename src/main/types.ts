@@ -45,6 +45,8 @@ export interface RestoredTab {
   sessionPermissionMode?: SessionPermissionMode
   sideChat?: true
   sideParentSessionId?: string
+  /** Restores the pairing when the parent CLI has not assigned a conversation ID yet. */
+  sideParentBrowserProfileId?: string
   /** A Claude Code side chat's source session: it forks from it again while its own session is not stored yet. */
   sideForkSourceId?: string
   /** Whether the session was started in its own Git worktree. Absent in config files written by older releases. */

@@ -12,7 +12,8 @@ export interface StoppedNoticeContent {
   showLog: boolean
 }
 
-type NoticeTab = Pick<DesktopSessionTab, 'status' | 'remote' | 'tempReviewer' | 'reviewer'> & Partial<Pick<DesktopSessionTab, 'folderMissing'>>
+type NoticeTab = Pick<DesktopSessionTab, 'status' | 'remote' | 'tempReviewer' | 'reviewer'>
+  & Partial<Pick<DesktopSessionTab, 'folderMissing' | 'lastSessionId' | 'sideChat' | 'withholdAutoStart'>>
 
 /** What a tab says when the folder it would start in is missing: Check again once it is back, or replace it, and what a
  * replacement changes. The session is never started in another folder by itself. */
@@ -70,6 +71,12 @@ export function stoppedNoticeContent(tab: NoticeTab): StoppedNoticeContent | nul
     }
   }
   if (tab.folderMissing) return folderMissingContent(tab.folderMissing)
+  if (tab.status === 'dormant' && tab.sideChat && tab.withholdAutoStart) {
+    return { heading: 'This side chat is not running', text: 'Desktop could not verify the fork. Try resuming it or fork a new side chat.', action: 'Resume session', showLog: false }
+  }
+  if (tab.status === 'dormant' && tab.lastSessionId === null) {
+    return { heading: 'This session is not running', text: 'This tab will start a new conversation.', action: 'Start session', showLog: false }
+  }
   if (tab.status === 'dormant') return { heading: 'This session is not running', text: 'Resume to start it again.', action: 'Resume session', showLog: false }
   if (tab.status === 'crashed') return { heading: 'This session stopped unexpectedly', text: 'Restart to start it again.', action: 'Restart session', showLog: true }
   return { heading: 'This session has ended', text: 'Restart to start it again.', action: 'Restart session', showLog: false }
