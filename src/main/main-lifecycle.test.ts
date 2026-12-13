@@ -5015,6 +5015,9 @@ test('session transfer targets the created tab despite focus changes and pastes 
   h.windowFor(id).close()
   await h.request('desktop:activate-tab', id)
   assert.deepEqual(h.spawns.map(item => item.written), [[], []])
+  // A sandboxed email body loads in a subframe of the same page.
+  h.windowFor().webContents.emit('did-start-loading')
+  h.windowFor().webContents.emit('did-frame-navigate', {}, 'about:srcdoc', -1, '', false)
   await paste()
   await assert.rejects(async () => paste(), /changed/)
   assert.deepEqual(spawn.written, ['\x1b[200~' + transferPrompt(data) + '\x1b[201~'])
@@ -5041,6 +5044,17 @@ test('session transfer respects trust screens, drafts, approvals, dismissal and 
     assert.deepEqual(spawn.written, [])
   }
   const claude = await start('claude')
+  const rule = '─'.repeat(32)
+  const draw = async (lines: string[], expected: string) => {
+    claude.spawn.emitData('\x1b[2J\x1b[H' + lines.join('\r\n'))
+    await waitFor(async () => (await h.request('desktop:get-state')).tabs.find(tab => tab.id === claude.id)?.screenActivity,
+      state => state === expected, 'Claude screen ' + expected)
+  }
+  await draw([rule, '❯', rule, '⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt'], 'working')
+  await assert.rejects(claude.paste(), /empty CLI prompt/)
+  await draw(['Do you want to proceed?', '❯ 1. Yes', '2. No', 'Esc to cancel'], 'approval-needed')
+  await assert.rejects(claude.paste(), /empty CLI prompt/)
+  await draw([rule, '❯', rule, '? for shortcuts'], 'idle')
   await h.request('desktop:write-tab', claude.id, 'existing draft')
   await assert.rejects(claude.paste(), /empty CLI prompt/)
   await h.request('desktop:write-tab', claude.id, '\x03')
@@ -5059,7 +5073,7 @@ test('session transfer respects trust screens, drafts, approvals, dismissal and 
   h.updateSession(pending.id, 'pending')
   await assert.rejects(pending.paste(), /changed/)
   const reloaded = await start('antigravity')
-  h.windowFor().webContents.emit('did-start-loading')
+  h.windowFor().webContents.emit('did-navigate')
   await assert.rejects(reloaded.paste(), /changed/)
   const restarted = await start('copilot')
   await h.request('desktop:restart-tab', restarted.id)

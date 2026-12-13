@@ -12068,8 +12068,9 @@ function createWindow(
     event.preventDefault()
     observe(promptForWindowClose(window), 'Could not show close confirmation')
   })
-  // A replacement renderer has no import previews.
-  window.webContents.on('did-start-loading', () => { transferGrants = new WeakMap() })
+  // A replacement renderer has no import previews. Loading a file viewer's
+  // embedded frame (for example, an email body) keeps the current renderer.
+  window.webContents.on('did-navigate', () => { transferGrants = new WeakMap() })
   recoverMainWindowPage(window)
   window.on('closed', () => {
     finishClosePrompt(window, closePromptAbort)
@@ -12092,6 +12093,7 @@ function recoverMainWindowPage(window: BrowserWindow): void {
   let reloads = new ReloadBudget()
   const reload = (): void => observe(window.loadFile(rendererPath('index.html')), 'Could not reload application window')
   window.webContents.on('render-process-gone', (_event, details) => {
+    transferGrants = new WeakMap()
     const exit = describeProcessExit(details)
     if (window.isDestroyed() || shuttingDown() || details?.reason === 'clean-exit') {
       void writeAppLog(`Main window page process ended: ${exit}`)
@@ -12927,8 +12929,11 @@ ipcMain.handle('desktop:paste-session-transfer', (event, tabId: unknown, value: 
   }
   const other = tab.cli ? otherCliInput.get(tabId) : undefined
   const draft = tab.cli ? other?.draft : promptDrafts.get(tabId)
+  // Other CLIs report busy and approval states on screen, outside Copilot's event log.
+  const screen = session.screenActivity
   if (promptConfirmed !== true || tab.remote || tab.sideChat || tab.reviewer || tab.tempReviewer
     || tab.status !== 'running' || !session.acceptsInput || !session.bracketedPaste || session.activity === 'working'
+    || screen === 'working' || screen === 'approval-needed'
     || inputTransitionPending(tabId) || heldInput.has(tabId) || !draft?.empty || draft.beforeFirstEnter
     || (tab.cli ? other?.session !== session || other.trust.blocked() || draft.panelMayBeOpen
       : sessionDialogMayBeOpen(tabId) || grant.trust?.blocked())) {
