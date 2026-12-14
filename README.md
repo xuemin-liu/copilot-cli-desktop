@@ -301,9 +301,11 @@ It is never sent: add your input and press Enter.
   reviewer tabs have no menu.
 - If the desktop could not install its skills for that CLI at launch, the menu says so; the app log has the reason.
 
-To report a Desktop bug or request a feature, select `report-desktop-issue` and describe your experience. The skill drafts a
-public GitHub issue for [Copilot CLI Desktop](https://github.com/xuemin-liu/copilot-cli-desktop/issues) and asks you to approve
-the title and body before it posts. If automatic filing is unavailable, you can submit the draft on GitHub.
+Select `report-desktop-issue` and say whether to file a public [Copilot CLI Desktop issue](https://github.com/xuemin-liu/copilot-cli-desktop/issues)
+or prepare a draft. For example, “File an issue about the Skills menu closing when I switch sessions” requests publication
+without a second approval. The skill removes sensitive details, checks the GitHub account, and returns the verified issue
+number and link. If it finds a close match, it asks whether to open a separate issue. Ask for a draft or preview to keep
+the report unpublished.
 
 ## Session windows
 
