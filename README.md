@@ -123,6 +123,11 @@ handle, only input/output/resize events.
   listed as **Not running**. **Unload** (☾ in a session's actions, or File → Unload Active Session) stops a session to
   free its memory but keeps its tab, also as **Not running**. Opening such a tab does not start it; **Resume this
   session** picks the conversation up again. A session taking part in a meeting that is restored at launch starts by itself.
+- In **New tab → Sessions**, choose **New collection** to group sessions from any listed workspace or CLI.
+  Use **Collections…** on each row to add or remove it. Choose a collection to filter the list, then search
+  or narrow it by workspace, CLI or status. **Pin** keeps it at the top of the panel. Removing a member or
+  deleting a collection keeps the sessions and their permissions intact. Collections are stored locally.
+  Older versions may discard collections when saving the session archive after a downgrade.
 - **Session history** (◷ in the sidebar, or Ctrl+Shift+H) lists the sessions Copilot has stored, newest first, by their
   first and latest prompt, project, branch and last use, with a search box. Opening one shows its tab when it is open, or
   resumes it in a new tab in its project (or that project's worktree), adding the project when it is not open yet.

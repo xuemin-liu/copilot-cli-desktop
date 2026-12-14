@@ -77,6 +77,34 @@ if (!process.versions.electron) {
       assert.ok(active)
       assert.equal((await current()).tabs.find(tab => tab.kind === 'sessions').ownerId, undefined)
       const openRow = '.desktop-sessions-results li:first-child'
+      const collectionButton = async label => {
+        const button = `[...document.querySelectorAll('.session-collections button')].find(b => b.textContent === ${JSON.stringify(label)} && !b.matches(':disabled'))`
+        await until(button, label)
+        await ui(button + '.click()')
+      }
+      const choose = async selector => ui(`(() => {
+        const element = document.querySelector(${JSON.stringify(selector)})
+        element.selectedIndex = 1
+        element.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+      await collectionButton('New collection')
+      await type('[aria-label="Collection name"]', 'Launch')
+      await collectionButton('Save')
+      for (const row of ['first-child', 'last-child']) {
+        const selector = '.desktop-sessions-results li:' + row + ' .session-membership'
+        await until(`document.querySelector('${selector}:enabled')`, 'membership picker')
+        await choose(selector)
+        await until(`document.querySelector('${selector}:enabled')?.textContent.includes('Remove from Launch')`, 'added member')
+      }
+      await choose('.session-collections select')
+      await collectionButton('Pin')
+      await collectionButton('Rename')
+      await type('[aria-label="Collection name"]', 'Release')
+      await collectionButton('Save')
+      await until(`document.querySelector('.pinned-collections button')?.textContent === 'Release'`, 'renamed pin')
+      await collectionButton('Unpin')
+      await until(`document.querySelectorAll('.desktop-sessions-results li').length === 2 && document.querySelector('.session-collections:enabled')`, 'two members across CLIs')
+      assert.ok(await ui(`document.querySelector('.desktop-sessions-results li:last-child .desktop-session-row-heading button').disabled`))
       await click(`${openRow} .desktop-session-edit`)
       await type(`${openRow} textarea`, 'Revisit desktop fixtures')
       await click(`${openRow} button[type=submit]`)
@@ -87,6 +115,13 @@ if (!process.versions.electron) {
       await until(`document.querySelector('.desktop-sessions-results li .desktop-session-summary')?.textContent === 'Revisit desktop fixtures' && [...document.querySelectorAll('.desktop-session-details')].every(detail => !detail.innerText.includes('Open'))`, 'closed session keeps the summary')
       await type('[aria-label="Search sessions"]', 'desktop fixtures')
       await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'search by summary')
+      await until(`document.querySelector('.desktop-sessions-results [aria-label^="Remove "]:enabled')`, 'membership survives close')
+      await click('.desktop-sessions-results [aria-label^="Remove "]')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 0', 'remove while filtered')
+      await collectionButton('Delete')
+      await collectionButton('Delete collection')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'deletion keeps the session and search')
+      assert.equal((await ui('window.copilotDesktop.getState()')).tabs.length, 0)
       const transferFile = join(directory, 'handoff.json')
       dialog.showSaveDialog = async () => ({ canceled: false, filePath: transferFile })
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [transferFile] })
