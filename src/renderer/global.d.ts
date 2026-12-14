@@ -248,6 +248,7 @@ export interface CopilotDesktopBridge {
    * Markdown) or a Git repository folder. `reveal` shows it in the file manager instead, as a folder always is. */
   openFile(source: { tabId: string } | { profileId: string; fileTabId: string } | { profileId: string; folder: string }, path: string,
     location?: { line?: number; column?: number; reveal?: boolean } | null): Promise<import('../main/file-view.js').OpenFileResult>
+  fileQuote(profileId: string, tabId: string, quote: import('../main/source-selection.js').FileQuote): Promise<string>
   fileRead(profileId: string, tabId: string, known?: string | null): Promise<import('../main/file-view.js').FileViewResult>
   listWorkspaceFolder(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderListing | null>
   openWorkspaceFolderFile(profileId: string, tabId: string, path: string): Promise<import('../main/workspace-folder.js').WorkspaceFolderOpenResult>

@@ -144,6 +144,8 @@ import {
 } from './copilot-resources.js'
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { isLocalFilesystemPath, isPathWithinRoot, isSessionTabId, parseSafeHttpUrl } from './external-targets.js'
+import { readFileQuote } from './file-quote.js'
+import type { FileQuote } from './source-selection.js'
 import { fileOpenable, isInsideFolder, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
 import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry, type WorkspaceFolderOpenResult } from './workspace-folder.js'
 import { openStagedEmailAttachment, pruneEmailAttachments } from './email-attachment-staging.js'
@@ -721,10 +723,7 @@ async function deliverPromptToSession(window: BaseWindow, profileId: string, tar
           const write = (): void => {
             if (written) return
             written = true
-            if (keepGoingLoops.has(target.id) || desktopSendTurns.has(target.id)) noteDesktopSendInput(target.id, paste)
-            promptDrafts.get(target.id)?.note(paste)
-            noteOtherCliInput(target.id, paste)
-            session.write(paste)
+            writePromptPaste(target.id, session, paste)
           }
           const refusal = accept(write)
           if (refusal) { finish(refusal); return false }
@@ -737,6 +736,13 @@ async function deliverPromptToSession(window: BaseWindow, profileId: string, tar
     })
   } finally { requestingToolPrompts.delete(busyKey) }
 }
+function writePromptPaste(tabId: string, session: PtySession, paste: string): void {
+  if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, paste)
+  promptDrafts.get(tabId)?.note(paste)
+  noteOtherCliInput(tabId, paste)
+  session.write(paste)
+}
+
 /** What a tool tab's window shows: its tab, and the workspace facts its panel needs. Null for any other window. */
 function toolWindowState(sender: Electron.WebContents): Record<string, unknown> | null {
   const entry = toolWindows.forSender(sender)
@@ -3137,7 +3143,10 @@ function wireSessionEvents(id: string, session: PtySession): void {
   }
   // Each new process of another CLI starts with an empty prompt and no trust screen seen yet.
   if (wiredTab?.cli) otherCliInput.set(id, { session, draft: new PromptDraft(), trust: new TrustScreenTracker() })
-  else otherCliInput.delete(id)
+  else {
+    otherCliInput.delete(id)
+    quoteTrust.set(session, new TrustScreenTracker())
+  }
   session.on('session-record-reset', (reason: string) => {
     if (managedTabs.get(id)?.session !== session) return
     deliveryGrants.delete(id)
@@ -3230,6 +3239,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
   session.on('log', (chunk: string) => {
     sessionLastOutputAt.set(id, Date.now())
     transferGrants.get(session)?.trust?.noteOutput(chunk)
+    quoteTrust.get(session)?.noteOutput(chunk)
     const otherInput = otherCliInput.get(id)
     if (otherInput?.session === session) otherInput.trust.noteOutput(chunk)
     const sequence = (sessionOutputSequences.get(id) ?? 0) + 1
@@ -13271,10 +13281,7 @@ ipcMain.handle('desktop:paste-session-transfer', (event, tabId: unknown, value: 
   // A validated transfer can exceed the usual task limit. Paste it intact, without Enter.
   const paste = taskPasteSequence(prompt, prompt.length)
   transferGrants.delete(session)
-  if (keepGoingLoops.has(tabId) || desktopSendTurns.has(tabId)) noteDesktopSendInput(tabId, paste)
-  promptDrafts.get(tabId)?.note(paste, Date.now(), false)
-  noteOtherCliInput(tabId, paste)
-  session.write(paste)
+  writePromptPaste(tabId, session, paste)
 })
 
 ipcMain.handle('desktop:preview-session-transfer', (event, rawId: unknown) => {
@@ -13359,7 +13366,10 @@ ipcMain.handle('desktop:write-tab', (event, tabId: unknown, data: unknown, gitCu
   const tab = tabsState.tabs.find(candidate => candidate.id === tabId)
   const session = managedTabs.get(tabId)?.session
   const idle = session?.activity === 'idle' || (session?.activity === null && session.recentOutputText.includes('open sidebar'))
-  if (session) transferGrants.get(session)?.trust?.noteInput(data)
+  if (session) {
+    transferGrants.get(session)?.trust?.noteInput(data)
+    quoteTrust.get(session)?.noteInput(data)
+  }
   if (data === '\r' && typeof gitCursorContext === 'string' && gitCursorContext.trim() && gitCursorContext.length <= 8_000
     && !inputTransitionPending(tabId) && draft?.canAttachContext && tab?.status === 'running' && !tab.remote && !tab.tempReviewer && !tab.reviewer && session?.bracketedPaste && idle) {
     // This Enter belongs to the person. Append one bracketed excerpt to their existing draft, then submit once it has
@@ -14517,6 +14527,71 @@ ipcMain.handle('desktop:open-file', async (event, source: unknown, candidate: un
   }
   return { ok: true }
 })
+// Local Copilot can replay historical idle activity while startup is still asking about folder trust.
+const quoteTrust = new WeakMap<PtySession, TrustScreenTracker>()
+
+function quoteDestination(event: IpcMainInvokeEvent, profileId: string, fileId: string, quote: FileQuote) {
+  assertMainWindowSender(event)
+  const id = activeWorkspaceRegularTabId()
+  const tab = tabsState.tabs.find(item => item.id === id)
+  const profile = desktopConfig.profiles.find(item => item.id === profileId)
+  const session = id && managedTabs.get(id)?.session
+  if (!id || !profile || !tab || !session || tab.workspaceProfileId !== profileId || id !== quote.target.id
+    || activeFocusedPeekTabId() || tab.sideChat || tab.remote || tab.tempReviewer || tab.reviewer
+    || sessionWindows.has(id) || !ownsSessionTerminal(event, id) || session.processId === null
+    || quote.target.processId !== session.processId || !sameSessionRecipient(id, session, quote.target.lastSessionId)) {
+    throw new Error('Select the text again with the intended local session open in this window.')
+  }
+  const selection = projectTools().workspaceFolderSelection(profileId, fileId, 'file')
+  const file = projectTools().fileTab(profileId, fileId)
+  if (file.root !== quote.root || file.path !== quote.path) throw new Error('The file changed. Select the text again.')
+  const other = tab.cli ? otherCliInput.get(id) : undefined
+  const draft = tab.cli ? other?.draft : promptDrafts.get(id)
+  // The screen is only a veto. The person must also confirm the visible prompt below.
+  const ready = tab.cli ? other?.session === session && !other.trust.blocked() && session.screenActivity === 'idle'
+    : session.activity === 'idle' && session.sessionBindingReady && quoteTrust.get(session)?.blocked() === false
+      && !dialogOnScreen(session.recentOutputText) && meetingPromptSettled(id)
+  if (!ready || tab.status !== 'running' || session.status !== 'running' || !session.acceptsInput || !session.bracketedPaste
+    || inputTransitionPending(id) || heldInput.has(id) || automaticTurns.has(id) || meetingJournalTurns.has(id)
+    || desktopSendTurns.has(id) || desktopSendsStarting.has(id) || shuttingDown()
+    || Date.now() - (sessionLastOutputAt.get(id) ?? 0) < 300) {
+    throw new Error('Wait for an idle CLI prompt with bracketed paste enabled, then try again.')
+  }
+  if (!draft?.canQuote) throw new Error('Close menus and use an ordinary prompt with the cursor at the end. Try again after the session settles.')
+  const cwd = session.sessionCwd ?? tab.sessionCwd ?? tab.launchWorktreePath ?? (tab.launchWorktree ? null : session.closeSummaryLaunch?.cwd)
+  if (!cwd) throw new Error('Wait for the session’s working folder to be known.')
+  return { session, draft, id, title: tab.title, cwd, project: profile.path, output: sessionOutputSequences.get(id), revision: draft.revision, ...selection }
+}
+
+ipcMain.handle('desktop:file-quote', async (event, profileId: string, fileId: string, quote: FileQuote): Promise<string> => {
+  assertMainWindowSender(event)
+  if (!mainWindow || typeof profileId !== 'string' || typeof fileId !== 'string' || typeof quote?.target?.id !== 'string'
+    || typeof quote.root !== 'string' || typeof quote.path !== 'string' || !quote.selection) throw new Error('Invalid file selection.')
+  const window = mainWindow
+  if (requestingToolPrompts.has(window.id)) return 'A prompt confirmation is already open.'
+  const key = window.id
+  requestingToolPrompts.add(key)
+  try {
+    const before = quoteDestination(event, profileId, fileId, quote)
+    const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Quote in prompt',
+      message: 'Is the idle CLI prompt visible in “' + before.title + '”?',
+      detail: 'Check that no menu or approval is open. The selection will be added to the draft without sending it.',
+      buttons: ['Cancel', 'Quote in prompt'], defaultId: 0, cancelId: 0, noLink: true })
+    if (response !== 1) return ''
+    const text = await readFileQuote(before.project, before.cwd, quote)
+    const now = quoteDestination(event, profileId, fileId, quote)
+    if (now.session !== before.session || now.draft !== before.draft || now.revision !== before.revision || now.output !== before.output
+      || now.cwd !== before.cwd || now.project !== before.project || now.owner !== before.owner
+      || now.selectionRevision !== before.selectionRevision || now.openRevision !== before.openRevision) {
+      return 'The session or selection changed. Select the text again.'
+    }
+    writePromptPaste(now.id, now.session, taskPasteSequence((now.draft.empty ? '' : '\n\n') + text))
+    return 'Quote added. Review the draft before sending.'
+  } catch (error) {
+    return error instanceof Error && !('code' in error) ? error.message : 'Could not read the file. Select the text again.'
+  } finally { requestingToolPrompts.delete(key) }
+})
+
 ipcMain.handle('desktop:file-read', async (event, profileId: unknown, toolTabId: unknown, known: unknown): Promise<FileViewResult> => {
   assertFileTabSender(event, profileId, toolTabId)
   const { file, trusted } = await trustedFile(profileId, toolTabId)
