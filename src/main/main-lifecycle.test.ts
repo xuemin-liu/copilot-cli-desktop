@@ -262,17 +262,11 @@ interface Harness {
   spawns: { args: string[]; cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number; worktreeTimeoutMinutes?: number; stopped: boolean; written: string[]; resized: number[][]; emitData(data: string): void; emitExit(): void }[]
 }
 
-/** Exercise the unchanged main.ts lifecycle functions and registered IPC
- * handlers with real launch planning and PtySession. Only Electron's OS shell
- * and the native PTY boundary are replaced. Test-only exports are appended to
- * a disposable bundle, never exposed in the shipped application.
- */
-async function fixture(action: (harness: Harness, directory: string) => Promise<void>): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), 'desktop-lifecycle-unit-'))
-  const previousCopilotHome = process.env.COPILOT_HOME
-  process.env.COPILOT_HOME = directory
-  let harness: Harness | undefined
-  try {
+// Compile once per test process. Each fixture still imports its own copy from a
+// unique URL, so Electron mocks, module globals and registered handlers stay isolated.
+let lifecycleBundle: Uint8Array | undefined
+async function lifecycleBundleBytes(): Promise<Uint8Array> {
+  if (!lifecycleBundle) {
     const mainPath = fileURLToPath(new URL('./main.js', import.meta.url))
     const mocks: Record<string, string> = {
       './browser-debug.js': `
@@ -307,7 +301,10 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
       `,
       electron: `
         import { EventEmitter } from 'node:events';
-        export const app = Object.assign(new EventEmitter(), { quitCalls: 0, requestSingleInstanceLock: () => false, quit() { this.quitCalls++; }, getPath: () => ${JSON.stringify(directory)}, getAppPath: () => ${JSON.stringify(directory)}, getVersion: () => '0.1.44' });
+        import { dirname } from 'node:path';
+        import { fileURLToPath } from 'node:url';
+        const fixtureDirectory = dirname(fileURLToPath(import.meta.url));
+        export const app = Object.assign(new EventEmitter(), { quitCalls: 0, requestSingleInstanceLock: () => false, quit() { this.quitCalls++; }, getPath: () => fixtureDirectory, getAppPath: () => fixtureDirectory, getVersion: () => '0.1.44' });
         const handlers = new Map();
         export const ipcMain = { handle: (name, handler) => handlers.set(name, handler), invoke: (name, ...args) => handlers.get(name)(...args) };
         const allWindows = []; let applicationMenu = null;
@@ -702,7 +699,7 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
           async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++) {
-            const session = new PtySession({ file: 'inert-pty', args: [], cwd: ${JSON.stringify(directory)}, env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
+            const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             managedTabs.set(id, { session });
             tabsState = createBackgroundTab(tabsState, {
               id, title: 'Review · Claude Code', cli: 'claude', workspaceProfileId: profileId,
@@ -1339,8 +1336,26 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
         builder.onLoad({ filter: /.*/, namespace: 'test-boundary' }, (args) => ({ contents: mocks[args.path]!, loader: 'js', resolveDir: dirname(mainPath) }))
       } }],
     })
+    lifecycleBundle = bundle.outputFiles[0]!.contents
+  }
+  return lifecycleBundle
+}
+
+/** Exercise the unchanged main.ts lifecycle functions and registered IPC
+ * handlers with real launch planning and PtySession. Only Electron's OS shell
+ * and the native PTY boundary are replaced. Test-only exports are appended to
+ * a disposable bundle, never exposed in the shipped application.
+ */
+async function fixture(action: (harness: Harness, directory: string) => Promise<void>): Promise<void> {
+  // import() resolves symlinks (including /var on macOS). Use the same path
+  // for fixture writes, COPILOT_HOME and the Electron mock's import.meta.url.
+  const directory = await mkdtemp(join(realpathSync.native(tmpdir()), 'desktop-lifecycle-unit-'))
+  const previousCopilotHome = process.env.COPILOT_HOME
+  process.env.COPILOT_HOME = directory
+  let harness: Harness | undefined
+  try {
     const bundlePath = join(directory, 'main-harness.mjs')
-    await writeFile(bundlePath, bundle.outputFiles[0]!.contents)
+    await writeFile(bundlePath, await lifecycleBundleBytes())
     harness = (await import(pathToFileURL(bundlePath).href)).lifecycleTest as Harness
     await action(harness, directory)
   } finally {
@@ -7316,10 +7331,10 @@ test('project Local Overrides are separate from legacy CLI tab preferences', asy
 
 
 test('a fan-out starts sessions one after another in their own worktrees, each only after the previous one reported its folder', async () => {
-  await fixture(async (harness, directory) => {
-    const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-    process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
-    try {
+  const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
+  try {
+    await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
       profile.defaultResumeMode = 'new'
       harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
@@ -7363,18 +7378,18 @@ test('a fan-out starts sessions one after another in their own worktrees, each o
       assert.deepEqual(started.map((tab) => tab.fanOutLabel), ['fan-out · fix login', 'fan-out · fix login', 'fan-out · fix login'])
       assert.deepEqual(started.map((tab) => tab.title), ['desktop-lifecycle-unit 1/3', 'desktop-lifecycle-unit 2/3', 'desktop-lifecycle-unit 3/3'].map((title) => title.replace('desktop-lifecycle-unit', profile.name)))
       assert.ok(started.every((tab) => tab.sessionCwd), 'every session reported its folder')
-    } finally {
-      if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
-      else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
-    }
-  })
+    })
+  } finally {
+    if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
+    else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
+  }
 })
 
 test('a fan-out stops, and says so, when a session does not report its folder in time; bad requests start nothing', async () => {
-  await fixture(async (harness, directory) => {
-    const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-    process.env.DESKTOP_FAN_OUT_WAIT_MS = '700'
-    try {
+  const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = '700'
+  try {
+    await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
       profile.defaultResumeMode = 'new'
       harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
@@ -7389,21 +7404,21 @@ test('a fan-out stops, and says so, when a session does not report its folder in
       const result = await (harness.request('desktop:fan-out', profile.id, 'fan-out · slow', 2) as Promise<{ tabIds: string[]; stopped: string | null }>)
       assert.equal(harness.spawns.length, before + 1, 'the second was never started blind')
       assert.equal(result.tabIds.length, 1)
-      assert.match(result.stopped ?? '', /Session 1 of 2 did not report where it runs/)
+      assert.match(result.stopped ?? '', /Session 1 of 2 did not report where it runs within 1 seconds?/)
       const state = await harness.request('desktop:get-state')
       assert.equal(state.tabs.find((tab) => tab.id === result.tabIds[0])?.fanOutLabel, 'fan-out · slow')
-    } finally {
-      if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
-      else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
-    }
-  })
+    })
+  } finally {
+    if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
+    else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
+  }
 })
 
 test('a fan-out labels and waits on exactly the tabs it created, even when an ordinary tab is created at the same time', async () => {
-  await fixture(async (harness, directory) => {
-    const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
-    process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
-    try {
+  const previousWait = process.env.DESKTOP_FAN_OUT_WAIT_MS
+  process.env.DESKTOP_FAN_OUT_WAIT_MS = '3000'
+  try {
+    await fixture(async (harness, directory) => {
       const { profile } = configure(harness, directory)
       profile.defaultResumeMode = 'new'
       harness.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [profile], activeProfileId: profile.id }, { ...EMPTY_COPILOT_CAPABILITIES, sessionIdentity: true, toolAllowlist: true,
@@ -7444,11 +7459,11 @@ test('a fan-out labels and waits on exactly the tabs it created, even when an or
       const members = state.tabs.filter((tab) => result.tabIds.includes(tab.id))
       assert.deepEqual(members.map((tab) => [tab.title, tab.fanOutLabel]), [[`${profile.name} 1/2`, 'fan-out · exact'], [`${profile.name} 2/2`, 'fan-out · exact']])
       assert.ok(members.every((tab) => tab.sessionCwd), 'both members reported their folders')
-    } finally {
-      if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
-      else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
-    }
-  })
+    })
+  } finally {
+    if (previousWait === undefined) delete process.env.DESKTOP_FAN_OUT_WAIT_MS
+    else process.env.DESKTOP_FAN_OUT_WAIT_MS = previousWait
+  }
 })
 
 /**

@@ -880,6 +880,11 @@ copilot-desktop logs --tail 100
 copilot-desktop stop
 ```
 
+`logs` shows the last 80 lines by default. Use `--tail N` with an integer from
+1 to 10000. While the controller runs, it keeps up to 500 recent lines from the
+current session, including a prompt that has no final newline. After it stops,
+the command reads up to 10000 lines from the current log file.
+
 The controller state and private, 5 MiB rotating log live under
 `%APPDATA%\copilot-cli-desktop\cli`. Its private HTTP control server uses a
 random bearer token and listens only on `127.0.0.1`. Only one controller is

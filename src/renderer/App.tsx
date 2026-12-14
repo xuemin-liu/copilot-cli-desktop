@@ -98,6 +98,8 @@ type InputDialog =
 export function App(): JSX.Element {
   const [state, setState] = useState<DesktopState>(EMPTY_STATE)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem('sidebar-collapsed') === 'true')
   const [sidebarProjectsOpen, setSidebarProjectsOpen] = useState(false)
   const [cliQuotas, setCliQuotas] = useState<CliQuotasState>(() => emptyCliQuotasState(true))
@@ -116,6 +118,7 @@ export function App(): JSX.Element {
   const [switchSourceId, setSwitchSourceId] = useState<string | null>(null)
   const [agentSwitch, setAgentSwitch] = useState<(AgentSwitchResult & { sourceId: string }) | null>(null)
   const [history, setHistory] = useState<{ entries: SessionHistoryEntry[] | null; loadError: string | null; pendingSessionId: string | null; openError: string | null } | null>(null)
+  const historyRequest = useRef<{ opening: boolean } | null>(null)
   const [closeConfirm, setCloseConfirm] = useState<CloseConfirmDialogState | null>(null)
   const closeConfirmRef = useRef<CloseConfirmDialogState | null>(null)
   closeConfirmRef.current = closeConfirm
@@ -571,19 +574,25 @@ export function App(): JSX.Element {
   }
 
   useEffect(() => {
-    let disposed = false
-    void window.copilotDesktop.getState().then((initial) => {
-      if (!disposed) {
-        setState(initial)
-        setLoading(false)
-      }
-    })
-    const unsubscribe = window.copilotDesktop.onStateChanged((next) => setState(next))
+    // A broadcast is a complete snapshot. It can recover a failed initial read
+    // and must take precedence over an earlier request that finishes late.
+    let awaitingInitial = true
+    const receive = (next: DesktopState): void => {
+      awaitingInitial = false
+      setState(next)
+      setLoading(false)
+      setLoadError(null)
+    }
+    const unsubscribe = window.copilotDesktop.onStateChanged(receive)
+    void window.copilotDesktop.getState().then(
+      initial => { if (awaitingInitial) receive(initial) },
+      error => { if (awaitingInitial) setLoadError(errorMessage(error)) },
+    )
     return () => {
-      disposed = true
+      awaitingInitial = false
       unsubscribe()
     }
-  }, [])
+  }, [loadAttempt])
 
   // Ctrl+Shift+G is handled in the main process, before the terminal sees it, and arrives here.
   useEffect(() => window.copilotDesktop.onGitToggle(() => { if (gitPanelAvailable.current) toggleGit() }), [toggleGit])
@@ -591,19 +600,40 @@ export function App(): JSX.Element {
   useEffect(() => window.copilotDesktop.onNewSessionRequest((attachments) => openNewSession(null, attachments)), [])
 
   const openHistory = useCallback((): void => {
-    if (anyModalOpenRef.current || closeConfirmRef.current !== null) return
-    setHistory({ entries: null, loadError: null, pendingSessionId: null, openError: null })
+    if (anyModalOpenRef.current || closeConfirmRef.current !== null || historyRequest.current) return
+    // Closing and reopening History can leave the previous request in flight.
+    const request = { opening: false }
+    historyRequest.current = request
+    const empty = { entries: null, loadError: null, pendingSessionId: null, openError: null }
+    setHistory(empty)
     window.copilotDesktop.listSessionHistory().then(
-      (entries) => setHistory((current) => current && { ...current, entries }),
-      (error: unknown) => setHistory((current) => current && { ...current, entries: [], loadError: errorMessage(error) }))
+      entries => { if (historyRequest.current === request) setHistory({ ...empty, entries }) },
+      (error: unknown) => { if (historyRequest.current === request) setHistory({ ...empty, entries: [], loadError: errorMessage(error) }) })
   }, [])
+  const closeHistory = (): void => {
+    historyRequest.current = null
+    setHistory(null)
+  }
   const openFromHistory = (sessionId: string): void => {
+    const request = historyRequest.current
+    if (!request || request.opening) return
+    request.opening = true
     setHistory((current) => current && { ...current, pendingSessionId: sessionId, openError: null })
     window.copilotDesktop.openSessionHistory(sessionId).then(
-      () => setHistory(null),
-      (error: unknown) => setHistory((current) => current && { ...current, pendingSessionId: null, openError: errorMessage(error) }))
+      () => { if (historyRequest.current === request) closeHistory() },
+      (error: unknown) => {
+        if (historyRequest.current !== request) return
+        request.opening = false
+        setHistory(current => current && { ...current, pendingSessionId: null, openError: errorMessage(error) })
+      })
   }
-  useEffect(() => window.copilotDesktop.onSessionHistoryRequest(openHistory), [openHistory])
+  useEffect(() => {
+    const unsubscribe = window.copilotDesktop.onSessionHistoryRequest(openHistory)
+    return () => {
+      historyRequest.current = null
+      unsubscribe()
+    }
+  }, [openHistory])
 
   // Install the handler before the form is visible. The native import dialog handles Escape itself.
   const dialogOpen = inputDialog !== null && !importReview
@@ -721,7 +751,10 @@ export function App(): JSX.Element {
   if (viewMode === 'loading') {
     return (
       <div className="loading-screen">
-        <p>Resolving the copilot CLI…</p>
+        {loadError === null ? <p>Resolving the copilot CLI…</p> : <div>
+          <p role="alert">Could not load the desktop. {loadError}</p>
+          <button type="button" onClick={() => { setLoadError(null); setLoadAttempt(value => value + 1) }}>Retry</button>
+        </div>}
       </div>
     )
   }
@@ -921,7 +954,7 @@ export function App(): JSX.Element {
         }} />}
       {history && (
         <SessionHistoryDialog entries={history.entries} loadError={history.loadError} pendingSessionId={history.pendingSessionId}
-          openError={history.openError} onOpen={openFromHistory} onClose={() => setHistory(null)} />
+          openError={history.openError} onOpen={openFromHistory} onClose={closeHistory} />
       )}
       {closeConfirm && (() => {
         const closeConfirmTab = state.tabs.find((tab) => tab.id === closeConfirm.tabId)

@@ -87,6 +87,7 @@ export function SwitchAgentDialog({ tabId, atLimit, onClose }: {
 
   const dismiss = () => { if (!pending) onClose(launched ?? undefined) }
   return <dialog ref={dialog} className="input-dialog switch-agent-dialog" aria-labelledby="switch-agent-heading"
+    closedby={pending ? 'none' : 'closerequest'}
     onCancel={event => { event.preventDefault(); dismiss() }}>
     <h2 id="switch-agent-heading">Switch AI agent</h2>
     {!preview && !error && <p role="status">Checking the session folder and available agents…</p>}

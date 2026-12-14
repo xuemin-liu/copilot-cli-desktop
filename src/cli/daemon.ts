@@ -28,6 +28,7 @@ import {
   writeDaemonState,
   type DaemonState,
 } from './runtime-state.js'
+import { parseLogTail } from './control-client.js'
 import { parseStartArguments } from './start-arguments.js'
 
 const paths = getCliPaths()
@@ -181,7 +182,13 @@ const server = createServer((request, response) => {
     }
 
     if (request.method === 'GET' && requestUrl.pathname === '/logs') {
-      writeJson(response, 200, { ...toPublicState(currentState()), logs: [...(session?.recentOutput ?? [])].slice(-200) })
+      const counts = requestUrl.searchParams.getAll('tail')
+      const tail = counts.length === 0 ? 200 : counts.length === 1 ? parseLogTail(counts[0]!) : null
+      if (tail === null) {
+        writeJson(response, 400, { message: 'Invalid log line count' })
+        return
+      }
+      writeJson(response, 200, { ...toPublicState(currentState()), logs: session?.recentLogLines(tail) ?? [] })
       return
     }
 

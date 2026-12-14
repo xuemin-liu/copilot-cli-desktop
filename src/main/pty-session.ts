@@ -34,6 +34,10 @@ const MAX_LINE_CHARS = 8_000
 const MAX_PENDING_CHARS = 64_000
 const MAX_HEURISTIC_CHARS = 16_000
 
+function boundedOutputLine(line: string): string {
+  return line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…[truncated]` : line
+}
+
 export interface PtySessionOptions {
   file: string
   args: string[]
@@ -174,6 +178,18 @@ export class PtySession extends EventEmitter {
 
   get recentOutput(): readonly string[] {
     return this.outputLines
+  }
+
+  /** The CLI log includes an unfinished prompt. Readiness checks still see only completed lines. */
+  recentLogLines(limit: number): string[] {
+    if (!Number.isInteger(limit) || limit < 1) return []
+    const count = Math.min(limit, MAX_OUTPUT_LINES)
+    const lines = this.outputLines.slice(-count)
+    if (this.pendingLine) {
+      if (lines.length === count) lines.shift()
+      lines.push(boundedOutputLine(this.pendingLine))
+    }
+    return lines
   }
 
   /**
@@ -381,9 +397,7 @@ export class PtySession extends EventEmitter {
   }
 
   private pushOutputLine(line: string): void {
-    this.outputLines.push(
-      line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}…[truncated]` : line,
-    )
+    this.outputLines.push(boundedOutputLine(line))
     if (this.outputLines.length > MAX_OUTPUT_LINES) this.outputLines.shift()
   }
 
