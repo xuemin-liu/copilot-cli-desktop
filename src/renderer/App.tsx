@@ -794,6 +794,7 @@ export function App(): JSX.Element {
         workflowFollowupError={state.workflowFollowupError ?? null}
         workflowAutomation={state.workflowAutomation??{rules:[],previews:[]}}
         workflowAutomaticPaused={state.workflowAutomaticPaused??false}
+        projectSchedules={state.projectSchedules ?? []} projectScheduleError={state.projectScheduleError ?? null}
         workflowPausedProjects={state.workflowPausedProjects??[]}
         workflowAutomationError={state.workflowAutomationError??null}
         workflowError={state.workflowError ?? null}

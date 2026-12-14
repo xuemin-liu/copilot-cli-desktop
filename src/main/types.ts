@@ -340,6 +340,8 @@ export interface DesktopState {
   keepGoing?: import('./keep-going.js').KeepGoingView[]
   desktopSendAvailability?: Record<string, DesktopSendAvailability>
   /** Scheduled prompts and their pending occurrences (workflow-schedules.ts). */
+  projectSchedules?: (Omit<import('./project-schedules.js').ProjectSchedule, 'snapshot' | 'text'> & { preview: string })[]
+  projectScheduleError?: string | null
   schedules?: import('./workflow-schedules.js').ScheduleView[]
   scheduleError?: string | null
   workflowDeliveries?: import('./workflow-deliveries.js').WorkflowDelivery[]

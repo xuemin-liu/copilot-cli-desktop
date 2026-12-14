@@ -1,3 +1,4 @@
+import { ProjectSchedules } from './ProjectSchedules.js'
 import { sessionStatus } from './SessionStatus.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
@@ -83,6 +84,8 @@ interface HeaderAction {
 export interface SidebarProps {
   workflowAutomation?: import('../../main/types.js').DesktopState['workflowAutomation']
   workflowAutomaticPaused?:boolean
+  projectSchedules?: import('../../main/types.js').DesktopState['projectSchedules']
+  projectScheduleError?: string | null
   workflowPausedProjects?:string[]
   workflowAutomationError?:string|null
   workflowFollowupDefaults?: readonly import('../../main/workflow-followups.js').FollowupDefault[]
@@ -136,6 +139,7 @@ export interface SidebarProps {
 }
 
 export function Sidebar({
+  projectSchedules = [], projectScheduleError = null,
   workflowAutomation={rules:[],previews:[]},workflowAutomaticPaused=false,workflowPausedProjects=[],workflowAutomationError,
   workflowFollowups=[],workflowPrPosts=[],workflowPrPostsError=null,workflowFollowupDefaults=[],workflowFollowupError,keepGoing=[],schedules=[],
   workflowDeliveries = [], workflowDeliveryError,
@@ -664,6 +668,8 @@ export function Sidebar({
       <NeedsYou items={workflowAttention(tabs, meetings, workflowTasks,workflowFollowups,workflowDeliveries,workflowPrPosts,Date.now(),{keepGoing,schedules})} compact={collapsed} onExpand={onToggleCollapsed} onActivate={onActivateTab} />
       {!collapsed && <WorkflowTasks tasks={workflowTasks} tabs={tabs} installedCliVersion={installedCliVersion} onRestart={onRestartTab} followups={workflowFollowups} prPosts={workflowPrPosts} defaults={workflowFollowupDefaults} error={workflowError ?? workflowFollowupError ?? workflowPrPostsError ?? null}
         profiles={profiles} activeProfileId={activeProfileId} tieredReviewDefault={tieredReviewDefault} tieredReviews={tieredReviews} />}
+      {!collapsed && <ProjectSchedules rows={projectSchedules} profiles={profiles} activeProfileId={activeProfileId}
+        paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={projectScheduleError} />}
       {!collapsed && <WorkflowAutomations profiles={profiles} rules={workflowAutomation.rules} previews={workflowAutomation.previews} paused={workflowAutomaticPaused} pausedProjects={workflowPausedProjects} error={workflowAutomationError??null} />}
       {!collapsed && <DeliveryQueue deliveries={workflowDeliveries} error={workflowDeliveryError ?? null} />}
       {searchOpen && (

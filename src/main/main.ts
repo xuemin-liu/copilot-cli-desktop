@@ -28,6 +28,8 @@ import { ownsDiscoveredCloseSummary } from './session-close-summary-owner.js'
 import { invalidTieredModel, tieredReviewPlan, validateTieredReview, REVIEW_TIER_LABEL, TIERED_REVIEW_CLIS, type TieredReviewSettings } from './tiered-review-settings.js'
 import { ReviewReservations } from './pr-review-reservations.js'
 import { verifyWorkflowCheckout } from './workflow-checkout.js'
+import { LaunchBlocked, ProjectSchedules, scheduledArgs, type ProjectSchedule, type ProjectScheduleInput, type ScheduleAction } from './project-schedules.js'
+import { scheduledProfile, schedulePermissions } from './project-schedule-policy.js'
 import { WorkflowAutomations, AutomationLaunchRefused, type AutomationRule, type AutomationPreview } from './workflow-automations.js'
 import type { AutomationEvent } from './workflow-automation-source.js'
 import { journalMeetingDelivery, meetingDeliverySource, settleClosedMeeting, settleHostDelivery, settleSupersededHostDeliveries } from './workflow-meeting-journal.js'
@@ -2219,6 +2221,8 @@ function snapshot(windowSessionId?: string, windowData = sessionWindowData()): D
     workflowFollowupError: followupError,
     workflowAutomation: automationViews(),
     workflowAutomationError: automationError,
+    projectSchedules: projectSchedules?.list().map(({ snapshot, text, ...row }) => ({ ...row, preview: text.slice(0, 160) })) ?? [],
+    projectScheduleError: projectScheduleError ?? null,
     workflowAutomaticPaused: workflowsPaused(),
     workflowPausedProjects: state.profiles.filter(p=>automations?.projectPaused(p.id)).map(p=>p.id),
     workflowDeliveries: deliveryViews(),
@@ -3366,6 +3370,7 @@ function workspacesInUse(): Set<string> {
     ...tabsState.tabs.map((tab) => tab.workspaceProfileId), ...startingWorkspaceSessions.keys(),
     ...desktopConfig.profiles.filter((profile) => profile.tabs.length > 0).map((profile) => profile.id),
     ...unrestoredProfileTabs.keys(),
+    ...(projectSchedules?.list().map(row => row.projectId) ?? []),
     ...(projectToolService?.projectsWithTools() ?? []),
   ])
 }
@@ -3378,6 +3383,7 @@ function activateWorkspace(folder: string, options: { general?: boolean; manualS
   return activateWorkspaceProfile(desktopConfig, folder, workspacesInUse(), {
     ...options,
     onEvicted: (evicted) => {
+      removeProjectSchedules(evicted.id)
       profilesWithSessionTabs.delete(evicted.id)
       unrestoredProfileTabs.delete(evicted.id)
       lastFocusedWorkspaceTab.delete(evicted.id)
@@ -3430,7 +3436,7 @@ async function startSessionTab(
   titleOverride: string | null = null,
   /** `privateOverrides`: the new-session dialog's choice; absent means the Settings default (or, restored, as saved).
    * `worktreePath`: the existing worktree chosen there, checked against the project's worktrees before anything starts. */
-  sideOptions: { sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
+  sideOptions: { scheduledSpawn?: typeof spawnNodePty; sideChat?: true; sideParentTabId?: string; privateOverrides?: boolean; worktreePath?: string; authorizeAutomatic?:()=>boolean; cli?: OtherCli; carryStandalonePeek?: true
     /** A reviewed agent switch must still refer to the same source, folder and launch settings. */
     checkSwitch?: (cwd: string) => Promise<void>
     /** A fresh tab offered by workspace restoration is only wanted while this workspace is still selected. */
@@ -3493,6 +3499,8 @@ async function startSessionTab(
     if (!sideOptions.reviewer) await requireWorkspaceFolder(profile)
     plan = await buildSessionSpawnPlan(launchProfile, resumeMode, resumeSessionId, attachmentPaths, connectSessionId, sessionTitle)
     if (sideOptions.expectedActiveProfileId !== undefined && desktopConfig.activeProfileId !== sideOptions.expectedActiveProfileId) return snapshot()
+    if (sideOptions.scheduledSpawn && (copilotCapabilities.probeFailed || !copilotCapabilities.supportedOptions.includes('--interactive')))
+      throw new LaunchBlocked('This Copilot CLI needs --interactive support.')
     plan.nameSession = !autoTitle
     if (existingWorktree) plan.cwd = existingWorktree.root
     if (reusedSessionId) plan.sessionId = reusedSessionId
@@ -3546,7 +3554,7 @@ async function startSessionTab(
       env: plan.env,
       closeSummaryLaunch: { command: plan.file, prefixArgs: plan.prefixArgs, version: plan.cliVersion, cwd: plan.cwd, env: plan.env },
       toolEnv: sessionToolEnv(sessionTools, desktopEnvironment),
-      spawnPty: spawnNodePty,
+      spawnPty: sideOptions.scheduledSpawn ?? spawnNodePty,
       worktreeTimeoutMinutes: desktopConfig.worktreeTimeoutMinutes,
       sessionId: deterministicSessionId,
       discoverSessionIdFromOutput: deterministicSessionId === null && connectSessionId === null,
@@ -3584,11 +3592,12 @@ async function startSessionTab(
   }
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, resumeMode === 'picker')
+  if (sideOptions.scheduledSpawn) retainUnrestoredTabs(profile.id)
   profilesWithSessionTabs.add(profile.id)
   if (session.lastSessionId && !connectSessionId) usageService?.associate(session.lastSessionId, sideOptions.sideChat === true)
   const previousProfileId = desktopConfig.activeProfileId
-  tabsState = nextTabs
-  desktopConfig.activeProfileId = profile.id
+  tabsState = sideOptions.scheduledSpawn ? { ...nextTabs, activeTabId: tabsState.activeTabId } : nextTabs
+  if (!sideOptions.scheduledSpawn) desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
   broadcastState()
@@ -4089,6 +4098,7 @@ async function forkOtherCliSideChat(parent: DesktopSessionTab, cli: SideChatOthe
 function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cwd: string, sessionId: string | null, stored: boolean,
   configArgs: string[], terminal: {
     inlineCodex: boolean
+    scheduledSpawn?: typeof spawnNodePty | undefined
     dimensions?: { cols: number; rows: number } | undefined
     extraEnv?: Record<string, string> | undefined
     toolEnv?: NodeJS.ProcessEnv | undefined
@@ -4108,7 +4118,7 @@ function createOtherCliSession(cli: OtherCli, resolution: AgentCliResolution, cw
     env,
     closeSummaryLaunch: { command: resolution.command, prefixArgs: resolution.prefixArgs, version: resolution.version, cwd, env },
     ...(toolEnv ? { toolEnv } : {}),
-    spawnPty: spawnNodePty,
+    spawnPty: terminal.scheduledSpawn ?? spawnNodePty,
     sessionId: knownId,
     discoverSessionIdFromOutput: false,
     monitorSessionPermissions: false,
@@ -4149,7 +4159,7 @@ async function startOtherCliTab(
   cli: OtherCli,
   titleOverride: string | null,
   worktreeRoot: string | null,
-  options: { privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; checkSwitch?: (cwd: string) => Promise<void> },
+  options: { scheduledSpawn?: typeof spawnNodePty; privateOverrides?: boolean; authorizeAutomatic?: () => boolean; side?: OtherCliSideChatStart; checkSwitch?: (cwd: string) => Promise<void> },
   onCreated: ((tabId: string, session: PtySession) => void) | null,
 ): Promise<DesktopState> {
   const label = sessionCliLabel(cli)
@@ -4176,6 +4186,8 @@ async function startOtherCliTab(
     } else {
     resolution = await otherCliLaunchResolution(cli)
     if (resolution.version === null) throw new Error(resolution.error ?? `${label} is not available`)
+    if (options.scheduledSpawn && cli === 'antigravity' && !helpListsFlag(await otherCliHelp(resolution) ?? '', '--prompt-interactive'))
+      throw new LaunchBlocked('Antigravity needs --prompt-interactive support.')
     configArgs = await otherCliLaunchArgs(cli, resolution, otherCliConfig)
     // Before the checks below: they must hold after this wait too, or two launches could both pass the tab limit.
     configArgs = [...configArgs, ...await otherCliMeetingArgs(cli, meetingTag, resolution, cwd)]
@@ -4239,8 +4251,9 @@ async function startOtherCliTab(
         inlineCodex, side: side.forkFrom !== undefined ? { forkFrom: side.forkFrom } : {},
       })
       : createOtherCliSession(cli, resolution, cwd, cli === 'claude' ? randomUUID() : null, false, configArgs, {
-        inlineCodex, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
+        inlineCodex, scheduledSpawn: options.scheduledSpawn, extraEnv: quotaSpawn?.envAdditions, toolEnv: sessionTools?.env,
       })
+    const previousActive = tabsState.activeTabId
     tabsState = createTab(tabsState, {
       id,
       title: titleOverride?.trim().slice(0, 120) || label,
@@ -4265,6 +4278,7 @@ async function startOtherCliTab(
         ...(side.forkFrom !== undefined ? { sideForkSourceId: side.forkFrom } : {}),
       } : {}),
     }, desktopConfig.maxSessionTabs)
+    if (options.scheduledSpawn) tabsState.activeTabId = previousActive
   } catch (error) {
     await sessionTools?.bridge.dispose()
     if (quotaSpawn) {
@@ -4287,10 +4301,11 @@ async function startOtherCliTab(
     cli,
     !side && (cli === 'claude' || cli === 'antigravity') ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
   )
+  if (options.scheduledSpawn) retainUnrestoredTabs(profile.id)
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
   onCreated?.(id, session)
-  desktopConfig.activeProfileId = profile.id
+  if (!options.scheduledSpawn) desktopConfig.activeProfileId = profile.id
   syncWorkspaceState()
   syncTabState()
   broadcastState()
@@ -4811,6 +4826,111 @@ const desktopSendTurns = new Map<string, DesktopSendTurn>()
 const desktopSendsStarting = new Set<string>()
 const desktopSendChecks = new Map<string, NodeJS.Timeout>()
 const unsentDesktopSends = new Map<string, () => void>()
+let projectSchedules: ProjectSchedules | undefined
+let projectScheduleError: string | undefined
+let projectScheduleTimer: NodeJS.Timeout | undefined
+const scheduledTabs = new WeakMap<PtySession, string>()
+
+// Copilot may be unavailable at startup, leaving saved tabs only in the profile. Keep them
+// before the first timer-created tab makes the live list authoritative for persistence.
+function retainUnrestoredTabs(projectId: string): void {
+  if (profilesWithSessionTabs.has(projectId) || unrestoredProfileTabs.has(projectId)) return
+  const saved = desktopConfig.profiles.find(p => p.id === projectId)?.tabs
+  if (saved?.length) unrestoredProfileTabs.set(projectId, [...saved])
+}
+
+function projectTarget(id: string, cli: SessionCli) {
+  const original = desktopConfig.profiles.find(p => p.id === id && !p.general)
+  if (!original || !SESSION_CLIS.includes(cli)) throw new LaunchBlocked('Select an existing local project and CLI.')
+  const profile = scheduledProfile(original, cli)
+  const settings = cli === 'copilot' ? [profile.permissionPreset, profile.launch, desktopConfig.provider] : profile.otherCli?.[cli]
+  const folder = realpathSync.native(profile.path)
+  const snapshot = createHash('sha256').update(JSON.stringify([profile.id, profile.path, folder, cli, settings])).digest('hex')
+  return { profile, snapshot, permissions: schedulePermissions(original, cli) }
+}
+
+function previousRunBusy(row: ProjectSchedule): boolean {
+  const known = row.history.flatMap(run => run.sessionId ?? [])
+  return tabsState.tabs.some(tab => {
+    if (tab.workspaceProfileId !== row.projectId || (tab.cli ?? 'copilot') !== row.cli) return false
+    if (tab.status === 'completed' || tab.status === 'crashed' || tab.status === 'dormant') return false
+    const session = managedTabs.get(tab.id)?.session
+    if ((!session || scheduledTabs.get(session) !== row.id) && !known.includes(tab.lastSessionId ?? '') && tab.title !== scheduleTitle(row)) return false
+    return tab.status !== 'running' || (session?.activity ?? session?.screenActivity) !== 'idle'
+  })
+}
+
+function scheduleTitle(row: ProjectSchedule): string {
+  return 'Scheduled · ' + sessionCliLabel(row.cli) + ' · ' + row.id.slice(0, 8)
+}
+
+async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, current: () => boolean): Promise<string | null> {
+  const { cli, projectId } = row
+  const { profile } = projectTarget(projectId, cli)
+  const authorized = () => {
+    if (!current() || shuttingDown() || migrationService?.exclusive || (cli === 'copilot' && copilotBeingReplaced))
+      throw new LaunchBlocked('Automatic work stopped.')
+    if (projectTarget(projectId, cli).snapshot !== row.snapshot) throw new LaunchBlocked('Project folder or settings changed. Recreate this schedule.')
+    return true
+  }
+  authorized()
+  if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new LaunchBlocked('Tab limit reached. Close a session before retrying.')
+  if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new LaunchBlocked('Open Claude Code and review folder trust first.')
+  let launched: PtySession | undefined
+  let consumed = false
+  const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
+    // Last synchronous check, after store discovery, native imports and worktree handling.
+    if (consumed) throw new LaunchBlocked('Launch cancelled.')
+    authorized()
+    if (Date.now() - row.history[0]!.at > SCHEDULE_LATE_MS) throw new LaunchBlocked('Launch took too long. Check the session before retrying.')
+    consumed = true
+    return scheduledArgs(cli, occurrence, row.text, file)
+  })
+  await createSessionTab(profile, 'new', null, [], null, scheduleTitle(row), {
+    ...(cli === 'copilot' ? {} : { cli }), scheduledSpawn, authorizeAutomatic: authorized,
+  }, null, null, (_id, session) => {
+    launched = session
+    scheduledTabs.set(session, row.id)
+  })
+  return launched?.lastSessionId ?? null
+}
+
+function stopProjectSchedules(): void {
+  clearInterval(projectScheduleTimer)
+  projectSchedules?.close()
+  projectSchedules = undefined
+}
+
+function failProjectSchedules(): void {
+  stopProjectSchedules()
+  projectScheduleError = 'Project schedules stopped. Check Desktop storage and restart.'
+  broadcastState()
+}
+
+function tickProjectSchedules(): void {
+  if (!shuttingDown() && !migrationService?.exclusive) void projectSchedules?.tick().catch(failProjectSchedules)
+}
+
+function removeProjectSchedules(projectId: string): void {
+  try {
+    for (const row of projectSchedules?.list() ?? []) {
+      if (row.projectId === projectId) projectSchedules?.action(row.id, 'delete')
+    }
+  } catch { failProjectSchedules() }
+}
+
+ipcMain.handle('desktop:project-schedule-create', (event, input: ProjectScheduleInput) => {
+  assertTrustedIpcSender(event)
+  if (!projectSchedules || !input) throw new Error('Project schedules are unavailable.')
+  const { snapshot, permissions } = projectTarget(input.projectId, input.cli)
+  projectSchedules.create(input, snapshot, permissions)
+})
+ipcMain.handle('desktop:project-schedule-action', (event, id: string, action: ScheduleAction) => {
+  assertTrustedIpcSender(event)
+  if (!projectSchedules) throw new Error('Project schedules are unavailable.')
+  projectSchedules.action(id, action)
+})
+
 let scheduleStore: WorkflowSchedules | null = null
 let scheduleError: string | null = null
 let desktopSendTimer: NodeJS.Timeout | null = null
@@ -11640,6 +11760,7 @@ async function removeWorkspace(profileId: string): Promise<void> {
     broadcastState()
     refreshMenus()
   })
+  removeProjectSchedules(profileId)
   lastFocusedWorkspaceTab.delete(profileId)
   if (fallbackProfileId && desktopConfig.activeProfileId === fallbackProfileId && tabsState.activeTabId === null) {
     const tab = workspaceTabToShow(fallbackProfileId)
@@ -15561,6 +15682,11 @@ if (!app.requestSingleInstanceLock()) {
     if (process.platform !== 'win32') process.env.PATH = await desktopPosixPath()
     if(existsSync(join(app.getPath('userData'),'workflow-automations.sqlite')))try{openAutomations()}catch{automationError='Automation history is unavailable; automatic work is disabled.'}
     setInterval(()=>{for(const run of automaticTurns.values())if(!run.authorized())interruptAutomatic(run.grant)},1000).unref()
+    try {
+      projectSchedules = new ProjectSchedules(join(app.getPath('userData'), 'project-schedules.sqlite'), {
+        paused: workflowsPaused, busy: previousRunBusy, launch: launchProjectSchedule, changed: () => broadcastState(),
+      })
+    } catch { projectScheduleError = 'Project schedule storage unavailable.' }
     startDesktopSends()
     // Snapshot persisted reviewer session IDs synchronously before sweepReviewerAreas() can release reservations.
     collectKnownReviewerSessionIds()
@@ -15762,6 +15888,9 @@ if (!app.requestSingleInstanceLock()) {
       await restoreMeetings().catch((error) => writeAppLog(`Could not restore meetings: ${String(error)}`))
     }
     startDesktopSendTimer()
+    projectScheduleTimer = setInterval(tickProjectSchedules, 1000)
+    projectScheduleTimer.unref()
+    powerMonitor.on('resume', tickProjectSchedules)
     // A schedule's slot that passed while the computer slept is missed, not sent late: the tick sees how late it is.
     powerMonitor.on('resume', () => desktopSendTick())
     workflowNotifications.prime(attentionItems());workflowAttentionReady=true
@@ -15840,4 +15969,5 @@ app.on('window-all-closed', () => {
   if (explicitQuitRequested || desktopConfig.closeBehavior !== 'tray' || !tray) app.quit()
 })
 
+app.once('will-quit', stopProjectSchedules)
 app.once('will-quit', () => { if(desktopSendTimer)clearInterval(desktopSendTimer);desktopSendTimer=null;scheduleError='Desktop is quitting.';scheduleStore?.close();scheduleStore=null;workflowAttentionReady=false;workflowNotifications.close();workflowResources.close();automations?.close();automations=null;followups?.stop(); for(const run of automaticTurns.values())clearTimeout(run.timer); followups?.close(); followups=null; if(prPostTimer)clearInterval(prPostTimer); prPostTimer=null; if(reviewQueueTimer)clearInterval(reviewQueueTimer); reviewQueueTimer=null; prPosts?.close(); prPosts=null;workflowStore?.close(); workflowStore = null; deliveryJournal?.close(); deliveryJournal = null })

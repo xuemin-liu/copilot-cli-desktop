@@ -24,6 +24,7 @@ handle, only input/output/resize events.
   helper folder and are removed by the helper. Side chats, read-only/remote sessions, and unsupported CLI versions do
   not receive reporting instructions or create tracked tasks.
 - **Review and fix pull requests from chat**. Type __fix-pr__ in one project chat and __review-pr__ in another. Each uses the current branch’s PR, or you can supply its number or URL. The reviewer posts findings, the author pushes fixes and replies, and the reviewer checks the updated commit. Desktop includes both commands and their watcher. [PR workflows](docs/workflow-followups.md#starting-from-chat)
+- **[Project schedules](docs/scheduled-prompts.md#project-schedules)** open a new Copilot, Claude Code, Codex or Antigravity session in a local project once, at intervals or daily. Use **Schedules** in the sidebar to pause, resume or delete schedules and check recent launches. Desktop must be running.
 - **Keep going** (⟳ in a Copilot session's header) nudges an agent that stops after one item of its task list to
   continue, after a wait you choose, until it reports, says `KEEP-GOING: DONE`, stops making progress, or uses up its
   nudges; typing in the session turns it off. **Scheduled prompts** send a message of yours to the session at a set

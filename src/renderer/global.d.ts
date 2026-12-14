@@ -215,6 +215,8 @@ export interface CopilotDesktopBridge {
   /** Keep going for one Copilot tab (docs/keep-going.md). */
   setKeepGoing(tabId: string, enabled: boolean, options?: { delaySeconds?: number; budget?: number; message?: string }): Promise<void>
   keepGoingAction(tabId: string, action: 'more' | 'dismiss'): Promise<void>
+  createProjectSchedule(input: import('../main/project-schedules.js').ProjectScheduleInput): Promise<void>
+  projectScheduleAction(id: string, action: import('../main/project-schedules.js').ScheduleAction): Promise<void>
   /** Scheduled prompts (docs/scheduled-prompts.md). `at`: epoch ms of the one shot or the first repeat. */
   createSchedule(tabId: string, input: { text: string; kind: 'once' | 'every'; at: number; everyMinutes?: number; end?: import('../main/workflow-schedules.js').ScheduleEnd }): Promise<void>
   deleteSchedule(id: string): Promise<void>

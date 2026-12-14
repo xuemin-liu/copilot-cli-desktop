@@ -9,7 +9,7 @@ export function WorkflowAutomations({profiles,rules,previews,paused,pausedProjec
   return <details className="workflow-automations"><summary>Automation · {paused?'Paused':`${rules.length} rules`}</summary>
     {(failure||error)&&<p role="alert">{failure||error}</p>}
     <button type="button" disabled={pending} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(!paused))}>{paused?'Resume all automatic work':'Pause all automatic work'}</button>
-    <p>Pause applies to task follow-ups and rule-created work, including tray sessions. Resume establishes a fresh baseline.</p>
+    <p>Pause applies to schedules, task follow-ups and rule-created work, including tray sessions. Resume establishes a fresh baseline.</p>
     <label>Project<select value={project} onChange={event=>setProject(event.target.value)}>{profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
     <button type="button" disabled={pending||!project} onClick={()=>run(()=>window.copilotDesktop.pauseAutomatic(!pausedProjects.includes(project),project))}>{pausedProjects.includes(project)?'Resume project':'Pause project'}</button>
     <form onSubmit={event=>{event.preventDefault();run(async()=>{await window.copilotDesktop.configureAutomation(project,repository,template,actors.split(/[\s,]+/).filter(Boolean),editing);setEditing(undefined)})}}>
