@@ -105,11 +105,22 @@ Example request files:
 Other actions: `list`, `read` (optional `cursor` and `generation`), `interrupt`, `close`, `start`, `restart`,
 `split` and `unsplit` (parent terminal ID). `list` includes split channel IDs with their `parentId`.
 Terminal IDs are explicit: selecting another visible tab never redirects input. An eligible live Copilot CLI session can
-use its own terminals in the background and shared workspace terminals while active. Codex CLI, Claude Code and
-Antigravity CLI receive the terminal helper only when Desktop launched them with explicit **Allow all** approval and
-the session is eligible for the browser bridge. Codex full-access sandbox mode alone leaves approval separate.
-The browser and terminal routes check their permissions independently. The session's guide is available through
-`COPILOT_DESKTOP_TERMINAL_GUIDE` when terminal access is enabled. A shell helper can access terminals belonging to its
+use its own terminals in the background and shared workspace terminals while active. Eligible Codex sessions receive
+`COPILOT_DESKTOP_TERMINAL_HELPER` and `COPILOT_DESKTOP_TERMINAL_GUIDE` at launch. Desktop **Allow all** enables
+full terminal access at launch for eligible Codex, Claude Code and Antigravity sessions. Claude Code and Antigravity
+receive the helper only in that mode.
+
+For other eligible Codex sessions, open a **Local terminal** in the session, choose **Allow terminal** in the session
+header and confirm. Codex can list, read, write to and interrupt its own local terminals and their splits. This excludes
+shared workspace terminals, other sessions, WSL and SSH tabs. Input can run commands outside Codex's sandbox and
+approval prompts. Choose **Revoke terminal** to stop further access. Commands already sent can keep running.
+The grant ends with the CLI process. Changing conversations in that process or using Codex `/permissions` does
+not change the grant. The helper also needs permission to reach 127.0.0.1.
+
+Restart an eligible session launched without the helper, including after updating Desktop. For a read-only launch,
+start a new local session with a writable sandbox. Remote sessions, side chats and reviewers are ineligible.
+
+The browser and terminal routes check their permissions independently. A shell helper can access terminals belonging to its
 owner. Workspace shell helpers run while their project is active. An input request already accepted before switching may continue
 executing; switching does not kill background work.
 

@@ -215,6 +215,7 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   navigateSession: (direction) => ipcRenderer.invoke('desktop:navigate-session', direction),
   popOutTab: (tabId) => ipcRenderer.invoke('desktop:pop-out-tab', tabId),
   dockTab: (tabId) => ipcRenderer.invoke('desktop:dock-tab', tabId),
+  setCodexTerminalAccess: (id, enabled) => ipcRenderer.invoke('desktop:codex-terminal-access', id, enabled),
   desktopControlSet: (tabId, enabled) => ipcRenderer.invoke('desktop:desktop-control-set', tabId, enabled),
   desktopControlResume: (tabId) => ipcRenderer.invoke('desktop:desktop-control-resume', tabId),
   desktopControlRevoke: (tabId, key) => ipcRenderer.invoke('desktop:desktop-control-revoke', tabId, key),

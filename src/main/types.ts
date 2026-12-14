@@ -101,7 +101,11 @@ export interface WorkspaceProfile {
   general?: true
 }
 
+export type CodexTerminalAccess = 'allow-all' | 'granted' | 'available' | 'restart' | 'ineligible'
+
 export interface DesktopSessionTab {
+  /** Derived for renderer snapshots only. */
+  terminalAccess?: CodexTerminalAccess
   id: string
   title: string
   catalogId?: string

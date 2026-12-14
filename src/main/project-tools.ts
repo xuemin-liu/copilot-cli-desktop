@@ -27,8 +27,10 @@ import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnviron
 import { writeToBroadcastTargets } from '../../vendor/myterminal/channels.mjs'
 import MyTerminalServices from '../../vendor/myterminal/services.cjs'
 import { createBellNotifier, createReconnectController } from '../../vendor/myterminal/lifecycle.cjs'
+import type { CodexTerminalAccess } from './types.js'
 
 interface ToolActor {
+  ownLocalOnly?: boolean
   ownerId: string | undefined
   sessionId?: string
   workspaceAccess?: boolean
@@ -55,6 +57,8 @@ interface PanelProject extends ProjectTools {
 interface Group { browser: BrowserDebug; generation: string }
 const liveSession = (status: string | undefined): boolean => status === 'running' || status === 'approval-needed'
 interface Bridge {
+  terminalHelperReady: boolean
+  terminalGranted?: boolean
   server: Server
   token: string
   endpoint: string
@@ -1387,6 +1391,9 @@ export class ProjectToolService {
     if (this.stopping || !this.options.project(profileId)) throw new Error('Workspace no longer exists')
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid terminal request')
     const value = request as Record<string, unknown>, project = this.project(profileId)
+    if (actor?.ownLocalOnly && !['list', 'read', 'write', 'interrupt'].includes(String(value.action))) {
+      throw new Error('Session terminal access permits only list, read, write and interrupt.')
+    }
     const windowTabId = actor?.windowTabId
     const windowTab = windowTabId !== undefined ? project.tabs.find(tab => tab.id === windowTabId) : undefined
     if (windowTabId !== undefined) {
@@ -1402,7 +1409,9 @@ export class ProjectToolService {
     // Retained terminal components keep their buffers and sizes across panel switches.
     const layoutResize = (!actor || windowTab !== undefined) && value.action === 'resize'
     const backgroundRead = (!actor && value.action === 'read') || layoutResize
-    const allowed = (tab: ToolTab): boolean => windowTab !== undefined || backgroundRead || (tab.ownerId ? tab.ownerId === owner
+    const allowed = (tab: ToolTab): boolean => actor?.ownLocalOnly
+      ? Boolean(owner && tab.ownerId === owner && tab.kind === 'local')
+      : windowTab !== undefined || backgroundRead || (tab.ownerId ? tab.ownerId === owner
       : !actor || (actor.workspaceAccess ?? (owner !== undefined && owner === this.foreground(profileId))))
     if (this.releasing.has(owner ?? '')) throw new Error('Session tools are closing')
     if (value.action === 'list') return [...project.tabs.filter(tab => isTerminalKind(tab.kind) && allowed(tab)), ...[...this.splits.values()].filter(child => child.profileId === profileId && allowed(child.tab)).map(child => ({ ...child.tab, parentId: child.parentId }))].map(tab => {
@@ -1499,6 +1508,30 @@ export class ProjectToolService {
       response.end(JSON.stringify({ message: error instanceof Error ? error.message : 'Terminal request failed' }))
     }
   }
+  codexTerminalAccess(id: string): CodexTerminalAccess {
+    const session = this.options.session(id)
+    if (session?.cli !== 'codex' || !sessionBrowserAllowed(session) || !liveSession(session.status)) return 'ineligible'
+    const bridge = this.bridges.get(id)
+    if (!bridge?.terminalHelperReady) return 'restart'
+    if (!bridge.connected || !this.ownerFor(id, bridge.profileId)) return 'ineligible'
+    if (sessionTerminalAllowed(session)) return 'allow-all'
+    return bridge.terminalGranted ? 'granted' : 'available'
+  }
+
+  async setCodexTerminalAccess(id: string, enabled: boolean, confirm: () => Promise<boolean>): Promise<void> {
+    const bridge = this.bridges.get(id)
+    if (!bridge || this.codexTerminalAccess(id) !== (enabled ? 'available' : 'granted')) {
+      throw new Error('Terminal access cannot be changed for this session.')
+    }
+    if (enabled) {
+      if (!await confirm()) return
+      if (this.bridges.get(id) !== bridge || this.codexTerminalAccess(id) !== 'available') {
+        throw new Error('The terminal connection changed. Try again.')
+      }
+    }
+    bridge.terminalGranted = enabled
+  }
+
   async startBridge(sessionId: string, profileId: string, endpoint: string): Promise<void> {
     await this.stopBridge(sessionId)
     const prepared = await this.prepareBridge(sessionId, profileId, endpoint)
@@ -1506,9 +1539,9 @@ export class ProjectToolService {
   }
 
   /** Prepare the next endpoint without changing the running process's bridge. */
-  async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string): Promise<PreparedSessionBridge> {
+  async prepareBridge(sessionId: string, profileId: string, endpoint: string, directory?: string, terminalHelperReady = false): Promise<PreparedSessionBridge> {
     const token = randomBytes(32).toString('hex')
-    const bridge: Bridge = { server: null as unknown as Server, token, endpoint, profileId, connected: false, pageId: null, uiPageId: null, revision: 0 }
+    const bridge: Bridge = { terminalHelperReady, server: null as unknown as Server, token, endpoint, profileId, connected: false, pageId: null, uiPageId: null, revision: 0 }
     if (directory) bridge.directory = directory
     const server = createServer((request, response) => {
       const fail = (status: number, message: string): void => { if (!response.headersSent) response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); response.end(JSON.stringify({ message })) }
@@ -1518,12 +1551,19 @@ export class ProjectToolService {
       if (!constantTimeTokenEqual(request.headers.authorization ?? '', `Bearer ${token}`)) { fail(401, 'Unauthorized'); return }
       this.refreshConnections()
       if (request.url === '/terminal') {
+        const actor: ToolActor = { ownerId: this.ownerFor(sessionId, profileId), sessionId }
         void this.serveTerminal(request, response, profileId, () => {
           this.refreshConnections()
           const session = this.options.session(sessionId)
-          if (!sessionTerminalAllowed(session)) throw new Error('Terminal control requires an eligible local session with terminal access.')
+          actor.ownLocalOnly = !sessionTerminalAllowed(session)
+          const access = actor.ownLocalOnly ? this.codexTerminalAccess(sessionId) : 'allow-all'
+          if (access !== 'allow-all' && access !== 'granted') {
+            throw new Error(access === 'available'
+              ? 'Ask the user to click Allow terminal in the Codex session header. Codex /permissions does not grant Desktop terminal access.'
+              : 'Terminal control requires an eligible local session with terminal access.')
+          }
           if (this.bridges.get(sessionId) !== bridge || !bridge.connected) throw new Error('Terminal control requires a live session in its owning project.')
-        }, { ownerId: this.ownerFor(sessionId, profileId), sessionId }); return
+        }, actor); return
       }
       const session = this.options.session(sessionId)
       if (!this.bridgeAllowed(session)) { fail(403, 'Browser control is unavailable to read-only, side-chat, remote, or reviewer sessions.'); return }

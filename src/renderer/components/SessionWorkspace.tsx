@@ -9,6 +9,8 @@ import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
+import { OperationError } from './OperationError.js'
+import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import type { DesktopControlTabView, DesktopSendAvailability } from '../../main/types.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
@@ -69,6 +71,7 @@ function savedSplit(): number {
 }
 
 export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, canOpenTab, onActivate, onFork, onClose, onRestart, onUseCliSettings, onChooseFolder, onShowLog, onCreate, toolsControl, chatControl, poppedOutTabIds = [], onPopOut, browserOpenId = null, onOpenBrowser, gitOpen = false, onToggleGit, desktopControlAllowed = false, desktopControlReadyTabIds = [], desktopControl = {}, keepGoing = [], desktopSendAvailability = {}, schedules = [], scheduleError = null, peekTabId = null, focusedPeekTabId = null, onFocusPeek, onClearPeek }: SessionWorkspaceProps): JSX.Element {
+  const [terminalError, setTerminalError] = useState<{ id: string; message: string } | null>(null)
   const { main, side } = visibleSessionTabs({ tabs, activeTabId }, peekTabId, activeProfileId)
   const effectiveFocusedPeekId = focusedPeekTabId && focusedPeekTabId === peekTabId ? focusedPeekTabId : null
   const focusedTabId = effectiveFocusedPeekId ?? activeTabId
@@ -155,6 +158,8 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
               {tab.id === main?.id && chatControl}
+              {!poppedOutTabIds.includes(tab.id) && <CodexTerminalControl tab={tab}
+                onError={message => setTerminalError(message ? { id: tab.id, message } : null)} />}
               {bundledSkillsPickerShown(tab) && !poppedOutTabIds.includes(tab.id) && <BundledSkillsMenu tab={tab} />}
               {onToggleGit && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}
@@ -201,6 +206,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
                 aria-label={`Close ${tab.sideChat ? 'side chat ' : ''}${tab.title}`}
                 title={sessionCloseButtonTitle(tab, tabs)}>×</button>
             </header>
+            {terminalError?.id === tab.id && <OperationError message={terminalError.message} onDismiss={() => setTerminalError(null)} />}
             <ImportedContext tab={tab} poppedOut={poppedOutTabIds.includes(tab.id)} />
             {tab.cli && tab.otherCliBlocked && tab.otherCliBlocked.length > 0 && (
               <div className="other-cli-blocked" role="alert">

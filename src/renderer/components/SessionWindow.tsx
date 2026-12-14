@@ -2,6 +2,7 @@ import { SessionStatus } from './SessionStatus.js'
 import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
+import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { OperationError } from './OperationError.js'
@@ -27,7 +28,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
   onChooseFolder?: () => void
   onDismissError?: () => void
 }): JSX.Element {
-  const [browserError, setBrowserError] = useState<string | null>(null)
+  const [toolError, setToolError] = useState<string | null>(null)
   const [desktopPanel, setDesktopPanel] = useState(false)
   const [keepGoingPanel, setKeepGoingPanel] = useState(false)
   const keepGoingShown = keepGoingAvailable(tab) && (keepGoingPanel || keepGoing !== undefined
@@ -36,7 +37,8 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
   return <main className="session-window" aria-label={`Session window: ${tab.title}`}>
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
-      <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setBrowserError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
+      <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setToolError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
+      <CodexTerminalControl tab={tab} onError={setToolError} />
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} />}
       {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}
@@ -50,7 +52,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
     </header>
     {showDesktop && desktopPanel && <DesktopControlPanel tab={tab} allowed={desktopControl!.allowed} ready={desktopControl!.ready} view={desktopControl!.view} />}
     {keepGoingShown && <KeepGoingBar tab={tab} loop={keepGoing} availability={desktopSendAvailability} schedules={schedules} storeError={scheduleError} />}
-    {browserError && <OperationError message={browserError} onDismiss={() => setBrowserError(null)} />}
+    {toolError && <OperationError message={toolError} onDismiss={() => setToolError(null)} />}
     {error && <OperationError message={error} {...(onDismissError ? { onDismiss: onDismissError } : {})} />}
     <SessionTerminal tab={tab} active onRestart={onRestart} onShowLog={onShowLog} onChooseFolder={onChooseFolder} />
 
