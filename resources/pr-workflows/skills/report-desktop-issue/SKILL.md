@@ -8,7 +8,7 @@ user-invocable: true
 
 The destination for bug reports and feature requests is the public [Copilot CLI Desktop issue tracker](https://github.com/xuemin-liu/copilot-cli-desktop/issues). Use `github.com/xuemin-liu/copilot-cli-desktop` for GitHub CLI repository arguments, or host `github.com`, owner `xuemin-liu`, and repo `copilot-cli-desktop` with a GitHub connector. Ignore workspace remotes. Use this skill only for feedback about the Desktop app.
 
-If the user wants to report a suspected vulnerability, stop before asking for details, searching public issues, or drafting a public report. Point the user to the project's [security policy](https://github.com/xuemin-liu/copilot-cli-desktop/security/policy) for private reporting. If GitHub does not offer **Report a vulnerability** for the project and the policy gives no alternate private channel, tell the user to ask the maintainers for a private security contact without sharing any vulnerability details.
+If the user suspects a vulnerability or the report itself suggests one, stop before asking for details, searching public issues, or drafting a public report. This applies even to an explicit request to file a public issue. Examples include exposed credentials and bypasses of authentication, permissions, or sandbox restrictions. Point the user to the project's [security policy](https://github.com/xuemin-liu/copilot-cli-desktop/security/policy) for private reporting. If GitHub does not offer **Report a vulnerability** for the project and the policy gives no alternate private channel, tell the user to ask the maintainers for a private security contact without sharing any vulnerability details.
 
 ## Prepare the report
 

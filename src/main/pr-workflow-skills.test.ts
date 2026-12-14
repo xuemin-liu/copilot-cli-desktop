@@ -308,7 +308,8 @@ test('bundled skills name only helper flags, meeting tools and paths that exist'
 
 test('the Desktop feedback guide files once on explicit request and keeps previews unpublished', async () => {
   const guide = await readFile(resolve('resources/pr-workflows/skills/report-desktop-issue/SKILL.md'), 'utf8')
-  assert.match(guide, /suspected vulnerability, stop before asking for details, searching public issues, or drafting a public report/)
+  assert.match(guide, /user suspects a vulnerability or the report itself suggests one, stop before asking for details, searching public issues, or drafting a public report/)
+  assert.match(guide, /This applies even to an explicit request to file a public issue/)
   assert.match(guide, /gh issue create --repo github\.com\/xuemin-liu\/copilot-cli-desktop /)
   assert.match(guide, /explicit request .* authorizes one submission without a separate draft approval/)
   assert.match(guide, /Invoking the skill or describing a problem alone does not authorize publication/)
