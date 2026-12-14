@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import type { AgentCliResolution } from './agent-cli.js'
 import { readCopilotModelCatalog, readJsonLines, readOtherCliModelCatalog } from './cli-model-catalog.js'
@@ -127,3 +130,74 @@ test('a JSON-line exchange with a caller deadline can continue beyond the catalo
   }, signal)
   assert.deepEqual(answer, { summary: 'Completed.' })
 })
+
+test('a completed JSON-line exchange drains trailing output and waits for a delayed save on stdin EOF', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'catalog-graceful-exit-'))
+  const marker = join(dir, 'saved.json')
+  try {
+    const resolution = cliFixture('claude', String.raw`
+      const fs = require('node:fs')
+      const rl = require('node:readline').createInterface({ input: process.stdin })
+      rl.on('line', () => {
+        console.log(JSON.stringify({ ok: true }))
+      })
+      rl.on('close', () => {
+        process.stdout.write('x'.repeat(1024 * 1024), () => setTimeout(() => {
+          fs.writeFileSync(process.env.TEST_MARKER_FILE, JSON.stringify({ flushed: true }))
+          process.exit(0)
+        }, 120))
+      })
+    `)
+    const answer = await readJsonLines(resolution, [], dir, { ...process.env, TEST_MARKER_FILE: marker }, async (send, receive) => {
+      send({ ping: 1 })
+      return receive()
+    })
+    assert.deepEqual(answer, { ok: true })
+    assert.deepEqual(JSON.parse(await readFile(marker, 'utf8')), { flushed: true })
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+for (const mode of ['grace expiry', 'abort during grace', 'exchange error', 'catalog timeout']) {
+  test(`a JSON-line child ignoring EOF is killed on ${mode}`, async t => {
+    const resolution = cliFixture('claude', String.raw`
+      setInterval(() => {}, 60_000)
+      console.log(JSON.stringify({ pid: process.pid }))
+      process.stdin.resume()
+    `)
+    const controller = new AbortController()
+    const timeout = mode === 'catalog timeout'
+    if (timeout) t.mock.timers.enable({ apis: ['setTimeout'] })
+    let pid = 0
+    let started = 0
+    const exchange = readJsonLines(resolution, [], process.cwd(), process.env, async (_, receive) => {
+      pid = Number((await receive()).pid)
+      started = Date.now()
+      if (mode === 'abort during grace') setImmediate(() => controller.abort())
+      if (mode === 'exchange error') throw new Error('exchange failed')
+      if (timeout) {
+        t.mock.timers.tick(16_000)
+        t.mock.timers.reset()
+        return receive()
+      }
+      return pid
+    }, timeout ? undefined : controller.signal, mode === 'grace expiry' ? 150 : 15_000)
+    if (timeout) await assert.rejects(exchange, /catalog response ended/)
+    else if (mode === 'exchange error') await assert.rejects(exchange, /exchange failed/)
+    else assert.equal(await exchange, pid)
+    assert.ok(Number.isSafeInteger(pid) && pid > 1)
+    const elapsed = Date.now() - started
+    if (mode === 'grace expiry') assert.ok(elapsed >= 125)
+    assert.ok(elapsed < 10_000, 'cleanup should not wait for the long grace period')
+    // Tree termination can return before the OS reaps the child.
+    for (let i = 0; i < 80; i++) {
+      try { process.kill(pid, 0) } catch (error) {
+        assert.equal((error as NodeJS.ErrnoException).code, 'ESRCH')
+        return
+      }
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.fail('child that ignored stdin EOF should have been killed')
+  })
+}
