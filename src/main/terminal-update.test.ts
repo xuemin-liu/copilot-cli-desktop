@@ -4,7 +4,7 @@ import { mkdtemp, readlink, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { BashPrompt, idleShells, verifyShells } from './terminal-update.js'
+import { BashPrompt, idleShells, terminalUpdateBlocked, verifyShells } from './terminal-update.js'
 import { ToolTerminals } from './tool-terminal.js'
 
 test('only an uninterrupted primary Bash prompt with fresh readline evidence can qualify', async () => {
@@ -53,7 +53,7 @@ test('process evidence requires a sleeping foreground leader alone in its tty, g
   for (const row of ['bad', root, '82 71 82 82 -1 ? S', '82 1 71 82 -1 ? S', '82 1 82 71 -1 ? T', '82 1 82 82 82 pts/3 S']) {
     assert.equal(idleShells(root + '\n' + row, [shell]), false, row)
   }
-  await assert.rejects(verifyShells([{ pid: -1, start: '111' }]), /could not verify/)
+  await assert.rejects(verifyShells([{ pid: -1, start: '111' }]), { message: terminalUpdateBlocked })
 })
 
 test('Linux Bash PTYs require an empty prompt, no jobs and unchanged consent across workspaces', {
@@ -108,6 +108,7 @@ test('Linux Bash PTYs require an empty prompt, no jobs and unchanged consent acr
     const clean = await ready()
     await clean.verify()
     const split = clean.targets.find(target => target.id === 'split')!
+    assert.ok('identity' in split)
     manager.write('b', 'split', 'exec sleep 15\r')
     const executable = () => readlink(`/proc/${split.identity.pid}/exe`)
     for (let i = 0; i < 100 && !(await executable()).endsWith('/sleep'); i++) await delay(25)

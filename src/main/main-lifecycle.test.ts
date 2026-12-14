@@ -235,9 +235,11 @@ interface Harness {
   updateSessionId(id: string, sessionId: string | null, atStop?: boolean): void
   configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
   mockSessionTerminals(profileId: string, tabId: string): string[]
+  mockToolTerminalPids(): void
   updateTerminals(): {
     probes: number; blockProbe: number; changed: boolean; closed: string[]; splitOpen(): boolean
     transition(mode: 'starting' | 'retry' | 'none'): void
+    holdCleanup(kind: 'exit' | 'bridge', waiting: Promise<void>, closing: () => void): void
   }
   configureUsageUnavailable(phase: 'pause' | 'flush'): void
   updateError(): void
@@ -1282,9 +1284,23 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             tools.terminals.write = (_, id, text) => writes.push(id + ':' + text)
             return writes
           },
+          mockToolTerminalPids() {
+            // Only ToolTerminals needs a PID for the consent snapshot. CLI
+            // sessions must remain PID-less to avoid real OS process cleanup.
+            projectTools().terminals.spawn = async (...args) => ({ ...await spawnNodePty(...args), pid: 10000 + spawns.length })
+          },
           updateTerminals() {
             const tools = projectTools(), profileId = desktopConfig.activeProfileId
+            let exited = Promise.resolve(), onClose = () => {}
             const state = { probes: 0, blockProbe: 0, changed: false, closed: [], splitOpen: () => tools.splits.has('split'),
+              holdCleanup(kind, waiting, closing) {
+                if (kind === 'exit') exited = waiting
+                else {
+                  tools.terminalBridges.set('root', {})
+                  tools.stopTerminalBridge = () => { tools.terminalBridges.delete('root'); return waiting }
+                }
+                onClose = closing
+              },
               transition(mode) {
                 tools.terminalStarts.delete('pending')
                 tools.terminalLifecycles.delete('retry')
@@ -1295,11 +1311,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             tools.splits.set('split', { profileId, parentId: 'root', tab: { id: 'split', kind: 'local' } })
             tools.terminals.hasActive = () => state.closed.length < 2
             tools.terminals.updateTargets = () => ({
-              targets: ['root', 'split'].map(id => ({ profileId, id, exited: Promise.resolve() })),
+              mode: 'bash', targets: ['root', 'split'].map(id => ({ profileId, id, exited })),
               check() { if (state.changed) throw new Error('Terminal activity changed') },
               async verify() { if (++state.probes === state.blockProbe) throw new Error('Terminal job running') },
             })
-            tools.terminals.close = (_, id) => state.closed.push(id)
+            tools.terminals.close = (_, id) => { state.closed.push(id); onClose() }
             return state
           },
           configureUpdate(flush, install, deb = null, openError = '', duringStage) {
@@ -2981,7 +2997,7 @@ test('terminal-only update requires explicit consent, checks the batch again and
   const asked = h.answerMessageBoxes(0)
   for (const mode of ['starting', 'retry'] as const) {
     terminals.transition(mode)
-    await assert.rejects(install(), /could not verify/)
+    await assert.rejects(install(), /could not verify|terminal connections/)
     assert.equal(h.updateBusy(), false)
   }
   terminals.transition('none')
@@ -3008,6 +3024,100 @@ test('terminal-only update requires explicit consent, checks the batch again and
   assert.deepEqual(terminals.closed, ['root', 'split'])
   assert.equal(terminals.splitOpen(), false)
   assert.equal(installed, true)
+}))
+
+for (const kind of ['exit', 'bridge'] as const) test(`terminal update waits for pending ${kind} cleanup even on retry`, async t => fixture(async (h, directory) => {
+  configure(h, directory)
+  const terminals = h.updateTerminals()
+  let release!: () => void, closing!: () => void
+  const started = new Promise<void>(resolve => { closing = resolve })
+  terminals.holdCleanup(kind, new Promise<void>(resolve => { release = resolve }), closing)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  h.answerMessageBoxes(1)
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const attempt = assert.rejects(install(), /waiting for terminals.*Closed terminals: 2/)
+  await started
+  t.mock.timers.tick(30_001)
+  await attempt
+  await assert.rejects(install(), /waiting for terminals/)
+  assert.equal(installed, false)
+  release()
+  await new Promise<void>(resolve => setImmediate(resolve))
+  await install()
+  assert.equal(installed, true)
+}))
+
+test('Windows terminal update includes a hidden shell in quiet session consent', { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockToolTerminalPids()
+  const tab = await savedUpdateTab(h, directory)
+  assert.equal(tab.processId, null)
+  h.updateSession(tab.id, 'idle')
+  const shell = await h.request<{ id: string; ownerId: string }>('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
+  assert.equal(shell.ownerId, tab.browserProfileId)
+  await h.request('desktop:tools-action', profile.id, { type: 'visible', visible: false })
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  const install = () => h.requestSettings('desktop-settings:install-update')
+  const cancelled = h.answerMessageBoxes(0)
+  await install()
+  assert.equal(cancelled.length, 1)
+  assert.equal(cancelled[0]!.defaultId, 0)
+  assert.match(cancelled[0]!.message, /Stop 1 PowerShell terminal/)
+  assert.match(cancelled[0]!.detail, /hidden tabs.*split panes.*all workspaces/)
+  assert.match(cancelled[0]!.detail, /sessions will go to sleep/)
+  assert.doesNotMatch(cancelled[0]!.detail, /idle/)
+  h.answerMessageBoxes(1, async () => {
+    await h.request('desktop:tool-terminal', profile.id, { action: 'write', id: shell.id, text: 'draft' })
+  })
+  await assert.rejects(install(), /activity changed/)
+  assert.equal(installed, false)
+  assert.ok(h.spawns.every(spawn => !spawn.stopped))
+  const accepted = h.answerMessageBoxes(1, () => h.spawns[1]!.emitData('progress'))
+  await install()
+  assert.equal(accepted.length, 1)
+  assert.equal(installed, true)
+  assert.ok(h.spawns.every(spawn => spawn.stopped))
+  const result = await h.request<{ status: string }>('desktop:tool-terminal', profile.id, { action: 'read', id: shell.id })
+  assert.equal(result.status, 'disconnected')
+}))
+
+test('an exited terminal does not interrupt a silent Desktop update during session sleep', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  const tab = await savedUpdateTab(h, directory)
+  h.updateSession(tab.id, 'idle')
+  await h.request('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
+  h.spawns[1]!.emitExit()
+  const asked = h.answerMessageBoxes(0)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 0)
+  assert.equal(installed, true)
+}))
+
+for (const exited of ['root', 'split'] as const) test(`Windows terminal-only update leaves the saved tab disconnected after the ${exited} exited`, { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockToolTerminalPids()
+  const { id } = await h.request<{ id: string }>('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
+  await h.request('desktop:tool-terminal', profile.id, { action: 'split', id })
+  h.spawns[exited === 'root' ? 0 : 1]!.emitExit()
+  const asked = h.answerMessageBoxes(1)
+  let installed = false
+  h.configureUpdate(async () => {}, () => { installed = true })
+  await h.requestSettings('desktop-settings:install-update')
+  assert.equal(asked.length, 1)
+  assert.equal(asked[0]!.buttons[1], 'Stop terminals and update')
+  assert.match(asked[0]!.message, /Stop 1 PowerShell terminal/)
+  assert.equal(installed, true)
+  const result = await h.request<{ status: string; splitId?: string }>('desktop:tool-terminal', profile.id, { action: 'read', id })
+  assert.equal(result.status, 'disconnected')
+  assert.equal(result.splitId, undefined)
 }))
 
 test('idle terminals require one combined prompt even with quiet sessions and close before session sleep', async () => fixture(async (h, directory) => {

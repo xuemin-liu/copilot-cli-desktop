@@ -333,7 +333,7 @@ import type { CopilotResolution, DesktopEvent, DesktopSendAvailability, DesktopS
 import { discardUnopenedDeb, updateFormat } from './update-artifact.js'
 import { DesktopUpdateController, type DesktopUpdateState } from './update-controller.js'
 import { UsageService, UsageServiceUnavailableError } from './usage-service.js'
-import { terminalUpdateBlocked } from './terminal-update.js'
+import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 import { BrowserDebug } from './browser-debug.js'
 import { browserSessionPaths, prepareBrowserSessionEnvironment, protectBrowserSessionsRoot } from './browser-session.js'
@@ -15052,6 +15052,7 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[], te
   const pending = updateSleepTargets()
   let terminals = projectToolService?.terminalsForUpdate()
   const shellCount = terminals?.count ?? 0
+  const powerShell = shellCount > 0 && terminals?.mode === 'powershell'
   let expired = false
   function check(owned?: Promise<unknown>): void {
     if (expired) throw new Error('Update preparation expired.')
@@ -15080,12 +15081,16 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[], te
   if (shellCount || pending.some(tab => !tab.quiet)) {
     const parent = [settingsWindow, mainWindow].find(window => window && !window.isDestroyed())
     const local = pending.some(tab => !tab.remote)
+    const action = powerShell ? 'Stop terminals and update' : shellCount ? 'Close idle terminals and update'
+      : local ? 'Sleep sessions and update' : 'Disconnect and update'
     const confirmation: Electron.MessageBoxOptions = {
-      type: 'warning', buttons: ['Cancel', shellCount ? 'Close idle terminals and update' : local ? 'Sleep sessions and update' : 'Disconnect and update'], defaultId: 0, cancelId: 0,
-      message: shellCount ? `Close ${shellCount} idle terminal${shellCount === 1 ? '' : 's'} and update Desktop?`
+      type: 'warning', buttons: ['Cancel', action], defaultId: 0, cancelId: 0,
+      message: shellCount ? `${powerShell ? 'Stop' : 'Close'} ${shellCount} ${powerShell ? 'PowerShell' : 'idle'} terminal${shellCount === 1 ? '' : 's'} and update Desktop?`
         : local ? 'Put running sessions to sleep and update Desktop?' : 'Disconnect remote sessions and update Desktop?',
       detail: [
-        shellCount && 'Desktop will close idle shells across all workspaces, including split panes. Terminal tabs can reconnect, but split layouts, shell state and unsaved command history will be lost.',
+        powerShell && 'This includes hidden tabs and split panes across all workspaces. Commands may be interrupted. Programs started from these terminals may keep running.',
+        shellCount && !powerShell && 'Desktop will close idle shells across all workspaces, including split panes.',
+        shellCount && 'Saved terminal tabs can reconnect. You will lose unsent input, split layouts, shell state and unsaved command history.',
         shellCount && local && 'Running local sessions will go to sleep.',
         pending.length > 0 && 'Updating interrupts work and discards unsent input.',
         local && 'Desktop keeps local tabs and saved conversations across all workspaces. If Desktop cannot identify a saved conversation, the tab will start fresh. Check your CLI history for missing conversations.',
@@ -15119,7 +15124,8 @@ async function prepareUpdateSessions(slept: string[], disconnected: string[], te
       check()
       const cleanup = terminals.close(terminalClosed)
       terminals = undefined
-      await withShutdownDeadline(cleanup)
+      try { await withShutdownDeadline(cleanup) }
+      catch (cause) { throw new Error(terminalCleanupPending, { cause }) }
       check()
     }
     // Give each process its own bounded cleanup time, even in a workspace with many tabs.

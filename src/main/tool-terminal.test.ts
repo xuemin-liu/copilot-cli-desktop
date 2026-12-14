@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ToolTerminals, terminalLaunch } from './tool-terminal.js'
+import { terminalUpdateBlocked } from './terminal-update.js'
 import type { PtyLike } from './pty-backend.js'
 import { spawnMyTerminal } from './myterminal-backend.js'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
@@ -34,7 +35,7 @@ test('background lifecycle distinguishes transport failure from explicit close a
   spawn = async () => pty
   await manager.start('p', 't', 'ssh', config, '/work', {})
   assert.equal(manager.hasActive(), true)
-  assert.throws(() => manager.updateTargets(), /could not verify/, 'managed SSH cannot establish remote idleness')
+  assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked }, 'managed SSH cannot establish remote idleness')
   pty.exit(); assert.equal(ended.at(-1), true)
   assert.equal(manager.hasActive(), false)
   assert.deepEqual(manager.updateTargets().targets, [])
@@ -65,10 +66,35 @@ test('unverified processes and SSH clients cannot authorize an update with promp
     const pty = mockPty(), manager = new ToolTerminals(() => pty)
     await manager.start('p', 't', kind, { host: 'example' }, '/work', {})
     pty.data('\x1b]133;B\x07\x1b[?2004h$ ')
-    assert.throws(() => manager.updateTargets(), /could not verify/)
+    if (kind === 'local' && process.platform === 'win32') {
+      assert.equal(manager.updateTargets().mode, 'powershell', 'prompt-looking output never authorizes an idle close')
+    } else assert.throws(() => manager.updateTargets(), { message: terminalUpdateBlocked })
     assert.equal(pty.kills, 0)
     manager.dispose()
   }
+})
+
+test('PowerShell consent covers output but not new input, replacements or mixed connections', { skip: process.platform !== 'win32' }, async () => {
+  const pty = mockPty()
+  const manager = new ToolTerminals(() => pty)
+  const start = () => manager.start('p', 'tab', 'local', {}, null, {})
+  await start()
+  const batch = manager.updateTargets()
+  await batch.verify()
+  pty.data('progress...')
+  batch.check()
+  manager.write('p', 'tab', 'draft')
+  assert.throws(batch.check, /activity changed/)
+  const replacement = manager.updateTargets()
+  manager.close('p', 'tab')
+  await start()
+  assert.throws(replacement.check, /activity changed/, 'even when a PID is reused')
+  for (const kind of ['wsl', 'ssh'] as const) {
+    await manager.start('q', 'other', kind, { host: 'example' }, null, {})
+    assert.throws(() => manager.updateTargets(), /WSL and SSH/)
+    manager.close('q', 'other')
+  }
+  manager.dispose()
 })
 
 test('closing a tab during asynchronous spawn cannot leak the eventual process', async () => {
