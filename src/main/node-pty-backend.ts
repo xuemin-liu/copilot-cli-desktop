@@ -33,13 +33,13 @@ export function embeddedTerminalEnvironment(environment: NodeJS.ProcessEnv): Nod
  * the cost of loading the native addon unless `spawnNodePty` is actually
  * called.
  */
-export async function spawnNodePty(file: string, args: string[], options: SpawnOptions): Promise<PtyLike> {
+export async function spawnNodePty(file: string, args: string[], options: SpawnOptions, initialArgs?: () => string[]): Promise<PtyLike> {
   const pty = await import('node-pty')
   const prepared = await prepareSessionWorktree(args, options)
   args = prepared.args
   options = prepared.options
   options.signal?.throwIfAborted()
-  const child = pty.spawn(file, args, {
+  const child = pty.spawn(file, initialArgs ? [...args, ...initialArgs()] : args, {
     cwd: options.cwd,
     env: embeddedTerminalEnvironment(options.env) as { [key: string]: string },
     cols: options.cols,
