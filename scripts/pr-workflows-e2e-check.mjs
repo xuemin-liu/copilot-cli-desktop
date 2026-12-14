@@ -381,7 +381,9 @@ class AgyStub {
 
     // Create bare remote origin + working repository with main (base) and feat/gitea-pr-12 (head1).
     const originBare = join(directory, 'origin.git')
-    const repo = join(directory, 'project')
+    const workspace = join(directory, 'project')
+    const repo = join(workspace, 'service')
+    const linked = join(workspace, 'feature')
     await mkdir(originBare, { recursive: true })
     await mkdir(repo, { recursive: true })
     execFileSync('git', ['init', '--bare', '-q'], { cwd: originBare, env: process.env, stdio: 'pipe' })
@@ -414,13 +416,13 @@ class AgyStub {
     assert.notEqual(baseSha, mergeBaseSha, 'target branch tip advanced past merge-base')
     git('push', '-q', originBare, 'main:refs/heads/main')
     git('update-ref', 'refs/remotes/origin/main', baseSha)
-    git('checkout', '-q', 'feat/gitea-pr-12')
+    git('worktree', 'add', '-q', '--detach', linked, head1Sha)
 
     giteaBase = baseSha
     giteaHead = head1Sha
 
     const { createWorkspaceProfile, DEFAULT_DESKTOP_CONFIG, readDesktopConfig, writeDesktopConfig } = await import('../dist/src/main/desktop-config.js')
-    const project = createWorkspaceProfile(repo, 'default', 'new')
+    const project = createWorkspaceProfile(workspace, 'default', 'new')
     // A second workspace with its own override, which nothing below may change.
     const otherWorkspace = createWorkspaceProfile(join(directory, 'other-workspace'))
     Object.assign(otherWorkspace, { reviewerOverride: true, reviewerEntries: [{ id: 'other-only', cli: 'antigravity', model: 'other-model' }] })
@@ -545,27 +547,23 @@ class AgyStub {
 
     // 3a. Mode "silent": one-shot reviewer exits 0 WITHOUT posting to Gitea -> must settle as 'incomplete' and refuse finish('approved')!
     await writeFile(behaviorFile, JSON.stringify({ mode: 'silent', giteaOrigin }))
-    const startRes = await mcpPost(
-      mcpUrl,
-      {
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'tools/call',
-        params: {
-          name: 'pr_reviewers_start',
-          arguments: {
-            folder: repo,
-            pr: 12,
-            pr_url: prUrl,
-            head: head1Sha,
-            base: 'origin/main',
-          },
-        },
-      },
-      mcpSessionId,
-    )
-    assert.equal(startRes.json.result.isError, undefined, startRes.json.result.content?.[0]?.text)
-    const startPayload = JSON.parse(startRes.json.result.content[0].text)
+    const callReviewerTool = async (name, args) => {
+      const result = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name, arguments: args } }, mcpSessionId)
+      return result.json.result
+    }
+    // Neither checkout is an open workspace. The parent has no origin, and only the linked checkout has HEAD at the PR.
+    const invalid = join(repo, 'not-a-repo')
+    await mkdir(join(invalid, '.git'), { recursive: true })
+    const climbed = await callReviewerTool('pr_reviewers_start', { folder: invalid, pr: 12, pr_url: prUrl })
+    assert.equal(climbed.isError, true)
+    assert.match(climbed.content[0].text, /exact Git checkout root/)
+    await rm(invalid, { recursive: true })
+    const wrongRepo = await callReviewerTool('pr_reviewers_start', { folder: repo, pr: 12, pr_url: prUrl.replace('daq-service', 'other') })
+    assert.equal(wrongRepo.isError, true)
+    assert.match(wrongRepo.content[0].text, /matching .*origin/)
+    const startRes = await callReviewerTool('pr_reviewers_start', { folder: linked, pr: 12, pr_url: prUrl, head: 'HEAD', base: 'origin/main' })
+    assert.equal(startRes.isError, undefined, startRes.content[0].text)
+    const startPayload = JSON.parse(startRes.content[0].text)
     const groupId = startPayload.group.id
     assert.equal(startPayload.group.prNumber, 12)
     assert.equal(startPayload.roundLimit.maxRounds, 3)
@@ -683,6 +681,7 @@ class AgyStub {
 
     // 3c. Author fixes finding, pushes head2Sha, and calls pr_reviewers_round -> verifies worktree reuse + pr-approve.mjs approval!
     await writeFile(behaviorFile, JSON.stringify({ mode: 'approve', giteaOrigin, followUp: FOLLOW_UP }))
+    git('checkout', '-q', 'feat/gitea-pr-12')
     await writeFile(join(repo, 'service.ts'), 'export const version = 3\n')
     git('add', '.')
     git('commit', '-q', '-m', 'fix reviewer finding round 2')
@@ -743,10 +742,6 @@ class AgyStub {
     git('push', '-q', originBare, 'feat/gitea-pr-12:refs/heads/feat/gitea-pr-12')
     git('update-ref', 'refs/remotes/origin/feat/gitea-pr-12', head3Sha)
     giteaHead = head3Sha
-    const callReviewerTool = async (name, args) => {
-      const result = await mcpPost(mcpUrl, { jsonrpc: '2.0', id: 20, method: 'tools/call', params: { name, arguments: args } }, mcpSessionId)
-      return result.json.result
-    }
     const advance = await callReviewerTool('pr_reviewers_round', { head: head3Sha, base: baseSha, summary: 'Update reviewer config.' })
     assert.equal(advance.isError, undefined, advance.content[0].text)
     for (let i = 0; i < 150 && !grantRoundConsent; i++) await delay(100)
@@ -788,6 +783,7 @@ class AgyStub {
       'all hidden temporary reviewer tabs closed after pr_reviewers_finish',
     )
     await assert.rejects(stat(worktreePath1), { code: 'ENOENT' }, `detached reviewer worktree ${worktreePath1} removed cleanly`)
+    git('worktree', 'remove', linked)
     const worktreeList = git('worktree', 'list', '--porcelain')
     assert.equal(
       worktreeList.split(/\r?\n/).filter((line) => line.startsWith('worktree ')).length,

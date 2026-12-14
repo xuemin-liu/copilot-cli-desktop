@@ -201,7 +201,8 @@ interface Harness {
     answerNativeDelivery(tabId: string, text: string): void
   }
   concurrentReviewerHelpersForTest(): {
-    resolveMcp(desktopTag: string | null, folder?: string): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string }>
+    resolveMcp(desktopTag: string | null, folder?: string, purpose?: 'pr'): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string; profileId?: string }>
+    roundFromParent(groupId: string, tag: string, parent: string): Promise<MeetingResponse>
     consentGranted(id: string): boolean
     slotsInUse(): number
     setMeetingGroupHostTab(groupId: string, hostTabId: string | null): void
@@ -1114,11 +1115,17 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
             },
           }),
           concurrentReviewerHelpersForTest: () => ({
-            async resolveMcp(desktopTag, folder) {
-              const result = await resolveMcpWorkspaceAndTab(desktopTag, folder);
+            async resolveMcp(desktopTag, folder, purpose) {
+              const result = await resolveMcpWorkspaceAndTab(desktopTag, folder, purpose);
               return result.ok
-                ? { ok: true, hostTabId: result.hostTab?.id ?? null, checkoutFolder: result.checkoutFolder }
+                ? { ok: true, hostTabId: result.hostTab?.id ?? null, checkoutFolder: result.checkoutFolder, profileId: result.profile.id }
                 : { ok: false, hostTabId: null };
+            },
+            roundFromParent(groupId, tag, parent) {
+              const hostId = meetingTabTags.get(tag);
+              tempReviewers.group(groupId).hostTabId = hostId;
+              managedTabs.get(hostId).session.sessionCwdValue = parent;
+              return roundMcpTempReviewers(null, tag, { head: 'HEAD', base: 'missing-base', summary: 'Round 2' });
             },
             consentGranted(id) { return tempReviewers.group(id)?.consentGranted; },
             slotsInUse() {
@@ -10016,6 +10023,78 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(tempStopDone, true)
   assert.equal(existsSync(delayedTempRun.checkoutPath), false, 'temp checkout removed after in-flight tab close finishes')
   assert.equal(h.reservationList().length, 0, 'all reviewer reservations released cleanly')
+}))
+
+test('MCP PR reviewers use an explicit nested checkout under a non-Git workspace, without expanding meeting access', async () => fixture(async (h, directory) => {
+  const workspace = join(directory, 'project')
+  const repo = join(workspace, 'team', 'repo')
+  const linked = join(workspace, 'task')
+  const outside = join(directory, 'project-other')
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim()
+  for (const root of [repo, outside]) {
+    await mkdir(root, { recursive: true })
+    git(root, 'init', '-q')
+    git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-m', 'initial')
+  }
+  git(repo, 'worktree', 'add', '-q', '--detach', linked)
+  const foreign = join(workspace, 'foreign')
+  git(outside, 'worktree', 'add', '-q', '--detach', foreign)
+  const subdir = join(repo, 'src')
+  await mkdir(subdir)
+  const escape = join(workspace, 'escape')
+  await symlink(outside, escape, process.platform === 'win32' ? 'junction' : 'dir')
+  const fake = join(workspace, 'copied')
+  await mkdir(fake)
+  await writeFile(join(fake, '.git'), await readFile(join(linked, '.git')))
+  const redirected = join(workspace, 'redirected')
+  await mkdir(join(redirected, '.git'), { recursive: true })
+  await writeFile(join(redirected, '.git', 'commondir'), join(outside, '.git'))
+  const separate = join(workspace, 'separate')
+  await mkdir(separate)
+  await writeFile(join(separate, '.git'), `gitdir: ${join(outside, '.git')}\n`)
+
+  const { profile, capabilities } = configure(h, workspace)
+  profile.tabs = [{ title: 'Parent', cli: 'antigravity', lastSessionId: null }]
+  h.mockOtherCliSideChat()
+  h.createTestWindow()
+  await h.restoreSaved()
+  const tab = (await h.request('desktop:get-state')).tabs.find(t => t.title === 'Parent')!
+  const tag = '5'.repeat(32)
+  h.guestMeetingForTest().tagTab(tab.id, tag)
+  const helpers = h.concurrentReviewerHelpersForTest()
+  for (const caller of [tag, null]) {
+    for (const folder of [repo, linked]) {
+      const selected = await helpers.resolveMcp(caller, folder, 'pr')
+      assert.equal(selected.profileId, profile.id)
+      assert.equal(selected.checkoutFolder, await realPathNative(folder))
+      assert.equal(selected.hostTabId, caller ? tab.id : null)
+      assert.equal((await helpers.resolveMcp(caller, folder)).ok, false, 'meetings still require their workspace')
+    }
+    for (const folder of [undefined, workspace, 'team/repo', subdir, outside, escape, foreign, fake, redirected, separate]) {
+      assert.equal((await helpers.resolveMcp(caller, folder, 'pr')).ok, false, String(folder))
+    }
+  }
+
+  // A tagged tab stays in the parent. Round 2 must resolve HEAD in the linked checkout before checking the missing base.
+  const group = await h.setupTempReviewerForTest({ profileId: profile.id, projectPath: linked, commit: git(linked, 'rev-parse', 'HEAD') })
+  const round = await helpers.roundFromParent(group.groupId, tag, workspace)
+  assert.match(round.message, /Could not resolve base revision "missing-base"/)
+  await h.request('desktop:temp-reviewer-action', group.groupId, 'stop')
+
+  const team = createWorkspaceProfile(dirname(repo))
+  const direct = createWorkspaceProfile(repo)
+  const profiles = [profile, team]
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles, activeProfileId: profile.id }, capabilities)
+  assert.equal((await helpers.resolveMcp(null, repo, 'pr')).ok, false, 'ambiguous containing workspaces')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [...profiles, direct], activeProfileId: profile.id }, capabilities)
+  for (const folder of [repo, linked]) {
+    assert.equal((await helpers.resolveMcp(null, folder, 'pr')).profileId, direct.id, 'direct registration takes precedence')
+  }
+  const fixtureRepo = join(repo, 'fixture')
+  git(repo, 'init', '-q', fixtureRepo)
+  assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false)
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, profiles: [direct], activeProfileId: direct.id }, capabilities)
+  assert.equal((await helpers.resolveMcp(null, fixtureRepo, 'pr')).ok, false, 'Git workspace does not opt in to nested checkouts')
 }))
 
 test('fresh workspace skips eligible PR prompts and explains mandatory consent separately from elevated permissions', async () => fixture(async (h, directory) => {
