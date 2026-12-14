@@ -112,6 +112,7 @@ interface Harness {
   refreshCodexCatalog(): Promise<unknown>
   configure(config: DesktopConfig, capabilities: CopilotCapabilities): void
   createMain(): Promise<DesktopState>
+  scheduleBeforeRestore(projectId: string, cli: 'codex' | 'copilot', cancel?: boolean): Promise<void>
   addBackgroundReviewer(profileId: string, hostTabId: string | null, id?: string): Promise<string>
   setUnresolvedCopilot(): void
   enableTasks(tabId: string,supported?:boolean): void
@@ -421,7 +422,8 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
         export const spawns = [];
         let nextSpawn;
         export function setNextSpawn(work) { nextSpawn = work; }
-        export async function spawnNodePty(file, args, options) {
+        export async function spawnNodePty(file, args, options, initialArgs) {
+          if (initialArgs) args = [...args, ...initialArgs()];
           const work = nextSpawn; nextSpawn = null; if (work) await work();
           const exits = new Set();
           const dataListeners = new Set();
@@ -701,6 +703,13 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             deliveryJournal??=new WorkflowDeliveries(join(app.getPath('userData'),'workflow-deliveries.sqlite'));
             state.resolution = { kind: 'direct', command: 'inert-pty', prefixArgs: [], resolvedPath: null, version: '1.0.82', error: null, pathAdditions: ['C:/Program Files/nodejs'] }; syncWorkspaceState(); },
           createMain: () => createSessionTab(),
+          async scheduleBeforeRestore(projectId, cli, cancel) {
+            if (cli !== 'copilot') state.resolution.version = null;
+            const { snapshot } = projectTarget(projectId, cli);
+            let checks = 0;
+            await launchProjectSchedule({ id: 'timer', projectId, cli, text: 'inspect CI', snapshot, history: [{ at: Date.now() }] },
+              'run', () => !cancel || ++checks < 3);
+          },
           async addBackgroundReviewer(profileId, hostTabId, id = 'tab-' + nextTabSequence++) {
             const session = new PtySession({ file: 'inert-pty', args: [], cwd: app.getPath('userData'), env: process.env, spawnPty: spawnNodePty, sessionId: null, discoverSessionIdFromOutput: false, monitorSessionPermissions: false, detectApprovals: false });
             managedTabs.set(id, { session });
@@ -2698,6 +2707,27 @@ test('idle pop-outs retain their title, stay menu-free, and focus on workspace a
   assert.equal(popout.menu, null)
   assert.equal(harness.spawns.length, 2)
   assert.ok(harness.spawns.every(spawn => !spawn.stopped))
+}))
+
+test('a scheduled tab preserves saved tabs before workspace restoration, including when Copilot is unavailable', async () => {
+  for (const cli of ['codex', 'copilot'] as const) await fixture(async (h, directory) => {
+    const { profile, capabilities } = configure(h, directory)
+    capabilities.supportedOptions.push('--interactive')
+    profile.tabs = [{ title: 'Saved session', lastSessionId: SOURCE }]
+    h.mockOtherCliSideChat()
+    await h.scheduleBeforeRestore(profile.id, cli)
+    assert.equal(h.spawns.length, 1)
+    assert.match(h.spawns[0]!.args.at(-1)!, /scheduled · run/)
+    assert.deepEqual(profile.tabs.map(tab => tab.title), [cli === 'codex' ? 'Scheduled · Codex CLI · timer' : 'Scheduled · Copilot CLI · timer', 'Saved session'])
+    assert.equal(profile.tabs[1]?.lastSessionId, SOURCE)
+  })
+})
+
+test('cancelling a scheduled launch during preparation reports the interruption without spawning', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.mockOtherCliSideChat()
+  await assert.rejects(h.scheduleBeforeRestore(profile.id, 'codex', true), /Automatic work stopped/)
+  assert.equal(h.spawns.length, 0)
 }))
 
 test('workspace session creation targets an inactive profile without restoring its saved tabs', async () => fixture(async (harness, directory) => {

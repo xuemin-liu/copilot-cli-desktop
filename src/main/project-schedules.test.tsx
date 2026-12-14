@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -151,4 +152,16 @@ test('creation dialog offers four CLIs and all timing modes with disclosure', ()
     paused={false} pausedProjects={[]} error={null} close={() => {}} />)
   for (const cli of SESSION_CLIS) assert.ok(markup.includes(sessionCliLabel(cli)))
   for (const label of ['Once', 'Interval', 'Daily', 'process arguments', 'Create schedule']) assert.ok(markup.includes(label))
+})
+
+test('missing launch history fails recovery and releases the damaged file', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'schedule-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'history.sqlite')
+  const db = new DatabaseSync(file)
+  db.exec('CREATE TABLE schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+  db.prepare('INSERT INTO schedules VALUES (?, ?)').run('broken', JSON.stringify({ status: 'launching', history: [] }))
+  db.close()
+  assert.throws(() => new ProjectSchedules(file, host), /Missing scheduled launch record/)
+  rmSync(file)
 })

@@ -79,13 +79,20 @@ export class ProjectSchedules {
 
   constructor(path: string, private readonly host: ScheduleHost) {
     this.db = new DatabaseSync(path)
-    this.db.exec('CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
-    for (const record of this.db.prepare('SELECT data FROM schedules').all()) {
-      const row = JSON.parse(String(record.data)) as ProjectSchedule
-      if (row.status === 'launching') {
-        row.history[0]!.result = 'Launch uncertain after interruption. Check sessions before retrying.'
-        this.save({ ...row, status: 'held' })
-      } else this.rows.set(row.id, row)
+    try {
+      this.db.exec('CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
+      for (const record of this.db.prepare('SELECT data FROM schedules').all()) {
+        const row = JSON.parse(String(record.data)) as ProjectSchedule
+        if (row.status === 'launching') {
+          const pending = row.history?.[0]
+          if (!pending) throw new Error('Missing scheduled launch record.')
+          pending.result = 'Launch uncertain after interruption. Check sessions before retrying.'
+          this.save({ ...row, status: 'held' })
+        } else this.rows.set(row.id, row)
+      }
+    } catch (error) {
+      this.db.close()
+      throw error
     }
   }
 

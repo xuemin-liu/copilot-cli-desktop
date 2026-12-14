@@ -3582,6 +3582,7 @@ async function startSessionTab(
   }
   managedTabs.set(id, { session })
   trackSessionName(id, { ...process.env, ...plan.env }, resumeMode === 'picker')
+  if (sideOptions.scheduledSpawn) retainUnrestoredTabs(profile.id)
   profilesWithSessionTabs.add(profile.id)
   if (session.lastSessionId && !connectSessionId) usageService?.associate(session.lastSessionId, sideOptions.sideChat === true)
   const previousProfileId = desktopConfig.activeProfileId
@@ -4290,6 +4291,7 @@ async function startOtherCliTab(
     cli,
     !side && (cli === 'claude' || cli === 'antigravity') ? { tabId: id, bridged: quotaSpawn !== null, skipReason: quotaSkipReason } : undefined,
   )
+  if (options.scheduledSpawn) retainUnrestoredTabs(profile.id)
   profilesWithSessionTabs.add(profile.id)
   const previousProfileId = desktopConfig.activeProfileId
   onCreated?.(id, session)
@@ -4819,6 +4821,14 @@ let projectScheduleError: string | undefined
 let projectScheduleTimer: NodeJS.Timeout | undefined
 const scheduledTabs = new WeakMap<PtySession, string>()
 
+// Copilot may be unavailable at startup, leaving saved tabs only in the profile. Keep them
+// before the first timer-created tab makes the live list authoritative for persistence.
+function retainUnrestoredTabs(projectId: string): void {
+  if (profilesWithSessionTabs.has(projectId) || unrestoredProfileTabs.has(projectId)) return
+  const saved = desktopConfig.profiles.find(p => p.id === projectId)?.tabs
+  if (saved?.length) unrestoredProfileTabs.set(projectId, [...saved])
+}
+
 function projectTarget(id: string, cli: SessionCli) {
   const original = desktopConfig.profiles.find(p => p.id === id && !p.general)
   if (!original || !SESSION_CLIS.includes(cli)) throw new LaunchBlocked('Select an existing local project and CLI.')
@@ -4848,18 +4858,20 @@ async function launchProjectSchedule(row: ProjectSchedule, occurrence: string, c
   const { cli, projectId } = row
   const { profile } = projectTarget(projectId, cli)
   const authorized = () => {
-    if (!current() || shuttingDown() || migrationService?.exclusive || (cli === 'copilot' && copilotBeingReplaced)) return false
+    if (!current() || shuttingDown() || migrationService?.exclusive || (cli === 'copilot' && copilotBeingReplaced))
+      throw new LaunchBlocked('Automatic work stopped.')
     if (projectTarget(projectId, cli).snapshot !== row.snapshot) throw new LaunchBlocked('Project folder or settings changed. Recreate this schedule.')
     return true
   }
-  if (!authorized()) throw new LaunchBlocked('Automatic work stopped.')
+  authorized()
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new LaunchBlocked('Tab limit reached. Close a session before retrying.')
   if (cli === 'claude' && !await claudeProjectTrusted([profile.path])) throw new LaunchBlocked('Open Claude Code and review folder trust first.')
   let launched: PtySession | undefined
   let consumed = false
   const scheduledSpawn: typeof spawnNodePty = (file, args, options) => spawnNodePty(file, args, options, () => {
     // Last synchronous check, after store discovery, native imports and worktree handling.
-    if (consumed || !authorized()) throw new LaunchBlocked('Launch cancelled.')
+    if (consumed) throw new LaunchBlocked('Launch cancelled.')
+    authorized()
     if (Date.now() - row.history[0]!.at > SCHEDULE_LATE_MS) throw new LaunchBlocked('Launch took too long. Check the session before retrying.')
     consumed = true
     return scheduledArgs(cli, occurrence, row.text, file)
