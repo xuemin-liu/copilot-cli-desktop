@@ -226,7 +226,10 @@ function startRepl() {
     }
     assert.match(listed.find(text => text.startsWith('host-meeting')), /attendees can join from their own sessions/)
     assert.match(listed.find(text => text.startsWith('review-meeting')), /configured hidden reviewers/)
-    assert.match(listed.find(text => text.startsWith('report-desktop-issue')), /after you approve it/)
+    const report = listed.find(text => text.startsWith('report-desktop-issue'))
+    assert.match(report, /file it publicly on GitHub when you ask/)
+    assert.match(report, /whether to file or draft/)
+    assert.match(report, /report-desktop-issue file an issue about the Skills menu/)
     await writeFile(join(out, 'menu.png'), (await main.webContents.capturePage()).toPNG())
     // The keyboard, as a person uses it: focus moves into the menu once it shows, and real key presses go to whatever has it.
     const press = keyCode => {

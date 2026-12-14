@@ -306,11 +306,18 @@ test('bundled skills name only helper flags, meeting tools and paths that exist'
   }
 })
 
-test('the Desktop feedback guide names its fixed destination and requires approval before posting', async () => {
+test('the Desktop feedback guide files once on explicit request and keeps previews unpublished', async () => {
   const guide = await readFile(resolve('resources/pr-workflows/skills/report-desktop-issue/SKILL.md'), 'utf8')
-  assert.match(guide, /suspected vulnerability, stop before asking for details, searching public issues, or drafting a public report/)
+  assert.match(guide, /user suspects a vulnerability or the report itself suggests one, stop before asking for details, searching public issues, or drafting a public report/)
+  assert.match(guide, /This applies even to an explicit request to file a public issue/)
   assert.match(guide, /gh issue create --repo github\.com\/xuemin-liu\/copilot-cli-desktop /)
-  assert.match(guide, /Get explicit confirmation of that exact draft before creating any issue/)
-  assert.match(guide, /bind the write and read-back to the approved account/)
+  assert.match(guide, /explicit request .* authorizes one submission without a separate draft approval/)
+  assert.match(guide, /Invoking the skill or describing a problem alone does not authorize publication/)
+  assert.match(guide, /draft or preview only, keep it unpublished/)
+  assert.match(guide, /Before any GitHub lookup or draft, remove tokens, credentials/)
+  assert.match(guide, /Pause filing until the user decides whether to open a separate issue/)
+  assert.match(guide, /Bind the login recheck, creation, read-back, and any uncertain submission lookup to the same credential/)
+  assert.match(guide, /If the login changed, stop without writing/)
+  assert.match(guide, /return the verified issue number and URL/)
   assert.match(guide, /Do not retry or hand off a draft for manual submission while the outcome is uncertain/)
 })

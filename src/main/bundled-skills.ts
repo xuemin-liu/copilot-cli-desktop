@@ -48,8 +48,8 @@ export const BUNDLED_SKILL_INFO: Record<PrWorkflowSkillName, BundledSkillInfo> =
     argument: { hint: 'the task to deliver', example: 'add a dark mode toggle to the settings page' },
   },
   'report-desktop-issue': {
-    summary: 'Draft a Copilot CLI Desktop bug report or feature request and file it on GitHub after you approve it.',
-    argument: { hint: 'what happened or what you would like Desktop to do', example: 'the Skills menu closes when I switch sessions' },
+    summary: 'Draft a Desktop bug report or feature request, or file it publicly on GitHub when you ask.',
+    argument: { hint: 'whether to file or draft, and what to report', example: 'file an issue about the Skills menu closing when I switch sessions' },
   },
 }
 
