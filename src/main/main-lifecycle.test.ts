@@ -3969,6 +3969,9 @@ test('Codex terminal grants apply only to the confirmed process and its own loca
   const restart = async () => { await h.request('desktop:restart-tab', id) }
   await restart()
   assert.equal((await (await endpoint())()).status, 409)
+  h.answerMessageBoxes(0, restart)
+  await set(true)
+  assert.equal(await status(), 'available')
   h.answerMessageBoxes(1, restart)
   await assert.rejects(set(true), /Invalid terminal access target|connection changed/)
   assert.equal(await status(), 'available')

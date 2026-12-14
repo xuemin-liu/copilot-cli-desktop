@@ -2166,7 +2166,8 @@ function navigableSessionIds(): ReadonlySet<string> {
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
   stripRetentionPass()
   return { tabs: state.tabs.map(tab => tab.cli === 'codex'
-    ? { ...tab, terminalAccess: projectToolService?.codexTerminalAccess(tab.id) ?? 'restart' }
+    ? { ...tab, terminalAccess: projectToolService?.codexTerminalAccess(tab.id)
+      ?? (sessionBrowserAllowed(tab) && (tab.status === 'running' || tab.status === 'approval-needed') ? 'restart' : 'ineligible') }
     : { ...tab }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
 }
 
@@ -12997,8 +12998,9 @@ ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabl
         message: `Allow Codex in “${tab.title}” to control its local terminals?`,
         detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
       })
+      if (response !== 1) return false
       validate()
-      return response === 1
+      return true
     })
     broadcastState()
   } finally {

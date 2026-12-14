@@ -1,7 +1,8 @@
 import { useState } from 'react'
+import { errorMessage } from '../errors.js'
 import type { DesktopSessionTab } from '../../main/types.js'
 
-export function CodexTerminalControl({ tab }: { tab: DesktopSessionTab }) {
+export function CodexTerminalControl({ tab, onError }: { tab: DesktopSessionTab; onError: (message: string | null) => void }) {
   const [pending, setPending] = useState(false)
   const access = tab.terminalAccess
   if (tab.cli !== 'codex' || tab.sideChat || tab.remote || tab.tempReviewer || tab.reviewer || !access
@@ -13,8 +14,9 @@ export function CodexTerminalControl({ tab }: { tab: DesktopSessionTab }) {
   return <button type="button" disabled={pending} aria-pressed={!enable}
     title="Access to this session’s local terminals is separate from Codex /permissions. The helper needs loopback network access."
     onClick={() => {
+      onError(null)
       setPending(true)
       void window.copilotDesktop.setCodexTerminalAccess(tab.id, enable)
-        .catch(error => window.alert(String(error))).finally(() => setPending(false))
+        .catch(error => onError(errorMessage(error))).finally(() => setPending(false))
     }}>{enable ? 'Allow terminal' : 'Revoke terminal'}</button>
 }
