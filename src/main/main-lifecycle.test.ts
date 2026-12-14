@@ -1338,7 +1338,9 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
  * a disposable bundle, never exposed in the shipped application.
  */
 async function fixture(action: (harness: Harness, directory: string) => Promise<void>): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), 'desktop-lifecycle-unit-'))
+  // import() resolves symlinks (including /var on macOS). Use the same path
+  // for fixture writes, COPILOT_HOME and the Electron mock's import.meta.url.
+  const directory = await mkdtemp(join(realpathSync.native(tmpdir()), 'desktop-lifecycle-unit-'))
   const previousCopilotHome = process.env.COPILOT_HOME
   process.env.COPILOT_HOME = directory
   let harness: Harness | undefined

@@ -139,9 +139,12 @@ async function check(BrowserWindow, directory) {
   await page('app', true)
   await ui('window.onStateChanged(detached)')
   await until('document.querySelector(".session-window")')
-  await ui('window.rejectInitial()')
-  await ui('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
-  assert.ok(await ui('!!document.querySelector(".session-window") && !document.querySelector(".loading-screen")'))
+  await ui('const recovered = document.querySelector(".session-window"); window.rejectInitial()')
+  // Hidden windows may never receive animation frames. Observe a later React
+  // render and verify the original session stayed mounted through the rejection.
+  await ui('window.onStateChanged({ ...detached, tabs: [{ ...detached.tabs[0], title: "Still open" }] })')
+  await until('document.querySelector(".session-window .session-pane-title")?.textContent === "Still open"')
+  assert.ok(await ui('recovered === document.querySelector(".session-window") && !document.querySelector(".loading-screen")'))
   assert.deepEqual(await ui('errors'), [])
 
   const updated = `document.querySelector('button[aria-label="Back"]:enabled')`
