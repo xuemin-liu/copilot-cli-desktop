@@ -172,7 +172,9 @@ export async function readOtherCliModelCatalog(resolution: AgentCliResolution, e
   const cliEnv = withCopilotPathAdditions(env, resolution.pathAdditions)
   return inCatalogDirectory(async (cwd) => {
     if (cli === 'claude') {
-      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config', '--setting-sources', 'user']
+      // A throwaway probe should not run user hooks such as SessionEnd on graceful shutdown.
+      const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+        '--strict-mcp-config', '--setting-sources', 'user', '--settings', JSON.stringify({ disableAllHooks: true })]
       return readJsonLines(resolution, args, cwd, cliEnv, async (send, receive) => {
         // The Claude Agent SDK's initialize response includes supportedModels() before any user message.
         send({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } })

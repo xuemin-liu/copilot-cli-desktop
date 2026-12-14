@@ -46,8 +46,10 @@ test('Copilot lists enabled models and Auto, while a custom provider can supply 
   }), [{ id: 'our-deployment', label: 'our-deployment' }])
 })
 
-test('Claude returns model effort choices in the initialize response', async () => {
+test('Claude returns model effort choices with user hooks disabled for the probe', async () => {
   const resolution = cliFixture('claude', String.raw`
+    const settings = process.argv.indexOf('--settings')
+    if (settings < 0 || JSON.parse(process.argv[settings + 1]).disableAllHooks !== true) process.exit(1)
     require('node:readline').createInterface({input: process.stdin}).on('line', (line) => {
       const request = JSON.parse(line)
       if (request.request?.subtype !== 'initialize') process.exit(1)
