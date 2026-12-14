@@ -191,6 +191,7 @@ import {
   fetchForgePullEvidence,
   hashSeatReceiptToken,
   resolveTrustedForgeEndpoint,
+  reviewOriginMatchesPull,
   resolveVerifiedForgeKind,
   verifySeatOutcomeFromSnapshot,
   hasPrReviewLimitRecord,
@@ -274,6 +275,7 @@ import { guestWakeText, queueCodexWake } from './meeting-guest-wake.js'
 import { folderChanges } from './meeting-folder-changes.js'
 import { MeetingControlServer, prepareMeetingSessionEnvironment, pruneMeetingFolders, writeMeetingFile, type MeetingCommand, type MeetingRequest, type MeetingResponse, type MeetingStartReceipt } from './meeting-session.js'
 import { GitResolverClaims, type SessionState } from './git-resolver.js'
+import { containsCheckout, localReviewFolder, nestedPrCheckout, nonGitWorkspace } from './pr-review-checkout.js'
 import { inspectSessionWorktree, listLinkedWorktrees, readWorktreeBranch, resolveLinkedWorktree, resolveProjectWorktree, sameFolderOnDisk } from './git-discovery.js'
 import type { DesktopSessionTab, FanOutResult, SessionFolderMissing, SessionWorktreeInfo } from './types.js'
 import { nearestExistingParent, repairedWorkspaceName, sessionFolderProblem, validateReplacement, type ReplacementChecks } from './folder-recovery.js'
@@ -6791,6 +6793,7 @@ async function startTempReviewersFlow(options: {
   hostTabId: string | null
   hostSessionId: string | null
   checkoutFolder: string
+  nestedCheckout?: boolean
   prInput?: string | undefined
   prUrlInput?: string | undefined
   headInput?: string | undefined
@@ -6843,9 +6846,12 @@ async function startTempReviewersFlow(options: {
   }
 
   const topLevelRes = await runner.run({ cwd: options.checkoutFolder, args: ['rev-parse', '--show-toplevel'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
-  const checkoutRoot = topLevelRes && topLevelRes.exitCode === 0 && topLevelRes.stdout.toString('utf8').trim()
-    ? resolve(topLevelRes.stdout.toString('utf8').trim())
-    : resolve(options.checkoutFolder)
+  const topLevel = topLevelRes?.exitCode === 0 ? topLevelRes.stdout.toString('utf8').trim() : ''
+  const checkoutRoot = resolve(topLevel || options.checkoutFolder)
+  if (options.nestedCheckout && (!topLevel || !isLocalFilesystemPath(topLevel)
+    || !await isSameFolder(checkoutRoot, options.checkoutFolder))) {
+    return { ok: false, message: 'Pass the exact Git checkout root inside this workspace.' }
+  }
 
   const originRes = await runner.run({ cwd: checkoutRoot, args: ['remote', 'get-url', 'origin'], kind: 'read', disableHooks: true, timeoutMs: 30_000, maxStdoutBytes: 64_000 }).catch(() => null)
   const origin = originRes && originRes.exitCode === 0 ? originRes.stdout.toString('utf8').trim() : ''
@@ -6866,6 +6872,9 @@ async function startTempReviewersFlow(options: {
       message: 'Pass the pull request number or URL (for example -Pr 12 or pr: "http://omaha:3001/org/repo/pulls/12"). Local branch-only reviews are not supported.',
     }
   }
+  if (options.nestedCheckout && (!prUrl || prNumber === null || !reviewOriginMatchesPull(origin, prUrl, prNumber))) {
+    return { ok: false, message: 'Pass a pull request URL matching the selected checkout’s Git remote "origin".' }
+  }
   const prLabel = parsedPr?.prLabel ?? (prNumber !== null ? `PR #${prNumber}` : 'PR')
   const deliveryTarget = options.delivery?.grant.target
 
@@ -6885,6 +6894,9 @@ async function startTempReviewersFlow(options: {
     )
     if (existingForHost && samePull) {
       if (deliveryTarget) return { ok: false, message: 'Stop the existing PR review before starting the agreed delivery review.' }
+      if (options.nestedCheckout && !await isSameFolder(existingForHost.projectPath, checkoutRoot)) {
+        return { ok: false, message: 'This tab is already reviewing the pull request from a different checkout.' }
+      }
       return { ok: true, message: tempGroupStatusPayload(existingForHost) }
     }
   }
@@ -7243,8 +7255,10 @@ async function prepareNativeDelivery(
   return { sessionId, profileId, checkout, origin, target }
 }
 
-async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?: string): Promise<
-  | { ok: true; profile: WorkspaceProfile; hostTab: DesktopSessionTab | null; checkoutFolder: string }
+const checkoutRequired = { ok: false, message: 'Pass folder as the exact Git repository or linked worktree root inside this workspace.' } as const
+
+async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?: string, purpose: 'meeting' | 'pr' = 'meeting'): Promise<
+  | { ok: true; profile: WorkspaceProfile; hostTab: DesktopSessionTab | null; checkoutFolder: string; nestedCheckout?: true }
   | { ok: false; message: string }
 > {
   const taggedTabId = desktopTag ? meetingTabTags.get(desktopTag) : undefined
@@ -7252,9 +7266,15 @@ async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?
   if (taggedTab) {
     const profile = desktopConfig.profiles.find((p) => p.id === taggedTab.workspaceProfileId && !p.general)
     if (!profile) return { ok: false, message: 'This tab is not in a Git project workspace.' }
+    if (purpose === 'pr' && await nonGitWorkspace(profile.path)) {
+      const workspace = await localReviewFolder(profile.path)
+      const checkout = folderInput && await localReviewFolder(folderInput)
+      if (!workspace || !checkout || !await nestedPrCheckout(workspace, checkout)) return checkoutRequired
+      return { ok: true, profile, hostTab: taggedTab, checkoutFolder: checkout, nestedCheckout: true }
+    }
     let checkoutFolder = managedTabs.get(taggedTab.id)?.session.sessionCwd ?? taggedTab.worktree?.path ?? taggedTab.launchWorktreePath ?? profile.path
     if (folderInput && folderInput.trim()) {
-      if (!isAbsolute(folderInput) || !isLocalFilesystemPath(folderInput)) {
+      if (!isAbsolute(folderInput) || folderInput.length > 4096 || !isLocalFilesystemPath(folderInput)) {
         return { ok: false, message: 'Pass folder as a local absolute path.' }
       }
       const sameMain = await isSameFolder(folderInput, profile.path)
@@ -7279,6 +7299,7 @@ async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?
   } catch {
     return { ok: false, message: `${folderInput} does not exist.` }
   }
+  if (!isLocalFilesystemPath(canonical)) return { ok: false, message: 'Pass folder as a local absolute path.' }
   const resolveUntaggedAntigravityTab = async (profileId: string, targetCheckout: string): Promise<DesktopSessionTab | null> => {
     const candidates = tabsState.tabs.filter((t) => (
       t.workspaceProfileId === profileId
@@ -7302,11 +7323,28 @@ async function resolveMcpWorkspaceAndTab(desktopTag: string | null, folderInput?
   for (const profile of desktopConfig.profiles) {
     if (profile.general) continue
     if (await isSameFolder(canonical, profile.path)) {
+      if (purpose === 'pr' && await nonGitWorkspace(profile.path)) return checkoutRequired
       return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical }
     }
     const linked = await resolveProjectWorktree(profile.path, canonical).catch(() => null)
     if (linked) {
       return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, linked.root), checkoutFolder: linked.root }
+    }
+  }
+  // A containing workspace must never shadow an explicitly opened repository or its registered worktrees.
+  if (purpose === 'pr') {
+    let owner: { profile: WorkspaceProfile; workspace: string } | undefined
+    for (const profile of desktopConfig.profiles) {
+      if (profile.general) continue
+      const workspace = await localReviewFolder(profile.path)
+      if (!workspace || !await containsCheckout(workspace, canonical)) continue
+      if (owner) return { ok: false, message: 'Several workspaces contain this checkout. Open the repository as a workspace to select it directly.' }
+      owner = { profile, workspace }
+    }
+    if (owner) {
+      const { profile, workspace } = owner
+      if (!await nonGitWorkspace(workspace) || !await nestedPrCheckout(workspace, canonical)) return checkoutRequired
+      return { ok: true, profile, hostTab: await resolveUntaggedAntigravityTab(profile.id, canonical), checkoutFolder: canonical, nestedCheckout: true }
     }
   }
   return { ok: false, message: `Open ${canonical} as a workspace in Copilot CLI Desktop first, then call pr_reviewers_start.` }
@@ -7333,13 +7371,14 @@ async function startTempReviewersMcp(options: {
   context?: string
 }): Promise<{ ok: boolean; message: string; hostKey?: string }> {
   if (!app.isReady() || shuttingDown()) return { ok: false, message: 'Copilot CLI Desktop is still starting or shutting down; retry in a moment.' }
-  const resolved = await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder)
+  const resolved = await resolveMcpWorkspaceAndTab(options.desktopTag, options.folder, 'pr')
   if (!resolved.ok) return resolved
   return startTempReviewersFlow({
     profile: resolved.profile,
     hostTabId: resolved.hostTab?.id ?? null,
     hostSessionId: resolved.hostTab?.lastSessionId ?? null,
     checkoutFolder: resolved.checkoutFolder,
+    nestedCheckout: resolved.nestedCheckout === true,
     prInput: options.pr,
     prUrlInput: options.prUrl,
     headInput: options.head,
@@ -8631,9 +8670,8 @@ async function roundMcpTempReviewers(
 ): Promise<MeetingResponse> {
   const group = resolveMcpHostGroup(hostKey, desktopTag)
   if (!group) return { ok: false, message: 'No temporary PR reviewers are bound to this session; call pr_reviewers_start first (or pass host_key).' }
-  const hostTab = group.hostTabId ? tabsState.tabs.find((t) => t.id === group.hostTabId) : null
-  const folder = (hostTab ? managedTabs.get(hostTab.id)?.session.sessionCwd ?? hostTab.worktree?.path ?? hostTab.launchWorktreePath : null) ?? group.projectPath
-  return advanceGroupTempReviewers(group, folder, options.head, options.base, options.summary, options.force ? { force: true } : undefined)
+  // The tab can stay in a non-Git parent or change directory between rounds.
+  return advanceGroupTempReviewers(group, group.projectPath, options.head, options.base, options.summary, options.force ? { force: true } : undefined)
 }
 
 async function verifyTempReviewerRoundLimitRecord(group: TempReviewerGroup, options: PrReviewerFinishOptions): Promise<void> {

@@ -18,6 +18,7 @@ import {
   isVerifiedGitea,
   isItemExplicitApproval,
   resolveTrustedForgeEndpoint,
+  reviewOriginMatchesPull,
   resolveVerifiedForgeKind,
   verifySeatOutcomeFromSnapshot,
   type ForgePullEvidenceSnapshot,
@@ -1004,6 +1005,23 @@ test('pr-seat-receipt.mjs stops at its deadline when the desktop never answers, 
     await closeServer(receiptServer)
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('nested checkout review binds the PR URL to the remote repository, not just its host', () => {
+  const url = 'http://forge:3000/org/service/pulls/12'
+  const origin = 'http://forge:3000/org/service.git'
+  assert.ok(reviewOriginMatchesPull(origin, url, 12))
+  assert.ok(reviewOriginMatchesPull('ssh://git@forge:2222/org/service.git', url, 12))
+  assert.ok(reviewOriginMatchesPull('git@github.com:Org/Service.git', 'https://github.com/org/service/pull/12/files', 12))
+  assert.ok(reviewOriginMatchesPull('https://gitlab.com/org/team/service.git', 'https://gitlab.com/org/team/service/-/merge_requests/12', 12))
+  assert.ok(reviewOriginMatchesPull('https://bitbucket.org/org/service', 'https://bitbucket.org/org/service/pull-requests/12', 12))
+  assert.ok(reviewOriginMatchesPull('https://dev.azure.com/org/project/_git/service', 'https://dev.azure.com/org/project/_git/service/pullrequest/12', 12))
+  for (const changed of ['http://other:3000/org/service.git', 'http://forge:3001/org/service.git',
+    'http://forge:3000/org/other.git', 'http://forge:3000/another/service.git', '/local/origin.git']) {
+    assert.equal(reviewOriginMatchesPull(changed, url, 12), false, changed)
+  }
+  assert.equal(reviewOriginMatchesPull(origin, url, 13), false)
+  assert.equal(reviewOriginMatchesPull(origin, url.replace('/pulls/', '/issues/'), 12), false)
 })
 
 test('pr-forge-evidence + pr-forge.mjs handle strict approval matching, untagged chatter, round acknowledgements, SSH custom ports, and unknown-host probing', async () => {
