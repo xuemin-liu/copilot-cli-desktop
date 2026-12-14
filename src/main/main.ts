@@ -15,7 +15,7 @@ import { PrReviewQueue, QUEUE_FILE, startupReopens } from './pr-review-queue.js'
 import { cloneForReview, endedReviewNote, firstReviewPrompt, githubPullUrlKey, inspectReviewCommitAgentConfigs, makeReviewerArea, planReviewerArea, prepareAgnosticReviewWorktree, prepareMeetingReviewWorktree, projectCredentialSettings, projectOrigin, pruneReviewerAreas, refreshAgnosticReviewWorktree, reviewCandidateReason, refreshReviewCheckout, removeReviewerAreaDetailed, reviewCheckoutState, verifyReviewerPolicy, withLocalGitWorktreeLock, writeReviewerPolicy, type ReviewerArea, type ReviewerAreaRemovalResult, type ReviewerPolicy } from './pr-review-launch.js'
 import { reviewerEnvironment, reviewerLaunchArguments } from './pr-reviewer-sandbox.js'
 import { DEFAULT_PR_MARKER } from './pr-loop-rules.js'
-import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull } from './workflow-github.js'
+import { githubCliApi,githubCliWrite,GithubReadFailed,githubRemoteRepository,parseGithubPullUrl,readGithubPull,readGithubPullMetadata } from './workflow-github.js'
 import { TieredReviews } from './tiered-review.js'
 import { openTieredReviewStorage, prepareTieredInput, readTieredRevision, sameTieredRevision } from './tiered-review-input.js'
 import { tieredProvider } from './tiered-review-provider.js'
@@ -5789,9 +5789,9 @@ async function askMeetingGrant(question: GrantQuestion): Promise<GrantAnswer> {
     message: attach
       ? `Attach the uncommitted changes of this folder to a review meeting?\n\n${question.folder}`
       : `Let “${question.agent}” read the changes shared in meeting ${question.meetingId}?`,
-    detail: attach
+    detail: 'Permission to share uncommitted changes is separate from your hidden reviewer setting.\n\n' + (attach
       ? `An agent that calls itself “${question.agent}” is starting a review meeting and named this folder. It would get the folder's uncommitted changes and up to 100 of its new files, with secrets masked, and so would every reviewer in the meeting.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you asked an agent to host a meeting for this project.`
-      : `It joined with the meeting's id only, not with an invitation you made. The post and the replies are already open to it; this is about the uncommitted changes the host attached.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you told an agent to join this meeting.`,
+      : `It joined with the meeting's id only, not with an invitation you made. The post and the replies are already open to it; this is about the uncommitted changes the host attached.\n\nThe meeting tools need no sign-in, so the name is only what the program said. Allow this only if you told an agent to join this meeting.`),
     buttons: attach ? ['Don’t allow', 'Allow for this meeting', 'Always allow for this folder'] : ['Don’t allow', 'Allow'],
     // It can appear while the person is pressing Enter somewhere else.
     defaultId: 0,
@@ -6718,14 +6718,14 @@ async function askTempReviewerConsent(
   reviewers: readonly Pick<ResolvedReviewer, 'cli' | 'label'>[],
   requireExplicitConsent: boolean,
   allowAll: boolean,
-  warnings: readonly string[] = [],
-  // Settings turned the question off and nothing about this pull request needs it: see startTempReviewersFlow.
-  skipQuestion = false,
-  stillWanted: () => boolean = () => true,
+  reasons: readonly string[],
+  warnings: readonly string[],
+  stillWanted: () => boolean,
 ): Promise<boolean> {
+  const ask = desktopConfig.reviewerStartPrompt
   const nonCopilotReviewers = [...new Set(reviewers.map((reviewer) => reviewer.cli).filter((cli) => cli !== 'copilot'))]
-  if (!requireExplicitConsent && nonCopilotReviewers.length === 0 && warnings.length === 0) return stillWanted()
-  if (skipQuestion) return stillWanted()
+  const copilotRequest = !requireExplicitConsent && nonCopilotReviewers.length === 0 && warnings.length === 0
+  if (reasons.length === 0 && (!ask || copilotRequest)) return stillWanted()
   const previous = tempReviewerConsentChain
   let release!: () => void
   tempReviewerConsentChain = new Promise<void>((resolveGate) => { release = resolveGate })
@@ -6738,6 +6738,8 @@ async function askTempReviewerConsent(
     owner.focus()
     if (!owner.isFocused()) owner.flashFrame(true)
     const details: string[] = [
+      ...(!ask ? ['“Ask before starting hidden reviewers” is off. This review still needs your permission.'] : []),
+      ...reasons,
       `Reviewers to launch: ${reviewers.map((reviewer) => reviewer.label).join(', ')}.`,
       'Each reviewer runs in a hidden background tab inside an isolated detached Git worktree, accesses the pull request using your configured CLI and Git credentials, and posts its review comments and approvals directly on the pull request.',
       allowAll
@@ -6753,7 +6755,7 @@ async function askTempReviewerConsent(
       details.push(warning)
     }
     const { response } = await dialog.showMessageBox(owner, {
-      type: warnings.length > 0 ? 'warning' : 'question',
+      type: reasons.length > 0 || warnings.length > 0 ? 'warning' : 'question',
       title: 'Temporary PR reviewers',
       message: `Start temporary PR reviewer session(s) for ${repository} ${prLabel}?`,
       detail: details.join('\n\n'),
@@ -6928,10 +6930,13 @@ async function startTempReviewersFlow(options: {
     }
   }
 
-  let verifiedOwnPull = false
-  const consentWarnings: string[] = []
+  // A preset warning must never hide the reason that a review requires confirmation.
+  let ownershipWarning: string | null = ghRepo
+    ? `Desktop could not verify who opened ${repository} ${prLabel}. Check that GitHub CLI is signed in and can read the pull request and your account.`
+    : 'Desktop can only verify pull request ownership on GitHub.'
+  const permissionWarnings: string[] = []
   if (allowAll && clis.includes('copilot') && options.profile.permissionPreset !== 'full-access') {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} uses the "${PERMISSION_PRESET_INFO[options.profile.permissionPreset].label}" Copilot preset, while "Allow all permissions in hidden reviewer sessions" elevates Copilot reviewers to Full computer access (--allow-all).`,
     )
   }
@@ -6945,17 +6950,17 @@ async function startTempReviewersFlow(options: {
       || options.profile.otherCli?.codex?.approval === 'on-request'
     )
   ) {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} configures narrower Codex CLI permissions, while "Allow all permissions in hidden reviewer sessions" launches Codex CLI with --dangerously-bypass-approvals-and-sandbox.`,
     )
   }
   if (allowAll && clis.includes('claude') && options.profile.otherCli?.claude?.approval && options.profile.otherCli.claude.approval !== 'allow-all') {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} configures Claude Code approval mode "${options.profile.otherCli.claude.approval}", while "Allow all permissions in hidden reviewer sessions" launches Claude Code with --dangerously-skip-permissions.`,
     )
   }
   if (allowAll && clis.includes('antigravity') && options.profile.otherCli?.antigravity?.approval && options.profile.otherCli.antigravity.approval !== 'allow-all') {
-    consentWarnings.push(
+    permissionWarnings.push(
       `${options.profile.name} configures Antigravity CLI approval mode "${options.profile.otherCli.antigravity.approval}", while "Allow all permissions in hidden reviewer sessions" launches Antigravity CLI with --dangerously-skip-permissions.`,
     )
   }
@@ -6968,7 +6973,7 @@ async function startTempReviewersFlow(options: {
   if (!deliveryTarget && ghRepo && prNumber !== null) {
     try {
       const api = await githubCliApi(app.getPath('userData'))
-      const snapshot = await readGithubPull(api, ghRepo, prNumber, { checks: false })
+      const snapshot = await readGithubPullMetadata(api, ghRepo, prNumber)
       if (!snapshot.open) {
         return { ok: false, message: `${ghRepo} ${prLabel} is closed.` }
       }
@@ -6987,25 +6992,18 @@ async function startTempReviewersFlow(options: {
       if (/^[a-f0-9]{40,64}$/i.test(snapshot.base)) {
         revisions.base = snapshot.base.toLowerCase()
       }
-      const me = await api('user').catch(() => null) as { id?: unknown } | null
       // Reviewers get prUrl: it must name the pull request checked here, or the check says nothing about it.
       const checkedUrl = `https://github.com/${ghRepo}/pull/${prNumber}`.toLowerCase()
-      const sameTarget = !prUrl || githubPullUrlKey(prUrl) === checkedUrl
-      if (!sameTarget) {
-        consentWarnings.push(
-          `The pull request link given (${prUrl}) is not ${checkedUrl}, the pull request checked on GitHub; reviewers are given that link.`,
-        )
-      } else if (me && snapshot.author === me.id) {
-        verifiedOwnPull = true
+      if (prUrl && githubPullUrlKey(prUrl) !== checkedUrl) {
+        ownershipWarning = `The link given to reviewers (${prUrl}) differs from the pull request checked on GitHub (${checkedUrl}).`
       } else {
-        consentWarnings.push(
-          `${ghRepo} ${prLabel} was not opened by your GitHub account. Reviewing it runs unsandboxed CLI sessions inside its checkout.`,
-        )
+        const me = await api('user') as { id?: unknown } | null
+        if (snapshot.author !== null && Number.isSafeInteger(me?.id)) {
+          ownershipWarning = snapshot.author === me?.id ? null : `${ghRepo} ${prLabel} was opened by a different GitHub account.`
+        }
       }
     } catch {
-      consentWarnings.push(
-        `Could not pre-verify ${ghRepo} ${prLabel} ownership via GitHub CLI; confirm you trust this pull request branch before starting unsandboxed reviewers.`,
-      )
+      // Keep the unverified ownership warning if either GitHub read failed.
     }
   } else if (!deliveryTarget && (prNumber !== null || prUrl)) {
     // On Gitea/GitLab/GHE, sync the authoritative forge target branch tip SHA when reachable so divergent target branches match.
@@ -7048,28 +7046,24 @@ async function startTempReviewersFlow(options: {
     try {
       const loaded = await loadForgeEvidenceForGroup({ origin, prNumber, prUrl, repository, projectPath: checkoutRoot })
       requireDeliveryEvidence({ prNumber, deliveryTarget }, loaded, revisions.head, revisions.base)
-      verifiedOwnPull = Boolean(ghRepo)
+      if (ghRepo) ownershipWarning = null
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : 'Could not verify the agreed delivery PR.' }
     }
   }
-  if (!verifiedOwnPull && consentWarnings.length === 0) {
-    consentWarnings.push(
-      `Confirm that you trust ${repository} ${prLabel} before starting unsandboxed CLI reviewer sessions inside its checkout.`,
-    )
-  }
+  const reasons = ownershipWarning ? [`${ownershipWarning} Only start reviewers if you trust the code in this branch.`] : []
   if (!configInspection.complete) {
-    consentWarnings.push(
+    reasons.push(
       `Could not read which files ${repository} ${prLabel} changes, so it is not known whether it adds or modifies repo-local CLI/MCP configuration that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
   if (configInspection.modifiedAgentConfigs.length > 0) {
-    consentWarnings.push(
+    reasons.push(
       `Warning: this pull request adds or modifies repo-local CLI/MCP configuration (${configInspection.modifiedAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
   if (configInspection.presentAgentConfigs.length > 0) {
-    consentWarnings.push(
+    reasons.push(
       `Warning: this repository contains repo-local CLI/MCP configuration (${configInspection.presentAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load on startup.`,
     )
   }
@@ -7114,12 +7108,7 @@ async function startTempReviewersFlow(options: {
   void (async () => {
     const isOver = (): boolean => group.stage === 'ended' || group.round !== firstRound
     try {
-      // Skipped only for the person's own pull request in a repository with no repo-local CLI/MCP configuration at all:
-      // a scan that could not read the changes shows nothing, and an existing startup hook can run scripts anywhere in
-      // the repository, which no path check can clear.
-      const skipQuestion = !desktopConfig.reviewerStartPrompt && verifiedOwnPull && configInspection.complete
-        && configInspection.modifiedAgentConfigs.length === 0 && configInspection.presentAgentConfigs.length === 0
-      const approved = await askTempReviewerConsent(repository, prLabel, reviewers, options.requireConsent, allowAll, consentWarnings, skipQuestion, () => !isOver())
+      const approved = await askTempReviewerConsent(repository, prLabel, reviewers, options.requireConsent, allowAll, reasons, permissionWarnings, () => !isOver())
       if (!approved) {
         if (!isOver()) {
           const seats = tempReviewers.endGroup(group.id, 'stopped', 'Temporary PR reviewers were cancelled by the user.')
@@ -8353,7 +8342,7 @@ async function advanceGroupTempReviewers(
     if (!group.deliveryTarget && ghRepo && group.prNumber !== null && !process.env.COPILOT_DESKTOP_TEST_FORGE_EVIDENCE_FILE) {
       try {
         const api = await githubCliApi(app.getPath('userData'))
-        const snapshot = await readGithubPull(api, ghRepo, group.prNumber, { checks: false })
+        const snapshot = await readGithubPullMetadata(api, ghRepo, group.prNumber)
         if (!snapshot.open) {
           return { ok: false, message: `${ghRepo} ${group.prLabel} is closed.` }
         }
@@ -8405,7 +8394,13 @@ async function advanceGroupTempReviewers(
     // A scan that could not read the round's changes cannot show that no CLI/MCP configuration changed, and
     // configuration no approved question has shown in this version (new, or changed through a moved base) asks again.
     const unaskedConfigs = undisclosedAgentConfigs(group, configInspection.presentAgentConfigObjects)
-    const requiresConsent = unverifiedHead || unaskedConfigs.length > 0 || !configInspection.complete || configInspection.modifiedAgentConfigs.length > 0
+    const reasons = [
+      ...(unverifiedHead ? [`Could not confirm on GitHub that ${revisions.head.slice(0, 12)} is the head of ${group.prLabel}; it is on a branch of origin.`] : []),
+      ...(unaskedConfigs.length > 0 ? [`Warning: the repository at round ${previousRound + 1} contains repo-local CLI/MCP configuration (${unaskedConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
+      ...(configInspection.complete ? [] : [`Could not read which files round ${previousRound + 1} changes, so it is not known whether it adds or modifies repo-local CLI/MCP configuration that unsandboxed reviewer CLIs may load.`]),
+      ...(configInspection.modifiedAgentConfigs.length > 0 ? [`Warning: round ${previousRound + 1} adds or modifies repo-local CLI/MCP configuration (${configInspection.modifiedAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
+    ]
+    const requiresConsent = reasons.length > 0
     const additionalSlotsNeeded = [...group.requiredSeats.values()].filter((seat) => {
       const canReuseInteractiveCopilot = !requiresConsent
         && !group.allowAll
@@ -8475,13 +8470,8 @@ async function advanceGroupTempReviewers(
             activeReviewers,
             true,
             group.allowAll,
-            [
-              ...(unverifiedHead ? [`Could not confirm on GitHub that ${revisions.head.slice(0, 12)} is the head of ${group.prLabel}; it is on a branch of origin.`] : []),
-              ...(unaskedConfigs.length > 0 ? [`Warning: the repository at round ${targetRound} contains repo-local CLI/MCP configuration (${unaskedConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
-              ...(configInspection.complete ? [] : [`Could not read which files round ${targetRound} changes, so it is not known whether it adds or modifies repo-local CLI/MCP configuration that unsandboxed reviewer CLIs may load.`]),
-              ...(configInspection.modifiedAgentConfigs.length > 0 ? [`Warning: round ${targetRound} adds or modifies repo-local CLI/MCP configuration (${configInspection.modifiedAgentConfigs.join(', ')}) that unsandboxed reviewer CLIs may load.`] : []),
-            ],
-            false,
+            reasons,
+            [],
             () => !isStaleOrEnded(),
           )
           // A newer round replaced this one while the question was open: its answer applies to nothing now.
