@@ -89,7 +89,13 @@ handle, only input/output/resize events.
   Word documents (.docx) are shown with their headings, lists, tables and pictures; CSV files and Excel workbooks (.xlsx)
   are shown as tables, one tab for each sheet, with the values Excel saved; Jupyter notebooks are shown rendered, with
   their saved text and picture outputs; pictures are shown; other files get a card with **Reveal in folder**. The tab
-  follows the file as the agent edits it. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
+  follows the file as the agent edits it.
+  In a docked text or code tab, including Markdown **Source**, select text and choose **Quote in prompt**.
+  Confirm that the current local CLI prompt is idle. Desktop adds the relative path, line range and selection to
+  the end of your draft for review. It requires the same workspace or worktree, a known cursor position and
+  bracketed paste. Copilot needs a completed turn to establish idle. Other CLIs need a recognized idle screen.
+  Select again after switching sessions or refreshing the file. Desktop refuses oversized quotes and suspected
+  secrets. Check the draft for sensitive text before sending. Ctrl+click (Cmd+click on macOS) on a path shows it in the file manager
   instead, as does a click on a folder. Only files in the workspace folder or one of its worktrees are opened, and
   nothing in a file can run or reach the network. The Git panel's diff has **Open file**.
 - **Desktop control** (Windows, off by default) lets a session see the screen and use the mouse

@@ -160,10 +160,15 @@ export interface ReviewCommentsPrompt {
 export function privateKeyLineRanges(diffText: string): Array<[number, number]> {
   const text = diffText.replace(/\r\n/g, '\n').replace(/\n$/, '')
   const ranges: Array<[number, number]> = []
+  // Matches arrive in order. Scan newlines once even when a source file contains many blocks.
+  let line = 0, at = text.indexOf('\n')
+  const lineOf = (offset: number): number => {
+    while (at !== -1 && at < offset) { line++; at = text.indexOf('\n', at + 1) }
+    return line
+  }
   for (const match of text.matchAll(PRIVATE_KEY_BLOCK)) {
     const start = match.index ?? 0
     const end = start + Math.max(0, match[0].length - 1)
-    const lineOf = (offset: number): number => { let line = 0; for (let at = text.indexOf('\n'); at !== -1 && at < offset; at = text.indexOf('\n', at + 1)) line += 1; return line }
     ranges.push([lineOf(start), lineOf(end)])
   }
   return ranges
@@ -259,7 +264,7 @@ const MAX_OUTPUT_CHARS = 4_000
 const MAX_NAMES_CHARS = 1_500
 
 /** A fence longer than any run of backticks in `text`, so the text cannot close it. */
-function fenceFor(text: string): string {
+export function fenceFor(text: string): string {
   const longest = Math.max(0, ...[...text.matchAll(/`+/g)].map(match => match[0].length))
   return '`'.repeat(Math.max(3, longest + 1))
 }

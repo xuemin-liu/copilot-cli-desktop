@@ -1128,16 +1128,16 @@ export class ProjectToolService {
       this.folderOpenRevision++
     }
   }
-  /** The foreground selection of a folder tab, checked again after disk requests. */
-  workspaceFolderSelection(profileId: string, id: string): { owner: string | undefined; selectionRevision: number | undefined; openRevision: number } {
+  /** The foreground selection of a folder or file tab, checked again after disk requests. */
+  workspaceFolderSelection(profileId: string, id: string, kind: 'folder' | 'file' = 'folder'): { owner: string | undefined; selectionRevision: number | undefined; openRevision: number } {
     this.refreshFolderForeground()
     const project = this.projects.get(profileId)
     if (project && !this.stopping) this.switchPanel(project)
     const owner = this.foreground(profileId)
-    const tab = project?.tabs.find(tab => tab.id === id && tab.kind === 'folder')
+    const tab = project?.tabs.find(tab => tab.id === id && tab.kind === kind)
     if (this.stopping || this.releasing.has(owner ?? '') || !project?.visible || project.activeId !== id
       || project.ownerId !== owner || !tab || tab.detached || !this.canAccess(tab, owner, profileId)) {
-      throw new Error('This workspace folder tab is no longer selected.')
+      throw new Error(kind === 'file' ? 'Select the file again.' : 'This workspace folder tab is no longer selected.')
     }
     return { owner, selectionRevision: project.selectionRevision, openRevision: this.folderOpenRevision }
   }
