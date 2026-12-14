@@ -16,7 +16,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow, webContents, dialog, clipboard, Menu } = await import('electron')
+  const { app, BrowserWindow, webContents, dialog, clipboard, Menu, ipcMain } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -45,7 +45,13 @@ if (!process.versions.electron) {
     const server = createServer((request, response) => { response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`) })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
+    // Hold a background refresh long enough to observe the editing controls while the list is loading.
+    let refreshGate
+    const handle = ipcMain.handle.bind(ipcMain)
+    if (sessionsOnly) ipcMain.handle = (channel, listener) => handle(channel, channel !== 'desktop:list-desktop-sessions'
+      ? listener : async (...args) => { if (refreshGate) await refreshGate; return listener(...args) })
     await import('../dist/src/main/main.js')
+    if (sessionsOnly) ipcMain.handle = handle
     await app.whenReady()
     let win
     const startupDeadline = Date.now() + 45_000
@@ -87,8 +93,21 @@ if (!process.versions.electron) {
         element.selectedIndex = 1
         element.dispatchEvent(new Event('change', { bubbles: true }))
       })()`)
+      const checkEditorFocus = async (selector, title) => {
+        await ui(`document.querySelector(${JSON.stringify(selector)}).focus()`)
+        let release
+        refreshGate = new Promise(resolve => { release = resolve })
+        try {
+          await ui(`window.copilotDesktop.renameTab(${JSON.stringify(active.id)}, ${JSON.stringify(title)})`)
+          await until('document.querySelector(".desktop-sessions-results").ariaBusy === "true"', 'refresh in progress')
+          assert.ok(await ui(`document.querySelector(${JSON.stringify(selector)}).matches(':focus:enabled')`), selector + ' editable during refresh')
+        } finally { refreshGate = undefined; release() }
+        await until(`document.querySelector('${openRow} strong')?.textContent === ${JSON.stringify(title)}`, 'session refresh during edit')
+        assert.ok(await ui(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`), selector + ' keeps focus on refresh')
+      }
       await collectionButton('New collection')
       await type('[aria-label="Collection name"]', 'Launch')
+      await checkEditorFocus('[aria-label="Collection name"]', 'Renamed during collection edit')
       await collectionButton('Save')
       for (const row of ['first-child', 'last-child']) {
         const selector = '.desktop-sessions-results li:' + row + ' .session-membership'
@@ -107,6 +126,7 @@ if (!process.versions.electron) {
       assert.ok(await ui(`document.querySelector('.desktop-sessions-results li:last-child .desktop-session-row-heading button').disabled`))
       await click(`${openRow} .desktop-session-edit`)
       await type(`${openRow} textarea`, 'Revisit desktop fixtures')
+      await checkEditorFocus(`${openRow} textarea`, 'Renamed during summary edit')
       await click(`${openRow} button[type=submit]`)
       await until(`document.querySelector('${openRow} .desktop-session-summary')?.textContent === 'Revisit desktop fixtures'`, 'saved summary')
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(active.id)})`)

@@ -132,7 +132,7 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
       {page?.archiveError && <p role="alert">{page.archiveError}</p>}
       {actionError && <p role="alert">{actionError}</p>}
     </div>}
-    <div className="desktop-sessions-results" aria-busy={loading} inert={loading || !!loadError}>
+    <div className="desktop-sessions-results" aria-busy={loading}>
       {selected && page?.unavailable.map(id => <div key={id} className="unavailable-member">
         <span>Unavailable session · {id.slice(0, 8)}</span>
         <SessionMembership {...collectionProps} id={id} title={'unavailable session ' + id.slice(0, 8)} />
@@ -154,17 +154,17 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
               {timestamp !== null && <> · <time dateTime={new Date(timestamp).toISOString()} title={new Date(timestamp).toLocaleString()}>{formatLastUsed(timestamp, now)}</time></>}
             </p>
             {row.openBlocked && <p className="desktop-session-details">{row.openBlocked}</p>}
-            {editing?.id === row.id ? <form className="desktop-session-note" onSubmit={event => { event.preventDefault(); void save(row.id, editing.text) }}>
+            {editing?.id === row.id ? <form className="desktop-session-note" onSubmit={event => { event.preventDefault(); if (!busy && !page.archiveError) void save(row.id, editing.text) }}>
               <label>Summary<textarea rows={2} maxLength={MAX_SESSION_SUMMARY} value={editing.text} autoFocus
                 onChange={event => setEditing({ id: row.id, text: event.target.value })} /></label>
-              <button type="submit" disabled={pending !== null}>Save summary</button>
+              <button type="submit" disabled={busy || !!page.archiveError}>Save summary</button>
               <button type="button" disabled={pending !== null} onClick={() => setEditing(null)}>Cancel</button>
             </form> : <>
               {row.summary && <p className="desktop-session-summary">{row.summary}</p>}
-              <button type="button" className="desktop-session-edit" disabled={pending !== null || Boolean(page.archiveError)}
+              <button type="button" className="desktop-session-edit" disabled={busy || !!page.archiveError}
                 aria-label={`${row.summary ? 'Edit' : 'Add'} summary for ${row.title}`}
                 onClick={() => { setEditing({ id: row.id, text: row.summary }); setActionError(null) }}>{row.summary ? 'Edit summary' : 'Add summary'}</button>
-              <button type="button" className="desktop-session-edit" disabled={pending !== null || !!editing}
+              <button type="button" className="desktop-session-edit" disabled={busy || !!editing}
                 aria-label={`Export session ${row.title}`} onClick={() => void transfer(row.id)}>Export…</button>
               <SessionMembership {...collectionProps} id={row.id} title={row.title} />
             </>}
@@ -172,9 +172,9 @@ export function DesktopSessionsPanel({ tabId, desktop, active }: { tabId: string
         })}
       </ul>}
       {page && (page.previousOffset !== null || page.nextOffset !== null) && <nav className="desktop-sessions-pages" aria-label="Session list pages">
-        <button type="button" disabled={page.previousOffset === null || loading}
+        <button type="button" disabled={page.previousOffset === null || busy}
           onClick={() => setQuery(previous => ({ ...previous, offset: page.previousOffset ?? previous.offset }))}>Previous</button>
-        <button type="button" disabled={page.nextOffset === null || loading}
+        <button type="button" disabled={page.nextOffset === null || busy}
           onClick={() => setQuery(previous => ({ ...previous, offset: page.nextOffset ?? previous.offset }))}>Next</button>
       </nav>}
     </div>

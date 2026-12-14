@@ -14,17 +14,17 @@ export function SessionCollections({ collections, selected, disabled, select, ed
   const [name, setName] = useState('')
   const pinned = collections.filter(item => item.pinned)
   const submit = async (): Promise<void> => {
-    if (!form) return
+    if (!form || disabled) return
     const action: CollectionAction = form === 'create' ? { type: 'create', name }
       : form === 'delete' ? { type: 'delete', id: selected!.id } : { type: 'rename', id: selected!.id, name }
     if (await edit(action)) setForm(null)
   }
-  return <fieldset className="session-collections" disabled={disabled} aria-label="Collections">
+  return <fieldset className="session-collections" disabled={disabled && !form} aria-label="Collections">
     {form ? <form onSubmit={event => { event.preventDefault(); void submit() }}>
       {form === 'delete' ? <p>Delete “{selected?.name}”? All sessions will be kept.</p> :
         <input autoFocus aria-label="Collection name" placeholder="Collection name" maxLength={80} required value={name}
           onChange={event => setName(event.target.value)} />}
-      <button type="submit" disabled={form !== 'delete' && !name.trim()}>{form === 'delete' ? 'Delete collection' : 'Save'}</button>
+      <button type="submit" disabled={disabled || (form !== 'delete' && !name.trim())}>{form === 'delete' ? 'Delete collection' : 'Save'}</button>
       <button type="button" onClick={() => setForm(null)}>Cancel</button>
     </form> : <>
       {pinned.length > 0 && <div className="pinned-collections" role="group" aria-label="Pinned collections">
