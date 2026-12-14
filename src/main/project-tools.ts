@@ -20,7 +20,7 @@ import { DETACHED_TAB_MESSAGE, GIT_BUSY_MESSAGE, TERMINAL_HANDOFF_LIMIT, TOOL_OW
 import { readToolWindowBounds, type ToolWindowBounds } from './tool-window-placement.js'
 import { FILE_TAB_LIMIT, FileWatchers, fileTabKey, normalizeRelativePath } from './file-view.js'
 import { isWorkspaceFolderRoot } from './workspace-folder.js'
-import { terminalUpdateBlocked } from './terminal-update.js'
+import { terminalCleanupPending, terminalUpdateBlocked } from './terminal-update.js'
 import { ToolTerminals, terminalLaunch, type TerminalViewHandoff } from './tool-terminal.js'
 import { prepareToolTerminalEnvironment } from './browser-session.js'
 import { sessionBrowserAllowed, sessionTerminalAllowed, sessionToolsSpawnEnvironment, type SessionToolsPolicy } from './session-tools-policy.js'
@@ -1260,6 +1260,7 @@ export class ProjectToolService {
     this.terminalLifecycles.delete(id)
     if (this.terminalStarts.has(id)) this.cancelledStarts.add(id)
     this.terminals.close(profileId, id)
+    if (!this.terminalBridges.has(id)) return
     const closing = this.stopTerminalBridge(id)
     this.closingTerminalBridges.add(closing)
     void closing.finally(() => this.closingTerminalBridges.delete(closing)).catch(this.options.error)
@@ -1312,7 +1313,7 @@ export class ProjectToolService {
     catch (error) { this.options.error(error) }
   }
   private terminalTransitionPending(): boolean {
-    return this.terminalStarts.size > 0 || this.pendingShellExits.size > 0
+    return this.terminalStarts.size > 0 || this.pendingShellExits.size > 0 || this.closingTerminalBridges.size > 0
       || [...this.terminalLifecycles.values()].some(lifecycle => lifecycle.retry.remaining !== null)
   }
 
@@ -1323,12 +1324,13 @@ export class ProjectToolService {
   terminalsForUpdate() {
     const batch = this.terminals.updateTargets()
     const check = (): void => {
+      if (this.pendingShellExits.size || this.closingTerminalBridges.size) throw new Error(terminalCleanupPending)
       if (this.stopping || this.terminalTransitionPending()) throw new Error(terminalUpdateBlocked)
       batch.check()
     }
     check()
     return {
-      count: batch.targets.length, check, verify: batch.verify,
+      count: batch.targets.length, mode: batch.mode, check, verify: batch.verify,
       close: (closed: () => void) => {
         // No event-loop turn between validating the entire set and closing it.
         check()
@@ -1338,6 +1340,8 @@ export class ProjectToolService {
             // event, including on a retry after the cleanup deadline.
             this.pendingShellExits.add(exited)
             void exited.then(() => this.pendingShellExits.delete(exited))
+            const parent = this.splits.get(id)?.parentId
+            if (parent && !batch.targets.some(target => target.id === parent)) this.closeTerminal(profileId, parent)
             this.splits.delete(id)
             this.closeTerminal(profileId, id)
             closed()
@@ -1727,6 +1731,9 @@ export class ProjectToolService {
         }
       }
       await dropRecordings()
+      // An already-exited terminal wasn't in the consent batch. Its bridge
+      // must drain before the updater checks the next session.
+      if (this.options.shuttingDown?.()) await Promise.all(this.closingTerminalBridges)
       return finish
     } catch (error) {
       finish(); throw error

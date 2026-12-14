@@ -4,7 +4,10 @@ import { readFile, readlink, realpath } from 'node:fs/promises'
 import { promisify } from 'node:util'
 import { withShutdownDeadline } from './shutdown-deadline.js'
 
-export const terminalUpdateBlocked = 'Desktop could not verify that every terminal is idle. Finish commands and background jobs, save input and close any unverified terminals before updating.'
+export const terminalUpdateBlocked = process.platform === 'win32'
+  ? 'Desktop can only stop local PowerShell terminals during an update. Close WSL and SSH terminals and wait for terminal connections to finish.'
+  : 'Desktop could not verify that every terminal is idle. Finish commands and background jobs, save input and close any unverified terminals before updating.'
+export const terminalCleanupPending = 'Desktop is still waiting for terminals to finish closing. If this persists, restart Desktop before trying the update again.'
 
 /**
  * Bash runs PROMPT_COMMAND before a primary prompt, but not for PS2, read -e or a

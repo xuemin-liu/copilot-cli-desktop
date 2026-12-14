@@ -14,6 +14,7 @@ export interface TerminalSnapshot {
 export interface TerminalViewHandoff { id: string; generation: string; cursor: number; content: string }
 interface Runtime {
   profileId: string; state: TerminalSnapshot; pty?: PtyLike; closed: boolean; abort: AbortController
+  kind: TerminalKind; inputRevision: number
   prompt?: BashPrompt; identity?: ShellIdentity; exited?: Promise<void>
 }
 const MAX_OUTPUT = 512 * 1024
@@ -73,26 +74,35 @@ export class ToolTerminals {
 
   /** Consent covers these exact PTYs, including detached and split terminals. */
   updateTargets() {
-    const targets = this.active().map(({ profileId, state, prompt, identity, exited }) => {
-      if (state.status !== 'running' || !prompt?.idle || !exited || !identity || identity.pid !== state.pid) throw new Error(terminalUpdateBlocked)
-      return { profileId, id: state.id, generation: state.generation, revision: prompt.revision, identity, exited }
+    const mode = process.platform === 'win32' ? 'powershell' : 'bash'
+    const identities: ShellIdentity[] = []
+    const targets = this.active().map(({ profileId, state, kind, inputRevision, prompt, identity, exited }) => {
+      if (kind !== 'local' || state.status !== 'running' || !exited || !state.pid) throw new Error(terminalUpdateBlocked)
+      const target = { profileId, id: state.id, generation: state.generation, pid: state.pid, exited }
+      // Windows local tabs always launch PowerShell. Consent is to stop the
+      // shell, even during output, but never after new input from any source.
+      if (mode === 'powershell') return { ...target, revision: inputRevision }
+      if (!prompt?.idle || !identity || identity.pid !== state.pid) throw new Error(terminalUpdateBlocked)
+      identities.push(identity)
+      return { ...target, revision: prompt.revision, identity }
     })
     const check = (): void => {
       const live = this.active()
-      if (live.length !== targets.length || live.some(({ state, prompt, identity }, index) => {
+      if (live.length !== targets.length || live.some(({ state, inputRevision, prompt, identity }, index) => {
         const target = targets[index]!
-        return state.status !== 'running' || state.generation !== target.generation || identity !== target.identity
-          || state.pid !== target.identity.pid || !prompt?.idle || prompt.revision !== target.revision
+        if (state.status !== 'running' || state.id !== target.id || state.generation !== target.generation || state.pid !== target.pid) return true
+        if (!('identity' in target)) return inputRevision !== target.revision
+        return identity !== target.identity || !prompt?.idle || prompt.revision !== target.revision
       })) throw new Error('Terminal activity changed. Review your terminals and try the update again.')
     }
-    return { targets, check, verify: () => verifyShells(targets.map(target => target.identity)) }
+    return { mode, targets, check, verify: () => verifyShells(identities) } as const
   }
 
   async start(profileId: string, id: string, kind: TerminalKind, config: TerminalConfig, cwd: string | null, env: NodeJS.ProcessEnv): Promise<TerminalSnapshot> {
     if (this.runtimes.has(id)) return this.read(profileId, id)
     if (this.runtimes.size >= 32) throw new Error('Close a terminal tab before opening more (32 maximum)')
     const launch = terminalLaunch(kind, config, cwd ?? homedir())
-    const runtime: Runtime = { profileId, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
+    const runtime: Runtime = { profileId, kind, inputRevision: 0, state: { id, generation: randomUUID(), status: 'starting', output: '', cursor: 0, start: 0 }, closed: false, abort: new AbortController() }
     this.runtimes.set(id, runtime)
     try {
       const prompt = kind === 'local' && BashPrompt.forLaunch(launch.file, env)
@@ -107,6 +117,8 @@ export class ToolTerminals {
       runtime.pty = pty; runtime.state.status = 'running'
       if (pty.pid !== undefined) runtime.state.pid = pty.pid
       if (prompt) void shellIdentity(pty.pid).then(identity => { if (identity) runtime.identity = identity })
+      let confirmExit!: () => void
+      runtime.exited = new Promise<void>(resolve => { confirmExit = resolve })
       this.hooks?.started(profileId, id)
       pty.onData(data => {
         if (runtime.closed) return
@@ -118,10 +130,8 @@ export class ToolTerminals {
         runtime.state.start = runtime.state.cursor - runtime.state.output.length
         this.hooks?.streamed?.(profileId, { ...runtime.state, output: data, start: runtime.state.cursor - data.length })
       })
-      let confirmExit: (() => void) | undefined
-      if (prompt) runtime.exited = new Promise(resolve => { confirmExit = resolve })
       pty.onExit(event => {
-        confirmExit?.()
+        confirmExit()
         if (runtime.closed) return
         runtime.state.status = 'exited'
         runtime.state.exitCode = event.exitCode
@@ -150,6 +160,7 @@ export class ToolTerminals {
     const runtime = this.get(profileId, id)
     if (typeof text !== 'string' || text.length > 65536) throw new Error('Input must be at most 64 KiB')
     if (runtime.state.status !== 'running' || !runtime.pty) throw new Error('Terminal is not running')
+    runtime.inputRevision++
     runtime.prompt?.input(text)
     runtime.pty.write(text)
   }

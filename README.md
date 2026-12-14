@@ -725,13 +725,16 @@ If preparation fails partway through, tabs already asleep stay available to resu
 Finish reviews, meetings, chats and automatic tasks, and wait for session changes or
 maintenance to finish before updating.
 
-On Linux, Desktop can offer to close idle local Bash terminals as part of the same
-confirmation. It checks for an empty prompt and no running or stopped jobs, then
-checks again after you agree. Terminal tabs can reconnect, but split panes, shell
-state and unsaved command history are lost when the shells close. Save unfinished
-input and finish any jobs first. If Desktop cannot verify a prompt (including custom
-prompt hooks, other shells, Windows, WSL and SSH), close the terminal yourself
-when it is safe to do so.
+On Windows, choose **Stop terminals and update** to close local PowerShell terminals
+across all workspaces, including hidden tabs and split panes. Desktop cannot tell if
+PowerShell is idle. Commands may be interrupted and programs you started may keep
+running. Save input and finish jobs first. New terminal input cancels the attempt.
+
+On Linux, Desktop can offer to close idle local Bash terminals. It checks for an
+empty prompt and no running or stopped jobs, then checks again after you agree.
+Close unverified Bash terminals, other shells, WSL and SSH yourself when safe.
+Saved terminal tabs can reconnect, but split layouts, shell state and unsaved
+command history are lost when the shells close.
 
 - **Windows and AppImage** users can choose **Restart to update**.
 - **Debian and Ubuntu** users can choose **Open installer and quit**. Desktop saves a
