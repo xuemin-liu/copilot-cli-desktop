@@ -167,6 +167,7 @@ export interface CopilotDesktopBridge {
   popOutTab(tabId: string): Promise<DesktopState>
   dockTab(tabId: string): Promise<DesktopState>
   /** Turn desktop control on or off for a session; only the person can, from this window. */
+  setCodexTerminalAccess(id: string, enabled: boolean): Promise<void>
   desktopControlSet(tabId: string, enabled: boolean): Promise<DesktopState>
   desktopControlResume(tabId: string): Promise<DesktopState>
   desktopControlRevoke(tabId: string, appKey: string): Promise<DesktopState>

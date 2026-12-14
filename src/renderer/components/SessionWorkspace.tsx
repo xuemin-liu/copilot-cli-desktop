@@ -9,6 +9,7 @@ import { ImportedContext } from './ImportedContext.js'
 import { terminalLayout } from '../tool-dock-state.js'
 import { resolveCompactVisibleTabId } from '../peek-state.js'
 import { BrowserIcon, GitBranchIcon, SideChatIcon } from './Icons.js'
+import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import type { DesktopControlTabView, DesktopSendAvailability } from '../../main/types.js'
 import { bundledSkillsPickerShown } from '../../main/bundled-skills.js'
@@ -155,6 +156,7 @@ export function SessionWorkspace({ tabs, activeTabId, activeProfileId = null, ca
               </span>
               {!tab.tempReviewer && !tab.reviewer && toolsControl}
               {tab.id === main?.id && chatControl}
+              <CodexTerminalControl tab={tab} />
               {bundledSkillsPickerShown(tab) && !poppedOutTabIds.includes(tab.id) && <BundledSkillsMenu tab={tab} />}
               {onToggleGit && !tab.sideChat && !tab.tempReviewer && !tab.reviewer && (
                 <button type="button" className="icon-button session-git-toggle" aria-pressed={gitOpen} aria-label={gitOpen ? 'Hide Git panel' : 'Show Git panel'}

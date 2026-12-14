@@ -234,6 +234,7 @@ interface Harness {
     | 'retained' | 'pending' | 'picker' | 'approval' | 'omit'): void
   updateSessionId(id: string, sessionId: string | null, atStop?: boolean): void
   configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
+  mockSessionTerminals(profileId: string, tabId: string): string[]
   updateTerminals(): {
     probes: number; blockProbe: number; changed: boolean; closed: string[]; splitOpen(): boolean
     transition(mode: 'starting' | 'retry' | 'none'): void
@@ -1273,6 +1274,16 @@ async function fixture(action: (harness: Harness, directory: string) => Promise<
               session.activityValue = mode === 'idle' ? 'idle' : 'working'
               sessionLastOutputAt.delete(id)
             }
+          },
+          mockSessionTerminals(profileId, tabId) {
+            const tools = projectTools(), ownerId = tools.ownerFor(tabId, profileId), writes = []
+            tools.project(profileId).tabs.push(
+              { id: 'own', kind: 'local', ownerId }, { id: 'shared', kind: 'local' },
+              { id: 'foreign', kind: 'local', ownerId: 'other' }, { id: 'remote', kind: 'ssh', ownerId })
+            tools.splits.set('pane', { profileId, parentId: 'own', tab: { id: 'pane', kind: 'local', ownerId } })
+            tools.terminals.read = (_, id) => ({ id, output: 'ready', status: 'running' })
+            tools.terminals.write = (_, id, text) => writes.push(id + ':' + text)
+            return writes
           },
           updateTerminals() {
             const tools = projectTools(), profileId = desktopConfig.activeProfileId
@@ -3918,6 +3929,51 @@ test('browser profile identity persists with restored tabs, CLI restarts, and le
   assert.deepEqual(saved.profiles[0]!.tabs.map(tab => tab.browserProfileId), opened.tabs.map(tab => tab.browserProfileId))
 }))
 
+test('Codex terminal grants apply only to the confirmed process and its own local terminals', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  h.createTestWindow()
+  h.mockOtherCliSideChat()
+  const launch = async () => (await h.request<DesktopState>('desktop:create-tab', 'new', profile.id, undefined, { cli: 'codex' })).activeTabId!
+  const endpoint = async () => {
+    const { port, token } = JSON.parse(await readFile(h.spawns.at(-1)!.env.COPILOT_DESKTOP_TERMINAL_STATE!, 'utf8'))
+    return (action = 'list', id = 'own') => fetch(`http://127.0.0.1:${port}/terminal`, {
+      method: 'POST', headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ action, id, text: 'hello' }),
+    })
+  }
+  await launch()
+  const other = await endpoint()
+  const id = await launch()
+  const call = await endpoint()
+  const writes = h.mockSessionTerminals(profile.id, id)
+  const set = (enabled: boolean) => h.request('desktop:codex-terminal-access', id, enabled)
+  const status = async () => (await h.request<DesktopState>('desktop:get-state')).tabs.find(t => t.id === id)?.terminalAccess
+  assert.equal(await status(), 'available')
+  assert.match(await (await call()).text(), /Allow terminal/)
+  h.answerMessageBoxes(0)
+  await set(true)
+  assert.equal((await call('write')).status, 409)
+  h.answerMessageBoxes(1)
+  await set(true)
+  assert.equal(await status(), 'granted')
+  assert.equal((await other()).status, 409)
+  assert.deepEqual((await (await call()).json() as { id: string }[]).map(t => t.id), ['own', 'pane'])
+  assert.equal((await (await call('read')).json() as { output: string }).output, 'ready')
+  assert.equal((await call('write')).status, 200)
+  for (const target of ['shared', 'foreign', 'remote']) assert.equal((await call('write', target)).status, 409)
+  for (const action of ['create', 'close', 'restart', 'broadcast', 'split']) assert.equal((await call(action)).status, 409)
+  await set(false)
+  assert.equal((await call('write')).status, 409)
+  assert.deepEqual(writes, ['own:hello'])
+  await set(true)
+  const restart = async () => { await h.request('desktop:restart-tab', id) }
+  await restart()
+  assert.equal((await (await endpoint())()).status, 409)
+  h.answerMessageBoxes(1, restart)
+  await assert.rejects(set(true), /Invalid terminal access target|connection changed/)
+  assert.equal(await status(), 'available')
+}))
+
 test('local harnesses receive a process-owned browser helper and rotate it on restart', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   harness.createTestWindow()
@@ -3939,7 +3995,11 @@ test('local harnesses receive a process-owned browser helper and rotate it on re
       const path = original.env.COPILOT_DESKTOP_BROWSER_STATE!
       await access(original.env.COPILOT_DESKTOP_BROWSER_HELPER!)
       assert.match(await readFile(original.env.COPILOT_DESKTOP_BROWSER_GUIDE!, 'utf8'), /reading|recording r123456/i)
-      assert.equal(original.env.COPILOT_DESKTOP_TERMINAL_STATE, cli ? undefined : path)
+      assert.equal(original.env.COPILOT_DESKTOP_TERMINAL_STATE, cli && cli !== 'codex' ? undefined : path)
+      if (cli === 'codex') {
+        await access(original.env.COPILOT_DESKTOP_TERMINAL_HELPER!)
+        assert.match(await readFile(original.env.COPILOT_DESKTOP_TERMINAL_GUIDE!, 'utf8'), /Allow terminal/)
+      } else if (cli) await assert.rejects(harness.request('desktop:codex-terminal-access', tabId, true))
       assert.equal(original.env[inherited], undefined)
       assert.equal((await call(path, '/read/recordings')).status, 200)
       assert.equal((await call(path, '/terminal', 'POST')).status, cli ? 409 : 200)
@@ -3959,6 +4019,10 @@ test('local harnesses receive a process-owned browser helper and rotate it on re
       const withoutHelper = await harness.request<DesktopState>('desktop:restart-tab', tabId)
       assert.equal(withoutHelper.tabs.find(tab => tab.id === tabId)?.status, 'running')
       assert.equal(harness.spawns.at(-1)!.env.COPILOT_DESKTOP_BROWSER_STATE, undefined)
+      if (cli === 'codex') {
+        assert.equal(withoutHelper.tabs.find(tab => tab.id === tabId)?.terminalAccess, 'restart')
+        await assert.rejects(harness.request('desktop:codex-terminal-access', tabId, true))
+      }
       const helperlessProcess = harness.spawns.at(-1)!
       harness.failNextSessionToolPreparation()
       const helperlessRestart = await harness.request<DesktopState>('desktop:restart-tab', tabId)

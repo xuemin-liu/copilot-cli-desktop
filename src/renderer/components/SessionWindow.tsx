@@ -2,6 +2,7 @@ import { SessionStatus } from './SessionStatus.js'
 import { useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type { DesktopControlTabView, DesktopSendAvailability, DesktopSessionTab } from '../../main/types.js'
+import { CodexTerminalControl } from './CodexTerminalControl.js'
 import { DesktopControlPanel, DesktopControlToggle } from './DesktopControlPanel.js'
 import { SessionTerminal } from './SessionTerminal.js'
 import { OperationError } from './OperationError.js'
@@ -37,6 +38,7 @@ export function SessionWindow({ tab, error, onReturn, onRestart, onShowLog, onCh
     <header className="session-pane-header">
       <span className="session-pane-title" title={tab.title}>{tab.title}</span>
       <button type="button" onClick={() => { void window.copilotDesktop.showBrowserInMain(tab.id).catch(error => setBrowserError(String(error))) }} title="Bring this session's browser page forward">Show browser</button>
+      <CodexTerminalControl tab={tab} />
       {bundledSkillsPickerShown(tab) && <BundledSkillsMenu tab={tab} />}
       {chatControl}
       {showDesktop && <DesktopControlToggle view={desktopControl!.view} open={desktopPanel} onToggle={() => setDesktopPanel(open => !open)} />}

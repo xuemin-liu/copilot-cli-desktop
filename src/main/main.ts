@@ -1285,12 +1285,12 @@ async function prepareSessionTools(tabId: string, profileId: string, policy: Ses
   environment: NodeJS.ProcessEnv = {}): Promise<SessionToolLaunch | null> {
   if (!sessionBrowserAllowed(policy)) return null
   const env = await prepareBrowserSessionEnvironment(browserSessionRoot(), tabId, environment, logBrowserError, {
-    isolated: true, terminal: sessionTerminalAllowed(policy), copilotInstructions: !policy.cli,
+    isolated: true, terminal: policy.cli === 'codex' || sessionTerminalAllowed(policy), copilotInstructions: !policy.cli,
   })
   const endpoint = env.COPILOT_DESKTOP_BROWSER_STATE!
   const directory = dirname(endpoint)
   try {
-    const bridge = await projectTools().prepareBridge(tabId, profileId, endpoint, directory)
+    const bridge = await projectTools().prepareBridge(tabId, profileId, endpoint, directory, Boolean(env.COPILOT_DESKTOP_TERMINAL_HELPER))
     return { env, bridge }
   } catch (error) {
     await rm(directory, { recursive: true, force: true }).catch(error => logBrowserError(String(error)))
@@ -2165,7 +2165,9 @@ function navigableSessionIds(): ReadonlySet<string> {
 
 function sessionWindowData(): { tabs: DesktopSessionTab[]; reviewerGroups: TempReviewerGroupView[] } {
   stripRetentionPass()
-  return { tabs: state.tabs.map(tab => ({ ...tab })), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
+  return { tabs: state.tabs.map(tab => tab.cli === 'codex'
+    ? { ...tab, terminalAccess: projectToolService?.codexTerminalAccess(tab.id) ?? 'restart' }
+    : { ...tab }), reviewerGroups: [...tempReviewers.views(), ...meetingReviewers.views()] }
 }
 
 /**
@@ -12972,6 +12974,37 @@ async function startDesktopControl(): Promise<void> {
   screen.on('display-added', () => desktopControl?.invalidateFrames())
   screen.on('display-removed', () => desktopControl?.invalidateFrames())
 }
+
+const terminalPrompts = new Set<string>()
+ipcMain.handle('desktop:codex-terminal-access', async (event, id: unknown, enabled: unknown) => {
+  assertTrustedIpcSender(event)
+  if (!isSessionTabId(id) || typeof enabled !== 'boolean') throw new Error('Invalid terminal access request')
+  const owner = sessionWindows.get(id) ?? mainWindow
+  const session = managedTabs.get(id)?.session
+  const validate = (): void => {
+    assertTrustedIpcSender(event)
+    if (!owner || owner.isDestroyed() || owner !== (sessionWindows.get(id) ?? mainWindow) || event.sender !== owner.webContents
+      || !session || managedTabs.get(id)?.session !== session) throw new Error('Invalid terminal access target')
+  }
+  validate()
+  if (terminalPrompts.has(id)) throw new Error('Terminal access confirmation already open.')
+  terminalPrompts.add(id)
+  try {
+    await projectTools().setCodexTerminalAccess(id, enabled, async () => {
+      const tab = tabsState.tabs.find(t => t.id === id)!
+      const { response } = await dialog.showMessageBox(owner!, {
+        type: 'warning', buttons: ['Cancel', 'Allow terminal'], defaultId: 0, cancelId: 0,
+        message: `Allow Codex in “${tab.title}” to control its local terminals?`,
+        detail: 'Codex can read output, interrupt programs and run commands outside its sandbox and approval prompts in local terminals owned by this session. Changing /permissions does not revoke access. Use Revoke terminal or end the session process.',
+      })
+      validate()
+      return response === 1
+    })
+    broadcastState()
+  } finally {
+    terminalPrompts.delete(id)
+  }
+})
 
 /** Only the person, from the session's own window or the main window, turns desktop control on or changes its grants. */
 function desktopControlTab(event: IpcMainInvokeEvent, tabId: unknown): string {
