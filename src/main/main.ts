@@ -147,6 +147,7 @@ import {
 import { isLauncherShellUrl } from './renderer-trust.js'
 import { isLocalFilesystemPath, isPathWithinRoot, isSessionTabId, parseSafeHttpUrl } from './external-targets.js'
 import { readFileQuote } from './file-quote.js'
+import { collectionAliases, editCollections, resolveMembers, type CollectionAction } from './session-collections.js'
 import type { FileQuote } from './source-selection.js'
 import { fileOpenable, isInsideFolder, isSameFolder, locateInRoots, readViewerAsset, readEmailAttachment, readFileAsset, readFileView, resolveInRoot, type FileViewResult, type OpenFileResult } from './file-view.js'
 import { isWorkspaceFolderRoot, listWorkspaceFolder, workspaceFolderEntry, type WorkspaceFolderOpenResult } from './workspace-folder.js'
@@ -325,7 +326,7 @@ import {
   setTabLaunchConfig,
   setTabProcessId,
   setTabPermissionMode,
-  setTabSessionId,
+  setTabSessionId as updateTabSessionId,
   setTabStatus,
   tempReviewerTabCount,
   touchTab,
@@ -3293,7 +3294,7 @@ function wireSessionEvents(id: string, session: PtySession): void {
       void desktopControl?.unregister(id, 'Turned off: the session ended.').catch(error => logBrowserError(String(error)))
     }
     usageService?.noteSourceChanged()
-    if (session.lastSessionId) {
+    if (managedTabs.get(id)?.session === session && session.lastSessionId) {
       tabsState = setTabSessionId(tabsState, id, session.lastSessionId)
       const tab = tabsState.tabs.find((candidate) => candidate.id === id)
       if (!tab?.remote && !tab?.cli) usageService?.associate(session.lastSessionId, tab?.sideChat === true)
@@ -10812,6 +10813,18 @@ const sessionCatalogCache: SessionCatalogCache = new Map()
 
 const sameOrInside = isSameOrInside
 
+// A tab can switch conversations in place. Keep its identity on first binding, but never
+// carry its collection membership or overwrite its archived conversation on a later switch.
+function setTabSessionId(state: TabsState, tabId: string, lastSessionId: string | null): TabsState {
+  const before = state.tabs.find(tab => tab.id === tabId)
+  const next = updateTabSessionId(state, tabId, lastSessionId)
+  const after = next.tabs.find(tab => tab.id === tabId)
+  if (before?.catalogId && before.lastSessionId && after && catalogNativeKey(before) !== catalogNativeKey(after)) {
+    after.catalogId = randomUUID()
+  }
+  return next
+}
+
 function desktopCatalogId(tab: Pick<RestoredTab, 'catalogId'>): string {
   return tab.catalogId ??= randomUUID()
 }
@@ -10997,7 +11010,10 @@ async function closedCatalogSession(tab: DesktopSessionTab, sessionId: string | 
   }
   const cwd = tab.launchWorktree && !worktree ? null : reportedCwd ?? worktree ?? workspacePath
   return {
-    id: desktopCatalogId(tab), workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath, cwd,
+    // A final store scan during stop may discover a different conversation before its event arrives.
+    id: tab.lastSessionId && catalogNativeKey(tab) !== catalogNativeKey({ ...tab, lastSessionId: sessionId })
+      ? randomUUID() : desktopCatalogId(tab),
+    workspaceId: profile.id, workspaceName: profile.name.slice(0, 200), workspacePath, cwd,
     closedAt: Date.now(),
     tab: {
       title: tab.title.slice(0, 200), lastSessionId: sessionId, lastActivityAt: tab.lastActivityAt,
@@ -11240,7 +11256,14 @@ function listDesktopSessions(filter: unknown): DesktopSessionsPage {
   let archive = readDesktopSessionArchive(undefined, readRestoredTabs)
   try { archive = desktopSessionArchive() }
   catch (error) { archiveError = error instanceof Error ? error.message : String(error) }
+  const { rows, aliases } = catalogRows(archive)
+  return pageDesktopSessions(rows, query, archiveError, archive.collections, aliases)
+}
+
+function catalogRows(archive: DesktopSessionArchive) {
   const allOpen = openCatalogSessions()
+  const aliases = collectionAliases(new Map(allOpen.map(row => [row.id, catalogNativeKey(row.tab)])),
+    new Map(archive.closed.map(row => [row.id, catalogNativeKey(row.tab)])))
   const openIds = new Set(allOpen.map(row => row.id))
   const openNative = new Set(allOpen.map(row => catalogNativeKey(row.tab)).filter(key => key !== null))
   const closedByNative = new Map(archive.closed.map(row => [catalogNativeKey(row.tab), row.id]))
@@ -11262,7 +11285,50 @@ function listDesktopSessions(filter: unknown): DesktopSessionsPage {
         : !isForkSessionId(row.tab.lastSessionId) ? 'Desktop has no saved conversation ID.'
           : !row.cwd ? 'The original working folder is unknown.' : null })
   }
-  return pageDesktopSessions(rows, query, archiveError)
+  return { rows, aliases, allOpen }
+}
+
+async function editSessionCollection(action: CollectionAction): Promise<void> {
+  let previous: unknown
+  let updated: DesktopSessionArchive | undefined
+  await persistConfig(() => {
+    const archive = editDesktopSessionArchive()
+    const { rows, aliases, allOpen } = catalogRows(archive)
+    const eligible = new Set(rows.map(row => row.id))
+    archive.collections = editCollections(archive.collections, action, eligible, aliases)
+    if (action.type === 'add') {
+      const entry = allOpen.find(row => row.id === action.sessionId)
+      if (entry) {
+        if (entry.kind === 'saved' && isAmbiguousUnboundReviewerTabForProfile(entry.profile.path, entry.tab, copilotSessionRoot(process.env))) {
+          throw new Error('This saved tab may be a legacy reviewer session.')
+        }
+        // A legacy tab may have received its first catalog UUID when the list was read.
+        // Include that UUID in this same write, including partially restored profiles.
+        writeProfileTabsIntoConfig()
+        if (!entry.profile.tabs.some(tab => tab.catalogId === entry.id)) throw new Error('Wait for this session to finish loading.')
+      }
+    }
+    previous = desktopConfig.sessionArchive
+    desktopConfig.sessionArchive = updated = archive
+  }, () => {
+    if (updated && desktopConfig.sessionArchive === updated) desktopConfig.sessionArchive = previous
+  })
+}
+
+function requireCollectionMember(collectionId: string, id: string): void {
+  const archive = desktopSessionArchive()
+  const item = archive.collections.find(collection => collection.id === collectionId)
+  const { rows, aliases } = catalogRows(archive)
+  const row = rows.find(candidate => candidate.id === id)
+  if (!item || !row || !resolveMembers(item, aliases).has(id)) throw new Error('This session is no longer in the collection.')
+  if (row.openBlocked) throw new Error(row.openBlocked)
+  if (row.status === 'closed') {
+    const closed = archive.closed.find(candidate => candidate.id === id)!
+    const key = catalogNativeKey(closed.tab)
+    if (!key || archive.closed.filter(candidate => catalogNativeKey(candidate.tab) === key).length !== 1) {
+      throw new Error('The saved conversation is ambiguous.')
+    }
+  }
 }
 
 async function saveDesktopSessionSummary(id: string, input: unknown): Promise<void> {
@@ -11348,7 +11414,9 @@ function openDesktopCatalogSession(id: string): Promise<DesktopState> {
   const current = openCatalogSessions().find(row => row.id === id)
   const closed = current ? undefined : desktopSessionArchive().closed.find(row => row.id === id)
   if (!current && !closed) throw new Error('That session is no longer in the list.')
-  const key = catalogNativeKey((current?.tab ?? closed!.tab)) ?? id
+  // Focus the exact live tab even if another tab with the same native ID has a pending open.
+  if (current?.kind === 'live') return openExistingCatalogSession(current)
+  const key = current ? current.id : catalogNativeKey(closed!.tab) ?? id
   const pending = pendingCatalogOpens.get(key)
   if (pending) return pending
   const operation = (current ? openExistingCatalogSession(current) : resumeClosedCatalogSession(closed!))
@@ -11362,7 +11430,13 @@ async function resumeClosedCatalogSession(row: ClosedDesktopSession): Promise<De
   const id = row.tab.lastSessionId
   if (!isForkSessionId(id) || knownReviewerSessionIds.has(id)) throw new Error('Desktop has no saved conversation ID.')
   const native = catalogNativeKey(row.tab)
-  const opened = () => openCatalogSessions().find(entry => entry.id === row.id || catalogNativeKey(entry.tab) === native)
+  const opened = () => {
+    const matches = openCatalogSessions().filter(entry => entry.id === row.id || catalogNativeKey(entry.tab) === native)
+    if (matches.length > 1 || (matches[0] && catalogNativeKey(matches[0].tab) !== native)) {
+      throw new Error('The saved conversation is ambiguous.')
+    }
+    return matches[0]
+  }
   const existing = opened()
   if (existing) return openExistingCatalogSession(existing)
   const profile = catalogWorkspace(row)
@@ -13430,10 +13504,20 @@ ipcMain.handle('desktop:import-session-transfer', async event => {
   transferWindow(event)
   return importTransfer(result.filePaths[0])
 })
-ipcMain.handle('desktop:open-desktop-session', (event, rawId: unknown) => {
+ipcMain.handle('desktop:edit-session-collection', (event, action: CollectionAction) => {
+  assertTrustedIpcSender(event)
+  if (event.sender !== mainWindow?.webContents || shuttingDown()) throw new Error('Collections belong to the main window.')
+  return editSessionCollection(action)
+})
+ipcMain.handle('desktop:open-desktop-session', (event, rawId: unknown, collectionId?: unknown) => {
   assertTrustedIpcSender(event)
   const id = normalizeCatalogId(rawId)
   if (event.sender !== mainWindow?.webContents || !id) throw new Error('Invalid Desktop session request')
+  if (collectionId != null) {
+    const collection = normalizeCatalogId(collectionId)
+    if (!collection) throw new Error('Invalid collection.')
+    requireCollectionMember(collection, id)
+  }
   return openDesktopCatalogSession(id)
 })
 ipcMain.handle('desktop:save-session-summary', (event, rawId: unknown, summary: unknown) => {

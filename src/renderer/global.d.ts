@@ -149,7 +149,8 @@ export interface CopilotDesktopBridge {
   pasteSessionTransfer(tabId: string, data: SessionTransfer, promptConfirmed: boolean): Promise<void>
   dismissSessionTransfer(tabId: string): Promise<void>
   listDesktopSessions(filter: DesktopSessionQuery): Promise<DesktopSessionsPage>
-  openDesktopSession(id: string): Promise<DesktopState>
+  editSessionCollection(action: import('../main/session-collections.js').CollectionAction): Promise<void>
+  openDesktopSession(id: string, collectionId?: string | null): Promise<DesktopState>
   saveSessionSummary(id: string, summary: string): Promise<void>
   onSessionHistoryRequest(listener: () => void): () => void
   /** The View menu picked a sidebar grouping or order. */

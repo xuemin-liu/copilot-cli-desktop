@@ -16,7 +16,7 @@ if (!process.versions.electron) {
   try { assert.equal(await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve) }), 0) }
   finally { clearTimeout(timer) }
 } else {
-  const { app, BrowserWindow, webContents, dialog, clipboard, Menu } = await import('electron')
+  const { app, BrowserWindow, webContents, dialog, clipboard, Menu, ipcMain } = await import('electron')
   const directory = join(out, `run-${Date.now()}`)
   app.setPath('userData', join(directory, 'userdata'))
   void run().catch(error => { console.error(error); app.exit(1) })
@@ -45,7 +45,13 @@ if (!process.versions.electron) {
     const server = createServer((request, response) => { response.setHeader('content-type', 'text/html'); response.end(`<title>${request.url}</title><body style="background:#eef2f6;padding:20px;font-family:sans-serif"><h1>${request.url}</h1><input id="note" placeholder="Your page state stays here"></body>`) })
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = `http://127.0.0.1:${server.address().port}`
+    // Hold a background refresh long enough to observe the editing controls while the list is loading.
+    let refreshGate
+    const handle = ipcMain.handle.bind(ipcMain)
+    if (sessionsOnly) ipcMain.handle = (channel, listener) => handle(channel, channel !== 'desktop:list-desktop-sessions'
+      ? listener : async (...args) => { if (refreshGate) await refreshGate; return listener(...args) })
     await import('../dist/src/main/main.js')
+    if (sessionsOnly) ipcMain.handle = handle
     await app.whenReady()
     let win
     const startupDeadline = Date.now() + 45_000
@@ -77,8 +83,50 @@ if (!process.versions.electron) {
       assert.ok(active)
       assert.equal((await current()).tabs.find(tab => tab.kind === 'sessions').ownerId, undefined)
       const openRow = '.desktop-sessions-results li:first-child'
+      const collectionButton = async label => {
+        const button = `[...document.querySelectorAll('.session-collections button')].find(b => b.textContent === ${JSON.stringify(label)} && !b.matches(':disabled'))`
+        await until(button, label)
+        await ui(button + '.click()')
+      }
+      const choose = async selector => ui(`(() => {
+        const element = document.querySelector(${JSON.stringify(selector)})
+        element.selectedIndex = 1
+        element.dispatchEvent(new Event('change', { bubbles: true }))
+      })()`)
+      const checkEditorFocus = async (selector, title) => {
+        await ui(`document.querySelector(${JSON.stringify(selector)}).focus()`)
+        let release
+        refreshGate = new Promise(resolve => { release = resolve })
+        try {
+          await ui(`window.copilotDesktop.renameTab(${JSON.stringify(active.id)}, ${JSON.stringify(title)})`)
+          await until('document.querySelector(".desktop-sessions-results").ariaBusy === "true"', 'refresh in progress')
+          assert.ok(await ui(`document.querySelector(${JSON.stringify(selector)}).matches(':focus:enabled')`), selector + ' editable during refresh')
+        } finally { refreshGate = undefined; release() }
+        await until(`document.querySelector('${openRow} strong')?.textContent === ${JSON.stringify(title)}`, 'session refresh during edit')
+        assert.ok(await ui(`document.activeElement === document.querySelector(${JSON.stringify(selector)})`), selector + ' keeps focus on refresh')
+      }
+      await collectionButton('New collection')
+      await type('[aria-label="Collection name"]', 'Launch')
+      await checkEditorFocus('[aria-label="Collection name"]', 'Renamed during collection edit')
+      await collectionButton('Save')
+      for (const row of ['first-child', 'last-child']) {
+        const selector = '.desktop-sessions-results li:' + row + ' .session-membership'
+        await until(`document.querySelector('${selector}:enabled')`, 'membership picker')
+        await choose(selector)
+        await until(`document.querySelector('${selector}:enabled')?.textContent.includes('Remove from Launch')`, 'added member')
+      }
+      await choose('.session-collections select')
+      await collectionButton('Pin')
+      await collectionButton('Rename')
+      await type('[aria-label="Collection name"]', 'Release')
+      await collectionButton('Save')
+      await until(`document.querySelector('.pinned-collections button')?.textContent === 'Release'`, 'renamed pin')
+      await collectionButton('Unpin')
+      await until(`document.querySelectorAll('.desktop-sessions-results li').length === 2 && document.querySelector('.session-collections:enabled')`, 'two members across CLIs')
+      assert.ok(await ui(`document.querySelector('.desktop-sessions-results li:last-child .desktop-session-row-heading button').disabled`))
       await click(`${openRow} .desktop-session-edit`)
       await type(`${openRow} textarea`, 'Revisit desktop fixtures')
+      await checkEditorFocus(`${openRow} textarea`, 'Renamed during summary edit')
       await click(`${openRow} button[type=submit]`)
       await until(`document.querySelector('${openRow} .desktop-session-summary')?.textContent === 'Revisit desktop fixtures'`, 'saved summary')
       await ui(`window.copilotDesktop.closeTab(${JSON.stringify(active.id)})`)
@@ -87,6 +135,13 @@ if (!process.versions.electron) {
       await until(`document.querySelector('.desktop-sessions-results li .desktop-session-summary')?.textContent === 'Revisit desktop fixtures' && [...document.querySelectorAll('.desktop-session-details')].every(detail => !detail.innerText.includes('Open'))`, 'closed session keeps the summary')
       await type('[aria-label="Search sessions"]', 'desktop fixtures')
       await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'search by summary')
+      await until(`document.querySelector('.desktop-sessions-results [aria-label^="Remove "]:enabled')`, 'membership survives close')
+      await click('.desktop-sessions-results [aria-label^="Remove "]')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 0', 'remove while filtered')
+      await collectionButton('Delete')
+      await collectionButton('Delete collection')
+      await until('document.querySelectorAll(".desktop-sessions-results li").length === 1', 'deletion keeps the session and search')
+      assert.equal((await ui('window.copilotDesktop.getState()')).tabs.length, 0)
       const transferFile = join(directory, 'handoff.json')
       dialog.showSaveDialog = async () => ({ canceled: false, filePath: transferFile })
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [transferFile] })

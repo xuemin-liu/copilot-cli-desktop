@@ -5769,6 +5769,90 @@ test('agent switch serializes Desktop worktree cleanup with a source close durin
   })
 })
 
+test('session collections persist across workspaces and CLIs without starting or changing sessions', async () => fixture(async (h, directory) => {
+  const primary = createWorkspaceProfile(directory)
+  const other = createWorkspaceProfile(join(directory, 'other'))
+  primary.tabs = [{ title: 'Plan', lastSessionId: SOURCE }]
+  other.tabs = [{ title: 'Review', lastSessionId: SOURCE, cli: 'codex' }]
+  h.configure({ ...structuredClone(DEFAULT_DESKTOP_CONFIG), profiles: [primary, other], activeProfileId: primary.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.setUnresolvedCopilot()
+  h.createTestWindow()
+  const list = (collectionId: string | null = null) => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { collectionId, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+  const edit = (action: unknown) => h.request('desktop:edit-session-collection', action)
+  const { rows } = await list()
+  assert.equal(rows.length, 2)
+  await edit({ type: 'create', name: 'Release' })
+  const id = (await list()).collections[0]!.id
+  for (const row of rows) await edit({ type: 'add', id, sessionId: row.id })
+  await edit({ type: 'rename', id, name: 'Ship' })
+  await edit({ type: 'pin', id, pinned: true })
+  assert.deepEqual((await list(id)).rows, rows)
+  const file = join(directory, 'desktop.json')
+  const saved = await readDesktopConfig(file)
+  assert.deepEqual(saved.profiles.map(profile => profile.tabs[0]?.catalogId).sort(), rows.map(row => row.id).sort())
+  h.holdDesktopConfigWrite(() => true, async () => { throw new Error('disk full') })
+  await assert.rejects(edit({ type: 'remove', id, sessionId: rows[0]!.id }), /disk full/)
+  assert.deepEqual((await list(id)).rows, rows)
+  await edit({ type: 'pin', id, pinned: false })
+  assert.deepEqual((await readDesktopConfig(file)).profiles, saved.profiles)
+  await edit({ type: 'remove', id, sessionId: rows[0]!.id })
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', rows[0]!.id, id), /no longer/)
+  await edit({ type: 'delete', id })
+  assert.deepEqual((await list()).rows, rows)
+  assert.deepEqual((await readDesktopConfig(file)).profiles, saved.profiles)
+  assert.equal(h.spawns.length, 0)
+  await fixture(async restored => {
+    restored.configure(saved, EMPTY_COPILOT_CAPABILITIES)
+    restored.createTestWindow()
+    const page = await restored.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+      { collectionId: id, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+    assert.deepEqual(page.rows, rows)
+    assert.deepEqual(page.collections.map(item => [item.name, item.pinned]), [['Ship', true]])
+    assert.equal(restored.spawns.length, 0)
+  })
+}))
+
+test('a collection keeps a renamed and unloaded session, but never launches an unavailable conversation', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Before', lastSessionId: SOURCE }]
+  h.createTestWindow()
+  await h.restore()
+  const list = (collectionId: string | null = null) => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { collectionId, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+  const row = (await list()).rows[0]!
+  await h.request('desktop:edit-session-collection', { type: 'create', name: 'Release' })
+  const id = (await list()).collections[0]!.id
+  await h.request('desktop:edit-session-collection', { type: 'add', id, sessionId: row.id })
+  await h.request('desktop:unload-tab', row.tabId!)
+  await h.request('desktop:rename-tab', row.tabId!, 'After')
+  const before = h.spawns.length
+  assert.deepEqual((await list(id)).rows.map(item => [item.title, item.status]), [['After', 'dormant']])
+  await h.request('desktop:open-desktop-session', row.id, id)
+  await h.request('desktop:close-tab', row.tabId!)
+  assert.deepEqual((await list(id)).rows.map(item => [item.id, item.status]), [[row.id, 'closed']])
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', row.id, id), /no readable copy/)
+  assert.equal(h.spawns.length, before)
+}))
+
+test('a collection never follows a tab into a different conversation', async () => fixture(async (h, directory) => {
+  const { profile } = configure(h, directory)
+  profile.tabs = [{ title: 'Plan', lastSessionId: SOURCE }]
+  h.createTestWindow()
+  await h.restore()
+  const list = (collectionId: string | null = null) => h.request<DesktopSessionsPage>('desktop:list-desktop-sessions',
+    { collectionId, offset: 0, text: '', cli: null, workspaceId: null, status: null })
+  const original = (await list()).rows[0]!
+  await h.request('desktop:edit-session-collection', { type: 'create', name: 'Release' })
+  const id = (await list()).collections[0]!.id
+  await h.request('desktop:edit-session-collection', { type: 'add', id, sessionId: original.id })
+  h.updateSessionId(original.tabId!, FORK)
+  assert.notEqual((await list()).rows[0]!.id, original.id)
+  assert.deepEqual((await list(id)).rows, [])
+  assert.deepEqual((await list(id)).unavailable, [original.id])
+  await assert.rejects(async () => h.request('desktop:open-desktop-session', original.id, id), /no longer/)
+}))
+
 test('Desktop session catalog records close, keeps the note, and resumes only a readable conversation once', async () => fixture(async (harness, directory) => {
   const { profile } = configure(harness, directory)
   profile.tabs = [{ title: 'Login recovery', lastSessionId: SOURCE }]

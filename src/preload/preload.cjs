@@ -178,7 +178,8 @@ contextBridge.exposeInMainWorld('copilotDesktop', {
   pasteSessionTransfer: (tabId, data, promptConfirmed) => ipcRenderer.invoke('desktop:paste-session-transfer', tabId, data, promptConfirmed),
   dismissSessionTransfer: (tabId) => ipcRenderer.invoke('desktop:dismiss-session-transfer', tabId),
   listDesktopSessions: (filter) => ipcRenderer.invoke('desktop:list-desktop-sessions', filter),
-  openDesktopSession: (id) => ipcRenderer.invoke('desktop:open-desktop-session', id),
+  editSessionCollection: (action) => ipcRenderer.invoke('desktop:edit-session-collection', action),
+  openDesktopSession: (id, collectionId) => ipcRenderer.invoke('desktop:open-desktop-session', id, collectionId),
   saveSessionSummary: (id, summary) => ipcRenderer.invoke('desktop:save-session-summary', id, summary),
   onSessionHistoryRequest: (listener) => {
     const handler = () => listener()
