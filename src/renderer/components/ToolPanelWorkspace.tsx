@@ -224,7 +224,9 @@ function ProjectToolsHost({ project, desktop, tools, chatTab, visibleMain, shown
       const active = shown && selected?.id === tab.id
       const folder = active && strip.find(entry => entry.id === tab.originFolderId && entry.kind === 'folder' && !entry.detached)
       return <div key={tab.id} id={`tool-content-${tab.id}`} className="tool-file-host" hidden={!active} role="tabpanel">
-        <FilePanel profileId={project.profileId} tab={tab} active={active} onClose={() => action({ type: 'close', id: tab.id })}
+        <FilePanel quoteTarget={prompt && prompt.id === desktop.activeTabId && !prompt.remote && !prompt.sideChat
+          ? { id: prompt.id, processId: prompt.processId, lastSessionId: prompt.lastSessionId } : null}
+          profileId={project.profileId} tab={tab} active={active} onClose={() => action({ type: 'close', id: tab.id })}
           {...(folder ? { onBackToFolder: () => backToFolder(folder.id) } : {})} />
       </div>
     })}

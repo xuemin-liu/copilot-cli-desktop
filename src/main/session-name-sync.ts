@@ -87,6 +87,18 @@ export class PromptDraft {
   private typedChars: number | null = 0
   private contextText: string | null = ''
   private lastInputAt = 0
+  private lastSubmitAt = 0
+  private inputRevision = 0
+
+  /** A confirmation or disk read must not outlive the draft it was for. */
+  get revision(): number { return this.inputRevision }
+
+  get canQuote(): boolean {
+    return !this.pickerShowing && !this.answeringApproval && !this.commandSubmitted && !this.panelOpen
+      && !this.recalled && !this.caretMoved && this.lineStart !== 'unknown' && this.contextText !== null
+      && (this.empty ? this.contextText === '' : this.canAttachContext)
+      && Date.now() - this.lastSubmitAt >= 2_000
+  }
   private pickerShowing: boolean
   private commandSubmitted = false
   /**
@@ -140,9 +152,11 @@ export class PromptDraft {
     const before = this.contextText
     this.noteContextText(text)
     this.lastInputAt = now
+    this.inputRevision++
     const last = text.at(-1)
     // Alt+Enter (`ESC CR`) adds a line to the draft rather than sending it.
     if ((last === '\r' && !text.endsWith('\x1b\r')) || last === '\x03') {
+      this.lastSubmitAt = now
       const prefix = text.slice(0, -1)
       // An Up taken as a dialog's or an approval's may have recalled a prompt instead, whatever the screen says now: its Enter
       // may send it.
