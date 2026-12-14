@@ -235,6 +235,7 @@ interface Harness {
   updateSessionId(id: string, sessionId: string | null, atStop?: boolean): void
   configureUpdate(stop: () => Promise<void>, install: () => void, deb?: string, openError?: string, duringStage?: () => void): void
   mockSessionTerminals(profileId: string, tabId: string): string[]
+  mockToolTerminalPids(): void
   updateTerminals(): {
     probes: number; blockProbe: number; changed: boolean; closed: string[]; splitOpen(): boolean
     transition(mode: 'starting' | 'retry' | 'none'): void
@@ -426,7 +427,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
           const dataListeners = new Set();
           const record = { args, cwd: options.cwd, env: options.env, cols: options.cols, rows: options.rows, worktreeTimeoutMinutes: options.worktreeTimeoutMinutes, stopped: false, written: [], resized: [], emitExit() { for (const fn of exits) fn({exitCode:0}); }, emitData(data) { for (const fn of dataListeners) fn(data); } };
           spawns.push(record);
-          return { pid: options.env.COPILOT_DESKTOP_TERMINAL_STATE ? 10000 + spawns.length : undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
+          return { pid: undefined, onData(fn) { dataListeners.add(fn); }, onExit(fn) { exits.add(fn); }, write(data) { record.written.push(data); }, resize(cols, rows) { record.resized.push([cols, rows]); },
             kill() { record.stopped = true; for (const fn of exits) fn({ exitCode: 0 }); } };
         }
       `,
@@ -1282,6 +1283,11 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
             tools.terminals.read = (_, id) => ({ id, output: 'ready', status: 'running' })
             tools.terminals.write = (_, id, text) => writes.push(id + ':' + text)
             return writes
+          },
+          mockToolTerminalPids() {
+            // Only ToolTerminals needs a PID for the consent snapshot. CLI
+            // sessions must remain PID-less to avoid real OS process cleanup.
+            projectTools().terminals.spawn = async (...args) => ({ ...await spawnNodePty(...args), pid: 10000 + spawns.length })
           },
           updateTerminals() {
             const tools = projectTools(), profileId = desktopConfig.activeProfileId
@@ -3046,7 +3052,9 @@ for (const kind of ['exit', 'bridge'] as const) test(`terminal update waits for 
 test('Windows terminal update includes a hidden shell in quiet session consent', { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   h.createTestWindow()
+  h.mockToolTerminalPids()
   const tab = await savedUpdateTab(h, directory)
+  assert.equal(tab.processId, null)
   h.updateSession(tab.id, 'idle')
   const shell = await h.request<{ id: string; ownerId: string }>('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
   assert.equal(shell.ownerId, tab.browserProfileId)
@@ -3095,6 +3103,7 @@ test('an exited terminal does not interrupt a silent Desktop update during sessi
 for (const exited of ['root', 'split'] as const) test(`Windows terminal-only update leaves the saved tab disconnected after the ${exited} exited`, { skip: process.platform !== 'win32' }, async () => fixture(async (h, directory) => {
   const { profile } = configure(h, directory)
   h.createTestWindow()
+  h.mockToolTerminalPids()
   const { id } = await h.request<{ id: string }>('desktop:tool-terminal', profile.id, { action: 'create', kind: 'local' })
   await h.request('desktop:tool-terminal', profile.id, { action: 'split', id })
   h.spawns[exited === 'root' ? 0 : 1]!.emitExit()
