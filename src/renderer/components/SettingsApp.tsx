@@ -1558,12 +1558,14 @@ export function SettingsApp(): JSX.Element | null {
           Ask before starting hidden reviewers
         </label>
         <p className="settings-disclaimer">
-          Off by default: hidden reviewers start as soon as your agent asks for them. The meeting tools need no sign-in, so a
-          program on this computer could start reviewers too; turn this on to be asked before each review meeting and pull
-          request review starts its reviewers. Your own request in a Copilot session to review and fix your pull request
-          already counts as the answer when only Copilot reviewers run. You are always asked for a pull request not verified
-          as opened by your GitHub account, for a repository that has repo-local CLI or MCP configuration (hooks among it),
-          and when the desktop could not read what the pull request changes.
+          Off by default for all workspaces. The meeting tools need no sign-in, so a program on this computer can
+          start reviewers. Turn this on to confirm each start. An explicit Copilot request for your own PR can count
+          as confirmation when only Copilot reviewers run and there are no permission warnings.
+        </p>
+        <p className="settings-disclaimer">
+          Even when this is off, Desktop asks if it cannot verify the PR as yours on GitHub (including PRs on other
+          hosts), cannot verify a new GitHub revision, finds repo-local CLI or MCP configuration such as hooks, or
+          cannot scan the changes. Sharing uncommitted changes in a meeting requires separate permission.
         </p>
         <div className="settings-row settings-deferral-row">
           <label className="settings-row-label">

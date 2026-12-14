@@ -202,6 +202,7 @@ interface Harness {
   }
   concurrentReviewerHelpersForTest(): {
     resolveMcp(desktopTag: string | null, folder?: string): Promise<{ ok: boolean; hostTabId: string | null; checkoutFolder?: string }>
+    consentGranted(id: string): boolean
     slotsInUse(): number
     setMeetingGroupHostTab(groupId: string, hostTabId: string | null): void
     makeTempSeatTablessFailed(groupId: string, seatId: string): void
@@ -209,7 +210,7 @@ interface Harness {
     advanceTempRound(groupId: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
     queueBlockedConsentAndAsk(stillWanted: () => boolean): Promise<{ approved: boolean; dialogsShown: number }>
     holdConsentDialog(): () => void
-    startUrlOnlyPrOnHost(hostTabId: string, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
+    startUrlOnlyPrOnHost(hostTabId: string | null, profileId: string, projectPath: string, prUrl: string, head: string, base: string): Promise<{ ok: boolean; message: string }>
   }
   captureMeetingStart(tabId: string, sessionHint?: string): MeetingStartReceipt
   configureBinding(tabId: string, rootPid: number, ownedPids: number[], envOverride?: NodeJS.ProcessEnv): void
@@ -1116,6 +1117,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 ? { ok: true, hostTabId: result.hostTab?.id ?? null, checkoutFolder: result.checkoutFolder }
                 : { ok: false, hostTabId: null };
             },
+            consentGranted(id) { return tempReviewers.group(id)?.consentGranted; },
             slotsInUse() {
               return hiddenReviewerSlotsInUse();
             },
@@ -1166,7 +1168,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
               const prevChain = tempReviewerConsentChain;
               tempReviewerConsentChain = prevChain.catch(() => {}).then(() => gate);
               const pending = askTempReviewerConsent(
-                'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, [], false, stillWanted,
+                'owner/repo', 'PR #99', [{ cli: 'claude', label: 'Claude Code' }], true, false, ['Unverified pull request'], [], stillWanted,
               );
               releaseGate();
               try {
@@ -1198,7 +1200,7 @@ async function lifecycleBundleBytes(): Promise<Uint8Array> {
                 prUrl,
                 headInput: head,
                 baseInput: base,
-                requireConsent: false,
+                requireConsent: hostTabId === null,
               });
             },
           }),
@@ -10029,6 +10031,77 @@ test('hidden meeting reviewers link desktopTabId without tab tags, release held 
   assert.equal(tempStopDone, true)
   assert.equal(existsSync(delayedTempRun.checkoutPath), false, 'temp checkout removed after in-flight tab close finishes')
   assert.equal(h.reservationList().length, 0, 'all reviewer reservations released cleanly')
+}))
+
+test('fresh workspace skips eligible PR prompts and explains mandatory consent separately from elevated permissions', async () => fixture(async (h, directory) => {
+  const repo = join(directory, 'repo')
+  await mkdir(repo)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { cwd: repo, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('remote', 'add', 'origin', 'https://github.com/owner/repo.git')
+  git('commit', '--allow-empty', '-qm', 'base')
+  const base = git('rev-parse', 'HEAD')
+  git('update-ref', 'refs/remotes/origin/main', base)
+  const profile = createWorkspaceProfile(repo, 'default')
+  h.configure({ ...DEFAULT_DESKTOP_CONFIG, trayEnabled: false, profiles: [profile], activeProfileId: profile.id }, EMPTY_COPILOT_CAPABILITIES)
+  h.createTestWindow()
+  const helpers = h.concurrentReviewerHelpersForTest()
+  let account: number | null = 77
+  let author: number | null = 77
+  let head = base
+  const feedback: string[] = []
+  h.setGithubApi(async path => {
+    if (path === 'user' && account !== null) return { id: account }
+    if (path === 'repos/owner/repo/pulls/42') {
+      const repo = { full_name: 'owner/repo' }
+      return { state: 'open', user: { id: author }, head: { sha: head, ref: 'feature', repo }, base: { sha: base, ref: 'main', repo } }
+    }
+    if (path !== 'user') feedback.push(path)
+    throw new Error('Unavailable')
+  })
+  const start = async (url = 'https://github.com/owner/repo/pull/42') => {
+    const asked = h.answerMessageBoxes(0)
+    const result = await helpers.startUrlOnlyPrOnHost(null, profile.id, repo, url, head, base)
+    assert.ok(result.ok, result.message)
+    const { group } = JSON.parse(result.message)
+    await waitFor(() => helpers.consentGranted(group.id) || asked.length > 0, Boolean, 'consent decision')
+    assert.equal(helpers.consentGranted(group.id), asked.length === 0)
+    await h.request('desktop:temp-reviewer-action', group.id, 'stop')
+    return asked
+  }
+  assert.equal((await h.requestSettings('desktop-settings:get') as { reviewerStartPrompt: boolean }).reviewerStartPrompt, false)
+  assert.deepEqual(await start(), [], 'the author can be verified even when feedback is unavailable')
+  assert.deepEqual(feedback, [])
+  await h.requestSettings('desktop-settings:update-preferences', { reviewerStartPrompt: true })
+  const checked = await start()
+  assert.equal(checked[0]?.title, 'Temporary PR reviewers')
+  assert.doesNotMatch(checked[0]!.detail, /is off/)
+  await h.requestSettings('desktop-settings:update-preferences', { reviewerStartPrompt: false })
+  account = null
+  assert.match((await start())[0]!.detail, /could not verify who opened/)
+  account = 77
+  author = null
+  assert.match((await start())[0]!.detail, /could not verify who opened/)
+  author = 78
+  assert.match((await start())[0]!.detail, /different GitHub account/)
+  author = 77
+  assert.match((await start('https://github.com/other/repo/pull/42'))[0]!.detail, /differs from/)
+  await writeFile(join(repo, '.mcp.json'), '{}')
+  git('add', '.mcp.json')
+  git('commit', '-qm', 'add config')
+  head = git('rev-parse', 'HEAD')
+  git('update-ref', 'refs/remotes/origin/feature', head)
+  assert.match((await start())[0]!.detail, /repo-local CLI.*[.]mcp[.]json/)
+  // No common ancestor means the changed paths cannot be scanned, even with an empty tree.
+  head = git('commit-tree', git('rev-parse', base + '^{tree}'), '-m', 'unrelated')
+  git('update-ref', 'refs/remotes/origin/feature', head)
+  assert.match((await start())[0]!.detail, /Could not read which files/)
+  head = base
+  git('remote', 'set-url', 'origin', directory)
+  const mandatory = (await start('https://custom.forge.local/reviews/alpha'))[0]!
+  assert.match(mandatory.detail, /Ask before starting hidden reviewers.*is off/)
+  assert.match(mandatory.detail, /only verify pull request ownership on GitHub/)
+  assert.match(mandatory.detail, /elevates Copilot reviewers/)
 }))
 
 test('concurrent hidden reviewer runs in one workspace work across meetings and PRs with slot, untagged-tab, and consent guards', async () => fixture(async (h, directory) => {
