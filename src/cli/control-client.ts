@@ -1,8 +1,14 @@
 import type { DaemonState, PublicDaemonState } from './runtime-state.js'
 
+/** The command and the controller accept the same decimal line counts. */
+export function parseLogTail(value: string): number | null {
+  const count = Number(value)
+  return /^\d+$/.test(value) && count >= 1 && count <= 10_000 ? count : null
+}
+
 export async function sendControl(
   state: DaemonState,
-  path: '/status' | '/restart' | '/stop' | '/logs',
+  path: '/status' | '/restart' | '/stop' | '/logs' | `/logs?tail=${number}`,
   method: 'GET' | 'POST' = 'GET',
   timeoutMs = 5_000,
 ): Promise<PublicDaemonState & { logs?: string[] }> {

@@ -41,7 +41,7 @@ export const GRANT_DENIAL_MS = 5 * 60_000
 const MAX_REMEMBERED = 200
 
 export class MeetingGrants {
-  private remembered: Set<string> | null = null
+  private remembered: Promise<Set<string>> | null = null
   private asking = false
   private readonly denied = new Map<string, number>()
   private writes: Promise<void> = Promise.resolve()
@@ -50,14 +50,17 @@ export class MeetingGrants {
 
   private now(): number { return this.options.now?.() ?? Date.now() }
 
-  private async load(): Promise<Set<string>> {
-    if (!this.remembered) {
-      // A file that is missing or damaged remembers nothing; it never counts as a yes.
-      const saved = await readFile(this.options.file, 'utf8').then(text => JSON.parse(text) as unknown).catch(() => null)
-      const folders = saved && typeof saved === 'object' && !Array.isArray(saved) && Array.isArray((saved as { folders?: unknown }).folders) ? (saved as { folders: unknown[] }).folders : []
-      this.remembered = new Set(folders.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0 && entry.length <= 4096).slice(0, MAX_REMEMBERED))
-    }
-    return this.remembered
+  private load(): Promise<Set<string>> {
+    // Concurrent first requests must share the same mutable set. Otherwise a second
+    // read can replace the set that receives the person's answer to the first dialog.
+    return this.remembered ??= this.readFolders()
+  }
+
+  private async readFolders(): Promise<Set<string>> {
+    // A file that is missing or damaged remembers nothing; it never counts as a yes.
+    const saved = await readFile(this.options.file, 'utf8').then(text => JSON.parse(text) as unknown).catch(() => null)
+    const folders = saved && typeof saved === 'object' && !Array.isArray(saved) && Array.isArray((saved as { folders?: unknown }).folders) ? (saved as { folders: unknown[] }).folders : []
+    return new Set(folders.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0 && entry.length <= 4096).slice(0, MAX_REMEMBERED))
   }
 
   /**

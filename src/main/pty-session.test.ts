@@ -511,6 +511,30 @@ test('output history is bounded by bytes, not just line count', async () => {
   assert.ok(session.recentOutput.length <= 500)
 })
 
+test('live log tails include the unfinished prompt without changing completed output', async () => {
+  const pty = new FakePty()
+  const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })
+  await session.start()
+  assert.deepEqual(session.recentLogLines(1), [])
+  pty.emit('data', Array.from({ length: 300 }, (_, i) => `line ${i + 1}\n`).join('') + 'waiting')
+  assert.deepEqual(session.recentLogLines(1), ['waiting'])
+  const lines = session.recentLogLines(250)
+  assert.equal(lines.length, 250)
+  assert.equal(lines[0], 'line 52')
+  assert.deepEqual(lines.slice(-2), ['line 300', 'waiting'])
+  assert.equal(session.recentOutput.at(-1), 'line 300')
+  pty.emit('data', ' for input\r\n')
+  assert.deepEqual(session.recentLogLines(2), ['line 300', 'waiting for input'])
+  pty.emit('data', 'line\n'.repeat(600) + 'x'.repeat(20_000))
+  const replay = session.recentOutputText
+  assert.equal(session.recentLogLines(10_000).length, 500)
+  assert.match(session.recentLogLines(1)[0]!, /truncated/)
+  assert.equal(session.recentOutputText, replay)
+  assert.ok(replay.endsWith('x'.repeat(20_000)))
+  assert.equal(session.recentOutput.at(-1), 'line')
+  assert.deepEqual(session.recentLogLines(0), [])
+})
+
 test('recentOutputText reconstructs retained lines plus any unterminated fragment', async () => {
   const pty = new FakePty()
   const session = new PtySession({ file: 'copilot', args: [], cwd: 'C:\\work', spawnPty: fakeSpawnPty(pty) })

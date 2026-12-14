@@ -1,4 +1,4 @@
-import { open, readdir, readFile, stat } from 'node:fs/promises'
+import { lstat, open, readdir, readFile, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { readSessionStart } from './session-store-discovery.js'
 import { workspaceField } from './session-name-sync.js'
@@ -113,6 +113,33 @@ export async function storedSessionCwd(root: string, sessionId: string): Promise
   return boundedField(start?.cwd ?? null)
 }
 
+async function sessionFiles(root: string, sessionId: string) {
+  const directory = join(root, sessionId)
+  const [events, workspace] = await Promise.all([modified(join(directory, 'events.jsonl')), modified(join(directory, 'workspace.yaml'))])
+  return { sessionId, events, workspace, updatedAt: Math.max(events?.mtimeMs ?? 0, workspace?.mtimeMs ?? 0) }
+}
+
+function hasPrompt(session: StoredSession): boolean {
+  return session.firstPrompt !== null || session.lastPrompt !== null
+}
+
+/** Open just the chosen History entry. Re-read its folder and prompts even when the list is cached. */
+export async function readStoredSession(root: string, sessionId: string): Promise<StoredSession | null> {
+  if (!UUID.test(sessionId)) return null
+  try {
+    if (!(await lstat(join(root, sessionId))).isDirectory()) return null
+    // On case-insensitive volumes a differently spelled ID can resolve to this directory.
+    // Only then check the actual names. Never stat or read the other sessions' logs.
+    const alternate = sessionId.replace(/[a-f]/i, c => c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())
+    if (alternate !== sessionId && await lstat(join(root, alternate)).catch(() => null)
+      && !(await readdir(root)).includes(sessionId)) return null
+  } catch { return null }
+  const { events, workspace } = await sessionFiles(root, sessionId)
+  if (!events) return null
+  const session = await readSession(root, sessionId, events, workspace)
+  return hasPrompt(session) ? session : null
+}
+
 /** The `limit` most recently used stored sessions that received a prompt, newest first. Sessions that never did are left
  * out: there is nothing in them to go back to. */
 export async function listStoredSessions(root: string, options: { limit?: number; cache?: SessionCatalogCache } = {}): Promise<StoredSession[]> {
@@ -120,10 +147,7 @@ export async function listStoredSessions(root: string, options: { limit?: number
   let names: string[]
   try { names = (await readdir(root, { withFileTypes: true })).filter((entry) => entry.isDirectory() && UUID.test(entry.name)).map((entry) => entry.name) }
   catch { return [] }
-  const stamped = await Promise.all(names.map(async (sessionId) => {
-    const [events, workspace] = await Promise.all([modified(join(root, sessionId, 'events.jsonl')), modified(join(root, sessionId, 'workspace.yaml'))])
-    return { sessionId, events, workspace, updatedAt: Math.max(events?.mtimeMs ?? 0, workspace?.mtimeMs ?? 0) }
-  }))
+  const stamped = await Promise.all(names.map(sessionId => sessionFiles(root, sessionId)))
   const candidates = stamped.filter((entry) => entry.events).sort((left, right) => right.updatedAt - left.updatedAt)
   const read = async ({ sessionId, events, workspace }: typeof candidates[number]): Promise<StoredSession> => {
     const stamp = `${events?.mtimeMs}:${events?.size}:${workspace?.mtimeMs}:${workspace?.size}`
@@ -138,7 +162,7 @@ export async function listStoredSessions(root: string, options: { limit?: number
   const sessions: StoredSession[] = []
   for (let index = 0; index < candidates.length && sessions.length < limit; index += READ_BATCH) {
     const batch = await Promise.all(candidates.slice(index, index + READ_BATCH).map(read))
-    sessions.push(...batch.filter((session) => session.firstPrompt !== null || session.lastPrompt !== null))
+    sessions.push(...batch.filter(hasPrompt))
   }
   return sessions.slice(0, limit)
 }

@@ -3,10 +3,13 @@ import { execFile, spawn } from 'node:child_process'
 import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { acquireControllerLock } from './runtime-state.js'
+import { promisify } from 'node:util'
+import { sendControl } from './control-client.js'
+import { acquireControllerLock, getCliPaths, readDaemonState } from './runtime-state.js'
 
 // The real command, as a person runs it, with its state in a folder of its own. Nothing here starts copilot.
 const CLI = fileURLToPath(new URL('./cli.js', import.meta.url))
@@ -167,6 +170,103 @@ test('daemon rejects invalid start flags directly and handles POST /stop cleanly
       await rm(workspace, { recursive: true, force: true })
       await rm(fakeBin, { recursive: true, force: true })
     }
+  })
+})
+
+test('logs rejects missing, duplicate and malformed tail counts before reading controller state', async () => {
+  await withHome(async home => {
+    for (const values of [[], ['0'], ['-1'], ['1.5'], ['1e2'], ['10001'], ['5', '--tail', '6']]) {
+      const result = await run(home, 'logs', '--tail', ...values)
+      assert.notEqual(result.code, 0)
+      assert.match(result.stderr, /--tail must be an integer between 1 and 10000/)
+    }
+    assert.deepEqual(await readdir(home), [])
+  })
+})
+
+// Run the real controller and CLI against a local output fixture, including
+// the manifest and shim that the Windows resolver needs to launch with Node.
+async function logFixture(home: string): Promise<NodeJS.ProcessEnv> {
+  const bin = join(home, 'bin')
+  const pkg = join(bin, 'node_modules', '@github', 'copilot')
+  const script = join(pkg, 'index.mjs')
+  await mkdir(pkg, { recursive: true })
+  await writeFile(script, `
+    if (process.argv.includes('--version')) console.log('1.0.105')
+    else if (process.argv.includes('--help')) console.log('Usage: copilot')
+    else {
+      process.stdout.write(Array.from({ length: 550 }, (_, i) => 'line ' + (i + 1) + '\\n').join('') + 'waiting for input')
+      process.stdin.resume()
+      setTimeout(() => process.exit(0), 120000).unref()
+    }
+  `)
+  const env: NodeJS.ProcessEnv = {
+    HOME: home, USERPROFILE: home, LOCALAPPDATA: home, APPDATA: home,
+    COPILOT_DESKTOP_CLI_HOME: join(home, 'controller'), COPILOT_HOME: join(home, 'copilot'), COPILOT_DISABLE_KEYTAR: '1',
+  }
+  if (process.platform === 'win32') {
+    await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: '@github/copilot', bin: { copilot: 'index.mjs' } }))
+    await writeFile(join(bin, 'copilot.cmd'), '@echo off\r\nnode "%~dp0\\node_modules\\@github\\copilot\\index.mjs" %*\r\n')
+    for (const key of ['SystemRoot', 'windir', 'PATHEXT', 'ComSpec', 'TEMP', 'TMP']) env[key] = process.env[key]
+    env.PATH = [bin, dirname(process.execPath), join(env.SystemRoot!, 'System32')].join(delimiter)
+  } else {
+    await writeFile(join(bin, 'copilot'), '#!/bin/sh\nexec "$TEST_NODE" "$TEST_SCRIPT" "$@"\n', { mode: 0o755 })
+    env.PATH = [bin, '/usr/bin', '/bin'].join(delimiter)
+    env.TEST_NODE = process.execPath
+    env.TEST_SCRIPT = script
+  }
+  return env
+}
+
+test('live logs honor tail counts and pending prompts across restart, then use the stopped log file', async () => {
+  await withHome(async home => {
+    const env = await logFixture(home)
+    const paths = getCliPaths(env)
+    const command = async (...args: string[]) => (await promisify(execFile)(process.execPath, [CLI, ...args],
+      { env, cwd: home, windowsHide: true, timeout: 75_000 })).stdout
+    const logs = async (...args: string[]) => (await command('logs', ...args)).trimEnd().split(/\r?\n/)
+    const checkLive = async () => {
+      const saved = await readDaemonState(paths)
+      assert.ok(saved?.processId)
+      const deadline = Date.now() + 15_000
+      // The daemon can report 'running' before the child writes its prompt.
+      while ((await sendControl(saved, '/logs?tail=1')).logs?.[0] !== 'waiting for input') {
+        if (Date.now() >= deadline) assert.fail('Timed out waiting for the fixture prompt')
+        await delay(50)
+      }
+      assert.equal((await sendControl(saved, '/logs')).logs?.length, 200)
+      assert.equal((await logs()).length, 80)
+      const lines = await logs('--tail', '350')
+      assert.equal(lines.length, 350)
+      assert.equal(lines[0], 'line 202')
+      assert.deepEqual(lines.slice(-2), ['line 550', 'waiting for input'])
+      assert.deepEqual(await logs('--tail', '1'), ['waiting for input'])
+      assert.equal((await logs('--tail', '1000')).length, 500)
+      return saved
+    }
+    try {
+      await command('start', home, '--resume-mode=new')
+      const first = await checkLive()
+      for (const value of ['', '0', '-1', '1.0', 'two', '1e2', '%202', '10001', '3&tail=4']) {
+        const response = await fetch(`http://127.0.0.1:${first.controlPort}/logs?tail=${value}`, {
+          headers: { authorization: `Bearer ${first.token}` }, signal: AbortSignal.timeout(5000),
+        })
+        assert.equal(response.status, 400, value)
+        await response.body?.cancel()
+      }
+      await command('restart')
+      const next = await checkLive()
+      assert.equal(next.pid, first.pid)
+      assert.notEqual(next.processId, first.processId)
+    } finally {
+      await command('stop')
+    }
+    assert.equal(await readDaemonState(paths), null)
+    await writeFile(paths.logPath, 'old\n' + 'saved\n'.repeat(9999) + 'last\n')
+    const stopped = await logs('--tail', '10000')
+    assert.equal(stopped.length, 10000)
+    assert.equal(stopped[0], 'saved')
+    assert.equal(stopped.at(-1), 'last')
   })
 })
 
