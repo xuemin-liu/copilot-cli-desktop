@@ -245,7 +245,7 @@ import {
 import { readRestoredTabs } from './desktop-config.js'
 import { copilotSessionRoot, forkSessionSnapshot } from './session-fork.js'
 import { readSessionStart, worktreeNameFor } from './session-store-discovery.js'
-import { listStoredSessions, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
+import { listStoredSessions, readStoredSession, storedSessionCwd, type SessionCatalogCache, type StoredSession } from './session-catalog.js'
 import { isValidSessionId } from './session-id.js'
 import { newSessionOptions, newSessionTitle, type NewSessionOptions } from './session-name.js'
 import { PromptDraft, nameSyncAction, readCopilotSessionName, renameCommand, type CopilotSessionName } from './session-name-sync.js'
@@ -11267,8 +11267,7 @@ async function openSessionFromHistory(sessionId: string): Promise<DesktopState> 
   if (open) return activateSessionTab(open.id)
   if (!isCopilotResolved()) throw new Error('Copilot CLI is not available yet')
   if (regularTabCount(tabsState) >= desktopConfig.maxSessionTabs) throw new Error(`Close or unload a session tab first: no more than ${desktopConfig.maxSessionTabs} can be open`)
-  const session = (await listStoredSessions(copilotSessionRoot(process.env), { cache: sessionCatalogCache, limit: Number.POSITIVE_INFINITY }))
-    .find((candidate) => candidate.sessionId === sessionId)
+  const session = await readStoredSession(copilotSessionRoot(process.env), sessionId)
   if (!session?.cwd) throw new Error('That session is no longer stored')
   let target = await projectForSession(session)
   if (!target) {
