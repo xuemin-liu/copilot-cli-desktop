@@ -129,7 +129,7 @@ export const GUEST_MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        folder: { type: 'string', description: 'Absolute path to your local Git repository / workspace folder.' },
+        folder: { type: 'string', description: 'Absolute path to the local Git checkout. For a non-Git workspace, pass the exact repository or linked worktree root inside it and a PR URL matching origin.' },
         pr: { type: ['integer', 'string'], description: 'Pull request or merge request number or URL (e.g. 12, "!12", or "http://omaha:3001/org/repo/pulls/12").' },
         pr_url: { type: 'string', description: 'Optional HTTP(S) URL of the pull request on its forge.' },
         head: { type: 'string', description: 'Optional full head commit SHA or ref (defaults to HEAD in folder).' },
