@@ -1075,6 +1075,8 @@ function CopilotResourcesSettings({
 
 export function SettingsApp(): JSX.Element | null {
   const [snapshot, setSnapshot] = useState<DesktopSettingsSnapshot | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [loadAttempt, setLoadAttempt] = useState(0)
   const [reviewerDraft, setReviewerDraft] = useState<ReviewerEntry[] | null>(null)
   const [savingReviewers, setSavingReviewers] = useState(false)
   const [modelCatalogs, setModelCatalogs] = useState<ModelCatalogs>({})
@@ -1094,6 +1096,7 @@ export function SettingsApp(): JSX.Element | null {
   const [measuringStorage, setMeasuringStorage] = useState(false)
   const [savingCheckpoints, setSavingCheckpoints] = useState(false)
   const checkpointSavePending = useRef(false)
+  const preferenceEdits = useRef(new Map<string, Partial<DesktopSettingsSnapshot>>())
   const storagePending = useRef(false)
   const storageGeneration = useRef(0)
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -1176,11 +1179,20 @@ export function SettingsApp(): JSX.Element | null {
   }, [])
 
   useEffect(() => {
-    void window.copilotDesktopSettings.get().then(setSnapshot)
+    let active = true
+    void window.copilotDesktopSettings.get().then(
+      initial => { if (active) setSnapshot(initial) },
+      error => { if (active) setLoadError(errorMessage(error)) },
+    )
+    return () => { active = false }
+  }, [loadAttempt])
+
+  useEffect(() => {
     const unsubscribeUpdate = window.copilotDesktopSettings.onUpdateStateChanged((update) => {
       setSnapshot((previous) => (previous ? { ...previous, update } : previous))
     })
     const unsubscribePreferences = window.copilotDesktopSettings.onPreferencesChanged((preferences) => {
+      for (const key of Object.keys(preferences)) preferenceEdits.current.delete(key)
       setSnapshot((previous) => (previous ? { ...previous, ...preferences } : previous))
     })
     const unsubscribeCopilotState = window.copilotDesktopSettings.onCopilotStateChanged((copilotState) => {
@@ -1197,9 +1209,17 @@ export function SettingsApp(): JSX.Element | null {
     }
   }, [])
 
-  if (!snapshot) return <div className="loading-screen"><p>Loading settings…</p></div>
+  if (!snapshot) return <div className="loading-screen">
+    {loadError === null ? <p>Loading settings…</p> : <div>
+      <p role="alert">Could not load settings. {loadError}</p>
+      <button type="button" onClick={() => { setLoadError(null); setLoadAttempt(value => value + 1) }}>Retry</button>
+    </div>}
+  </div>
 
-  const refresh = (next: DesktopSettingsSnapshot): void => setSnapshot(next)
+  const refresh = (next: DesktopSettingsSnapshot): void => {
+    preferenceEdits.current.clear()
+    setSnapshot(next)
+  }
   // Errors stay up longer than confirmations so there is time to read them.
   const notify: Notify = (text, kind = 'success') => {
     clearTimeout(noticeTimer.current)
@@ -1251,17 +1271,30 @@ export function SettingsApp(): JSX.Element | null {
       setStorageResult(null)
       setSavingCheckpoints(true)
     }
+    const fields = Object.keys(patch) as (keyof typeof patch)[]
+    for (const key of fields) preferenceEdits.current.set(key, patch)
     setSnapshot((previous) => (previous ? { ...previous, ...patch } : previous))
     void window.copilotDesktopSettings
       .updatePreferences(patch)
       .then((next) => {
+        if (!scrollRef.current) return
         refresh(next)
         notify('Setting saved.')
       })
       .catch((error: unknown) => {
+        if (!scrollRef.current) return
         notifyError(error, 'Setting not saved')
-        // Drop the optimistic value so the control shows what is really stored.
-        void window.copilotDesktopSettings.get().then(refresh)
+        // Independent changes can fail together. Restore only fields still
+        // owned by this edit, never a later edit or an incoming broadcast.
+        const restore = (saved: DesktopSettingsSnapshot, readError?: unknown): void => {
+          const owned = fields.filter(key => preferenceEdits.current.get(key) === patch)
+          if (!scrollRef.current || !owned.length) return
+          for (const key of owned) preferenceEdits.current.delete(key)
+          const values = Object.fromEntries(owned.map(key => [key, saved[key]]))
+          setSnapshot(current => current && { ...current, ...values })
+          if (readError !== undefined) notifyError(readError, 'Setting not saved. Could not reload settings')
+        }
+        void window.copilotDesktopSettings.get().then(restore, (readError: unknown) => restore(snapshot, readError))
       })
       .finally(() => {
         if (changesCheckpoints) {
